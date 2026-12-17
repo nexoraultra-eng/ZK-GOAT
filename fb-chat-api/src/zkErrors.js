@@ -59,6 +59,9 @@ const FB_CHECKPOINT_CODES = new Set([1357001]); // blocked login / checkpoint
 // with 1357004 and the listener stayed dead).
 const FB_AUTH_CODES = new Set([190, 1357004]);
 const FB_RATE_LIMIT_CODES = new Set([4, 17, 32, 368, 613]); // app/user throttling, temporary block
+// 1357032 = generic "Something went wrong" GraphQL failure — transient
+// server-side trouble, not a session refusal (v2.3.4 probe audit).
+const FB_TRANSIENT_CODES = new Set([1357032]);
 
 function redactSecrets(value) {
   let text = String(value == null ? "" : value);
@@ -173,6 +176,7 @@ function classifyError(err) {
     cls = "auth";
     message = "Session not accepted (logged out or cookie expired)";
   } else if (
+    (code != null && FB_TRANSIENT_CODES.has(code)) ||
     (err && typeof err === "object" && NETWORK_CODES.has(String(err.code || ""))) ||
     (statusCode != null && statusCode >= 500) ||
     /econnreset|econnrefused|etimedout|enotfound|eai_again|socket hang up|network|fetch failed|connection (refused|reset|closed|timed out)|timed? ?out|server unavailable|tms_timeout|mqtt.*(disconnect|closed|offline)|getaddrinfo/.test(text)

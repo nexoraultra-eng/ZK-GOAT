@@ -286,7 +286,17 @@ let dashBoardIsRunning = false;
 
 
 async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { } }, facebookAccount) {
-	const { email, password, userAgent, proxy } = facebookAccount;
+	const { password, userAgent, proxy } = facebookAccount;
+	// ZK Bot v2.3.4: Facebook accepts an email OR a phone number as
+	// the login identifier — pass it through unchanged (outer trim
+	// only) and log only its type, never the value.
+	const { identifierType, normalizeIdentifier } = require("./zkLoginDiagnostics.js");
+	const email = normalizeIdentifier(facebookAccount.email);
+	log.info("LOGIN FACEBOOK", `Credential login identifier type: ${identifierType(email)} (value not logged). (ZK Bot)`);
+	const logDiagnostics = (err) => {
+		const lines = (err && Array.isArray(err.zkDiagnostics)) ? err.zkDiagnostics : [];
+		for (const line of lines) log.warn("LOGIN FACEBOOK", line);
+	};
 	const getFbstate = require(process.env.NODE_ENV === 'development' ? "./getFbstate1.dev.js" : "./getFbstate1.js");
 	let code2FATemp;
 	let appState;
@@ -370,6 +380,12 @@ async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { }
 		}
 	}
 	catch (err) {
+		// ZK Bot v2.3.4: surface the m.facebook.com path's safe
+		// response markers, then try mbasic; if mbasic fails with an
+		// unknown/checkpoint outcome, also try the www login flow
+		// (one attempt per path per recovery cycle — the fallback
+		// policy in zkCredentialFallback still caps the cycle).
+		logDiagnostics(err);
 		const loginMbasic = require(process.env.NODE_ENV === 'development' ? "./loginMbasic.dev.js" : "./loginMbasic.js");
 		if (facebookAccount["2FASecret"]) {
 			switch (['.png', '.jpg', '.jpeg'].some(i => facebookAccount["2FASecret"].endsWith(i))) {
@@ -382,13 +398,26 @@ async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { }
 			}
 		}
 
-		appState = await loginMbasic({
+		const credentialOptions = {
 			email,
 			pass: password,
 			twoFactorSecretOrCode: code2FATemp,
 			userAgent,
-			proxy
-		});
+			proxy,
+			onDiagnostic: (line) => log.warn("LOGIN FACEBOOK", line)
+		};
+
+		try {
+			appState = await loginMbasic(credentialOptions);
+		}
+		catch (mbasicErr) {
+			logDiagnostics(mbasicErr);
+			const mbasicClass = mbasicErr && mbasicErr.zkClass;
+			if (mbasicClass !== "unknown" && mbasicClass !== "checkpoint" && mbasicErr.name !== "LOGIN_FAILED")
+				throw mbasicErr;
+			log.warn("LOGIN FACEBOOK", "mbasic credential login did not complete — trying the www.facebook.com login flow. (ZK Bot)");
+			appState = await loginMbasic.loginWww(credentialOptions);
+		}
 
 		appState = appState.map(item => {
 			item.key = item.name;

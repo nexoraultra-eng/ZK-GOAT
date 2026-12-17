@@ -947,6 +947,46 @@ function markDelivery(ctx, api, threadID, messageID) {
 // 		});
 // }
 
+// ZK v2.3.4: probe form builder at module scope so offline tests can
+// pin the doc_id/params Facebook currently expects (verified against
+// fca-nx 7.7.0's getSeqID: same doc_id — ours was not stale).
+const SEQID_DOC_ID = "3336396659757871";
+
+function buildSeqIdProbeForm(ctxLike) {
+	const form = {
+		"av": (ctxLike.globalOptions && ctxLike.globalOptions.pageID) || ctxLike.userID,
+		"queries": JSON.stringify({
+			"o0": {
+				"doc_id": SEQID_DOC_ID,
+				"query_params": {
+					"limit": 1,
+					"before": null,
+					"tags": ["INBOX", "PENDING", "OTHER"],
+					"includeDeliveryReceipts": false,
+					"includeSeqID": true
+				}
+			}
+		})
+	};
+	if (ctxLike.fb_dtsg) form.fb_dtsg = ctxLike.fb_dtsg;
+	if (ctxLike.ttstamp) form.jazoest = ctxLike.ttstamp;
+	return form;
+}
+
+function probeHttpStatus(err) {
+	if (!err || typeof err !== "object") return 0;
+	const candidates = [
+		err.statusCode,
+		err.status,
+		err.response && err.response.status,
+		err.res && err.res.statusCode,
+		err.res && err.res.status
+	];
+	for (const c of candidates)
+		if (typeof c === "number" && Number.isFinite(c)) return c;
+	return 0;
+}
+
 module.exports = function (defaultFuncs, api, ctx) {
 	let globalCallback = identity;
 
@@ -957,22 +997,24 @@ module.exports = function (defaultFuncs, api, ctx) {
 	// Used by getSeqId below and by api.zkVerifyMessagingSession so the
 	// post-login verification in bot/login/login.js tests exactly the
 	// call that failed live (1357004 "Not logged in").
+	//
+	// ZK v2.3.4 audit vs fca-nx 7.7.0 (reference only): the doc_id
+	// 3336396659757871 is the SAME one current maintained FCA uses —
+	// not stale. Two probe-form gaps fixed here: `av` fell back to
+	// nothing for user accounts (pageID unset) and fb_dtsg relied
+	// solely on makeDefaults, whose homepage extraction missed the
+	// current DTSGInitData markup (fixed in utils.extractFbDtsg).
+	// The probe now sets av explicitly, carries fb_dtsg/jazoest when
+	// known, and logs safe diagnostics (HTTP status, Facebook error
+	// code, class, dtsg found yes/no — never token values).
+	function logProbeDiagnostic(err) {
+		const classified = zkErrors.classifyError(err);
+		log.error("getSeqId", `probe diagnostic: httpStatus=${probeHttpStatus(err)} fbCode=${classified.code == null ? "none" : classified.code} class=${classified.class} dtsgFound=${ctx.fb_dtsg ? "yes" : "no"} (ZK Bot)`);
+		return classified;
+	}
+
 	function fetchSeqId() {
-		const probeForm = {
-			"av": ctx.globalOptions.pageID,
-			"queries": JSON.stringify({
-				"o0": {
-					"doc_id": "3336396659757871",
-					"query_params": {
-						"limit": 1,
-						"before": null,
-						"tags": ["INBOX"],
-						"includeDeliveryReceipts": false,
-						"includeSeqID": true
-					}
-				}
-			})
-		};
+		const probeForm = buildSeqIdProbeForm(ctx);
 		return defaultFuncs
 			.post("https://www.facebook.com/api/graphqlbatch/", ctx.jar, probeForm)
 			.then(utils.parseAndCheckLogin(ctx, defaultFuncs))
@@ -1001,7 +1043,10 @@ module.exports = function (defaultFuncs, api, ctx) {
 				return { seqId };
 			})
 			.catch((err) => {
-				const classified = zkErrors.classifyError(err);
+				// ZK v2.3.4: safe probe diagnostic (status/code/class/
+				// dtsg-found) so a 1357004 caused by a missing fb_dtsg
+				// is distinguishable from a truly refused session.
+				const classified = logProbeDiagnostic(err);
 				if (classified.class === "auth" || classified.class === "checkpoint") {
 					ctx.loggedIn = false;
 					zkErrors.setSessionState("dead", classified.class);
@@ -1053,7 +1098,7 @@ module.exports = function (defaultFuncs, api, ctx) {
 				listenMqtt(defaultFuncs, api, ctx, globalCallback);
 			})
 			.catch((err) => {
-				const classified = zkErrors.classifyError(err);
+				const classified = logProbeDiagnostic(err);
 				log.error("getSeqId", zkErrors.formatErrorForLog(err));
 				if (classified.class === "auth" || classified.class === "checkpoint") {
 					// ZK v2.3.1: session not accepted for messaging.
@@ -1205,4 +1250,4 @@ module.exports = function (defaultFuncs, api, ctx) {
 
 // ZK hardening: exposed for offline mock tests only; not part of the
 // public api.* surface and unused by GoatBot at runtime.
-module.exports._zk = { createReconnectController, getReconnectController };
+module.exports._zk = { createReconnectController, getReconnectController, buildSeqIdProbeForm, probeHttpStatus, SEQID_DOC_ID };

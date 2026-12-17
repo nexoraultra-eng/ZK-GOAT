@@ -46,7 +46,9 @@ module.exports = function (defaultFuncs, api, ctx) {
 				.get('https://m.facebook.com/', ctx.jar, null, ctx.globalOptions, { noRef: true })
 				.then(function (resData) {
 					const html = resData.body;
-					const fb_dtsg = utils.getFrom(html, 'name="fb_dtsg" value="', '"');
+					// ZK Bot v2.3.4: multi-pattern extraction (current
+					// markup ships the token in DTSGInitData script data).
+					const fb_dtsg = utils.extractFbDtsg(html);
 					const jazoest = utils.getFrom(html, 'name="jazoest" value="', '"');
 					if (!fb_dtsg) {
 						throw new utils.CustomError("Could not find fb_dtsg in HTML after requesting https://www.facebook.com/");

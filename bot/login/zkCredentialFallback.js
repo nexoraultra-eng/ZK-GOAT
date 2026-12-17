@@ -101,14 +101,25 @@ function createCredentialFallback(options = {}) {
 			return { attempted: true, success: false, errorClass: "unknown" };
 		}
 		catch (err) {
+			// ZK Bot v2.3.4: always surface the safe response markers
+			// (status/path/flags) so a failure is never a bare
+			// [unknown]; marker lines carry no credentials.
+			const diagLines = (err && Array.isArray(err.zkDiagnostics)) ? err.zkDiagnostics : [];
+			for (const line of diagLines) log(line);
 			const cls = classify(err) || "unknown";
+			const zkClass = (err && err.zkClass) || null;
+			const wrongPassword = zkClass === "wrong-password"
+				|| (err && (err.name === "WRONG_ACCOUNT" || err.name === "OLD_PASSWORD"));
 			const checkpointLike = cls === "checkpoint" || isCheckpoint(err)
+				|| zkClass === "checkpoint" || zkClass === "two-factor"
 				|| (err && err.name === "ZK_CREDENTIAL_TIMEOUT");
-			if (checkpointLike)
+			if (wrongPassword)
+				log("Facebook rejected the email/password on credential login — check FB_EMAIL/FB_PASSWORD in the host Variables (bot account email or phone + current password), then redeploy. (ZK Bot)");
+			else if (checkpointLike)
 				log("Checkpoint/2FA detected on credential login — approve it in the Facebook app on the bot account ('This was me' / enter the code), then redeploy/restart; the cookie path will keep retrying meanwhile. (ZK Bot)");
 			else
 				log(`Credential login failed [${cls}] — falling back to cookie recovery. (ZK Bot)`);
-			return { attempted: true, success: false, errorClass: cls };
+			return { attempted: true, success: false, errorClass: wrongPassword ? "auth" : cls };
 		}
 	}
 

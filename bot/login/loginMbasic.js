@@ -1,17 +1,19 @@
 "use strict";
 
 /**
- * ZK Bot — mbasic credential login (by ZK Zihad, v2.3.3)
+ * ZK Bot — credential login flows: mbasic + www (by ZK Zihad)
  *
- * Replaces the old obfuscated loginMbasic module. Live failure on
- * Render (v2.3.2): it POSTed to "https://mbasic.facebook.comundefined"
- * because the login form's action was undefined and string-concatenated
- * onto the host, so the credential fallback died with ENOTFOUND before
- * ever reaching Facebook — and the raw request-promise error (with the
- * email/password form) was dumped into the logs.
+ * v2.3.3 replaced the old obfuscated loginMbasic module (it POSTed to
+ * "https://mbasic.facebook.comundefined" and leaked the credential
+ * form into logs). v2.3.4 adds:
+ *   - SAFE diagnostics on every login response (status, pathname,
+ *     checkpoint/2FA/login-error/save-device/c_user flags — see
+ *     zkLoginDiagnostics.js), so a failure is never a bare [unknown]
+ *   - a second attempt path through www.facebook.com when the mbasic
+ *     flow fails unknown/checkpoint (wired in login.js)
  *
- * This rewrite is plain, auditable code on global fetch:
- *   - GET the mbasic login page, parse the real form (action + hidden
+ * Plain, auditable code on global fetch:
+ *   - GET the login page, parse the real form (action + hidden
  *     inputs), resolve the action with `new URL(action, base)` and
  *     fall back to the regular login endpoint when the action is
  *     missing or invalid — the POST URL is always a valid https
@@ -20,24 +22,39 @@
  *   - outcome classification: success (c_user cookie → appstate),
  *     checkpoint, two-factor (approvals_code; TOTP secret supported),
  *     wrong-password, unknown
- *   - errors are thrown as plain Error objects with a name and a safe
- *     message only — never request options, forms, or credentials
+ *   - errors are plain Error objects with a name, a safe message and
+ *     zkMarkers/zkFlow/zkClass diagnostics — never request options,
+ *     forms, page bodies, or credentials
  *
- * Interface (unchanged for login.js):
- *   loginMbasic({ email, pass, twoFactorSecretOrCode, userAgent, proxy })
- *   → Promise<appstate items { name, value, domain, path, hostOnly,
- *     creation, lastAccessed }>
+ * Interfaces (for login.js):
+ *   loginMbasic({ email, pass, twoFactorSecretOrCode, userAgent,
+ *     proxy, onDiagnostic }) → Promise<appstate items>
+ *   loginMbasic.loginWww(same options) → Promise<appstate items>
+ * appstate items: { name, value, domain, path, hostOnly, creation,
+ * lastAccessed }
  */
 
 const cheerio = require("cheerio");
+const {
+	collectMarkers,
+	classifyMarkers,
+	formatMarkerLine
+} = require("./zkLoginDiagnostics.js");
 
 const DEFAULT_BASE = "https://mbasic.facebook.com";
+const WWW_BASE = "https://www.facebook.com";
 const FALLBACK_LOGIN_PATH = "/login/device-based/regular/login/";
 const REQUEST_TIMEOUT_MS = 20000;
 const MAX_REDIRECTS = 8;
 const MAX_ROUNDS = 5;
 
 const DEFAULT_UA = "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36";
+const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Safari/537.36";
+
+const FLOWS = {
+	mbasic: { name: "mbasic", base: DEFAULT_BASE, loginPath: "/login/", defaultUa: DEFAULT_UA },
+	www: { name: "www", base: WWW_BASE, loginPath: "/login/", defaultUa: DESKTOP_UA }
+};
 
 /* ------------------------------------------------------------------ */
 /* Cookie jar                                                          */
@@ -206,7 +223,7 @@ function parseLoginForm(html, pageUrl, baseUrl = DEFAULT_BASE) {
 	};
 }
 
-/** Find a checkpoint/2FA continuation form by a marker input/button. */
+/** Find a checkpoint/2FA/save-device continuation form by marker. */
 function parseContinuationForm(html, pageUrl, baseUrl = DEFAULT_BASE) {
 	const $ = cheerio.load(html || "");
 	let found = null;
@@ -216,9 +233,12 @@ function parseContinuationForm(html, pageUrl, baseUrl = DEFAULT_BASE) {
 		const names = [...Object.keys(form.fields), ...form.submitNames.map((s) => s.name)];
 		const isApprovals = names.includes("approvals_code");
 		const isThisWasMe = form.submitNames.some((s) => /this was me/i.test(s.name));
+		const isSaveDevice = names.includes("name_action_selected")
+			|| Object.values(form.fields).some((v) => v === "save_device")
+			|| form.submitNames.some((s) => /save/i.test(s.name) && /device|browser/i.test(s.name + " " + s.value));
 		const isContinue = names.includes("name_action_selected")
 			|| form.submitNames.some((s) => /submit\[continue\]/i.test(s.name));
-		if (isApprovals || isThisWasMe || isContinue) {
+		if (isApprovals || isThisWasMe || isContinue || isSaveDevice) {
 			found = {
 				kind: isApprovals ? "approvals" : (isThisWasMe ? "this-was-me" : "continue"),
 				action: resolveLoginAction(form.action, pageUrl, baseUrl),
@@ -231,37 +251,11 @@ function parseContinuationForm(html, pageUrl, baseUrl = DEFAULT_BASE) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Outcome classification                                              */
+/* Outcome classification (delegates to zkLoginDiagnostics)            */
 /* ------------------------------------------------------------------ */
 
-function classifyLoginResult({ finalUrl = "", html = "", hasCUser = false } = {}) {
-	const url = String(finalUrl).toLowerCase();
-	const body = String(html).toLowerCase();
-	const isCheckpointUrl = /\/checkpoint(\/|\?|$)/.test(url) || url.includes("checkpoint");
-	const checkpointMarkers = isCheckpointUrl
-		|| body.includes("confirm your identity")
-		|| body.includes("security check")
-		|| body.includes("unusual activity")
-		|| body.includes("account has been locked")
-		|| body.includes("we need to confirm");
-	const twoFactorMarkers = body.includes("approvals_code")
-		|| body.includes("enter login code")
-		|| body.includes("login approval needed")
-		|| body.includes("two-factor")
-		|| body.includes("enter the code");
-	const wrongPasswordMarkers = body.includes("incorrect password")
-		|| body.includes("password you entered is incorrect")
-		|| body.includes("invalid username or password")
-		|| body.includes("wrong password")
-		|| body.includes("you used an old password")
-		|| body.includes("ars=facebook_login_pw_error");
-
-	if (hasCUser && !checkpointMarkers && !twoFactorMarkers) return "success";
-	if (twoFactorMarkers) return "two-factor";
-	if (checkpointMarkers) return "checkpoint";
-	if (wrongPasswordMarkers) return "wrong-password";
-	if (hasCUser) return "success";
-	return "unknown";
+function classifyLoginResult({ finalUrl = "", html = "", status = 0, hasCUser = false } = {}) {
+	return classifyMarkers(collectMarkers({ finalUrl, html, status, hasCUser }));
 }
 
 function safeLocation(url) {
@@ -274,9 +268,15 @@ function safeLocation(url) {
 	}
 }
 
-function loginError(name, message) {
+function loginError(name, message, diag = null) {
 	const err = new Error(message);
 	err.name = name;
+	if (diag) {
+		err.zkMarkers = diag.markers || null;
+		err.zkFlow = diag.flow || null;
+		err.zkClass = diag.cls || null;
+		err.zkDiagnostics = diag.markers ? [formatMarkerLine(diag.markers, diag.flow)] : [];
+	}
 	return err;
 }
 
@@ -301,32 +301,50 @@ function deriveTwoFactorCode(secretOrCode) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Login flow                                                          */
+/* Shared login flow (mbasic + www)                                    */
 /* ------------------------------------------------------------------ */
 
-async function loginMbasic(options = {}) {
+async function runCredentialFlow(flow, options = {}) {
 	const {
 		email,
 		pass,
 		twoFactorSecretOrCode,
 		userAgent,
 		proxy,
+		onDiagnostic,
 		_fetch,
 		_baseUrl
 	} = options;
 
 	if (!email || !pass)
-		throw loginError("LOGIN_FAILED", "mbasic credential login requires email and password");
+		throw loginError("LOGIN_FAILED", `${flow.name} credential login requires email and password`);
 	if (proxy)
-		throw loginError("NETWORK_ERROR", "proxy is configured but the mbasic fetch login does not support proxies; the m.facebook.com login path already ran with the proxy");
+		throw loginError("NETWORK_ERROR", `proxy is configured but the ${flow.name} fetch login does not support proxies; the m.facebook.com login path already ran with the proxy`);
 
 	const fetchImpl = typeof _fetch === "function" ? _fetch : globalThis.fetch;
 	if (typeof fetchImpl !== "function")
 		throw loginError("NETWORK_ERROR", "fetch is not available in this Node runtime");
 
-	const base = _baseUrl || DEFAULT_BASE;
+	const base = _baseUrl || flow.base;
 	const jar = createJar();
-	const ua = userAgent || DEFAULT_UA;
+	const ua = userAgent || flow.defaultUa;
+	const emitDiagnostic = typeof onDiagnostic === "function" ? onDiagnostic : () => {};
+
+	function diagnose(result) {
+		const markers = collectMarkers({
+			finalUrl: result.url,
+			html: result.html,
+			status: result.status,
+			hasCUser: jar.has("c_user")
+		});
+		const cls = classifyMarkers(markers);
+		emitDiagnostic(formatMarkerLine(markers, flow.name), markers, cls);
+		return { markers, cls };
+	}
+
+	function fail(name, message, diag) {
+		return loginError(name, message, { markers: diag && diag.markers, flow: flow.name, cls: diag && diag.cls });
+	}
 
 	async function request(url, { method = "GET", body = null, referer = null } = {}) {
 		let currentUrl = url;
@@ -359,7 +377,7 @@ async function loginMbasic(options = {}) {
 			}
 			catch (err) {
 				const code = err && (err.code || (err.cause && err.cause.code) || err.name) || "NETWORK";
-				throw loginError("NETWORK_ERROR", `mbasic login request failed (${String(code).slice(0, 40)})`);
+				throw loginError("NETWORK_ERROR", `${flow.name} login request failed (${String(code).slice(0, 40)})`);
 			}
 
 			jar.setFromHeaders(res.headers, currentUrl);
@@ -369,7 +387,7 @@ async function loginMbasic(options = {}) {
 			if (status >= 300 && status < 400 && location) {
 				let next;
 				try { next = new URL(location, currentUrl).toString(); }
-				catch { throw loginError("NETWORK_ERROR", "mbasic login received an invalid redirect"); }
+				catch { throw loginError("NETWORK_ERROR", `${flow.name} login received an invalid redirect`); }
 				referer = currentUrl;
 				currentUrl = next;
 				if (status === 303 || ((status === 301 || status === 302) && currentMethod === "POST")) {
@@ -383,7 +401,7 @@ async function loginMbasic(options = {}) {
 			try { text = await res.text(); } catch { text = ""; }
 			return { status, url: currentUrl, html: text };
 		}
-		throw loginError("NETWORK_ERROR", "mbasic login exceeded the redirect limit");
+		throw loginError("NETWORK_ERROR", `${flow.name} login exceeded the redirect limit`);
 	}
 
 	function formBody(fields) {
@@ -393,18 +411,22 @@ async function loginMbasic(options = {}) {
 	}
 
 	// 1) Load the login page and parse the real form.
-	const loginPageUrl = new URL("/login/", base).toString();
+	const loginPageUrl = new URL(flow.loginPath, base).toString();
 	const page = await request(loginPageUrl);
 	const form = parseLoginForm(page.html, page.url, base);
 	if (!form) {
-		const cls = classifyLoginResult({ finalUrl: page.url, html: page.html, hasCUser: jar.has("c_user") });
-		if (cls === "checkpoint")
-			throw loginError("CHECKPOINT", "Facebook checkpoint detected before login — open the Facebook app on the bot account and clear it, then redeploy");
-		throw loginError("LOGIN_FAILED", `mbasic login form not found at ${safeLocation(page.url)}`);
+		const diag = diagnose(page);
+		if (diag.cls === "checkpoint")
+			throw fail("CHECKPOINT", "Facebook checkpoint detected before login — open the Facebook app on the bot account and clear it, then redeploy", diag);
+		throw fail("LOGIN_FAILED", `${flow.name} login form not found at ${safeLocation(page.url)}`, diag);
 	}
 
 	// 2) Submit credentials with every hidden field the form carried.
+	//    www forms carry an (empty) encpass field the browser JS fills;
+	//    mirror that format when present, and always send `pass`.
 	const fields = { ...form.fields, email, pass };
+	if (Object.prototype.hasOwnProperty.call(form.fields, "encpass"))
+		fields.encpass = `#PWD_BROWSER:0:${Math.floor(Date.now() / 1000)}:${pass}`;
 	const loginSubmit = form.submitNames.find((s) => /login/i.test(s.name)) || form.submitNames[0];
 	if (loginSubmit) fields[loginSubmit.name] = loginSubmit.value || "Log In";
 	let result = await request(form.action, {
@@ -414,23 +436,28 @@ async function loginMbasic(options = {}) {
 	});
 
 	// 3) Walk checkpoint / 2FA / continue pages until success or a
-	//    definitive failure. Bounded rounds, no hot loop.
+	//    definitive failure. Bounded rounds, no hot loop. Every round
+	//    emits a safe marker line so the log shows what Facebook
+	//    actually returned.
+	let lastDiag = null;
 	for (let round = 0; round < MAX_ROUNDS; round++) {
-		const cls = classifyLoginResult({ finalUrl: result.url, html: result.html, hasCUser: jar.has("c_user") });
+		const diag = diagnose(result);
+		lastDiag = diag;
+		const cls = diag.cls;
 
 		if (cls === "success")
 			return jar.toAppState();
 		if (cls === "wrong-password")
-			throw loginError("WRONG_ACCOUNT", "Facebook rejected the email/password (wrong or old password)");
+			throw fail("WRONG_ACCOUNT", "Facebook rejected the email/password (wrong or old password)", diag);
 
 		const continuation = parseContinuationForm(result.html, result.url, base);
 
 		if (cls === "two-factor" || (continuation && continuation.kind === "approvals")) {
 			const code = deriveTwoFactorCode(twoFactorSecretOrCode);
 			if (!code)
-				throw loginError("2FA_CODE_REQUIRED", "Facebook requires a two-factor login code — approve the login in the Facebook app or configure a 2FA secret, then redeploy");
+				throw fail("2FA_CODE_REQUIRED", "Facebook requires a two-factor login code — approve the login in the Facebook app or configure a 2FA secret, then redeploy", diag);
 			if (!continuation)
-				throw loginError("2FA_CODE_REQUIRED", "Facebook requires a two-factor login code but no code form was found — approve the login in the Facebook app, then redeploy");
+				throw fail("2FA_CODE_REQUIRED", "Facebook requires a two-factor login code but no code form was found — approve the login in the Facebook app, then redeploy", diag);
 			const nextFields = { ...continuation.fields, approvals_code: code };
 			const submit = continuation.submitNames.find((s) => /submit code/i.test(s.name)) || continuation.submitNames[0];
 			if (submit) nextFields[submit.name] = submit.value || "";
@@ -468,22 +495,39 @@ async function loginMbasic(options = {}) {
 			continue;
 		}
 
+		// ZK v2.3.4: a completed save-device/continue step lands back
+		// on the checkpoint URL with c_user set and no further form —
+		// that is an established session, not a checkpoint. Only a
+		// checkpoint page WITH a continuation form (handled above) or
+		// without c_user is a real checkpoint.
+		if (cls === "checkpoint" && jar.has("c_user") && !continuation)
+			return jar.toAppState();
+
 		if (cls === "checkpoint")
-			throw loginError("CHECKPOINT", "Facebook checkpoint detected during credential login — open the Facebook app on the bot account, approve the login ('This was me') / clear the checkpoint, then redeploy");
+			throw fail("CHECKPOINT", "Facebook checkpoint detected during credential login — open the Facebook app on the bot account, approve the login ('This was me') / clear the checkpoint, then redeploy", diag);
 
 		// Unknown page: if we somehow hold c_user, accept the session;
-		// otherwise fail with the safe location only.
+		// otherwise fail with the safe location + marker line.
 		if (jar.has("c_user"))
 			return jar.toAppState();
-		throw loginError("LOGIN_FAILED", `mbasic credential login did not complete (ended at ${safeLocation(result.url)})`);
+		throw fail("LOGIN_FAILED", `${flow.name} credential login did not complete (ended at ${safeLocation(result.url)})`, diag);
 	}
 
 	if (jar.has("c_user"))
 		return jar.toAppState();
-	throw loginError("LOGIN_FAILED", `mbasic credential login did not complete after ${MAX_ROUNDS} steps (ended at ${safeLocation(result.url)})`);
+	throw fail("LOGIN_FAILED", `${flow.name} credential login did not complete after ${MAX_ROUNDS} steps (ended at ${safeLocation(result.url)})`, lastDiag);
+}
+
+async function loginMbasic(options = {}) {
+	return runCredentialFlow(FLOWS.mbasic, options);
+}
+
+async function loginWww(options = {}) {
+	return runCredentialFlow(FLOWS.www, options);
 }
 
 module.exports = loginMbasic;
+module.exports.loginWww = loginWww;
 module.exports._test = {
 	createJar,
 	parseSetCookie,
@@ -492,5 +536,7 @@ module.exports._test = {
 	parseContinuationForm,
 	classifyLoginResult,
 	deriveTwoFactorCode,
+	runCredentialFlow,
+	FLOWS,
 	FALLBACK_LOGIN_PATH
 };

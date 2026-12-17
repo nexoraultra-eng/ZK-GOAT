@@ -1,5 +1,30 @@
 const cheerio = require("cheerio");
 const qs = require('qs');
+// ZK Bot v2.3.4: safe response markers (status/path/flags only) so a
+// credential-login failure is never a bare [unknown] in the logs.
+const { collectMarkers, classifyMarkers, formatMarkerLine } = require("./zkLoginDiagnostics.js");
+
+function attachDiagnostics(error, markers) {
+	if (error && typeof error === "object" && markers) {
+		error.zkMarkers = markers;
+		error.zkFlow = "m";
+		error.zkClass = classifyMarkers(markers);
+		error.zkDiagnostics = [formatMarkerLine(markers, "m")];
+	}
+	return error;
+}
+
+function markersOf(res, jar) {
+	const finalUrl = (res && res.request && res.request.uri && res.request.uri.href)
+		|| (res && res.headers && res.headers.location)
+		|| "https://m.facebook.com/";
+	return collectMarkers({
+		finalUrl,
+		html: (res && res.body) || "",
+		status: (res && res.statusCode) || 0,
+		hasCUser: Boolean(jar && jar.getCookieString(targetCookie).includes('c_user'))
+	});
+}
 
 const targetCookie = "https://m.facebook.com/";
 const urlLoginCheckpoint = "https://m.facebook.com/login/checkpoint/?next=https://m.facebook.com/home.php?refsrc=deprecated";
@@ -31,7 +56,7 @@ async function checkAndSaveCookies(jar, headers, request) {
 		const codeCheckpoint = referer.match(/checkpoint\/(\d+)/)[1];
 		const error = new Error(`Your account has been checkpointed ${codeCheckpoint} by Facebook. Please login to your account and complete the checkpoint process.`);
 		error.name = `CHECKPOINT_${codeCheckpoint}`;
-		throw error;
+		throw attachDiagnostics(error, markersOf(resHome, jar));
 	}
 	else {
 		return jar.getCookies(targetCookie);
@@ -50,7 +75,15 @@ module.exports = async function (email, pass, userAgent, proxy) {
 	const request = (options) => {
 		return new Promise((resolve, reject) => {
 			_request(options, (err, res) => {
-				if (err) return reject(err);
+				if (err) {
+					// ZK Bot v2.3.4: never propagate the raw request
+					// error — it can carry the credential form. Only a
+					// safe code survives.
+					const code = String((err && (err.code || err.name)) || "NETWORK").slice(0, 40);
+					const safe = new Error(`m.facebook.com login request failed (${code})`);
+					safe.name = "NETWORK_ERROR";
+					return reject(safe);
+				}
 				resolve(res);
 			});
 		});
@@ -87,10 +120,12 @@ module.exports = async function (email, pass, userAgent, proxy) {
 		form: formData1
 	});
 
+	const markers2 = markersOf(res2, jar);
+
 	if (res2.body.includes(`You used an old password`)) {
 		const error = new Error('You used an old password');
 		error.name = 'OLD_PASSWORD';
-		throw error;
+		throw attachDiagnostics(error, markers2);
 	}
 
 	if (
@@ -99,10 +134,11 @@ module.exports = async function (email, pass, userAgent, proxy) {
 		|| res2.body.includes(`Incorrect password.`)
 		|| res2.body.includes(`forgot_password_uri`)
 		|| res2.headers.location?.includes(`m_lara_first_password_failure`)
+		|| markers2.loginError
 	) {
 		const error = new Error('Wrong username or password');
 		error.name = 'WRONG_ACCOUNT';
-		throw error;
+		throw attachDiagnostics(error, markers2);
 	}
 
 
@@ -117,24 +153,25 @@ module.exports = async function (email, pass, userAgent, proxy) {
 	if (jar.getCookieString(targetCookie).includes('c_user'))
 		return await checkAndSaveCookies(jar, headers, request);
 
+	const markers3 = markersOf(res3, jar);
 	$ = cheerio.load(res3.body);
 	if (!res2.body && res3.body.includes('<form method="post" action="/login/device-based') && $('button[name="login"]').length) {
 		const error = new Error('Cannot login to facebook account, please login to your account to check and fix this problem');
 		error.name = 'CANNOT_LOGIN';
-		throw error;
+		throw attachDiagnostics(error, markers3);
 	}
 
 	const formData2 = { ...qs.parse($('form[method="post"][class="checkpoint"]').serialize()) };
 	formData2['submit[Submit Code]'] = $('button[name="submit[Submit Code]"]').text();
 
 	if (($('title').text() || '').includes('Login approval needed'))
-		throw {
+		throw attachDiagnostics({
 			name: 'LOGIN_APPROVED_REQUIRE',
 			message: 'You need to verify login for this device, please login to your account with the device you normally use to verify your login'
-		};
+		}, markers3);
 
 	if ($('#checkpoint_title')?.text()?.includes('Enter login code to continue')) {
-		throw {
+		throw attachDiagnostics({
 			name: '2FA_CODE_REQUIRED',
 			message: '2FA code is required, call function continue to submit 2FA code',
 			continue: async function submit2FA(code) {
@@ -221,12 +258,14 @@ module.exports = async function (email, pass, userAgent, proxy) {
 				error.name = "LOGIN_FAILED";
 				throw error;
 			}
-		};
+		}, markers3);
 	}
 
 	const error = new Error("Can't login to Facebook, please login to your account to check and fix this problem");
 	error.name = "LOGIN_FAILED";
 	// ZK Bot v2.3.3: never attach the raw response — it can carry
 	// set-cookie headers and page bodies into error dumps/logs.
-	throw error;
+	// v2.3.4: attach safe markers instead so the log shows what
+	// Facebook actually returned (checkpoint/2FA/login-error flags).
+	throw attachDiagnostics(error, markers3);
 };

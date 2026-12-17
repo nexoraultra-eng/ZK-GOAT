@@ -1067,6 +1067,32 @@ function getFrom(str, startToken, endToken) {
 	return lastHalf.substring(0, end);
 }
 
+// ZK Bot v2.3.4: fb_dtsg extraction across current homepage markup
+// variants. The old single pattern (name="fb_dtsg" value=") misses
+// the token Facebook now ships inside DTSGInitData script data, which
+// left every GraphQL post (including the getSeqId messaging probe)
+// carrying an empty fb_dtsg — Facebook answers that with 1357004
+// "Not logged in", masking a healthy cookie session as refused.
+// Returns "" when no pattern matches. Never logs the token value.
+function extractFbDtsg(html) {
+	const text = typeof html === "string" ? html : "";
+	if (!text) return "";
+	const patterns = [
+		/\["DTSGInitData",\[\],\{"token":"([^"]+)"/,
+		/\["DTSGInitialData",\[\],\{"token":"([^"]+)"/,
+		/"DTSGInitData"[^}]{0,200}?"token":"([^"]+)"/,
+		/"DTSGInitialData"[^}]{0,200}?"token":"([^"]+)"/,
+		/name="fb_dtsg"\s+value="([^"]+)"/,
+		/"fb_dtsg"\s+value="([^"]+)"/,
+		/"fb_dtsg":"([^"]+)"/
+	];
+	for (const re of patterns) {
+		const m = text.match(re);
+		if (m && m[1]) return m[1];
+	}
+	return "";
+}
+
 function makeParsable(html) {
 	const withoutForLoop = html.replace(/for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
 
@@ -1115,7 +1141,11 @@ function generateTimestampRelative() {
 
 function makeDefaults(html, userID, ctx) {
 	let reqCounter = 1;
-	const fb_dtsg = getFrom(html, 'name="fb_dtsg" value="', '"');
+	// ZK Bot v2.3.4: multi-pattern extraction (DTSGInitData etc.) —
+	// log only whether a token was found, never its value.
+	const fb_dtsg = extractFbDtsg(html);
+	if (!fb_dtsg && !(ctx && ctx.fb_dtsg))
+		log.warn("makeDefaults", "fb_dtsg not found in homepage HTML — GraphQL calls (incl. the getSeqId messaging probe) may fail with Not logged in (ZK Bot)");
 
 	// @Hack Ok we've done hacky things, this is definitely on top 5.
 	// We totally assume the object is flat and try parsing until a }.
@@ -1510,6 +1540,7 @@ module.exports = {
 	generateOfflineThreadingID,
 	getGUID,
 	getFrom,
+	extractFbDtsg,
 	makeParsable,
 	arrToForm,
 	getSignatureID,
