@@ -1,8 +1,16 @@
 node_modules
 .git
 *.zip
+# Local secrets must never be baked into an image — hosting uses env vars
+.env
+.env.*
+!.env.example
+# Runtime data (recreated inside the container; use volumes on VPS to persist)
 database/data/*
 !database/data/.gitkeep
 database/zk-session-backups
 scripts/cmds/tmp/*
 !scripts/cmds/tmp/.gitkeep
+scripts/events/tmp/*
+!scripts/events/tmp/.gitkeep
+*.log

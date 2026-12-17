@@ -698,7 +698,24 @@ class RankCard {
 			widthExp = 40.5 * percentage(widthCard),
 			heightExp = radius * 2;
 		ctx.globalCompositeOperation = "source-over";
-		centerImage(ctx, await Canvas.loadImage(avatar), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
+		// ZK Bot v2.2: avatar URL comes from Facebook GraphQL (may fail or
+		// expire); never let a bad avatar crash the whole rank card.
+		try {
+			centerImage(ctx, await Canvas.loadImage(avatar), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
+		} catch (_) {
+			try {
+				centerImage(ctx, await Canvas.loadImage(`https://api.dicebear.com/9.x/identicon/png?seed=${encodeURIComponent(name || "ZK")}&size=256`), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
+			} catch (_) {
+				ctx.fillStyle = "#8f7bff";
+				ctx.beginPath();
+				ctx.arc(xyAvatar, xyAvatar, resizeAvatar / 2, 0, Math.PI * 2);
+				ctx.fill();
+				ctx.fillStyle = "#ffffff";
+				ctx.font = `bold ${Math.round(resizeAvatar / 2)}px sans-serif`;
+				ctx.textAlign = "center";
+				ctx.fillText(String(name || "?").charAt(0).toUpperCase(), xyAvatar, xyAvatar + resizeAvatar / 6);
+			}
+		}
 
 		// Vẽ thanh Exp
 		// Draw Exp bar

@@ -67,12 +67,16 @@ module.exports = {
 				if (!data.rankup.attachments)
 					data.rankup.attachments = [];
 
-				for (const attachment of attachments) {
-					const { url } = attachment;
-					const ext = getExtFromUrl(url);
-					const fileName = `${getTime()}.${ext}`;
-					const infoFile = await drive.uploadFile(`setrankup_${threadID}_${senderID}_${fileName}`, await getStreamFromURL(url));
-					data.rankup.attachments.push(infoFile.id);
+				try {
+					for (const attachment of attachments) {
+						const { url } = attachment;
+						const ext = getExtFromUrl(url);
+						const fileName = `${getTime()}.${ext}`;
+						const infoFile = await drive.uploadFile(`setrankup_${threadID}_${senderID}_${fileName}`, await getStreamFromURL(url));
+						data.rankup.attachments.push(infoFile.id);
+					}
+				} catch (err) {
+					return message.reply("❌ File save korte parlam na: Google Drive configured nai.\n💡 Attachment feature chaile config.json > credentials.gmailAccount e Gmail OAuth (clientId, clientSecret, refreshToken) boshao. Text-only welcome/leave/rankup Drive charai kaj kore.");
 				}
 				await threadsData.set(threadID, {
 					data

@@ -9,6 +9,24 @@
 const fs = require("fs-extra");
 const path = require("path");
 
+// ZK FCA hardening: shared error classification lives in the FCA layer
+// so send/listen/script paths all classify identically. The fallback
+// stub keeps this helper loadable even if the FCA file moves.
+let zkErrors;
+try {
+  zkErrors = require(path.join(__dirname, "..", "..", "..", "fb-chat-api", "src", "zkErrors.js"));
+} catch (_) {
+  zkErrors = {
+    classifyError: () => ({ class: "unknown", retryable: false, message: "Unexpected error" }),
+    validateAttachments: () => ({ ok: true }),
+    ATTACHMENT_LIMITS: { audio: 26 * 1024 * 1024, video: 83 * 1024 * 1024, image: 25 * 1024 * 1024, file: 25 * 1024 * 1024 },
+    getSessionState: () => ({ state: "unknown", errorClass: null }),
+    setSessionState: () => {}
+  };
+}
+
+const classifyError = zkErrors.classifyError;
+
 const EFFECTS = {
   hearts: { id: "1", emoji: "❤️", label: "Hearts / Love" },
   heart: { id: "1", emoji: "❤️", label: "Hearts / Love" },
@@ -103,29 +121,98 @@ async function httpPostJson(url, body, headers = {}) {
 }
 
 /**
- * Human-like delay: show typing indicator briefly before sending,
- * so the account behaves less like a spam bot (anti-suspend help).
+ * Safe typing indicator. FCA's sendTypingIndicator(threadID, callback)
+ * STARTS typing and returns an end(cb) function — the old code passed a
+ * boolean and never actually stopped typing. These helpers use the real
+ * contract, tolerate promise-style apis, time out instead of hanging,
+ * and NEVER throw: typing is cosmetic and must not break a command.
+ * safeTyping(api, threadID) resolves to the end function (or null).
  */
-async function typingDelay(api, threadID, textLength = 0) {
+async function safeTyping(api, threadID, timeoutMs = 1500) {
   try {
-    if (api && typeof api.sendTypingIndicator === "function") {
-      await api.sendTypingIndicator(threadID, true);
+    if (!api || typeof api.sendTypingIndicator !== "function" || !threadID) return null;
+    let endFn = null;
+    const result = api.sendTypingIndicator(threadID, () => {});
+    if (typeof result === "function") {
+      endFn = result;
+    } else if (result && typeof result.then === "function") {
+      const settled = await Promise.race([
+        result.then((v) => (typeof v === "function" ? v : null)).catch(() => null),
+        sleep(timeoutMs).then(() => null)
+      ]);
+      endFn = settled;
     }
-  } catch (_) {}
-  const delay = Math.min(400 + Math.floor(textLength / 12) * 60, 2200);
-  await sleep(delay);
+    return endFn;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function safeTypingEnd(endFn, timeoutMs = 1500) {
   try {
-    if (api && typeof api.sendTypingIndicator === "function") {
-      await api.sendTypingIndicator(threadID, false);
+    if (typeof endFn !== "function") return;
+    const result = endFn(() => {});
+    if (result && typeof result.then === "function") {
+      await Promise.race([result.catch(() => {}), sleep(timeoutMs)]);
     }
   } catch (_) {}
 }
 
 /**
+ * Human-like delay: show typing indicator briefly before sending,
+ * so the account behaves less like a spam bot (anti-suspend help).
+ * Always resolves — even if the api throws.
+ */
+async function typingDelay(api, threadID, textLength = 0) {
+  let endFn = null;
+  try {
+    endFn = await safeTyping(api, threadID);
+    const delay = Math.min(400 + Math.floor(textLength / 12) * 60, 2200);
+    await sleep(delay);
+  } catch (_) {
+    // typingDelay must never throw into a command
+  } finally {
+    await safeTypingEnd(endFn);
+  }
+}
+
+function tagErrorClass(err) {
+  const classified = classifyError(err);
+  if (err && typeof err === "object" && !err.zkErrorClass) {
+    try {
+      err.zkErrorClass = classified.class;
+    } catch (_) {}
+  }
+  return classified;
+}
+
+// A plain fallback only helps when the effect/sticker itself was the
+// problem. On auth/checkpoint/rate-limit it would just add traffic
+// against a session Facebook is already rejecting — rethrow instead.
+function fallbackHelps(classified) {
+  return (
+    classified.class !== "auth" &&
+    classified.class !== "checkpoint" &&
+    classified.class !== "rate-limit"
+  );
+}
+
+/**
  * Send a message with a Messenger effect. Falls back to a plain
- * message automatically if the effect send fails for any reason.
+ * message automatically if the effect send fails. (Transient network
+ * retries happen inside fb-chat-api's sendMessage, so they are not
+ * duplicated here.)
  */
 async function sendWithEffect({ api, message, event, body, effect, attachment }) {
+  if (attachment) {
+    const validation = zkErrors.validateAttachments(attachment);
+    if (!validation.ok) {
+      const err = new Error(validation.error);
+      err.zkErrorClass = "validation";
+      throw err;
+    }
+  }
+
   const resolved = resolveEffect(effect);
   const form = { body };
   if (attachment) form.attachment = attachment;
@@ -141,11 +228,18 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
     if (message && typeof message.reply === "function") return await message.reply(form);
     return await api.sendMessage(form, event.threadID, null, event.messageID);
   } catch (err) {
+    const classified = tagErrorClass(err);
+    if (!resolved || !fallbackHelps(classified)) throw err;
     // Fallback: plain message without effect fields
     const plain = { body };
     if (attachment) plain.attachment = attachment;
-    if (message && typeof message.reply === "function") return await message.reply(plain);
-    return await api.sendMessage(plain, event.threadID, null, event.messageID);
+    try {
+      if (message && typeof message.reply === "function") return await message.reply(plain);
+      return await api.sendMessage(plain, event.threadID, null, event.messageID);
+    } catch (plainErr) {
+      tagErrorClass(plainErr);
+      throw plainErr;
+    }
   }
 }
 
@@ -158,10 +252,17 @@ async function sendSticker({ api, message, event, stickerId, fallbackEmoji }) {
       return await message.reply({ sticker: String(stickerId) });
     }
     return await api.sendMessage({ sticker: String(stickerId) }, event.threadID, null, event.messageID);
-  } catch (_) {
+  } catch (err) {
+    const classified = tagErrorClass(err);
+    if (!fallbackHelps(classified)) throw err;
     const body = fallbackEmoji || "🎵";
-    if (message && typeof message.reply === "function") return await message.reply(body);
-    return await api.sendMessage(body, event.threadID, null, event.messageID);
+    try {
+      if (message && typeof message.reply === "function") return await message.reply(body);
+      return await api.sendMessage(body, event.threadID, null, event.messageID);
+    } catch (fallbackErr) {
+      tagErrorClass(fallbackErr);
+      throw fallbackErr;
+    }
   }
 }
 
@@ -326,20 +427,31 @@ async function buildMusicCoverCard({ title, channel, duration, thumbnailBuffer }
 // ---------- Session safety ----------
 
 const BACKUP_DIR = path.join(__dirname, "..", "..", "..", "database", "zk-session-backups");
+const BACKUP_KEEP = 5;
 
-async function backupAppState(api) {
+/**
+ * Back up the current appState (keep latest 5). Writes atomically
+ * (temp file + rename) so a crash mid-write cannot corrupt the newest
+ * backup, and refuses to back up an empty appState over good history.
+ * Cookie values are written to the backup file only — never logged.
+ */
+async function backupAppState(api, options = {}) {
   try {
     if (!api || typeof api.getAppState !== "function") return null;
     const appState = api.getAppState();
-    if (!appState) return null;
-    await fs.ensureDir(BACKUP_DIR);
+    if (!Array.isArray(appState) || !appState.length) return null;
+    const keep = Number.isFinite(options.keep) && options.keep > 0 ? Math.floor(options.keep) : BACKUP_KEEP;
+    const dir = options.dir || BACKUP_DIR;
+    await fs.ensureDir(dir);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const file = path.join(BACKUP_DIR, `appstate-${stamp}.json`);
-    await fs.writeJson(file, appState, { spaces: 2 });
-    // keep latest 5 backups
-    const files = (await fs.readdir(BACKUP_DIR)).filter((f) => f.startsWith("appstate-")).sort();
-    while (files.length > 5) {
-      await fs.remove(path.join(BACKUP_DIR, files.shift())).catch(() => {});
+    const file = path.join(dir, `appstate-${stamp}.json`);
+    const tmpFile = `${file}.tmp`;
+    await fs.writeJson(tmpFile, appState, { spaces: 2 });
+    await fs.rename(tmpFile, file);
+    // keep latest N backups
+    const files = (await fs.readdir(dir)).filter((f) => f.startsWith("appstate-") && f.endsWith(".json")).sort();
+    while (files.length > keep) {
+      await fs.remove(path.join(dir, files.shift())).catch(() => {});
     }
     return file;
   } catch (_) {
@@ -347,18 +459,46 @@ async function backupAppState(api) {
   }
 }
 
+/**
+ * Check whether the Facebook session is still live.
+ * Returns { live, reason, class } — `class` is the zkErrors class:
+ * "auth" when the cookie is rejected (logout/checkpoint cannot be
+ * distinguished from the boolean probe alone), "network" when the
+ * probe itself failed, so the guard can avoid false dead-alerts on
+ * transient network trouble. Also folds in the FCA layer's shared
+ * session state (a checkpoint seen by listenMqtt/sendMessage).
+ */
 async function checkSessionLive(api) {
   try {
-    if (!api || typeof api.getAppState !== "function") return { live: false, reason: "no api" };
+    if (!api || typeof api.getAppState !== "function") {
+      return { live: false, reason: "no api", class: "auth" };
+    }
     const appState = api.getAppState();
-    if (!Array.isArray(appState) || !appState.length) return { live: false, reason: "empty appState" };
+    if (!Array.isArray(appState) || !appState.length) {
+      return { live: false, reason: "empty appState", class: "auth" };
+    }
     const cookie = appState.map((c) => `${c.key}=${c.value}`).join("; ");
     const checkLiveCookie = require(path.join(__dirname, "..", "..", "..", "bot", "login", "checkLiveCookie.js"));
     const ua = global.GoatBot?.config?.facebookAccount?.userAgent;
     const live = await checkLiveCookie(cookie, ua);
-    return { live: !!live, reason: live ? "cookie valid" : "cookie invalid or checkpoint" };
+    if (live) {
+      zkErrors.setSessionState("live", null);
+      return { live: true, reason: "cookie valid", class: null };
+    }
+    const shared = zkErrors.getSessionState();
+    const cls = shared.state === "dead" && shared.errorClass === "checkpoint" ? "checkpoint" : "auth";
+    return {
+      live: false,
+      reason: cls === "checkpoint" ? "checkpoint detected by FCA layer" : "cookie invalid or checkpoint",
+      class: cls
+    };
   } catch (err) {
-    return { live: false, reason: err.message || "check failed" };
+    const classified = classifyError(err);
+    return {
+      live: false,
+      reason: classified.class === "network" ? "session check failed (network)" : "check failed",
+      class: classified.class === "network" ? "network" : classified.class
+    };
   }
 }
 
@@ -376,5 +516,14 @@ module.exports = {
   sendSticker,
   buildMusicCoverCard,
   backupAppState,
-  checkSessionLive
+  checkSessionLive,
+  // ZK FCA hardening (additive — existing exports unchanged)
+  classifyError,
+  safeTyping,
+  safeTypingEnd,
+  validateAttachment: zkErrors.validateAttachment,
+  validateAttachments: zkErrors.validateAttachments,
+  ATTACHMENT_LIMITS: zkErrors.ATTACHMENT_LIMITS,
+  getFcaSessionState: zkErrors.getSessionState,
+  BACKUP_KEEP
 };

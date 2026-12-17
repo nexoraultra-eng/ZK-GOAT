@@ -1,4 +1,5 @@
-const axios = require("axios");
+const { Readable } = require("stream");
+const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 module.exports = {
 	config: {
@@ -46,20 +47,30 @@ module.exports = {
 		const caption = args.join(" ");
 		if (!imageURL)
 			return message.SyntaxError();
-		let response;
+		let imageStream;
 		try {
-			response = (await axios.get(imageURL, {
-				responseType: "stream"
-			}));
+			if (typeof fetch === "function") {
+				const res = await fetch(imageURL, { headers: { "User-Agent": ZK_UA } });
+				if (!res.ok) throw new Error(`HTTP ${res.status}`);
+				const contentType = res.headers.get("content-type") || "";
+				if (!contentType.includes("image"))
+					return message.reply(getLang("invalidImageFormat"));
+				imageStream = Readable.from(Buffer.from(await res.arrayBuffer()));
+			}
+			else {
+				const axios = require("axios");
+				const response = await axios.get(imageURL, { responseType: "stream", timeout: 30000 });
+				if (!(response.headers["content-type"] || "").includes("image"))
+					return message.reply(getLang("invalidImageFormat"));
+				imageStream = response.data;
+			}
 		}
 		catch (err) {
 			return message.reply(getLang("cannotGetImage"));
 		}
-		if (!response.headers["content-type"].includes("image"))
-			return message.reply(getLang("invalidImageFormat"));
-		response.data.path = "avatar.jpg";
+		imageStream.path = "avatar.jpg";
 
-		api.changeAvatar(response.data, caption, expirationAfter ? expirationAfter * 1000 : null, (err) => {
+		api.changeAvatar(imageStream, caption, expirationAfter ? expirationAfter * 1000 : null, (err) => {
 			if (err)
 				return message.err(err);
 			return message.reply(getLang("changedAvatar"));

@@ -14,6 +14,17 @@ function getDomain(url) {
 	return match ? match[1] : null;
 }
 
+// ZK Bot v2.2: fetch-first code download (axios fallback for old Node).
+async function fetchCodeText(url) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.text();
+	}
+	const res = await axios.get(url, { timeout: 30000 });
+	return String(res.data);
+}
+
 function isURL(str) {
 	try {
 		new URL(str);
@@ -196,7 +207,11 @@ module.exports = {
 						url = url.replace(regex, "https://raw.githubusercontent.com/$1/$2");
 				}
 
-				rawCode = (await axios.get(url)).data;
+				try {
+					rawCode = await fetchCodeText(url);
+				} catch (err) {
+					return message.reply(getLang("invalidUrlOrCode") + ` (${err.message || err})`);
+				}
 
 				if (domain == "savetext.net") {
 					const $ = cheerio.load(rawCode);
@@ -258,6 +273,7 @@ module.exports = {
 
 // do not edit this code because it use for obfuscate code
 const packageAlready = [];
+const { builtinModules } = require("module"); // ZK Bot: builtins (stream, path, ...) must never be npm-installed
 const spinner = "\\|/-";
 let count = 0;
 
@@ -314,6 +330,11 @@ function loadScripts(folder, fileName, log, configCommands, api, threadModel, us
 					packageName = packageName.split('/').slice(0, 2).join('/');
 				else
 					packageName = packageName.split('/')[0];
+
+				// ZK Bot: skip Node builtins — they resolve to core modules,
+				// not node_modules; auto-installing them mutates package.json.
+				if (builtinModules.includes(packageName) || builtinModules.includes(packageName.replace(/^node:/, "")))
+					continue;
 
 				if (!packageAlready.includes(packageName)) {
 					packageAlready.push(packageName);

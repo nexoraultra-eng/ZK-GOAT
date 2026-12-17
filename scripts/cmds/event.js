@@ -9,6 +9,17 @@ function getDomain(url) {
 	return match ? match[1] : null;
 }
 
+// ZK Bot v2.2: fetch-first code download (axios fallback for old Node).
+async function fetchCodeText(url) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.text();
+	}
+	const res = await axios.get(url, { timeout: 30000 });
+	return String(res.data);
+}
+
 module.exports = {
 	config: {
 		name: "event",
@@ -157,7 +168,11 @@ module.exports = {
 						url = url.replace(regex, "https://raw.githubusercontent.com/$1/$2");
 				}
 
-				rawCode = (await axios.get(url)).data;
+				try {
+					rawCode = await fetchCodeText(url);
+				} catch (err) {
+					return message.reply(getLang("invalidUrlOrCode") + ` (${err.message || err})`);
+				}
 
 				if (domain == "savetext.net") {
 					const $ = cheerio.load(rawCode);

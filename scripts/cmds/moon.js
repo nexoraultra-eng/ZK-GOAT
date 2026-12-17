@@ -59,6 +59,56 @@ async function fetchPhaseImage(phaseIndex) {
   return null;
 }
 
+// ZK Bot v2.2: local canvas fallback so /moon still sends an image if
+// lunaf.com is unreachable. Draws the lit fraction from the phase angle.
+function drawLocalMoon(age, illumination) {
+  let Canvas;
+  try {
+    Canvas = require("canvas");
+  } catch (_) {
+    return null;
+  }
+  try {
+    const S = 720;
+    const canvas = Canvas.createCanvas(S, S);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#050510";
+    ctx.fillRect(0, 0, S, S);
+    // stars
+    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    for (let i = 0; i < 90; i++) {
+      ctx.fillRect(Math.random() * S, Math.random() * S, 2, 2);
+    }
+    const cx = S / 2, cy = S / 2, r = 250;
+    // dark disc
+    ctx.fillStyle = "#2a2a35";
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    // lit part: phase angle 0=new, PI=full. Terminator is an ellipse.
+    const phase = (age / SYNODIC) * Math.PI * 2;
+    const k = Math.cos(phase); // 1 at new, -1 at full
+    ctx.fillStyle = "#f5f0dc";
+    ctx.beginPath();
+    if (age <= SYNODIC / 2) {
+      // waxing: right side lit
+      ctx.arc(cx, cy, r, -Math.PI / 2, Math.PI / 2, false);
+      ctx.ellipse(cx, cy, Math.abs(r * k), r, 0, Math.PI / 2, -Math.PI / 2, k < 0);
+    } else {
+      // waning: left side lit
+      ctx.arc(cx, cy, r, Math.PI / 2, -Math.PI / 2, false);
+      ctx.ellipse(cx, cy, Math.abs(r * k), r, 0, -Math.PI / 2, Math.PI / 2, k < 0);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.font = "bold 28px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`Illumination ${Math.round(illumination * 100)}%`, cx, S - 40);
+    return canvas.toBuffer("image/png");
+  } catch (_) {
+    return null;
+  }
+}
+
 async function makeWallpaper(moonBuffer, caption) {
   let Canvas;
   try {
@@ -122,7 +172,8 @@ module.exports = {
       + `Illumination: ${Math.round(illumination * 100)}%\n`
       + `Moon age: ${age.toFixed(1)} days`;
 
-    const moonBuffer = await fetchPhaseImage(phaseIndex);
+    let moonBuffer = await fetchPhaseImage(phaseIndex);
+    if (!moonBuffer) moonBuffer = drawLocalMoon(age, illumination);
     if (!moonBuffer) return message.reply(msg + "\n\n⚠️ Moon image ante parlam na, kintu phase info upore dilam.");
 
     const tmpPath = path.join(__dirname, "tmp", `moon_${Date.now()}.png`);

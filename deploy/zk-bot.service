@@ -1,0 +1,37 @@
+# ZK Bot v2.1 — systemd unit (VPS) by ZK Zihad
+# Base: Goat-Bot-V2 by NTKhang
+#
+# Install (see VPS_DEPLOY.md for the full walkthrough):
+#   sudo cp deploy/zk-bot.service /etc/systemd/system/zk-bot.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zk-bot
+#   journalctl -u zk-bot -f
+#
+# Adjust WorkingDirectory / User / ExecStart if your install differs.
+# Secrets live in /opt/zk-bot/.env (copy from .env.example, chmod 600).
+
+[Unit]
+Description=ZK Bot v2.1 (Messenger chatbot, Goat-Bot-V2 fork)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated unprivileged user (recommended). Create it with:
+#   sudo useradd --system --home /opt/zk-bot --shell /usr/sbin/nologin zkbot
+# If you installed everything as root instead, change User/Group to root.
+User=zkbot
+Group=zkbot
+WorkingDirectory=/opt/zk-bot
+EnvironmentFile=/opt/zk-bot/.env
+# NodeSource installs node at /usr/bin/node. Check with: which node
+ExecStart=/usr/bin/node index.js
+Restart=always
+RestartSec=5
+# Bot downloads media and keeps many sockets open; give it headroom.
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,21 +1,43 @@
-# ZK Bot v2.1 — Render.com deployment (by ZK Zihad)
-# Secrets go in env vars (sync: false = set them in the Render dashboard),
-# never in repo files.
+# ZK Bot v2.1 — Render.com deployment (by ZK Zihad; base: Goat-Bot-V2 by NTKhang)
+# Secrets go in env vars (sync: false = Render asks you for the value in the
+# dashboard on first deploy), never in repo files. zkEnv.js applies them at
+# startup. NODE_ENV is intentionally not set: Goat-Bot-V2 reads *.dev.json
+# config files when NODE_ENV=production/development; zkEnv.js mirrors them
+# if a platform sets it, but the tested default path is unset.
 services:
   - type: web
     name: zk-bot
     runtime: docker
     dockerfilePath: ./Dockerfile
     plan: free
+    numInstances: 1
     autoDeploy: true
+    # Dashboard/uptime server serves "/" on process.env.PORT (Render injects
+    # PORT; the app binds it after the Facebook login flow starts).
+    healthCheckPath: /
     envVars:
-      - key: NODE_ENV
-        value: production
+      # REQUIRED: bot alt-account cookie (Cookie-Editor -> Export -> Header String)
       - key: FB_COOKIE
         sync: false
+      # Alternative to FB_COOKIE: appstate JSON (set only one of the two)
+      - key: FB_APPSTATE
+        sync: false
+      # REQUIRED: your Facebook UID (comma-separated for multiple admins)
       - key: ADMIN_UID
         sync: false
+      # Optional: free Gemini key for /gpt chat (aistudio.google.com)
       - key: GEMINI_API_KEY
         sync: false
+      # Optional: OpenAI key for /gpt (free Pollinations is used without any key)
       - key: OPENAI_API_KEY
         sync: false
+      # Optional: Telegram bot token for session-error alerts
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      # Optional non-secret overrides (safe to keep as-is)
+      - key: BOT_PREFIX
+        value: /
+      - key: BOT_NAME
+        value: ZK Bot
+      - key: BOT_TIMEZONE
+        value: Asia/Dhaka

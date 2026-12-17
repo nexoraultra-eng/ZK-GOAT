@@ -3,6 +3,17 @@
 const utils = require("../utils");
 const log = require("npmlog");
 const { getTextEffectId } = require("./zkTextEffects");
+const zkErrors = require("./zkErrors");
+const fs = require("fs");
+
+// ZK FCA hardening (see ZK_FCA.md):
+//  - transient (network / 5xx / rate-limit) send failures retry ONCE
+//    with jittered backoff; auth/checkpoint failures never retry
+//  - an effect send that fails (non-auth) falls back to a plain send
+//  - a sticker send with a body falls back to the plain body
+//  - attachments are size-checked before any upload attempt
+//  - logs carry error classes only — never cookie/appState values
+// Public signature/callback conventions are unchanged.
 
 const allowedProperties = {
 	attachment: true,
@@ -51,18 +62,21 @@ function removeSpecialChar(inputString) { // remove char banned by facebook
 }
 
 module.exports = function (defaultFuncs, api, ctx) {
-	function uploadAttachment(attachments, callback) {
+	function uploadAttachment(attachments, callback, attempt = 0) {
 		const uploads = [];
 
 		// create an array of promises
 		for (let i = 0; i < attachments.length; i++) {
 			if (!utils.isReadableStream(attachments[i])) {
-				throw {
+				// ZK hardening: report via callback instead of throwing
+				// synchronously into the caller's stack.
+				return callback({
 					error:
 						"Attachment should be a readable stream and not " +
 						utils.getType(attachments[i]) +
-						"."
-				};
+						".",
+					zkErrorClass: "validation"
+				});
 			}
 
 			const form = {
@@ -98,7 +112,21 @@ module.exports = function (defaultFuncs, api, ctx) {
 				callback(null, resData);
 			})
 			.catch(function (err) {
-				log.error("uploadAttachment", err);
+				const classified = zkErrors.classifyError(err);
+				log.error("uploadAttachment", zkErrors.formatErrorForLog(err));
+				// Retry a transient upload failure ONCE, but only when every
+				// stream can be recreated from its file path — a consumed
+				// stream cannot be replayed safely.
+				const canRecreate = attachments.every(
+					(att) => att && typeof att.path === "string" && att.path
+				);
+				if (attempt === 0 && classified.retryable && canRecreate) {
+					log.warn("uploadAttachment", "Transient upload failure — retrying once");
+					return setTimeout(function () {
+						const fresh = attachments.map((att) => fs.createReadStream(att.path));
+						uploadAttachment(fresh, callback, attempt + 1);
+					}, classified.retryDelayMs);
+				}
 				return callback(err);
 			});
 	}
@@ -129,7 +157,7 @@ module.exports = function (defaultFuncs, api, ctx) {
 				callback(null, resData.payload.share_data.share_params);
 			})
 			.catch(function (err) {
-				log.error("getUrl", err);
+				log.error("getUrl", zkErrors.formatErrorForLog(err));
 				return callback(err);
 			});
 	}
@@ -171,47 +199,97 @@ module.exports = function (defaultFuncs, api, ctx) {
 				"https://www.facebook.com/profile.php?id=" + (ctx.i_userID || ctx.userID);
 		}
 
-		defaultFuncs
-			.post("https://www.facebook.com/messaging/send/", ctx.jar, form)
-			.then(utils.parseAndCheckLogin(ctx, defaultFuncs))
-			.then(function (resData) {
-				if (!resData) {
-					return callback({ error: "Send message failed." });
-				}
+		// ZK hardening: one transient retry, then effect/sticker -> plain
+		// fallback. The same offline_threading_id is reused across attempts
+		// so Facebook can de-duplicate a send whose response was lost.
+		let effectStripped = false;
+		let stickerStripped = false;
 
-				if (resData.error) {
-					if (resData.error === 1545012) {
-						log.warn(
-							"sendMessage",
-							"Got error 1545012. This might mean that you're not part of the conversation " +
-							threadID
+		function handleSendFailure(err, attempt) {
+			const classified = zkErrors.classifyError(err);
+
+			if (classified.class === "auth" || classified.class === "checkpoint") {
+				ctx.loggedIn = false;
+				zkErrors.setSessionState("dead", classified.class);
+			}
+
+			if (attempt === 0 && classified.retryable) {
+				log.warn(
+					"sendMessage",
+					`Transient send failure [${classified.class}] — retrying once in ${classified.retryDelayMs}ms`
+				);
+				return setTimeout(function () {
+					attemptSend(1);
+				}, classified.retryDelayMs);
+			}
+
+			const canFallback =
+				classified.class !== "auth" &&
+				classified.class !== "checkpoint" &&
+				classified.class !== "rate-limit";
+
+			if (canFallback && !effectStripped && form["text_effect_id"]) {
+				effectStripped = true;
+				delete form["text_effect_id"];
+				delete form["text_effect_ids[0]"];
+				log.warn("sendMessage", "Effect send failed — falling back to plain message");
+				return attemptSend(0);
+			}
+
+			if (canFallback && !stickerStripped && form["sticker_id"] && form["body"]) {
+				stickerStripped = true;
+				delete form["sticker_id"];
+				log.warn("sendMessage", "Sticker send failed — falling back to plain body");
+				return attemptSend(0);
+			}
+
+			log.error("sendMessage", zkErrors.formatErrorForLog(err));
+			if (err && typeof err === "object" && !err.zkErrorClass) {
+				try {
+					err.zkErrorClass = classified.class;
+				} catch (_) {}
+			}
+			return callback(err);
+		}
+
+		function attemptSend(attempt) {
+			defaultFuncs
+				.post("https://www.facebook.com/messaging/send/", ctx.jar, form)
+				.then(utils.parseAndCheckLogin(ctx, defaultFuncs))
+				.then(function (resData) {
+					if (!resData) {
+						return handleSendFailure({ error: "Send message failed." }, attempt);
+					}
+
+					if (resData.error) {
+						if (resData.error === 1545012) {
+							log.warn(
+								"sendMessage",
+								"Got error 1545012. This might mean that you're not part of the conversation " +
+								threadID
+							);
+						}
+						return handleSendFailure(resData, attempt);
+					}
+
+					const messageInfo = resData.payload.actions.reduce(function (p, v) {
+						return (
+							{
+								threadID: v.thread_fbid,
+								messageID: v.message_id,
+								timestamp: v.timestamp
+							} || p
 						);
-					}
-					else {
-						log.error("sendMessage", resData);
-					}
-					return callback(resData);
-				}
+					}, null);
 
-				const messageInfo = resData.payload.actions.reduce(function (p, v) {
-					return (
-						{
-							threadID: v.thread_fbid,
-							messageID: v.message_id,
-							timestamp: v.timestamp
-						} || p
-					);
-				}, null);
+					return callback(null, messageInfo);
+				})
+				.catch(function (err) {
+					return handleSendFailure(err, attempt);
+				});
+		}
 
-				return callback(null, messageInfo);
-			})
-			.catch(function (err) {
-				log.error("sendMessage", err);
-				if (utils.getType(err) == "Object" && err.error === "Not logged in.") {
-					ctx.loggedIn = false;
-				}
-				return callback(err);
-			});
+		attemptSend(0);
 	}
 
 	function send(form, threadID, messageAndOTID, callback, isGroup) {
@@ -319,18 +397,38 @@ module.exports = function (defaultFuncs, api, ctx) {
 				msg.attachment = [msg.attachment];
 			}
 
-			uploadAttachment(msg.attachment, function (err, files) {
-				if (err) {
-					return callback(err);
-				}
-
-				files.forEach(function (file) {
-					const key = Object.keys(file);
-					const type = key[0]; // image_id, file_id, etc
-					form["" + type + "s"].push(file[type]); // push the id
+			// ZK hardening: size/type pre-check BEFORE any upload attempt.
+			// Limits: audio 26MB, video 83MB (same as zkMedia.js),
+			// image/file 25MB. Unknown sizes are allowed through.
+			const validation = zkErrors.validateAttachments(msg.attachment);
+			if (!validation.ok) {
+				log.warn("sendMessage", validation.error);
+				return callback({
+					error: validation.error,
+					zkErrorClass: "validation",
+					attachmentKind: validation.kind,
+					attachmentSize: validation.size,
+					attachmentLimit: validation.limit
 				});
-				cb();
-			});
+			}
+
+			try {
+				uploadAttachment(msg.attachment, function (err, files) {
+					if (err) {
+						return callback(err);
+					}
+
+					files.forEach(function (file) {
+						const key = Object.keys(file);
+						const type = key[0]; // image_id, file_id, etc
+						form["" + type + "s"].push(file[type]); // push the id
+					});
+					cb();
+				});
+			} catch (err) {
+				log.error("sendMessage", zkErrors.formatErrorForLog(err));
+				return callback(err);
+			}
 		} else {
 			cb();
 		}

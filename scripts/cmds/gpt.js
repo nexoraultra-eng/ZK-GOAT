@@ -1,4 +1,4 @@
-const { httpPostJson, httpGetBuffer } = require("./assets/zkFca.js");
+const { httpPostJson, httpGetBuffer, httpGetText } = require("./assets/zkFca.js");
 const fs = require("fs-extra");
 const path = require("path");
 
@@ -27,7 +27,7 @@ async function chatCompletion(messages) {
         .filter((m) => m.role !== "system")
         .map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
       const data = await httpPostJson(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_KEY}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_KEY}`,
         {
           contents,
           ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
@@ -63,7 +63,7 @@ async function chatCompletion(messages) {
     chatMessages[0] = { ...chatMessages[0], content: `${systemText}\n\n${chatMessages[0].content}` };
   }
   let lastErr;
-  for (const model of ["openai-fast", "openai", "openai-fast"]) {
+  for (const model of ["openai-fast", "openai"]) {
     try {
       const data = await httpPostJson("https://text.pollinations.ai/openai", { model, messages: chatMessages });
       const content = data?.choices?.[0]?.message?.content;
@@ -71,7 +71,25 @@ async function chatCompletion(messages) {
       throw new Error("Empty AI response");
     } catch (err) {
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 4000));
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+  // ZK Bot v2.2: Pollinations POST /openai model aliases intermittently
+  // return HTTP 400 "Invalid model or alias" (live-tested), and the
+  // anonymous tier rate-limits to ~1 reply/45s per network. The simple
+  // GET endpoint with an explicit model stayed most reliable, so use it
+  // as the final free fallback (with one retry). For busy groups set
+  // GEMINI_API_KEY (free) — it is tried first above.
+  const lastUser = [...chatMessages].reverse().find((m) => m.role === "user")?.content || "";
+  const prompt = lastUser.slice(0, 1500);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const text = await httpGetText(`https://text.pollinations.ai/${encodeURIComponent(prompt)}?model=openai`);
+      if (text && text.trim() && !/Free limit reached/i.test(text)) return text.trim();
+      throw new Error("AI rate limit, ektu pore try koro");
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 5000));
     }
   }
   throw lastErr || new Error("AI service busy, ektu pore try koro");

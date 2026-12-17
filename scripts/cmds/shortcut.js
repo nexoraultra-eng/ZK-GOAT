@@ -274,7 +274,10 @@ module.exports = {
 			if (findShortcut.attachments.length > 0) {
 				for (const id of findShortcut.attachments)
 					attachments.push(drive.getFile(id, 'stream', true));
-				attachments = await Promise.all(attachments);
+				// ZK Bot v2.2: Drive may be unconfigured — send text-only instead of crashing.
+				attachments = (await Promise.allSettled(attachments))
+					.filter(({ status }) => status == "fulfilled")
+					.map(({ value }) => value);
 			}
 
 			message.reply({
@@ -289,15 +292,20 @@ async function createShortcut(key, content, attachments, threadID, senderID) {
 	let attachmentIDs = [];
 	if (attachments.length > 0)
 		attachmentIDs = attachments.map(attachment => new Promise(async (resolve) => {
-			const ext = attachment.type == "audio" ? "mp3" : getExtFromUrl(attachment.url);
-			const fileName = `${Date.now()}.${ext}`;
-			const infoFile = await drive.uploadFile(`shortcut_${threadID}_${senderID}_${fileName}`, attachment.type == "audio" ? "audio/mpeg" : undefined, await getStreamFromURL(attachment.url));
-			resolve(infoFile.id);
+			try {
+				const ext = attachment.type == "audio" ? "mp3" : getExtFromUrl(attachment.url);
+				const fileName = `${Date.now()}.${ext}`;
+				const infoFile = await drive.uploadFile(`shortcut_${threadID}_${senderID}_${fileName}`, attachment.type == "audio" ? "audio/mpeg" : undefined, await getStreamFromURL(attachment.url));
+				resolve(infoFile.id);
+			} catch (_) {
+				// Drive unconfigured: keep the shortcut text-only.
+				resolve(null);
+			}
 		}));
 	return {
 		key: key.trim().toLowerCase(),
 		content,
-		attachments: await Promise.all(attachmentIDs),
+		attachments: (await Promise.all(attachmentIDs)).filter(Boolean),
 		author: senderID
 	};
 }

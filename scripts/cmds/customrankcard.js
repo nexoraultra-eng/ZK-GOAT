@@ -118,16 +118,25 @@ module.exports = {
 				const matchUrl = value.match(checkUrlRegex);
 				if (!matchUrl)
 					return message.reply(getLang("invalidImage"));
-				const infoFile = await uploadImgbb(matchUrl[0], 'url');
-				value = infoFile.image.url;
+				try {
+					const infoFile = await uploadImgbb(matchUrl[0], 'url');
+					value = infoFile.image.url;
+				} catch (_) {
+					// ImgBB busy: keep the direct image URL, rank card still works.
+					value = matchUrl[0];
+				}
 			}
 			else if (attachments.length > 0) {
 				// if image attachment
 				if (!["photo", "animated_image"].includes(attachments[0].type))
 					return message.reply(getLang("invalidAttachment"));
 				const url = attachments[0].url;
-				const infoFile = await uploadImgbb(url, 'url');
-				value = infoFile.image.url;
+				try {
+					const infoFile = await uploadImgbb(url, 'url');
+					value = infoFile.image.url;
+				} catch (_) {
+					value = url;
+				}
 			}
 			else {
 				// if color

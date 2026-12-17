@@ -152,13 +152,17 @@ async function saveChanges(message, event, threadID, senderID, threadsData, getL
 	if (!data.welcomeAttachment)
 		data.welcomeAttachment = [];
 
-	await Promise.all(attachments.map(async attachment => {
-		const { url } = attachment;
-		const ext = getExtFromUrl(url);
-		const fileName = `${getTime()}.${ext}`;
-		const infoFile = await drive.uploadFile(`setwelcome_${threadID}_${senderID}_${fileName}`, await getStreamFromURL(url));
-		data.welcomeAttachment.push(infoFile.id);
-	}));
+	try {
+		await Promise.all(attachments.map(async attachment => {
+			const { url } = attachment;
+			const ext = getExtFromUrl(url);
+			const fileName = `${getTime()}.${ext}`;
+			const infoFile = await drive.uploadFile(`setwelcome_${threadID}_${senderID}_${fileName}`, await getStreamFromURL(url));
+			data.welcomeAttachment.push(infoFile.id);
+		}));
+	} catch (err) {
+		return message.reply("❌ File save korte parlam na: Google Drive configured nai.\n💡 Attachment feature chaile config.json > credentials.gmailAccount e Gmail OAuth (clientId, clientSecret, refreshToken) boshao. Text-only welcome/leave/rankup Drive charai kaj kore.");
+	}
 
 	await threadsData.set(threadID, {
 		data

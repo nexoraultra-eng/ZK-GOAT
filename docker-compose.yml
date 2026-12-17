@@ -1,0 +1,37 @@
+# ZK Bot v2.1 — Docker Compose (VPS / home server) by ZK Zihad
+# Base: Goat-Bot-V2 by NTKhang
+#
+# Usage:
+#   cp .env.example .env   # then fill FB_COOKIE + ADMIN_UID (never commit .env)
+#   docker compose up -d --build
+#   docker compose logs -f
+#   docker compose restart        # after editing .env
+#   docker compose down           # stop (data volumes are kept)
+#
+# Dashboard: http://<server-ip>:3001  (keep PORT=3001 in .env to match the
+# port mapping below, or change both together)
+
+services:
+  zk-bot:
+    build: .
+    container_name: zk-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "3001:3001"
+    volumes:
+      # Persist bot database (users/threads) and session-guard backups
+      # across container rebuilds.
+      - zk-bot-data:/app/database/data
+      - zk-bot-backups:/app/database/zk-session-backups
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3001/"]
+      interval: 30s
+      timeout: 10s
+      start_period: 180s
+      retries: 3
+
+volumes:
+  zk-bot-data:
+  zk-bot-backups:

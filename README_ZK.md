@@ -35,8 +35,8 @@ Dead API gula replace kore free/no-key API bosano hoise:
 | `/gpt` | Free AI chat + image (key charai chole; `OPENAI_API_KEY` dile OpenAI use hobe) |
 | `/sing` `/video` | 3-layer fallback: API → ytdl-core → video API |
 
-### 🚀 Hosting ready
-Docker, Render, Railway, VPS (PM2), Replit — shob config ready. Details: **DEPLOY.md**
+### 🚀 Hosting ready (4 target)
+**Railway, Render, Replit, VPS** — shob config ready. Shob jaygay secret (cookie/UID) environment variable diye boshe, repo te file edit korte hoy na. Details: **DEPLOY.md** (Railway phone guide: **RAILWAY_DEPLOY.md**, VPS guide: **VPS_DEPLOY.md**)
 
 ### ⚙️ ZK FCA
 `fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
@@ -76,21 +76,20 @@ Upstream er shob default command o ache — `/help all` dile shob dekhte paba.
 npm install
 ```
 
-### 2. Bot account cookie boshao
+### 2. Bot account cookie + Admin UID boshao (env var diye)
 - Bot er jonno **alt Facebook account** use koro (main ID na — checkpoint/suspend risk)
-- Account er cookie JSON `account.txt` te boshao (format: `account.txt.example`)
-- ⚠️ Cookie karo sathe share koiro na, GitHub e public upload koiro na
+- Cookie nao: Cookie-Editor extension → Export → **Header String**
+- Local test er jonno: `cp .env.example .env` kore `FB_COOKIE` ar `ADMIN_UID` boshao, tarpor `node --env-file=.env index.js`
+- Hosting e (Railway/Render/Replit/VPS) hosting er Variables/Secrets/.env te eki 2 ta boshao — **DEPLOY.md** te per-target step ache
+- ⚠️ Cookie karo sathe share koiro na, GitHub e upload koiro na. (Purono poddhotite `account.txt`/`config.json` edit koreo chole local e, tobe env poddhotii safe)
 
-### 3. Admin UID boshao
-`config.json` → `"adminBot": ["tomar_facebook_uid"]`
-
-### 4. Start
+### 3. Start (local)
 ```bash
-npm start
+node --env-file=.env index.js
 ```
 Dashboard: http://localhost:3001
 
-### 5. Test
+### 4. Test
 ```
 /ping
 /help
@@ -100,8 +99,12 @@ Dashboard: http://localhost:3001
 /guard
 ```
 
-### 6. Hosting
-DEPLOY.md dekho — Render/Railway/VPS/Docker shob step-by-step ache.
+### 5. Hosting (4 target)
+**DEPLOY.md** dekho — konta choose korba tar comparison shoho step-by-step ache:
+- **Railway** — phone diye shohoj ([RAILWAY_DEPLOY.md](RAILWAY_DEPLOY.md))
+- **Render** — free plan ache (ghumay, ping lagbe)
+- **Replit** — GitHub import, Secrets e cookie (free te ghumay)
+- **VPS** — shobcheye stable, PM2/systemd/Docker ([VPS_DEPLOY.md](VPS_DEPLOY.md))
 
 ---
 
@@ -135,7 +138,11 @@ scripts/cmds/assets/zkMedia.js  — song/video download engine
 scripts/cmds/assets/zkFca.js    — effects, stickers, cover card, session guard helpers
 scripts/events/zkSession.js     — auto session guard (30 min check)
 fb-chat-api/src/zkTextEffects.js — ZK FCA effect support
-Dockerfile / render.yaml / railway.json / ecosystem.config.js — hosting
+Dockerfile / railway.json / render.yaml — Railway + Render hosting
+.replit / replit.nix — Replit hosting (Node 20 + canvas library)
+docker-compose.yml / ecosystem.config.js / deploy/zk-bot.service — VPS hosting
+zkEnv.js — env var theke account.txt/config.json banay (secret repo te thake na)
+DEPLOY.md / RAILWAY_DEPLOY.md / VPS_DEPLOY.md — deploy guide
 ```
 
 ## 📝 Notun command banate chaile

@@ -89,8 +89,12 @@ module.exports = {
 				const { imageSrc } = await threadsData.get(threadID);
 				if (!imageSrc)
 					return message.reply(getLang("missingAvt"));
-				const newImageSrc = await uploadImgbb(imageSrc);
-				await checkAndSaveData("avatar", newImageSrc.image.url);
+				let savedAvatar = imageSrc;
+				try {
+					const newImageSrc = await uploadImgbb(imageSrc);
+					savedAvatar = newImageSrc.image.url;
+				} catch (_) {}
+				await checkAndSaveData("avatar", savedAvatar);
 				break;
 			}
 			case "name": {
@@ -143,8 +147,12 @@ module.exports = {
 						if (!imageSrc)
 							return await threadsData.set(threadID, "REMOVE", "data.antiChangeInfoBox.avatar");
 
-						const newImageSrc = await uploadImgbb(imageSrc);
-						await threadsData.set(threadID, newImageSrc.image.url, "data.antiChangeInfoBox.avatar");
+						let savedAvatar = imageSrc;
+						try {
+							const newImageSrc = await uploadImgbb(imageSrc);
+							savedAvatar = newImageSrc.image.url;
+						} catch (_) {}
+						await threadsData.set(threadID, savedAvatar, "data.antiChangeInfoBox.avatar");
 					}
 				};
 			}

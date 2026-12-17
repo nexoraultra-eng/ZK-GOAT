@@ -1,5 +1,20 @@
-const axios = require("axios");
 const cheerio = require("cheerio");
+const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+async function fetchText(url) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
+		if (!res.ok) {
+			const err = new Error(`HTTP ${res.status}`);
+			err.response = { status: res.status };
+			throw err;
+		}
+		return await res.text();
+	}
+	const axios = require("axios");
+	const res = await axios.get(url, { timeout: 20000, headers: { "User-Agent": ZK_UA } });
+	return String(res.data);
+}
 const Canvas = require("canvas");
 const fs = require("fs-extra");
 const langsSupported = [
@@ -77,6 +92,16 @@ module.exports = {
 					return message.reply(getLang("manyRequest"));
 			}
 		}
+		// ZK Bot v2.2: upstream crashed here when the scrape failed for any
+		// non-429 reason (getMeaning stayed undefined). Reply gracefully.
+		if (!getMeaning || !getMeaning.meaning) {
+			const codePoints = [...emoji].map(ch => "U+" + ch.codePointAt(0).toString(16).toUpperCase()).join(" ");
+			return message.reply(`📌 ${emoji}\nCodepoint: ${codePoints}\n\n⚠️ Emoji meaning ekhon ante parlam na (source busy). Ektu pore abar try koro.`);
+		}
+		if (!getMeaning.images || !getMeaning.images.length) {
+			const { meaning, moreMeaning, shortcode, source } = getMeaning;
+			return message.reply(getLang("meaningOfEmoji", emoji, meaning, moreMeaning, "", shortcode || getLang("notHave"), source));
+		}
 
 		const {
 			meaning,
@@ -123,7 +148,7 @@ module.exports = {
 
 		images = await Promise.all(images.map(async (el) => {
 			let imageLoaded;
-			const url = `https://www.emojiall.com/${el.url}`;
+			const url = `https://www.emojiall.com/${String(el.url || "").replace(/^\//, "")}`;
 			try {
 				imageLoaded = await Canvas.loadImage(url);
 				// https://www.emojiall.com/en/svg-to-png/openmoji-black/640/1F97A.png
@@ -173,13 +198,18 @@ module.exports = {
 
 		const buffer = canvas.toBuffer("image/png");
 		const pahtSave = `${__dirname}/tmp/${Date.now()}.png`;
+		await fs.ensureDir(`${__dirname}/tmp`);
 		fs.writeFileSync(pahtSave, buffer);
+		const imageStream = fs.createReadStream(pahtSave);
+		// ZK Bot v2.2: an unhandled ReadStream 'error' event crashes the
+		// whole bot process; swallow it (file is removed in the callback).
+		imageStream.on("error", () => {});
 
 		return message.reply({
 			body: getLang("meaningOfEmoji", emoji, meaning, moreMeaning, wikiText ? getLang("meaningOfWikipedia", wikiText) : "", shortcode || getLang("notHave"), source),
-			attachment: fs.createReadStream(pahtSave)
+			attachment: imageStream
 		}, (err, info) => {
-			fs.unlinkSync(pahtSave);
+			fs.unlink(pahtSave, () => {});
 			if (wikiText)
 				global.GoatBot.onReaction.set(info.messageID, {
 					commandName,
@@ -202,8 +232,8 @@ async function getEmojiMeaning(emoji, lang) {
 	const url = `https://www.emojiall.com/${lang}/emoji/${encodeURI(emoji)}`;
 	const urlImages = `https://www.emojiall.com/${lang}/image/${encodeURI(emoji)}`;
 
-	const { data } = await axios.get(url);
-	const { data: dataImages } = await axios.get(urlImages);
+	const data = await fetchText(url);
+	const dataImages = await fetchText(urlImages);
 
 	const $ = cheerio.load(data);
 
@@ -216,7 +246,7 @@ async function getEmojiMeaning(emoji, lang) {
 	const getWikiText = getEl1.text().replace(/\s+/g, " ").trim();
 	let wikiText;
 	if (getWikiText)
-		wikiText = getWikiText.split(':').find(item => item.includes(emoji)).trim();
+		wikiText = getWikiText.split(':').find(item => item.includes(emoji))?.trim();
 
 	const getEl2 = $(".emoji_card_list.border_top > div.emoji_card_content.border_top.small > div.category_all_list");
 	const meaningOfWikipedia = getEl2.text().trim();

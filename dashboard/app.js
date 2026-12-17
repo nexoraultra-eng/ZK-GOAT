@@ -53,11 +53,22 @@ module.exports = async (api) => {
 	const OAuth2_client = new OAuth2(clientId, clientSecret);
 	OAuth2_client.setCredentials({ refresh_token: refreshToken });
 	let accessToken;
-	try {
-		accessToken = await OAuth2_client.getAccessToken();
+	// ZK Bot deploy fix: Gmail OAuth is optional. With empty credentials
+	// getAccessToken() throws ("No refresh token..."), which used to kill
+	// the whole dashboard before server.listen() — so Railway/Render/Replit
+	// never saw the PORT bind. Only fetch a token when credentials exist,
+	// and never let a mail-token problem stop the dashboard from serving
+	// (home/stats/uptime still work; email verification just won't send).
+	if (clientId && clientSecret && refreshToken) {
+		try {
+			accessToken = await OAuth2_client.getAccessToken();
+		}
+		catch (err) {
+			console.warn("[ZK Dashboard] Gmail token fetch failed — dashboard continues without email features:", err.message);
+		}
 	}
-	catch (err) {
-		throw new Error(getText("Goat", "googleApiRefreshTokenExpired"));
+	else {
+		console.warn("[ZK Dashboard] Gmail credentials not set in config.json — dashboard email features disabled (home/stats/uptime unaffected).");
 	}
 
 	const transporter = nodemailer.createTransport({
@@ -205,7 +216,7 @@ module.exports = async (api) => {
 	app.get("/stats", async (req, res) => {
 		let fcaVersion;
 		try {
-			fcaVersion = require("fb-chat-api/package.json").version;
+			fcaVersion = require("../fb-chat-api/package.json").version;
 		}
 		catch (e) {
 			fcaVersion = "unknown";

@@ -1,5 +1,5 @@
-const axios = require('axios');
 const defaultEmojiTranslate = "🌐";
+const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 module.exports = {
 	config: {
@@ -104,7 +104,7 @@ module.exports = {
 
 		if (!content)
 			return message.SyntaxError();
-		translateAndSendMessage(content, langCodeTrans, message, getLang);
+		await translateAndSendMessage(content, langCodeTrans, message, getLang);
 	},
 
 	onChat: async ({ event, threadsData }) => {
@@ -135,22 +135,66 @@ module.exports = {
 					const langCodeTrans = await threadsData.get(event.threadID, "data.lang") || global.GoatBot.config.language;
 					const content = Reaction.body;
 					Reaction.delete();
-					translateAndSendMessage(content, langCodeTrans, message, getLang);
+					await translateAndSendMessage(content, langCodeTrans, message, getLang);
 				}
 			}
 		}
 	}
 };
 
+async function fetchJson(url) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.json();
+	}
+	const axios = require('axios');
+	const res = await axios.get(url, { timeout: 20000, headers: { "User-Agent": ZK_UA } });
+	return res.data;
+}
+
 async function translate(text, langCode) {
-	const res = await axios.get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${langCode}&dt=t&q=${encodeURIComponent(text)}`);
-	return {
-		text: res.data[0].map(item => item[0]).join(''),
-		lang: res.data[2]
-	};
+	// ZK Bot v2.2: Google gtx endpoint with browser UA + retry (it can
+	// rate-limit shared hosting IPs with HTTP 429), MyMemory as fallback.
+	// Both endpoints were live-tested in the v2.2 audit.
+	let lastErr;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		try {
+			const data = await fetchJson(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(langCode)}&dt=t&q=${encodeURIComponent(text)}`);
+			const translated = data?.[0]?.map(item => item?.[0] || "").join('');
+			if (!translated) throw new Error("Empty translation");
+			return { text: translated, lang: data[2] || "auto" };
+		} catch (err) {
+			lastErr = err;
+			await new Promise(r => setTimeout(r, 2000 * attempt));
+		}
+	}
+	try {
+		const data = await fetchJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=autodetect|${encodeURIComponent(langCode)}`);
+		const translated = data?.responseData?.translatedText;
+		if (translated && !/MYMEMORY WARNING/i.test(translated))
+			return { text: translated, lang: "auto" };
+	} catch (_) {}
+	// Last resort: free AI translation via Pollinations GET.
+	const aiPrompt = `Translate the following text to language code "${langCode}". Reply with only the translation, nothing else:\n${text.slice(0, 800)}`;
+	let aiText = "";
+	if (typeof fetch === "function") {
+		const res = await fetch(`https://text.pollinations.ai/${encodeURIComponent(aiPrompt)}?model=openai`, { headers: { "User-Agent": ZK_UA } });
+		if (!res.ok) throw lastErr || new Error(`HTTP ${res.status}`);
+		aiText = (await res.text()).trim();
+	} else {
+		throw lastErr || new Error("Translate service busy");
+	}
+	if (!aiText || /Free limit reached/i.test(aiText))
+		throw lastErr || new Error("Translate service busy");
+	return { text: aiText, lang: "auto" };
 }
 
 async function translateAndSendMessage(content, langCodeTrans, message, getLang) {
-	const { text, lang } = await translate(content.trim(), langCodeTrans.trim());
-	return message.reply(`${text}\n\n${getLang("translateTo", lang, langCodeTrans)}`);
+	try {
+		const { text, lang } = await translate(content.trim(), langCodeTrans.trim());
+		return message.reply(`${text}\n\n${getLang("translateTo", lang, langCodeTrans)}`);
+	} catch (err) {
+		return message.reply(`❌ Translate korte parlam na (${err.message || err}). Ektu pore abar try koro.`);
+	}
 }

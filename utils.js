@@ -260,7 +260,13 @@ function getTime(timestamps, format) {
 		format = timestamps;
 		timestamps = undefined;
 	}
-	return moment(timestamps).tz(config.timeZone).format(format);
+	// ZK Bot v2.2: fall back to Asia/Dhaka if timeZone is missing/invalid
+	// (moment().tz(undefined) returns undefined and crashes callers).
+	try {
+		return moment(timestamps).tz(config.timeZone || "Asia/Dhaka").format(format);
+	} catch (_) {
+		return moment(timestamps).format(format);
+	}
 }
 
 /**

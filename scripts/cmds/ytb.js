@@ -1,23 +1,44 @@
-const axios = require("axios");
 const ytdl = require("@distube/ytdl-core");
 const fs = require("fs-extra");
+const zkMedia = require("./assets/zkMedia.js");
 const { getStreamFromURL, downloadFile, formatNumber } = global.utils;
-async function getStreamAndSize(url, path = "") {
-	const response = await axios({
-		method: "GET",
-		url,
-		responseType: "stream",
-		headers: {
-			'Range': 'bytes=0-'
+const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+// ZK Bot v2.2: fetch-first HTTP (axios can fail behind hosting proxies),
+// David Cyril API fallback when ytdl-core cannot read formats.
+async function fetchText(url) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.text();
+	}
+	const axios = require("axios");
+	const res = await axios.get(url, { timeout: 30000, headers: { "User-Agent": ZK_UA } });
+	return String(res.data);
+}
+
+async function downloadWithFallback(videoId, type, dest, maxSize) {
+	try {
+		const { formats } = await ytdl.getInfo(videoId);
+		let format;
+		if (type == "video") {
+			const muxed = formats
+				.filter(f => f.hasVideo && f.hasAudio)
+				.sort((a, b) => (b.height || 0) - (a.height || 0));
+			format = muxed.find(f => (f.height || 0) <= 720) || muxed[0];
 		}
-	});
-	if (path)
-		response.data.path = path;
-	const totalLength = response.headers["content-length"];
-	return {
-		stream: response.data,
-		size: totalLength
-	};
+		else {
+			format = ytdl.chooseFormat(formats, { quality: "highestaudio", filter: "audioonly" });
+		}
+		if (!format?.url) throw new Error("No suitable format");
+		const size = Number(format.contentLength || 0);
+		if (size && size > maxSize) throw new Error("File too large");
+		await zkMedia.downloadToFile(format.url, dest, maxSize);
+		return;
+	} catch (ytdlErr) {
+		const apiResult = await zkMedia.downloadViaApi(`https://www.youtube.com/watch?v=${videoId}`, type);
+		await zkMedia.downloadToFile(apiResult.downloadUrl, dest, maxSize);
+	}
 }
 
 module.exports = {
@@ -104,8 +125,12 @@ module.exports = {
 		const urlYtb = checkurl.test(args[1]);
 
 		if (urlYtb) {
-			const infoVideo = await getVideoInfo(args[1]);
-			handle({ type, infoVideo, message, downloadFile, getLang });
+			try {
+				const infoVideo = await getVideoInfo(args[1]);
+				await handle({ type, infoVideo, message, downloadFile, getLang });
+			} catch (err) {
+				return message.reply(getLang("error", err.message || err));
+			}
 			return;
 		}
 
@@ -128,13 +153,13 @@ module.exports = {
 		const arrayID = [];
 
 		for (const info of result) {
-			thumbnails.push(getStreamFromURL(info.thumbnail));
+			thumbnails.push(getStreamFromURL(info.thumbnail).catch(() => null));
 			msg += `${i++}. ${info.title}\nTime: ${info.time}\nChannel: ${info.channel.name}\n\n`;
 		}
 
 		message.reply({
 			body: getLang("choose", msg),
-			attachment: await Promise.all(thumbnails)
+			attachment: (await Promise.all(thumbnails)).filter(Boolean)
 		}, (err, info) => {
 			global.GoatBot.onReply.set(info.messageID, {
 				commandName,
@@ -149,13 +174,16 @@ module.exports = {
 
 	onReply: async ({ event, api, Reply, message, getLang }) => {
 		const { result, type } = Reply;
-		const choice = event.body;
-		if (!isNaN(choice) && choice <= 6) {
-			const infoChoice = result[choice - 1];
-			const idvideo = infoChoice.id;
-			const infoVideo = await getVideoInfo(idvideo);
-			api.unsendMessage(Reply.messageID);
-			await handle({ type, infoVideo, message, getLang });
+		const choice = parseInt(event.body, 10);
+		if (!isNaN(choice) && choice >= 1 && choice <= result.length) {
+			try {
+				const infoChoice = result[choice - 1];
+				const infoVideo = await getVideoInfo(infoChoice.id);
+				api.unsendMessage(Reply.messageID);
+				await handle({ type, infoVideo, message, getLang });
+			} catch (err) {
+				return message.reply(getLang("error", err.message || err));
+			}
 		}
 		else
 			api.unsendMessage(Reply.messageID);
@@ -165,98 +193,27 @@ module.exports = {
 async function handle({ type, infoVideo, message, getLang }) {
 	const { title, videoId } = infoVideo;
 
-	if (type == "video") {
-		const MAX_SIZE = 83 * 1024 * 1024; // 83MB (max size of video that can be sent on fb)
-		const msgSend = message.reply(getLang("downloading", getLang("video"), title));
-		const { formats } = await ytdl.getInfo(videoId);
-		const getFormat = formats
-			.filter(f => f.hasVideo && f.hasAudio && f.quality == 'tiny' && f.audioBitrate == 128)
-			.sort((a, b) => b.contentLength - a.contentLength)
-			.find(f => f.contentLength || 0 < MAX_SIZE);
-		if (!getFormat)
-			return message.reply(getLang("noVideo"));
-		const getStream = await getStreamAndSize(getFormat.url, `${videoId}.mp4`);
-		if (getStream.size > MAX_SIZE)
-			return message.reply(getLang("noVideo"));
-
-		const savePath = __dirname + `/tmp/${videoId}_${Date.now()}.mp4`;
-		const writeStrean = fs.createWriteStream(savePath);
-		const startTime = Date.now();
-		getStream.stream.pipe(writeStrean);
-		const contentLength = getStream.size;
-		let downloaded = 0;
-		let count = 0;
-
-		getStream.stream.on("data", (chunk) => {
-			downloaded += chunk.length;
-			count++;
-			if (count == 5) {
-				const endTime = Date.now();
-				const speed = downloaded / (endTime - startTime) * 1000;
-				const timeLeft = (contentLength / downloaded * (endTime - startTime)) / 1000;
-				const percent = downloaded / contentLength * 100;
-				if (timeLeft > 30) // if time left > 30s, send message
-					message.reply(getLang("downloading2", getLang("video"), title, Math.floor(speed / 1000) / 1000, Math.floor(downloaded / 1000) / 1000, Math.floor(contentLength / 1000) / 1000, Math.floor(percent), timeLeft.toFixed(2)));
-			}
-		});
-		writeStrean.on("finish", () => {
-			message.reply({
+	if (type == "video" || type == "audio") {
+		const isVideo = type == "video";
+		const MAX_SIZE = isVideo ? 83 * 1024 * 1024 : 26 * 1024 * 1024; // Messenger limits
+		const msgSend = await message.reply(getLang("downloading", getLang(isVideo ? "video" : "audio"), title));
+		const savePath = __dirname + `/tmp/${videoId}_${Date.now()}.${isVideo ? "mp4" : "mp3"}`;
+		try {
+			await fs.ensureDir(__dirname + "/tmp");
+			await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
+			const stat = await fs.stat(savePath).catch(() => null);
+			if (!stat || stat.size == 0)
+				return message.reply(getLang(isVideo ? "noVideo" : "noAudio"));
+			await message.reply({
 				body: title,
 				attachment: fs.createReadStream(savePath)
-			}, async (err) => {
-				if (err)
-					return message.reply(getLang("error", err.message));
-				fs.unlinkSync(savePath);
-				message.unsend((await msgSend).messageID);
 			});
-		});
-	}
-	else if (type == "audio") {
-		const MAX_SIZE = 27262976; // 26MB (max size of audio that can be sent on fb)
-		const msgSend = message.reply(getLang("downloading", getLang("audio"), title));
-		const { formats } = await ytdl.getInfo(videoId);
-		const getFormat = formats
-			.filter(f => f.hasAudio && !f.hasVideo)
-			.sort((a, b) => b.contentLength - a.contentLength)
-			.find(f => f.contentLength || 0 < MAX_SIZE);
-		if (!getFormat)
-			return message.reply(getLang("noAudio"));
-		const getStream = await getStreamAndSize(getFormat.url, `${videoId}.mp3`);
-		if (getStream.size > MAX_SIZE)
-			return message.reply(getLang("noAudio"));
-
-		const savePath = __dirname + `/tmp/${videoId}_${Date.now()}.mp3`;
-		const writeStrean = fs.createWriteStream(savePath);
-		const startTime = Date.now();
-		getStream.stream.pipe(writeStrean);
-		const contentLength = getStream.size;
-		let downloaded = 0;
-		let count = 0;
-
-		getStream.stream.on("data", (chunk) => {
-			downloaded += chunk.length;
-			count++;
-			if (count == 5) {
-				const endTime = Date.now();
-				const speed = downloaded / (endTime - startTime) * 1000;
-				const timeLeft = (contentLength / downloaded * (endTime - startTime)) / 1000;
-				const percent = downloaded / contentLength * 100;
-				if (timeLeft > 30) // if time left > 30s, send message
-					message.reply(getLang("downloading2", getLang("audio"), title, Math.floor(speed / 1000) / 1000, Math.floor(downloaded / 1000) / 1000, Math.floor(contentLength / 1000) / 1000, Math.floor(percent), timeLeft.toFixed(2)));
-			}
-		});
-
-		writeStrean.on("finish", () => {
-			message.reply({
-				body: title,
-				attachment: fs.createReadStream(savePath)
-			}, async (err) => {
-				if (err)
-					return message.reply(getLang("error", err.message));
-				fs.unlinkSync(savePath);
-				message.unsend((await msgSend).messageID);
-			});
-		});
+		} catch (err) {
+			return message.reply(getLang("error", err.message || err));
+		} finally {
+			await fs.remove(savePath).catch(() => {});
+			if (msgSend?.messageID) message.unsend(msgSend.messageID).catch(() => {});
+		}
 	}
 	else if (type == "info") {
 		const { title, lengthSeconds, viewCount, videoId, uploadDate, likes, channel, chapters } = infoVideo;
@@ -266,45 +223,31 @@ async function handle({ type, infoVideo, message, getLang }) {
 		const seconds = Math.floor(lengthSeconds % 3600 % 60);
 		const time = `${hours ? hours + ":" : ""}${minutes < 10 ? "0" + minutes : minutes}:${seconds < 10 ? "0" + seconds : seconds}`;
 		let msg = getLang("info", title, channel.name, formatNumber(channel.subscriberCount || 0), time, formatNumber(viewCount), formatNumber(likes), uploadDate, videoId, `https://youtu.be/${videoId}`);
-		// if (chapters.length > 0) {
-		// 	msg += getLang("listChapter")
-		// 		+ chapters.reduce((acc, cur) => {
-		// 			const time = convertTime(cur.start_time * 1000, ':', ':', ':').slice(0, -1);
-		// 			return acc + ` ${time} => ${cur.title}\n`;
-		// 		}, '');
-		// }
 
-		message.reply({
-			body: msg,
-			attachment: await Promise.all([
-				getStreamFromURL(infoVideo.thumbnails[infoVideo.thumbnails.length - 1].url),
-				getStreamFromURL(infoVideo.channel.thumbnails[infoVideo.channel.thumbnails.length - 1].url)
-			])
-		});
+		const thumbUrls = [
+			infoVideo.thumbnails?.[infoVideo.thumbnails.length - 1]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+			infoVideo.channel?.thumbnails?.[infoVideo.channel.thumbnails.length - 1]?.url
+		].filter(Boolean);
+		const attachments = (await Promise.allSettled(thumbUrls.map(u => getStreamFromURL(u))))
+			.filter(({ status }) => status == "fulfilled")
+			.map(({ value }) => value);
+
+		message.reply(attachments.length ? { body: msg, attachment: attachments } : msg);
 	}
 }
 
 async function search(keyWord) {
+	// Reuse the shared ZK YouTube search (fetch-based, live-verified) and
+	// map it to the shape this command's onStart expects.
 	try {
-		const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(keyWord)}`;
-		const res = await axios.get(url);
-		const getJson = JSON.parse(res.data.split("ytInitialData = ")[1].split(";</script>")[0]);
-		const videos = getJson.contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer.contents[0].itemSectionRenderer.contents;
-		const results = [];
-		for (const video of videos)
-			if (video.videoRenderer?.lengthText?.simpleText) // check is video, not playlist or channel or live
-				results.push({
-					id: video.videoRenderer.videoId,
-					title: video.videoRenderer.title.runs[0].text,
-					thumbnail: video.videoRenderer.thumbnail.thumbnails.pop().url,
-					time: video.videoRenderer.lengthText.simpleText,
-					channel: {
-						id: video.videoRenderer.ownerText.runs[0].navigationEndpoint.browseEndpoint.browseId,
-						name: video.videoRenderer.ownerText.runs[0].text,
-						thumbnail: video.videoRenderer.channelThumbnailSupportedRenderers.channelThumbnailWithLinkRenderer.thumbnail.thumbnails.pop().url.replace(/s[0-9]+\-c/g, '-c')
-					}
-				});
-		return results;
+		const found = await zkMedia.searchYouTube(keyWord, 6);
+		return found.map(v => ({
+			id: v.id,
+			title: v.title,
+			thumbnail: v.thumbnail || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+			time: v.time,
+			channel: { id: "", name: v.channel || "Unknown channel", thumbnail: "" }
+		}));
 	}
 	catch (e) {
 		const error = new Error("Cannot search video");
@@ -318,52 +261,59 @@ async function getVideoInfo(id) {
 	id = id.replace(/(>|<)/gi, '').split(/(vi\/|v=|\/v\/|youtu\.be\/|\/embed\/|\/shorts\/)/);
 	id = id[2] !== undefined ? id[2].split(/[^0-9a-z_\-]/i)[0] : id[0];
 
-	const { data: html } = await axios.get(`https://youtu.be/${id}?hl=en`, {
-		headers: {
-			'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.101 Safari/537.36'
-		}
-	});
-	const json = JSON.parse(html.match(/var ytInitialPlayerResponse = (.*?});/)[1]);
-	const json2 = JSON.parse(html.match(/var ytInitialData = (.*?});/)[1]);
-	const { title, lengthSeconds, viewCount, videoId, thumbnail, author } = json.videoDetails;
-	let getChapters;
+	const html = await fetchText(`https://www.youtube.com/watch?v=${id}&hl=en`);
+	const playerMatch = html.match(/var ytInitialPlayerResponse = (.*?});/);
+	const dataMatch = html.match(/var ytInitialData = (.*?});/);
+	if (!playerMatch) throw new Error("Cannot get video info");
+	const json = JSON.parse(playerMatch[1]);
+	const json2 = dataMatch ? JSON.parse(dataMatch[1]) : {};
+	const details = json.videoDetails || {};
+	const { title, lengthSeconds, viewCount, videoId, thumbnail, author } = details;
+	if (!videoId) throw new Error("Cannot get video info");
+
+	let getChapters = [];
 	try {
 		getChapters = json2.playerOverlays.playerOverlayRenderer.decoratedPlayerBarRenderer.decoratedPlayerBarRenderer.playerBar.multiMarkersPlayerBarRenderer.markersMap.find(x => x.key == "DESCRIPTION_CHAPTERS" && x.value.chapters).value.chapters;
-	}
-	catch (e) {
-		getChapters = [];
-	}
-	const owner = json2.contents.twoColumnWatchNextResults.results.results.contents.find(x => x.videoSecondaryInfoRenderer).videoSecondaryInfoRenderer.owner;
+	} catch (e) {}
 
+	let owner = null;
+	try {
+		owner = json2.contents.twoColumnWatchNextResults.results.results.contents.find(x => x.videoSecondaryInfoRenderer).videoSecondaryInfoRenderer.owner.videoOwnerRenderer;
+	} catch (e) {}
+
+	let likes = 0;
+	try {
+		likes = json2.contents.twoColumnWatchNextResults.results.results.contents.find(x => x.videoPrimaryInfoRenderer).videoPrimaryInfoRenderer.videoActions.menuRenderer.topLevelButtons.find(x => x.segmentedLikeDislikeButtonViewModel).segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.accessibilityText.replace(/\.|,/g, '').match(/\d+/)?.[0] || 0;
+	} catch (e) {}
+
+	const lengthNum = Number(String(lengthSeconds || "0").match(/\d+/)?.[0] || 0);
 	const result = {
 		videoId,
-		title,
+		title: title || "Unknown title",
 		video_url: `https://youtu.be/${videoId}`,
-		lengthSeconds: lengthSeconds.match(/\d+/)[0],
-		viewCount: viewCount.match(/\d+/)[0],
-		uploadDate: json.microformat.playerMicroformatRenderer.uploadDate,
-		// contents.twoColumnWatchNextResults.results.results.contents[0].videoPrimaryInfoRenderer.videoActions.menuRenderer.topLevelButtons[0].segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.accessibilityText
-		likes: json2.contents.twoColumnWatchNextResults.results.results.contents.find(x => x.videoPrimaryInfoRenderer).videoPrimaryInfoRenderer.videoActions.menuRenderer.topLevelButtons.find(x => x.segmentedLikeDislikeButtonViewModel).segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.accessibilityText.replace(/\.|,/g, '').match(/\d+/)?.[0] || 0,
+		lengthSeconds: lengthNum,
+		viewCount: Number(String(viewCount || "0").match(/\d+/)?.[0] || 0),
+		uploadDate: json.microformat?.playerMicroformatRenderer?.uploadDate || "",
+		likes,
 		chapters: getChapters.map((x, i) => {
 			const start_time = x.chapterRenderer.timeRangeStartMillis;
-			const end_time = getChapters[i + 1]?.chapterRenderer?.timeRangeStartMillis || lengthSeconds.match(/\d+/)[0] * 1000;
-
+			const end_time = getChapters[i + 1]?.chapterRenderer?.timeRangeStartMillis || lengthNum * 1000;
 			return {
 				title: x.chapterRenderer.title.simpleText,
 				start_time_ms: start_time,
 				start_time: start_time / 1000,
-				end_time_ms: end_time - start_time + start_time,
-				end_time: (end_time - start_time + start_time) / 1000
+				end_time_ms: end_time,
+				end_time: end_time / 1000
 			};
 		}),
-		thumbnails: thumbnail.thumbnails,
-		author: author,
+		thumbnails: thumbnail?.thumbnails?.length ? thumbnail.thumbnails : [{ url: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` }],
+		author: author || owner?.title?.runs?.[0]?.text || "Unknown channel",
 		channel: {
-			id: owner.videoOwnerRenderer.navigationEndpoint.browseEndpoint.browseId,
-			username: owner.videoOwnerRenderer.navigationEndpoint.browseEndpoint.canonicalBaseUrl,
-			name: owner.videoOwnerRenderer.title.runs[0].text,
-			thumbnails: owner.videoOwnerRenderer.thumbnail.thumbnails,
-			subscriberCount: parseAbbreviatedNumber(owner.videoOwnerRenderer.subscriberCountText.simpleText)
+			id: owner?.navigationEndpoint?.browseEndpoint?.browseId || "",
+			username: owner?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || "",
+			name: owner?.title?.runs?.[0]?.text || author || "Unknown channel",
+			thumbnails: owner?.thumbnail?.thumbnails || [],
+			subscriberCount: owner?.subscriberCountText?.simpleText ? parseAbbreviatedNumber(owner.subscriberCountText.simpleText) : 0
 		}
 	};
 

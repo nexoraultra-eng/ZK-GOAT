@@ -50,6 +50,22 @@ const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// ZK Bot: hosting platforms (Railway/Render/Docker) run without a TTY, so
+// interactive login prompts can never be answered there. When stdin is not
+// a TTY the bot must not block on a prompt forever (the dashboard would
+// never bind PORT): it logs what to fix, starts the dashboard/status
+// server, and retries gently. Local terminal runs keep the prompts.
+const IS_INTERACTIVE = Boolean(process.stdin.isTTY);
+const LOGIN_RETRY_MS = 10 * 60 * 1000;
+let loginRetryTimer = null;
+let statusServer = null;
+
+function loginUnavailableError(reason) {
+	const err = new Error(reason);
+	err.name = "LOGIN_UNAVAILABLE";
+	return err;
+}
+
 const currentVersion = require(`${process.cwd()}/package.json`).version;
 
 function centerText(text, length) {
@@ -155,6 +171,9 @@ const clearLines = (n) => {
 };
 
 async function input(prompt, isPassword = false) {
+	// ZK Bot: never block on a prompt that nobody can answer (hosting).
+	if (!IS_INTERACTIVE)
+		throw loginUnavailableError("Interactive login input is not available (no TTY).");
 	const rl = readline.createInterface({
 		input: process.stdin,
 		output: process.stdout
@@ -255,6 +274,10 @@ async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { }
 					if (message && isExit) {
 						spin._stop();
 						log.error("LOGIN FACEBOOK", message);
+						// ZK Bot: on hosting, fall through to the waiting mode
+						// instead of exiting into a platform restart loop.
+						if (!IS_INTERACTIVE)
+							throw loginUnavailableError(message);
 						process.exit();
 					}
 
@@ -510,6 +533,10 @@ async function getAppStateToLogin(loginWithEmail) {
 			log.err("LOGIN FACEBOOK", getText('login', 'cookieError'));
 
 		if (!email || !password) {
+			// ZK Bot: no TTY on hosting — the menu below would block
+			// forever and the dashboard would never bind PORT.
+			if (!IS_INTERACTIVE)
+				throw loginUnavailableError("Facebook cookie is missing, invalid or expired, and no email/password is configured.");
 			log.warn("LOGIN FACEBOOK", getText('login', 'cannotFindAccount'));
 			const rl = readline.createInterface({
 				input: process.stdin,
@@ -598,6 +625,10 @@ async function getAppStateToLogin(loginWithEmail) {
 		catch (err) {
 			spin._stop();
 			log.err("LOGIN FACEBOOK", getText('login', 'loginError'), err.message, err);
+			// ZK Bot: on hosting, fall through to the waiting mode
+			// instead of exiting into a platform restart loop.
+			if (!IS_INTERACTIVE)
+				throw loginUnavailableError(`Email/password login failed: ${err.message}`);
 			process.exit();
 		}
 	}
@@ -623,6 +654,55 @@ function stopListening(keyListen) {
 // 		callbackListenTime[keyListen] = () => { };
 // }
 
+// ZK Bot: minimal status page so the hosting PORT still binds when the
+// dashboard is disabled or fails to start while waiting for a cookie.
+function startStatusServer() {
+	if (statusServer)
+		return;
+	const port = process.env.PORT || global.GoatBot.config.dashBoard?.port || global.GoatBot.config.serverUptime?.port || 3001;
+	statusServer = require("http").createServer((req, res) => {
+		res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+		res.end("ZK Bot is running but waiting for a valid Facebook cookie. Set a fresh FB_COOKIE in your hosting Variables and restart.\n");
+	});
+	statusServer.on("error", (e) => log.err("STATUS SERVER", e.message));
+	statusServer.listen(port, () => log.info("STATUS SERVER", `Listening on port ${port} while waiting for a valid FB_COOKIE.`));
+}
+
+// ZK Bot: non-interactive fallback when login cannot proceed (missing /
+// invalid / expired cookie on hosting). Logs exactly what to fix, starts
+// the dashboard so PORT binds, and retries login gently every 10 minutes
+// (e.g. after the cookie is fixed) instead of blocking on a prompt or
+// crash-looping the platform.
+async function handleLoginUnavailable(err) {
+	global.statusAccountBot = 'can\'t login';
+	log.err("LOGIN FACEBOOK", "Facebook cookie is missing, invalid or expired — the bot cannot log in yet.");
+	log.err("LOGIN FACEBOOK", "Fix: set a fresh FB_COOKIE in your hosting Variables (Railway/Render) or update account.txt, then restart/redeploy. (ZK Bot)");
+	const reason = err && (err.message || err.error);
+	if (reason)
+		log.err("LOGIN FACEBOOK", `Reason: ${reason}`);
+	if (global.GoatBot.config.dashBoard?.enable == true && dashBoardIsRunning == false) {
+		try {
+			await require("../../dashboard/app.js")(null);
+			dashBoardIsRunning = true;
+			log.info("DASHBOARD", getText('login', 'openDashboardSuccess'));
+		}
+		catch (dashErr) {
+			log.err("DASHBOARD", getText('login', 'openDashboardError'), dashErr);
+			startStatusServer();
+		}
+	}
+	else if (dashBoardIsRunning == false) {
+		startStatusServer();
+	}
+	if (!loginRetryTimer) {
+		log.info("LOGIN FACEBOOK", `Will retry login in ${LOGIN_RETRY_MS / 60000} minutes.`);
+		loginRetryTimer = setTimeout(() => {
+			loginRetryTimer = null;
+			startBot();
+		}, LOGIN_RETRY_MS);
+	}
+}
+
 async function startBot(loginWithEmail) {
 	console.log(colors.hex("#f5ab00")(createLine("START LOGGING IN", true)));
 	const currentVersion = require("../../package.json").version;
@@ -643,7 +723,21 @@ async function startBot(loginWithEmail) {
 
 	log.info("LOGIN FACEBOOK", getText('login', 'currentlyLogged'));
 
-	let appState = await getAppStateToLogin(loginWithEmail);
+	let appState;
+	try {
+		appState = await getAppStateToLogin(loginWithEmail);
+		if (!Array.isArray(appState) || appState.length === 0)
+			throw loginUnavailableError("No Facebook cookie/appState available.");
+	}
+	catch (err) {
+		// ZK Bot: on hosting there is nobody to answer a prompt — fall
+		// through to the waiting mode. Local terminal runs keep the
+		// upstream interactive behaviour.
+		if (IS_INTERACTIVE)
+			throw err;
+		await handleLoginUnavailable(err);
+		return;
+	}
 	changeFbStateByCode = true;
 	appState = filterKeysAppState(appState);
 	writeFileSync(dirAccount, JSON.stringify(appState, null, 2));
@@ -698,6 +792,12 @@ async function startBot(loginWithEmail) {
 			if (error) {
 				log.err("LOGIN FACEBOOK", getText('login', 'loginError'), error);
 				global.statusAccountBot = 'can\'t login';
+				// ZK Bot: on hosting, use the waiting mode (dashboard +
+				// gentle retry) instead of an immediate re-login loop.
+				if (!IS_INTERACTIVE) {
+					await handleLoginUnavailable(error);
+					return;
+				}
 				if (facebookAccount.email && facebookAccount.password) {
 					return startBot(true);
 				}
@@ -717,6 +817,15 @@ async function startBot(loginWithEmail) {
 				}
 			}
 
+			// ZK Bot: login recovered — cancel waiting-mode retry/status server.
+			if (loginRetryTimer) {
+				clearTimeout(loginRetryTimer);
+				loginRetryTimer = null;
+			}
+			if (statusServer) {
+				statusServer.close();
+				statusServer = null;
+			}
 			global.GoatBot.fcaApi = api;
 			global.GoatBot.botID = api.getCurrentUserID();
 			log.info("LOGIN FACEBOOK", getText('login', 'loginSuccess'));

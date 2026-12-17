@@ -1,7 +1,18 @@
-const axios = require("axios");
 const fs = require("fs-extra");
 const execSync = require("child_process").execSync;
 const dirBootLogTemp = `${__dirname}/tmp/rebootUpdated.txt`;
+const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+async function fetchJson(url) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.json();
+	}
+	const axios = require("axios");
+	const res = await axios.get(url, { timeout: 20000, headers: { "User-Agent": ZK_UA } });
+	return res.data;
+}
 
 module.exports = {
 	config: {
@@ -60,11 +71,34 @@ module.exports = {
 	},
 
 	onStart: async function ({ message, getLang, commandName, event }) {
-		// Check for updates
-		const { data: { version } } = await axios.get("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/package.json");
-		const { data: versions } = await axios.get("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/versions.json");
+		// ZK Bot v2.2: this is the ZK fork (package name "zk-goatbot"), so
+		// the upstream Goat-Bot-V2 auto-updater must never overwrite ZK
+		// files. Report version info only and point to the ZK repo.
+		const localPkg = require("../../package.json");
+		if (localPkg.name == "zk-goatbot") {
+			try {
+				const upstream = await fetchJson("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/package.json");
+				return message.reply(
+					`🤖 ZK Bot v${localPkg.version} (fork of Goat-Bot-V2 by NTKhang)\n`
+					+ `📦 Upstream Goat-Bot-V2 latest: v${upstream.version}\n\n`
+					+ "⚠️ Auto-update from upstream is disabled in ZK Bot — it would overwrite ZK commands (sing, video, gpt, effects...).\n"
+					+ "🔄 To update, pull the latest ZK Bot release from your ZK GitHub repo and redeploy."
+				);
+			} catch (err) {
+				return message.reply(`🤖 ZK Bot v${localPkg.version}\n❌ Could not check upstream version: ${err.message || err}`);
+			}
+		}
 
-		const currentVersion = require("../../package.json").version;
+		// Check for updates (upstream Goat-Bot-V2 installs only)
+		let version, versions;
+		try {
+			({ version } = await fetchJson("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/package.json"));
+			versions = await fetchJson("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/versions.json");
+		} catch (err) {
+			return message.reply(`❌ Update check failed: ${err.message || err}`);
+		}
+
+		const currentVersion = localPkg.version;
 		if (compareVersion(version, currentVersion) < 1)
 			return message.reply(getLang("noUpdates", currentVersion));
 
@@ -115,7 +149,7 @@ module.exports = {
 		if (userID != Reaction.authorID)
 			return;
 
-		const { data: lastCommit } = await axios.get('https://api.github.com/repos/ntkhang03/Goat-Bot-V2/commits/main');
+		const lastCommit = await fetchJson('https://api.github.com/repos/ntkhang03/Goat-Bot-V2/commits/main');
 		const lastCommitDate = new Date(lastCommit.commit.committer.date);
 		// if < 5min then stop update and show message
 		if (new Date().getTime() - lastCommitDate.getTime() < 5 * 60 * 1000) {

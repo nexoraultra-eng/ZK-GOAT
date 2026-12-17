@@ -1,2 +1,25 @@
-language = "nodejs"
-run = "npm start"
+# ZK Bot v2.1 — Replit config (by ZK Zihad; base: Goat-Bot-V2 by NTKhang)
+# Import flow: Replit -> Create -> Import from GitHub -> pick this repo.
+# Secrets go in Replit Secrets (lock icon), never in files:
+#   FB_COOKIE (required), ADMIN_UID (required), GEMINI_API_KEY (optional)
+# First run: open Shell and run `npm install` once, then press Run.
+# Free repls sleep when idle — use a Reserved VM deployment (below) or an
+# uptime pinger (e.g. UptimeRobot) hitting the repl URL every 5 minutes.
+
+entrypoint = "index.js"
+run = "node index.js"
+
+[nix]
+channel = "stable-24_05"
+
+# Deploy button -> Reserved VM keeps the bot online 24/7 (paid).
+# Autoscale/static deployments do NOT fit a Messenger bot (it must stay
+# connected to Facebook MQTT continuously).
+[deployment]
+deploymentTarget = "vm"
+run = ["node", "index.js"]
+
+[env]
+# Dashboard/uptime port. Replit injects PORT in deployments; 3001 is the
+# fallback the app uses when PORT is unset.
+PORT = "3001"

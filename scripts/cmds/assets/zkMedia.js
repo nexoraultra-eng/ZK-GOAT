@@ -157,8 +157,11 @@ async function searchYouTube(keyword, limit = 6) {
 async function downloadViaApi(videoUrl, type) {
   const endpoint = type === "audio" ? "ytmp3" : "ytmp4";
   let lastErr;
-  // API majhe majhe 404 dey "try again" bole — ekbar retry koro
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // API majhe majhe 404 dey "try again" bole — retry koro.
+  // v2.2 audit: ytmp4 live-verified working; ytmp3 returned 404 on every
+  // attempt during testing, so audio relies on the ytdl-core fallback and
+  // then the ytmp4-as-video last resort in fetchAndSend.
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const data = await httpGetJson(
         `${API_BASE}/download/${endpoint}?url=${encodeURIComponent(videoUrl)}`
@@ -168,7 +171,7 @@ async function downloadViaApi(videoUrl, type) {
       return { downloadUrl, title: findTitle(data) };
     } catch (err) {
       lastErr = err;
-      if (attempt < 2) await new Promise((r) => setTimeout(r, 2000));
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 2000 * attempt));
     }
   }
   throw lastErr;
@@ -447,5 +450,7 @@ module.exports = {
   formatDuration,
   handleRequest,
   handleReply,
-  fetchAndSend
+  fetchAndSend,
+  downloadViaApi,
+  downloadToFile
 };

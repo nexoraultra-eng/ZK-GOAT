@@ -12,6 +12,7 @@ const { GoatBot } = global;
 const { configCommands } = GoatBot;
 const regExpCheckPackage = /require(\s+|)\((\s+|)[`'"]([^`'"]+)[`'"](\s+|)\)/g;
 const packageAlready = [];
+const { builtinModules } = require("module"); // ZK Bot: builtins (stream, path, ...) must never be npm-installed
 // const spinner = '\\|/-';
 const spinner = [
 	'⠋', '⠙', '⠹',
@@ -84,6 +85,12 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 							packageName = packageName.split('/').slice(0, 2).join('/');
 						else
 							packageName = packageName.split('/')[0];
+
+						// ZK Bot: skip Node builtins — require("stream") etc. resolve
+						// to core modules, not node_modules; auto-installing them
+						// mutates package.json at boot and can fail offline.
+						if (builtinModules.includes(packageName) || builtinModules.includes(packageName.replace(/^node:/, "")))
+							continue;
 
 						if (!packageAlready.includes(packageName)) {
 							packageAlready.push(packageName);

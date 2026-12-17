@@ -6,6 +6,46 @@ const mqtt = require('mqtt');
 const websocket = require('websocket-stream');
 const HttpsProxyAgent = require('https-proxy-agent');
 const EventEmitter = require('events');
+const zkErrors = require("./zkErrors");
+const { createReconnectController } = require("./zkReconnect");
+
+// ZK FCA hardening (see ZK_FCA.md):
+//  - mqtt.js built-in reconnect is DISABLED (reconnectPeriod: 0); all
+//    reconnects go through one zkReconnect controller stored on ctx:
+//    exponential backoff 2s->120s with ±30% jitter, single timer,
+//    8 consecutive failures (or any auth/checkpoint error) escalates
+//    to session-dead mode with 30-minute probes and one notification
+//  - a generation counter makes events from stale clients no-ops, so
+//    duplicate listeners can never pile up
+//  - session-dead recovery first re-checks the cookie (clean re-login
+//    path) instead of blindly re-dialling MQTT
+//  - logs carry error classes only — never cookie/appState values
+// Event shapes delivered to globalCallback are unchanged.
+
+function getReconnectController(ctx) {
+	if (!ctx.zkReconnect) {
+		ctx.zkReconnect = createReconnectController({
+			onSchedule: ({ delayMs, attempt, dead, errorClass }) => {
+				log.warn(
+					"listenMqtt",
+					`Reconnect scheduled in ${Math.round(delayMs / 1000)}s (attempt ${attempt}${dead ? ", session-dead probe" : ""}, last error class: ${errorClass || "unknown"})`
+				);
+			},
+			onDead: ({ errorClass }) => {
+				ctx.loggedIn = false;
+				zkErrors.setSessionState("dead", errorClass || "auth");
+				// ctx.zkNotifyDead is refreshed on every listenMqtt() call
+				// so the notification always reaches the current callback.
+				if (typeof ctx.zkNotifyDead === "function") {
+					try {
+						ctx.zkNotifyDead(errorClass);
+					} catch (_) {}
+				}
+			}
+		});
+	}
+	return ctx.zkReconnect;
+}
 
 const identity = function () { };
 let form = {};
@@ -41,6 +81,73 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 	//TODO: Move to ctx when implemented
 	const chatOn = ctx.globalOptions.online;
 	const foreground = false;
+
+	// ZK hardening: generation guard — only the newest client's events count.
+	const generation = (ctx.zkMqttGeneration = (ctx.zkMqttGeneration || 0) + 1);
+	const isCurrent = () => generation === ctx.zkMqttGeneration && !ctx.zkListenStopping;
+	const reconnect = getReconnectController(ctx);
+
+	ctx.zkNotifyDead = function (errorClass) {
+		if (ctx.zkDeadNotified) return; // exactly one notification per dead episode
+		ctx.zkDeadNotified = true;
+		globalCallback({
+			type: "account_inactive",
+			error: "Maybe your account is blocked by facebook, please login and check at https://facebook.com",
+			zkErrorClass: errorClass || "auth",
+			zkSessionDead: true
+		}, null);
+	};
+
+	// Schedule a reconnect through the single-timer backoff controller.
+	// In session-dead mode (or after auth/checkpoint errors) first verify
+	// the cookie is alive again — the clean re-login path — and only
+	// re-dial MQTT when it is; otherwise keep probing at long intervals
+	// instead of hammering Facebook and escalating a checkpoint.
+	function scheduleReconnect(err) {
+		if (!isCurrent()) return;
+		const classified = zkErrors.classifyError(err);
+		if (classified.class === "auth" || classified.class === "checkpoint") {
+			ctx.loggedIn = false;
+		}
+		if (!ctx.globalOptions.autoReconnect) {
+			utils.checkLiveCookie(ctx, defaultFuncs)
+				.then(res => {
+					globalCallback({
+						type: "stop_listen",
+						error: "Connection refused: Server unavailable"
+					}, null);
+				})
+				.catch(checkErr => {
+					ctx.loggedIn = false;
+					zkErrors.setSessionState("dead", zkErrors.classifyError(checkErr).class);
+					globalCallback({
+						type: "account_inactive",
+						error: "Maybe your account is blocked by facebook, please login and check at https://facebook.com"
+					}, null);
+				});
+			return;
+		}
+		reconnect.schedule(function () {
+			const state = reconnect.getState();
+			if (state.dead || classified.class === "auth" || classified.class === "checkpoint") {
+				utils.checkLiveCookie(ctx, defaultFuncs)
+					.then(() => {
+						if (ctx.zkListenStopping) return;
+						log.info("listenMqtt", "Cookie is live again — reconnecting");
+						ctx.zkDeadNotified = false;
+						listenMqtt(defaultFuncs, api, ctx, globalCallback);
+					})
+					.catch(checkErr => {
+						if (ctx.zkListenStopping) return;
+						log.warn("listenMqtt", `Session still dead [${zkErrors.classifyError(checkErr).class}] — next probe at long interval`);
+						// re-arm the dead-mode probe (single timer, 30 min)
+						scheduleReconnect(checkErr);
+					});
+			} else {
+				listenMqtt(defaultFuncs, api, ctx, globalCallback);
+			}
+		}, classified.class);
+	}
 
 	const sessionID = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER) + 1;
 	const GUID = utils.getGUID();
@@ -97,7 +204,10 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 		},
 		keepalive: 60,
 		reschedulePings: true,
-		reconnectPeriod: 3
+		// ZK hardening: mqtt.js auto-reconnect OFF — zkReconnect owns
+		// reconnection (backoff + jitter + session-dead probes). The old
+		// value (3ms) plus immediate recursion could spin in a hot loop.
+		reconnectPeriod: 0
 	};
 
 	if (typeof ctx.globalOptions.proxy != "undefined") {
@@ -110,32 +220,39 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 	const mqttClient = ctx.mqttClient;
 
 	mqttClient.on('error', function (err) {
-		log.error("listenMqtt", err);
-		mqttClient.end();
-		if (ctx.globalOptions.autoReconnect) {
-			listenMqtt(defaultFuncs, api, ctx, globalCallback);
-		} else {
-			utils.checkLiveCookie(ctx, defaultFuncs)
-				.then(res => {
-					globalCallback({
-						type: "stop_listen",
-						error: "Connection refused: Server unavailable"
-					}, null);
-				})
-				.catch(err => {
-					globalCallback({
-						type: "account_inactive",
-						error: "Maybe your account is blocked by facebook, please login and check at https://facebook.com"
-					}, null);
-				});
-		}
+		if (!isCurrent()) return; // stale client — ignore
+		log.error("listenMqtt", zkErrors.formatErrorForLog(err));
+		// Schedule BEFORE end(): end() emits 'close', and the close
+		// handler's generic network classification must not pre-empt
+		// this error's real class (e.g. checkpoint -> session-dead).
+		scheduleReconnect(err);
+		try {
+			mqttClient.end();
+		} catch (_) {}
 	});
 
 	mqttClient.on('close', function () {
+		if (!isCurrent()) return;
+		// With autoReconnect off, 'error' owns the legacy stop_listen /
+		// account_inactive notification — a bare close must not double it.
+		if (!ctx.globalOptions.autoReconnect) return;
+		// 'error' usually fires first and already armed the single
+		// reconnect timer; scheduleReconnect() dedupes via the controller.
+		scheduleReconnect({ error: "mqtt connection closed", zkErrorClass: "network" });
+	});
 
+	mqttClient.on('offline', function () {
+		if (!isCurrent()) return;
+		log.warn("listenMqtt", "MQTT client offline — waiting for close/error to drive reconnect");
 	});
 
 	mqttClient.on('connect', function () {
+		if (!isCurrent()) return;
+		// ZK hardening: a real connect clears backoff/dead state.
+		reconnect.reset();
+		ctx.zkDeadNotified = false;
+		ctx.loggedIn = true;
+		zkErrors.setSessionState("live", null);
 		topics.forEach(function (topicsub) {
 			mqttClient.subscribe(topicsub);
 		});
@@ -166,8 +283,12 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 		mqttClient.publish("/set_client_settings", JSON.stringify({ make_user_available_when_in_foreground: true }), { qos: 1 });
 
 		const rTimeout = setTimeout(function () {
-			mqttClient.end();
-			listenMqtt(defaultFuncs, api, ctx, globalCallback);
+			if (!isCurrent()) return;
+			log.warn("listenMqtt", "No /t_ms sync within 5s — reconnecting with backoff");
+			scheduleReconnect({ error: "tms_timeout: no sync response", zkErrorClass: "network" });
+			try {
+				mqttClient.end();
+			} catch (_) {}
 		}, 5000);
 
 		ctx.tmsWait = function () {
@@ -182,6 +303,7 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 	});
 
 	mqttClient.on('message', function (topic, message, _packet) {
+		if (!isCurrent()) return; // stale client — never deliver duplicates
 		let jsonMessage = Buffer.isBuffer(message) ? Buffer.from(message).toString() : message;
 		try {
 			jsonMessage = JSON.parse(jsonMessage);
@@ -504,7 +626,7 @@ function parseDelta(defaultFuncs, api, ctx, globalCallback, v) {
 								};
 							})
 							.catch((err) => {
-								log.error("forcedFetch", err);
+								log.error("forcedFetch", zkErrors.formatErrorForLog(err));
 							})
 							.finally(function () {
 								if (ctx.globalOptions.autoMarkDelivery) {
@@ -703,11 +825,11 @@ function parseDelta(defaultFuncs, api, ctx, globalCallback, v) {
 									});
 							}
 						} else {
-							log.error("forcedFetch", fetchData);
+							log.error("forcedFetch", "unexpected fetch payload shape");
 						}
 					})
 					.catch((err) => {
-						log.error("forcedFetch", err);
+						log.error("forcedFetch", zkErrors.formatErrorForLog(err));
 					});
 			}
 			break;
@@ -736,12 +858,12 @@ function markDelivery(ctx, api, threadID, messageID) {
 	if (threadID && messageID) {
 		api.markAsDelivered(threadID, messageID, (err) => {
 			if (err) {
-				log.error("markAsDelivered", err);
+				log.error("markAsDelivered", zkErrors.formatErrorForLog(err));
 			} else {
 				if (ctx.globalOptions.autoMarkRead) {
 					api.markAsRead(threadID, (err) => {
 						if (err) {
-							log.error("markAsDelivered", err);
+							log.error("markAsDelivered", zkErrors.formatErrorForLog(err));
 						}
 					});
 				}
@@ -821,8 +943,53 @@ module.exports = function (defaultFuncs, api, ctx) {
 				} else throw { error: "getSeqId: no sync_sequence_id found.", res: resData };
 			})
 			.catch((err) => {
-				log.error("getSeqId", err);
-				if (utils.getType(err) == "Object" && err.error === "Not logged in") ctx.loggedIn = false;
+				const classified = zkErrors.classifyError(err);
+				log.error("getSeqId", zkErrors.formatErrorForLog(err));
+				if (classified.class === "auth" || classified.class === "checkpoint") {
+					ctx.loggedIn = false;
+					zkErrors.setSessionState("dead", classified.class);
+				}
+				// ZK hardening: transient getSeqId failures retry through the
+				// same backoff controller instead of killing the listener;
+				// auth/checkpoint failures escalate to session-dead probes
+				// (clean re-login path) when autoReconnect is enabled.
+				if (ctx.globalOptions.autoReconnect && !ctx.zkListenStopping) {
+					const reconnect = getReconnectController(ctx);
+					ctx.zkNotifyDead = function (errorClass) {
+						if (ctx.zkDeadNotified) return;
+						ctx.zkDeadNotified = true;
+						globalCallback({
+							type: "account_inactive",
+							error: "Maybe your account is blocked by facebook, please login and check at https://facebook.com",
+							zkErrorClass: errorClass || classified.class,
+							zkSessionDead: true
+						}, null);
+					};
+					const scheduled = reconnect.schedule(function () {
+						if (ctx.zkListenStopping) return;
+						const state = reconnect.getState();
+						if (state.dead) {
+							utils.checkLiveCookie(ctx, defaultFuncs)
+								.then(() => {
+									if (ctx.zkListenStopping) return;
+									ctx.zkDeadNotified = false;
+									getSeqId();
+								})
+								.catch(() => {
+									if (ctx.zkListenStopping) return;
+									// still dead — re-arm via a fresh schedule
+									reconnect.schedule(function () {
+										if (!ctx.zkListenStopping) getSeqId();
+									}, classified.class);
+								});
+						} else {
+							getSeqId();
+						}
+					}, classified.class);
+					// A retry is armed (or already pending) — do not also
+					// surface the error, or upstream may start a second listener.
+					if (scheduled.scheduled || reconnect.getState().timerPending) return;
+				}
 				return globalCallback(err);
 			});
 	};
@@ -833,15 +1000,31 @@ module.exports = function (defaultFuncs, api, ctx) {
 
 				callback = callback || (() => { });
 				globalCallback = identity;
+				// ZK hardening: block any pending/future reconnect, invalidate
+				// the current client's handlers, and always invoke callback
+				// (previously it never fired when there was no mqttClient).
+				ctx.zkListenStopping = true;
+				ctx.zkMqttGeneration = (ctx.zkMqttGeneration || 0) + 1;
+				if (ctx.zkReconnect) ctx.zkReconnect.stop();
 				if (ctx.mqttClient) {
-					ctx.mqttClient.unsubscribe("/webrtc");
-					ctx.mqttClient.unsubscribe("/rtc_multi");
-					ctx.mqttClient.unsubscribe("/onevc");
-					ctx.mqttClient.publish("/browser_close", "{}");
-					ctx.mqttClient.end(false, function (...data) {
-						callback(data);
+					const client = ctx.mqttClient;
+					try {
+						client.unsubscribe("/webrtc");
+						client.unsubscribe("/rtc_multi");
+						client.unsubscribe("/onevc");
+						client.publish("/browser_close", "{}");
+					} catch (_) {}
+					try {
+						client.end(false, function (...data) {
+							callback(data);
+							if (ctx.mqttClient === client) ctx.mqttClient = undefined;
+						});
+					} catch (_) {
 						ctx.mqttClient = undefined;
-					});
+						callback([]);
+					}
+				} else {
+					callback([]);
 				}
 			}
 
@@ -865,6 +1048,12 @@ module.exports = function (defaultFuncs, api, ctx) {
 			ctx.lastSeqId = null;
 		ctx.syncToken = undefined;
 		ctx.t_mqttCalled = false;
+		// ZK hardening: a fresh listen() call re-arms the reconnect
+		// controller and clears any previous session-dead episode.
+		ctx.zkListenStopping = false;
+		ctx.zkDeadNotified = false;
+		getReconnectController(ctx).resume();
+		getReconnectController(ctx).reset();
 
 		form = {
 			"av": ctx.globalOptions.pageID,
@@ -893,3 +1082,7 @@ module.exports = function (defaultFuncs, api, ctx) {
 		return msgEmitter;
 	};
 };
+
+// ZK hardening: exposed for offline mock tests only; not part of the
+// public api.* surface and unused by GoatBot at runtime.
+module.exports._zk = { createReconnectController, getReconnectController };
