@@ -32,6 +32,7 @@ Base: Goat-Bot-V2 by NTKhang. ZK Bot **4 ta hosting target** e ready: Railway, R
 | `BOT_PREFIX` | ❌ | Default `/` |
 | `BOT_NAME` | ❌ | Default `ZK Bot` |
 | `BOT_TIMEZONE` | ❌ | Default `Asia/Dhaka` |
+| `BOT_UA` | ❌ | Cookie je browser theke niyecho tar user-agent (checkpoint risk kome) |
 | `TELEGRAM_BOT_TOKEN` | ❌ | Session error alert er jonno |
 | `PORT` | ❌ | Dashboard port (hosting nijei dey; VPS e default 3001) |
 

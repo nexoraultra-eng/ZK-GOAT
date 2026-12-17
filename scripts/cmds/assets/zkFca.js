@@ -462,11 +462,12 @@ async function backupAppState(api, options = {}) {
 /**
  * Check whether the Facebook session is still live.
  * Returns { live, reason, class } — `class` is the zkErrors class:
- * "auth" when the cookie is rejected (logout/checkpoint cannot be
- * distinguished from the boolean probe alone), "network" when the
- * probe itself failed, so the guard can avoid false dead-alerts on
- * transient network trouble. Also folds in the FCA layer's shared
- * session state (a checkpoint seen by listenMqtt/sendMessage).
+ * "checkpoint" when the classifying cookie probe (checkLiveCookie)
+ * sees a checkpoint, "auth" when Facebook serves the login form,
+ * "network" when the probe is inconclusive, so the guard can avoid
+ * false dead-alerts on transient network trouble. Also folds in the
+ * FCA layer's shared session state (a checkpoint seen by
+ * listenMqtt/sendMessage).
  */
 async function checkSessionLive(api) {
   try {
@@ -480,16 +481,24 @@ async function checkSessionLive(api) {
     const cookie = appState.map((c) => `${c.key}=${c.value}`).join("; ");
     const checkLiveCookie = require(path.join(__dirname, "..", "..", "..", "bot", "login", "checkLiveCookie.js"));
     const ua = global.GoatBot?.config?.facebookAccount?.userAgent;
-    const live = await checkLiveCookie(cookie, ua);
-    if (live) {
+    const probe = await checkLiveCookie(cookie, ua);
+    if (probe.status === "valid") {
       zkErrors.setSessionState("live", null);
       return { live: true, reason: "cookie valid", class: null };
+    }
+    if (probe.status === "checkpoint") {
+      return { live: false, reason: "checkpoint detected (cookie pre-check)", class: "checkpoint" };
+    }
+    if (probe.status === "unknown") {
+      // Inconclusive probe (network/odd markup) — not proof the
+      // session died, so report it as network to avoid false alerts.
+      return { live: false, reason: `session check inconclusive: ${probe.detail}`, class: "network" };
     }
     const shared = zkErrors.getSessionState();
     const cls = shared.state === "dead" && shared.errorClass === "checkpoint" ? "checkpoint" : "auth";
     return {
       live: false,
-      reason: cls === "checkpoint" ? "checkpoint detected by FCA layer" : "cookie invalid or checkpoint",
+      reason: cls === "checkpoint" ? "checkpoint detected by FCA layer" : "cookie invalid or logged out",
       class: cls
     };
   } catch (err) {

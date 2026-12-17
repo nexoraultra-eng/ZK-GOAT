@@ -56,9 +56,30 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // never bind PORT): it logs what to fix, starts the dashboard/status
 // server, and retries gently. Local terminal runs keep the prompts.
 const IS_INTERACTIVE = Boolean(process.stdin.isTTY);
-const LOGIN_RETRY_MS = 10 * 60 * 1000;
+// ZK Bot: waiting-mode login retries back off on repeated
+// cookie/checkpoint failures (10m -> 20m -> 40m -> 60m cap) so a
+// rejected session is not hammered; reset on successful login.
+const LOGIN_RETRY_STEPS_MS = [10, 20, 40, 60].map(m => m * 60 * 1000);
+let loginRetryAttempt = 0;
 let loginRetryTimer = null;
 let statusServer = null;
+
+function isCheckpointError(err) {
+	const text = (() => {
+		try { return JSON.stringify(err || ""); } catch (_) { return String(err || ""); }
+	})() + " " + String((err && (err.message || err.error)) || "");
+	return /checkpoint|confirm.{0,20}identity|security check|1357001|1357031/i.test(text);
+}
+
+function nextLoginRetryMs(err) {
+	const reason = String((err && (err.message || err.error)) || "");
+	const escalate = isCheckpointError(err) || /cookie|invalid|expired|logged out|not logged in/i.test(reason);
+	if (!escalate)
+		return LOGIN_RETRY_STEPS_MS[0];
+	const ms = LOGIN_RETRY_STEPS_MS[Math.min(loginRetryAttempt, LOGIN_RETRY_STEPS_MS.length - 1)];
+	loginRetryAttempt++;
+	return ms;
+}
 
 function loginUnavailableError(reason) {
 	const err = new Error(reason);
@@ -514,11 +535,19 @@ async function getAppStateToLogin(loginWithEmail) {
 					}))
 					.filter(i => i.key && i.value && i.key != "x-referer");
 			}
-			if (!await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), facebookAccount.userAgent)) {
-				const error = new Error("Cookie is invalid");
-				error.name = "COOKIE_INVALID";
-				throw error;
-			}
+			// ZK Bot: cookie pre-check is diagnostic only. From datacenter
+			// IPs Facebook often serves checkpoint/login markup to mbasic
+			// even for valid cookies, so the pre-check must NEVER block
+			// the real FCA login attempt below.
+			const cookieKeys = appState.map(i => i.key).filter(Boolean);
+			log.info("LOGIN FACEBOOK", `Cookie keys present: ${cookieKeys.join(", ") || "(none)"} (values not logged).`);
+			let preCheck = { status: "unknown", detail: "pre-check skipped" };
+			try {
+				preCheck = await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), facebookAccount.userAgent);
+			} catch (_) { /* pre-check must never block login */ }
+			log.info("LOGIN FACEBOOK", `Cookie pre-check: ${preCheck.status} — ${preCheck.detail}. Attempting real Facebook login anyway.`);
+			if (preCheck.status === "checkpoint")
+				log.warn("LOGIN FACEBOOK", "Pre-check saw a Facebook checkpoint. If login fails: open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 		}
 	}
 	catch (err) {
@@ -677,6 +706,8 @@ async function handleLoginUnavailable(err) {
 	global.statusAccountBot = 'can\'t login';
 	log.err("LOGIN FACEBOOK", "Facebook cookie is missing, invalid or expired — the bot cannot log in yet.");
 	log.err("LOGIN FACEBOOK", "Fix: set a fresh FB_COOKIE in your hosting Variables (Railway/Render) or update account.txt, then restart/redeploy. (ZK Bot)");
+	if (isCheckpointError(err))
+		log.err("LOGIN FACEBOOK", "Facebook checkpoint detected. Open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 	const reason = err && (err.message || err.error);
 	if (reason)
 		log.err("LOGIN FACEBOOK", `Reason: ${reason}`);
@@ -695,11 +726,12 @@ async function handleLoginUnavailable(err) {
 		startStatusServer();
 	}
 	if (!loginRetryTimer) {
-		log.info("LOGIN FACEBOOK", `Will retry login in ${LOGIN_RETRY_MS / 60000} minutes.`);
+		const retryMs = nextLoginRetryMs(err);
+		log.info("LOGIN FACEBOOK", `Will retry login in ${retryMs / 60000} minutes.`);
 		loginRetryTimer = setTimeout(() => {
 			loginRetryTimer = null;
 			startBot();
-		}, LOGIN_RETRY_MS);
+		}, retryMs);
 	}
 }
 
@@ -791,6 +823,8 @@ async function startBot(loginWithEmail) {
 			// Handle error
 			if (error) {
 				log.err("LOGIN FACEBOOK", getText('login', 'loginError'), error);
+				if (isCheckpointError(error))
+					log.err("LOGIN FACEBOOK", "Facebook checkpoint detected. Open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 				global.statusAccountBot = 'can\'t login';
 				// ZK Bot: on hosting, use the waiting mode (dashboard +
 				// gentle retry) instead of an immediate re-login loop.
@@ -818,6 +852,7 @@ async function startBot(loginWithEmail) {
 			}
 
 			// ZK Bot: login recovered — cancel waiting-mode retry/status server.
+			loginRetryAttempt = 0;
 			if (loginRetryTimer) {
 				clearTimeout(loginRetryTimer);
 				loginRetryTimer = null;
@@ -1059,8 +1094,14 @@ async function startBot(loginWithEmail) {
 
 							if (intervalCheckLiveCookieAndRelogin == false) {
 								intervalCheckLiveCookieAndRelogin = true;
+								let checkpointLogged = false;
 								const interval = setInterval(async () => {
-									const cookieIsLive = await checkLiveCookie(cookieString, facebookAccount.userAgent);
+									const probe = await checkLiveCookie(cookieString, facebookAccount.userAgent);
+									if (probe.status === "checkpoint" && !checkpointLogged) {
+										checkpointLogged = true;
+										log.warn("LOGIN FACEBOOK", "Facebook checkpoint detected while waiting to relogin. Approve the login alert / clear the checkpoint in the Facebook app. (ZK Bot)");
+									}
+									const cookieIsLive = probe.status === "valid";
 									if (cookieIsLive) {
 										clearInterval(interval);
 										clearInterval(countTimes);

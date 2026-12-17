@@ -1,0 +1,84 @@
+"use strict";
+
+/**
+ * Quran — ZK Bot (by ZK Zihad)
+ * A random ayah in Arabic (Uthmani script) with Bangla translation,
+ * from the AlQuran Cloud API (free, no API key).
+ * https://alquran.cloud/api
+ *
+ * Usage:
+ *   /quran           random ayah
+ *   /quran 2:255     specific ayah (surah:ayah)
+ */
+
+const { httpGetJson } = require("./assets/zkFca.js");
+
+function withTimeout(promise, ms = 20000) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("request timed out")), ms))
+  ]);
+}
+
+function parseRef(input) {
+  const m = String(input || "").trim().match(/^(\d{1,3})\s*[:.\-]\s*(\d{1,3})$/);
+  if (!m) return null;
+  const surah = Number(m[1]);
+  const ayah = Number(m[2]);
+  if (surah < 1 || surah > 114 || ayah < 1 || ayah > 286) return null;
+  return `${surah}:${ayah}`;
+}
+
+function formatAyah(arabic, bangla) {
+  const surah = arabic.surah || {};
+  const ref = `${surah.number}:${arabic.numberInSurah}`;
+  let msg = `📖 Surah ${surah.englishName || ""} (${surah.name || ""}) — Ayah ${ref}\n`;
+  msg += "━━━━━━━━━━━━━━━━━━━━\n";
+  msg += `${arabic.text}\n\n`;
+  msg += `🇧🇩 ${bangla.text}\n`;
+  const meta = [];
+  if (surah.englishNameTranslation) meta.push(surah.englishNameTranslation);
+  if (surah.revelationType) meta.push(surah.revelationType);
+  if (arabic.juz) meta.push(`Juz ${arabic.juz}`);
+  if (meta.length) msg += `\nℹ️ ${meta.join(" • ")}`;
+  return msg.trim();
+}
+
+module.exports = {
+  config: {
+    name: "quran",
+    aliases: ["ayah", "ayat"],
+    version: "1.0",
+    author: "ZK Zihad",
+    countDown: 5,
+    role: 0,
+    description: {
+      en: "Random Quran ayah with Bangla translation (AlQuran Cloud, no key)"
+    },
+    category: "info",
+    guide: {
+      en: "{pn} — random ayah\n{pn} <surah>:<ayah> — specific ayah\nExample: {pn} 2:255"
+    }
+  },
+
+  onStart: async function ({ args, message }) {
+    const ref = parseRef(args.join(" "));
+    const url = ref
+      ? `https://api.alquran.cloud/v1/ayah/${ref}/editions/quran-uthmani,bn.bengali`
+      : "https://api.alquran.cloud/v1/ayah/random/editions/quran-uthmani,bn.bengali";
+
+    try {
+      const data = await withTimeout(httpGetJson(url));
+      const editions = data?.data;
+      if (!Array.isArray(editions) || editions.length < 2)
+        return message.reply("❌ Ayah pawa jayni. Abar try koro.");
+      const arabic = editions.find((e) => e.edition?.identifier === "quran-uthmani") || editions[0];
+      const bangla = editions.find((e) => e.edition?.identifier === "bn.bengali") || editions[1];
+      if (!arabic?.text || !bangla?.text)
+        return message.reply("❌ Ayah pawa jayni. Abar try koro.");
+      return message.reply(formatAyah(arabic, bangla));
+    } catch (err) {
+      return message.reply(`❌ Quran ayah ante parlam na: ${err.message || err}`);
+    }
+  }
+};

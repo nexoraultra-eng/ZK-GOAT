@@ -12,6 +12,10 @@
  *   BOT_PREFIX    Command prefix, e.g. /
  *   BOT_NAME      Bot nickname, e.g. ZK Bot
  *   BOT_TIMEZONE  e.g. Asia/Dhaka
+ *   BOT_UA        Facebook user-agent override. Set it to the exact
+ *                 user-agent of the browser the cookie was exported
+ *                 from — Facebook is less likely to checkpoint a
+ *                 session whose UA suddenly changes.
  *   GEMINI_API_KEY / OPENAI_API_KEY  read directly by the gpt command.
  *
  * Secrets are never printed to the log.
@@ -45,6 +49,12 @@ try {
 		if (process.env.BOT_PREFIX) { config.prefix = process.env.BOT_PREFIX; changed = true; log("BOT_PREFIX applied."); }
 		if (process.env.BOT_NAME) { config.nickNameBot = process.env.BOT_NAME; changed = true; log("BOT_NAME applied."); }
 		if (process.env.BOT_TIMEZONE) { config.timeZone = process.env.BOT_TIMEZONE; changed = true; log("BOT_TIMEZONE applied."); }
+		if (process.env.BOT_UA) {
+			config.facebookAccount = config.facebookAccount || {};
+			config.facebookAccount.userAgent = process.env.BOT_UA;
+			changed = true;
+			log("BOT_UA applied (Facebook user-agent overridden).");
+		}
 		if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
 	}
 

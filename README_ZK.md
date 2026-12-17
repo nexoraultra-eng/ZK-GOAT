@@ -56,8 +56,12 @@ Dead API gula replace kore free/no-key API bosano hoise:
 | `/guard` | Session guard (admin) |
 | `/ping` | Bot speed + uptime |
 | `/botinfo` | Bot info card |
+| `/namaz [city]` | Namaz er somoy + next prayer (Aladhan) |
+| `/quran [surah:ayah]` | Random/specific ayah, Arabic + Bangla onubad |
+| `/lyrics <song> [- artist]` | Gaan er lyrics (LRCLIB) |
+| `/songinfo <song>` | Gaan er info + cover art (iTunes) |
 
-Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`
+Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`, `/prayer`, `/ayah`, `/lyric`, `/musicinfo`
 
 Upstream er shob default command o ache — `/help all` dile shob dekhte paba.
 
