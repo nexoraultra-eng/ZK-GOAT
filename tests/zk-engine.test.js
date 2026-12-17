@@ -239,7 +239,7 @@ test("account_inactive maps to session-dead and drives zkRecovery", async () => 
 	assert.equal(received[0].err.zkSessionDead, true);
 	assert.equal(received[0].err.zkErrorClass, "checkpoint");
 	assert.equal(timers.length, 1);
-	assert.equal(timers[0].ms, 60000, "recovery backoff starts at 1m");
+	assert.equal(timers[0].ms, 300000, "recovery backoff starts at 5m (v2.4.0 gentle policy)");
 	assert.equal(zkErrors.getSessionState().state, "dead");
 });
 

@@ -15,11 +15,14 @@
 - `/sticker cover <song name>` — jekono gaan er music cover sticker card banao
 
 ### 🛡️ Session Guard (Anti-Suspend / Anti-Logout)
-- `/guard` — Facebook session live ache kina check (bot admin only)
+- `/guard` — Facebook session live ache kina check (bot admin only); next login try + password-login pause thakle tao dekhay
 - `/guard backup` — cookie session er safe backup server e rakho
 - `/guard tips` — ID suspend/logout theke bachar tips
 - **Auto guard:** proti 30 min e session check + backup; problem hole admin ke alert
-- Human-like typing delay, daily auto-restart, MQTT auto-reconnect, cookie auto-refresh — shob on kora ache
+- Human-like typing delay + reply jitter (200-800ms), daily auto-restart, MQTT auto-reconnect, cookie auto-refresh — shob on kora ache
+- **v2.4.0 gentle recovery:** session problem hole bot aste aste retry kore (5m/15m/30m/60m, ghontay max 4 login) — bar bar login try kore checkpoint aro bariye dey na. Checkpoint pele password login 6 ghonta bondho rakhe, cookie diye aste aste try kore
+- **Session persistence:** fresh cookie session `account.txt` + `database/zk-session-backups/latest.json` duijaygay safe (atomic) save hoy; restart hole notun login na kore freshest session tai reuse kore (persistent disk host e — VPS/local/Docker volume; Render free disk restart e reset hoy)
+- **MQTT scheduled restart** ekhon proti 6 ghonta (age 1 ghonta chilo — Facebook probe kom). `/uptime` ekhon `online`/`checkpoint`/`recovery`/`can't login` + next retry time dekhay, UptimeRobot diye bujhte parba bot ki obosthay ache
 
 ### 🔄 Shob API link notun kore refresh kora
 Dead API gula replace kore free/no-key API bosano hoise:
@@ -119,10 +122,18 @@ Dashboard: http://localhost:3001
 ## 🛡️ ID suspend/logout theke bachar niyom
 
 1. Alt account use koro, main ID diye bot chalio na
-2. Bot ek server/IP theke chalao — bar bar IP change = checkpoint
-3. Group e spam command chalio na (bot e cooldown + typing delay ache)
+2. Bot ek server/IP theke chalao — bar bar IP change = checkpoint. Ek cookie duijaygay ekshathe chalio na
+3. Group e spam command chalio na (bot e cooldown + typing delay + reply jitter ache)
 4. `/guard` diye majhe majhe session check koro, `/guard backup` diye backup rakho
-5. Checkpoint ashle browser e login kore verify koro, notun cookie boshao
+5. Checkpoint ashle Facebook app e bot account diye "This was me" approve koro, tarpor ekbar restart dao. Bar bar deploy/restart kore checkpoint e dhakka dio na — bot nijei aste aste retry kore (v2.4.0)
+6. Account ta trust barano: profile pic/cover, aste aste kichu friend, **2FA on**, majhe majhe normal use (react/post) — notun faka ID + datacenter IP = shobcheye beshi risk
+7. Bar bar deploy/restart koiro na — prottek restart mane notun login, Facebook er chokhe pore
+
+> ⚠️ Sotyi kotha: code diye suspend/logout 100% bondho kora jay na — account er boyosh/trust ar IP reputation tai ashol. v2.4.0 bot er nijer flag-trigger gula (login churn, ghontay ghontay probe, instant reply, checkpoint e password try) bondho kore risk komay.
+
+**Optional config** (`config.json` e na thakleo default chole — code ei default ache):
+- `"antiSuspend": { "humanDelay": false }` — reply jitter bondho korte
+- `"antiSuspend": { "mqttRestartMs": 3600000 }` — MQTT scheduled restart interval nijer moto korte (default 6 ghonta)
 
 ## 📁 Custom file list
 
@@ -147,6 +158,11 @@ scripts/cmds/gpt.js             — free GPT chat/image (v2)
 scripts/cmds/assets/zkMedia.js  — song/video download engine
 scripts/cmds/assets/zkFca.js    — effects, stickers, cover card, session guard helpers
 scripts/events/zkSession.js     — auto session guard (30 min check)
+bot/login/zkRecovery.js         — gentle re-login recovery (5m/15m/30m/60m, max 4/hour) (v2.4.0)
+bot/login/zkCredentialFallback.js — password login fallback + checkpoint pause 6h (v2.4.0)
+bot/login/zkSessionStore.js     — atomic session save + backup preference (v2.4.0)
+bot/login/zkSessionStatus.js    — /uptime session status (online/checkpoint/recovery) (v2.4.0)
+bot/login/zkAntiSuspend.js      — reply jitter + MQTT restart floor helpers (v2.4.0)
 fb-chat-api/src/zkTextEffects.js — ZK FCA effect support
 Dockerfile / railway.json / render.yaml — Railway + Render hosting
 .replit / replit.nix — Replit hosting (Node 20 + canvas library)

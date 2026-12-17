@@ -49,6 +49,9 @@ const checkLiveCookie = require("./checkLiveCookie.js");
 const zkErrors = require("../../fb-chat-api/src/zkErrors.js");
 const { createSessionRecovery } = require("./zkRecovery.js");
 const { createCredentialFallback, hasCredentials } = require("./zkCredentialFallback.js");
+const { createSessionStatusTracker } = require("./zkSessionStatus.js");
+const zkSessionStore = require("./zkSessionStore.js");
+const { effectiveMqttRestartMs } = require("./zkAntiSuspend.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
@@ -61,9 +64,10 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // server, and retries gently. Local terminal runs keep the prompts.
 const IS_INTERACTIVE = Boolean(process.stdin.isTTY);
 // ZK Bot: waiting-mode login retries back off on repeated
-// cookie/checkpoint failures (10m -> 20m -> 40m -> 60m cap) so a
+// cookie/checkpoint failures (10m -> 30m -> 60m cap) so a
 // rejected session is not hammered; reset on successful login.
-const LOGIN_RETRY_STEPS_MS = [10, 20, 40, 60].map(m => m * 60 * 1000);
+// v2.4.0: gentler steps — login churn is a checkpoint trigger.
+const LOGIN_RETRY_STEPS_MS = [10, 30, 60].map(m => m * 60 * 1000);
 let loginRetryAttempt = 0;
 let loginRetryTimer = null;
 let statusServer = null;
@@ -249,11 +253,22 @@ const { facebookAccount } = global.GoatBot.config;
 if (typeof log.setSecrets === "function")
 	log.setSecrets([facebookAccount.email, facebookAccount.password, facebookAccount["2FASecret"]]);
 
+// ZK Bot v2.4.0: one session-status tracker drives /uptime so
+// external monitors see online / checkpoint / recovery /
+// can't login plus the next scheduled login attempt, instead of
+// a bare success/error. Transitions are set at every login,
+// verification, session-dead and healthy-listen point below.
+const zkSessionStatus = createSessionStatusTracker({
+	mirror: (value) => { global.statusAccountBot = value; }
+});
+global.zkSessionStatusTracker = zkSessionStatus;
+
 function responseUptimeSuccess(req, res) {
 	res.type('json').send({
 		status: "success",
 		uptime: process.uptime(),
-		unit: "seconds"
+		unit: "seconds",
+		...zkSessionStatus.getStatus()
 	});
 }
 
@@ -261,9 +276,45 @@ function responseUptimeError(req, res) {
 	res.status(500).type('json').send({
 		status: "error",
 		uptime: process.uptime(),
-		statusAccountBot: global.statusAccountBot
+		unit: "seconds",
+		...zkSessionStatus.getStatus()
 	});
 }
+
+/** Session verified/healthy: /uptime success + status online. */
+function setSessionOnline() {
+	zkSessionStatus.setOnline();
+	global.responseUptimeCurrent = responseUptimeSuccess;
+}
+
+/**
+ * Session-dead transition: schedule recovery and publish the
+ * checkpoint/recovery status with the next retry time.
+ */
+function setSessionDeadStatus(errorClass) {
+	const scheduled = getSessionRecovery().reportSessionDead(errorClass);
+	zkSessionStatus.setSessionDead(errorClass, {
+		nextRetryAtMs: scheduled.nextRetryAt,
+		credentialPausedUntilMs: getCredentialFallback().getState().pausedUntil
+	});
+	global.responseUptimeCurrent = responseUptimeError;
+	return scheduled;
+}
+
+// Legacy/global entry point (utils.js send paths, zkSession
+// guard event): state is one of online|checkpoint|recovery|
+// can't login; opts carry sessionState/errorClass/nextRetryAtMs.
+global.zkSetSessionStatus = function (state, opts = {}) {
+	if (state === "online")
+		return setSessionOnline();
+	if (state === "checkpoint")
+		zkSessionStatus.setCheckpoint(opts);
+	else if (state === "can't login")
+		zkSessionStatus.setCantLogin(opts);
+	else
+		zkSessionStatus.setRecovery(opts);
+	global.responseUptimeCurrent = responseUptimeError;
+};
 
 function checkAndTrimString(string) {
 	if (typeof string == "string")
@@ -275,11 +326,34 @@ function filterKeysAppState(appState) {
 	return appState.filter(item => ["c_user", "xs", "datr", "fr", "sb", "i_user"].includes(item.key));
 }
 
-global.responseUptimeCurrent = responseUptimeSuccess;
+/**
+ * ZK Bot v2.4.0: persist a refreshed fbstate atomically to
+ * account.txt AND database/zk-session-backups/latest.json, so a
+ * restart reuses the freshest session instead of re-logging in
+ * from a stale cookie (login churn trips Facebook checkpoints).
+ * Values are never logged.
+ */
+function persistFbstate(appState) {
+	changeFbStateByCode = true;
+	const result = zkSessionStore.persistAppState({
+		accountFile: dirAccount,
+		appState,
+		filterFn: filterKeysAppState
+	});
+	setTimeout(() => changeFbStateByCode = false, 1000);
+	try {
+		latestChangeContentAccount = fs.statSync(dirAccount).mtimeMs;
+	} catch (_) { /* account file may not exist yet */ }
+	return result;
+}
+
+// Until the first verified login, /uptime honestly reports
+// recovery/starting (500) instead of a false success.
+global.responseUptimeCurrent = responseUptimeError;
 global.responseUptimeSuccess = responseUptimeSuccess;
 global.responseUptimeError = responseUptimeError;
 
-global.statusAccountBot = 'good';
+global.statusAccountBot = zkSessionStatus.getStatus().statusAccountBot;
 let changeFbStateByCode = false;
 let latestChangeContentAccount = fs.statSync(dirAccount).mtimeMs;
 let dashBoardIsRunning = false;
@@ -489,6 +563,25 @@ async function getAppStateToLogin(loginWithEmail) {
 	let appState = [];
 	if (loginWithEmail)
 		return await getAppStateFromEmail(undefined, facebookAccount);
+	// ZK Bot v2.4.0: reuse the freshest saved session. When the
+	// session backup (database/zk-session-backups/latest.json)
+	// is valid and account.txt is missing/invalid or older, boot
+	// from the backup instead of re-logging in from a stale
+	// cookie. Token/credential/Netscape account.txt formats and
+	// FB_COOKIE env writes always stay authoritative (see
+	// zkSessionStore.chooseAppStateSource).
+	const sourceChoice = zkSessionStore.chooseAppStateSource({ accountFile: dirAccount });
+	if (sourceChoice.source === "backup" && sourceChoice.appState) {
+		log.info("LOGIN FACEBOOK", `Session source: backup (${sourceChoice.reason}) — reusing the freshest saved session (values not logged). (ZK Bot)`);
+		const backupKeys = sourceChoice.appState.map(i => i.key).filter(Boolean);
+		log.info("LOGIN FACEBOOK", `Cookie keys present: ${backupKeys.join(", ") || "(none)"} (values not logged).`);
+		let backupPreCheck = { status: "unknown", detail: "pre-check skipped" };
+		try {
+			backupPreCheck = await checkLiveCookie(sourceChoice.appState.map(i => i.key + "=" + i.value).join("; "), facebookAccount.userAgent);
+		} catch (_) { /* pre-check must never block login */ }
+		log.info("LOGIN FACEBOOK", `Cookie pre-check: ${backupPreCheck.status} — ${backupPreCheck.detail}. Attempting real Facebook login anyway.`);
+		return sourceChoice.appState;
+	}
 	if (!existsSync(dirAccount))
 		return log.error("LOGIN FACEBOOK", getText('login', 'notFoundDirAccount', colors.green(dirAccount)));
 	const accountText = readFileSync(dirAccount, "utf8");
@@ -777,9 +870,12 @@ async function ensureDashboardOrStatusServer(apiForDashboard) {
 // the session for messaging (1357004 "Not logged in" from getSeqId, or
 // the post-login verification probe below), the dead listener is
 // stopped and the full login flow re-runs with the current (refreshed)
-// fbstate from account.txt, with escalating backoff 1m -> 3m -> 10m ->
-// 30m. A healthy MQTT listen resets the backoff. One controller for
-// the whole process so backoff state survives startBot() re-entry.
+// fbstate from account.txt. v2.4.0 gentle policy: auth/checkpoint
+// backoff 5m -> 15m -> 30m -> 60m, network 1m -> 3m -> 10m, at most
+// 4 re-logins per rolling hour — login churn itself trips Facebook
+// checkpoints. A healthy MQTT listen resets the backoff. One
+// controller for the whole process so backoff state survives
+// startBot() re-entry.
 let sessionRecovery = null;
 function getSessionRecovery() {
 	if (!sessionRecovery) {
@@ -790,8 +886,10 @@ function getSessionRecovery() {
 				await stopListening();
 				// ZK Bot v2.3.2: a recovery re-login starts a fresh
 				// cycle — allow one credential-login fallback attempt
-				// again (spaced by the escalating backoff).
+				// again (spaced by the escalating backoff). v2.4.0:
+				// a checkpoint credential pause survives this reset.
 				getCredentialFallback().resetCycle();
+				zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
 				await startBot();
 			}
 		});
@@ -836,12 +934,12 @@ async function tryCredentialFallback(errorClass) {
 	if (!hasCredentials(facebookAccount))
 		return false;
 	const result = await getCredentialFallback().maybeFallback(errorClass);
+	if (result.credentialPausedUntil)
+		zkSessionStatus.setCredentialPausedUntil(result.credentialPausedUntil);
 	if (!result.success)
 		return false;
-	changeFbStateByCode = true;
-	writeFileSync(dirAccount, JSON.stringify(filterKeysAppState(result.appState), null, 2));
-	setTimeout(() => changeFbStateByCode = false, 1000);
-	log.info("LOGIN FACEBOOK", "Credential login succeeded — fresh fbstate saved to account.txt; restarting login with the new session. (ZK Bot)");
+	persistFbstate(result.appState);
+	log.info("LOGIN FACEBOOK", "Credential login succeeded — fresh fbstate saved to account.txt + session backup; restarting login with the new session. (ZK Bot)");
 	await startBot();
 	return true;
 }
@@ -852,7 +950,7 @@ async function tryCredentialFallback(errorClass) {
 // (e.g. after the cookie is fixed) instead of blocking on a prompt or
 // crash-looping the platform.
 async function handleLoginUnavailable(err) {
-	global.statusAccountBot = 'can\'t login';
+	global.responseUptimeCurrent = responseUptimeError;
 	log.err("LOGIN FACEBOOK", "Facebook cookie is missing, invalid or expired — the bot cannot log in yet.");
 	log.err("LOGIN FACEBOOK", "Fix: set a fresh FB_COOKIE in your hosting Variables (Railway/Render) or update account.txt, then restart/redeploy. (ZK Bot)");
 	if (!hasCredentials(facebookAccount))
@@ -868,10 +966,24 @@ async function handleLoginUnavailable(err) {
 		log.info("LOGIN FACEBOOK", `Will retry login in ${retryMs / 60000} minutes.`);
 		loginRetryTimer = setTimeout(() => {
 			loginRetryTimer = null;
-			// ZK Bot v2.3.2: waiting-mode retry starts a fresh cycle.
+			// ZK Bot v2.3.2: waiting-mode retry starts a fresh cycle
+			// (a v2.4.0 checkpoint credential pause survives it).
 			getCredentialFallback().resetCycle();
+			zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
 			startBot();
 		}, retryMs);
+		if (typeof loginRetryTimer.unref === "function")
+			loginRetryTimer.unref();
+		// v2.4.0: publish can't-login/checkpoint + next attempt
+		// time so /uptime monitors see the real state.
+		const statusOpts = {
+			nextRetryAtMs: Date.now() + retryMs,
+			credentialPausedUntilMs: getCredentialFallback().getState().pausedUntil
+		};
+		if (isCheckpointError(err))
+			zkSessionStatus.setCheckpoint(statusOpts);
+		else
+			zkSessionStatus.setCantLogin(statusOpts);
 	}
 }
 
@@ -910,10 +1022,8 @@ async function startBot(loginWithEmail) {
 		await handleLoginUnavailable(err);
 		return;
 	}
-	changeFbStateByCode = true;
 	appState = filterKeysAppState(appState);
-	writeFileSync(dirAccount, JSON.stringify(appState, null, 2));
-	setTimeout(() => changeFbStateByCode = false, 1000);
+	persistFbstate(appState);
 	// ——————————————————— LOGIN ———————————————————— //
 	(function loginBot(appState) {
 		global.GoatBot.commands = new Map();
@@ -937,19 +1047,29 @@ async function startBot(loginWithEmail) {
 					spin?._stop();
 					log.info("REFRESH COOKIE", getText('login', 'refreshCookieAfter', convertTime(facebookAccount.intervalGetNewCookie * 60 * 1000, true)));
 					setTimeout(async function refreshCookie() {
+						// ZK Bot v2.4.0: the periodic refresh is a
+						// credential login — respect the checkpoint
+						// pause instead of deepening a block.
+						if (getCredentialFallback().isPaused()) {
+							log.warn("REFRESH COOKIE", "Credential login is paused (checkpoint) — skipping scheduled cookie refresh; will retry next interval. (ZK Bot)");
+							setTimeout(refreshCookie, facebookAccount.intervalGetNewCookie * 60 * 1000);
+							return;
+						}
 						try {
 							log.info("REFRESH COOKIE", getText('login', 'refreshCookie'));
 							const appState = await getAppStateFromEmail(undefined, facebookAccount);
 							if (facebookAccount.i_user)
 								pushI_user(appState, facebookAccount.i_user);
-							changeFbStateByCode = true;
-							writeFileSync(dirAccount, JSON.stringify(filterKeysAppState(appState), null, 2));
-							setTimeout(() => changeFbStateByCode = false, 1000);
+							persistFbstate(appState);
 							log.info("REFRESH COOKIE", getText('login', 'refreshCookieSuccess'));
 							return startBot(appState);
 						}
 						catch (err) {
 							log.err("REFRESH COOKIE", getText('login', 'refreshCookieError'), safeErrorMessage(err));
+							if (isCheckpointError(err) || zkErrors.classifyError(err).class === "checkpoint") {
+								getCredentialFallback().noteCheckpoint("cookie refresh");
+								zkSessionStatus.setCredentialPausedUntil(getCredentialFallback().getState().pausedUntil);
+							}
 							setTimeout(refreshCookie, facebookAccount.intervalGetNewCookie * 60 * 1000);
 						}
 					}, facebookAccount.intervalGetNewCookie * 60 * 1000);
@@ -965,14 +1085,15 @@ async function startBot(loginWithEmail) {
 				log.err("LOGIN FACEBOOK", getText('login', 'loginError'), safeErrorMessage(error));
 				if (isCheckpointError(error))
 					log.err("LOGIN FACEBOOK", "Facebook checkpoint detected. Open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
-				global.statusAccountBot = 'can\'t login';
+				const loginErrorClass = zkErrors.classifyError(error).class;
+				zkSessionStatus.setSessionDead(isCheckpointError(error) ? "checkpoint" : loginErrorClass, { nextRetryAtMs: null });
+				global.responseUptimeCurrent = responseUptimeError;
 				// ZK Bot: on hosting, use the waiting mode (dashboard +
 				// gentle retry) instead of an immediate re-login loop.
 				if (!IS_INTERACTIVE) {
 					// ZK Bot v2.3.2: an auth/checkpoint FCA login refusal
 					// gets the same one-per-cycle credential fallback as
 					// a messaging-verification refusal.
-					const loginErrorClass = zkErrors.classifyError(error).class;
 					if ((loginErrorClass === "auth" || loginErrorClass === "checkpoint" || isCheckpointError(error))
 						&& await tryCredentialFallback(isCheckpointError(error) ? "checkpoint" : loginErrorClass))
 						return;
@@ -1010,6 +1131,7 @@ async function startBot(loginWithEmail) {
 			}
 			global.GoatBot.fcaApi = api;
 			global.GoatBot.botID = api.getCurrentUserID();
+			zkSessionStatus.setRecovery({ sessionState: "verifying", nextRetryAtMs: null });
 			log.info("LOGIN FACEBOOK", getText('login', 'loginSuccess'));
 			// ZK Bot v2.3.1: verify the session is actually accepted for
 			// MESSAGING before declaring the bot started. Live failure
@@ -1025,13 +1147,14 @@ async function startBot(loginWithEmail) {
 				try {
 					await api.zkVerifyMessagingSession();
 					log.info("LOGIN FACEBOOK", "Session verified for messaging (probe OK). (ZK Bot)");
-					getCredentialFallback().resetCycle();
+					getCredentialFallback().reportHealthy();
+					setSessionOnline();
 				}
 				catch (verifyErr) {
 					const verifyClass = (verifyErr && verifyErr.zkErrorClass) || zkErrors.classifyError(verifyErr).class;
 					if (verifyClass === "auth" || verifyClass === "checkpoint") {
 						log.err("LOGIN FACEBOOK", `Session not accepted by Facebook for messaging [${verifyClass}] — login succeeded but messaging is refused, likely a login alert/checkpoint for this host IP. Open the Facebook app on the bot account, approve 'This was me' / clear the checkpoint, then redeploy/restart. (ZK Bot)`);
-						global.statusAccountBot = 'can\'t login';
+						zkSessionStatus.setSessionDead(verifyClass, { nextRetryAtMs: null });
 						global.responseUptimeCurrent = responseUptimeError;
 						await ensureDashboardOrStatusServer(api);
 						// ZK Bot v2.3.2: one credential-login fallback
@@ -1039,7 +1162,7 @@ async function startBot(loginWithEmail) {
 						// re-login loop takes over.
 						if (await tryCredentialFallback(verifyClass))
 							return;
-						getSessionRecovery().reportSessionDead(verifyClass);
+						setSessionDeadStatus(verifyClass);
 						return;
 					}
 					log.warn("LOGIN FACEBOOK", `Session verification probe inconclusive [${verifyClass}] — continuing startup; the listen path will retry. (ZK Bot)`);
@@ -1114,15 +1237,16 @@ async function startBot(loginWithEmail) {
 				notification = "";
 			}
 			if (global.GoatBot.config.autoRefreshFbstate == true) {
-				changeFbStateByCode = true;
 				try {
-					writeFileSync(dirAccount, JSON.stringify(filterKeysAppState(api.getAppState()), null, 2));
-					log.info("REFRESH FBSTATE", getText('login', 'refreshFbstateSuccess', path.basename(dirAccount)));
+					const persisted = persistFbstate(api.getAppState());
+					if (persisted.accountWritten)
+						log.info("REFRESH FBSTATE", getText('login', 'refreshFbstateSuccess', path.basename(dirAccount)));
+					else
+						log.warn("REFRESH FBSTATE", getText('login', 'refreshFbstateError', path.basename(dirAccount)));
 				}
 				catch (err) {
 					log.warn("REFRESH FBSTATE", getText('login', 'refreshFbstateError', path.basename(dirAccount)), err);
 				}
-				setTimeout(() => changeFbStateByCode = false, 1000);
 			}
 			if (hasBanned == true) {
 				log.err('GBAN', getText('login', 'youAreBanned'));
@@ -1257,8 +1381,8 @@ async function startBot(loginWithEmail) {
 						error?.error == "Connection refused: Server unavailable";
 					if (isSessionDead) {
 						log.err("NOT LOGGEG IN", getText('login', 'notLoggedIn'), `[${classified.class}] ${classified.message}`);
+						zkSessionStatus.setSessionDead(classified.class, { nextRetryAtMs: null });
 						global.responseUptimeCurrent = responseUptimeError;
-						global.statusAccountBot = 'can\'t login';
 						if (!isSendNotiErrorMessage) {
 							await handlerWhenListenHasError({ api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, error });
 							isSendNotiErrorMessage = true;
@@ -1272,15 +1396,17 @@ async function startBot(loginWithEmail) {
 							// over to re-login recovery: stop the listener,
 							// re-run the login flow with the current
 							// (refreshed) fbstate, restart listening —
-							// backoff 1m/3m/10m/30m, reset on healthy
-							// listen. (Replaces the old 5s probe loop over
-							// a stale pre-login cookie string, which could
-							// declare the cookie "valid" on mbasic markers
-							// while messaging stayed refused.)
+							// v2.4.0 gentle backoff (auth/checkpoint
+							// 5m/15m/30m/60m, max 4 logins/hour), reset on
+							// healthy listen. (Replaces the old 5s probe
+							// loop over a stale pre-login cookie string,
+							// which could declare the cookie "valid" on
+							// mbasic markers while messaging stayed
+							// refused.)
 							const keyListen = Object.keys(callbackListenTime).pop();
 							if (callbackListenTime[keyListen])
 								callbackListenTime[keyListen] = () => { };
-							getSessionRecovery().reportSessionDead(classified.class);
+							setSessionDeadStatus(classified.class);
 						}
 						return;
 					}
@@ -1289,7 +1415,8 @@ async function startBot(loginWithEmail) {
 						// while the cookie itself checked live — a plain
 						// re-listen (not a full re-login) is the right
 						// recovery; single pending timer, 30s delay.
-						global.statusAccountBot = 'can\'t login';
+						zkSessionStatus.setRecovery({ sessionState: "re-listen", errorClass: "network", nextRetryAtMs: Date.now() + 30000 });
+						global.responseUptimeCurrent = responseUptimeError;
 						if (!intervalCheckLiveCookieAndRelogin) {
 							intervalCheckLiveCookieAndRelogin = true;
 							log.warn("LISTEN_MQTT", "Listener stopped (server unavailable) — restarting listening in 30s. (ZK Bot)");
@@ -1301,7 +1428,7 @@ async function startBot(loginWithEmail) {
 								}
 								catch (relistenErr) {
 									log.err("LISTEN_MQTT", "Re-listen failed — escalating to re-login recovery", relistenErr);
-									getSessionRecovery().reportSessionDead("network");
+									setSessionDeadStatus("network");
 								}
 							}, 30000);
 						}
@@ -1315,14 +1442,13 @@ async function startBot(loginWithEmail) {
 						return log.err("LISTEN_MQTT", getText('login', 'callBackError'), error);
 					}
 				}
-				global.responseUptimeCurrent = responseUptimeSuccess;
-				global.statusAccountBot = 'good';
+				setSessionOnline();
 				// ZK Bot v2.3.1: FCA healthy-listen signal (MQTT connected
 				// after a successful getSeqId probe) — close any recovery
 				// episode and reset the re-login backoff.
 				if (event?.type === "zk_listen_healthy") {
 					getSessionRecovery().reportHealthy();
-					getCredentialFallback().resetCycle();
+					getCredentialFallback().reportHealthy();
 					isSendNotiErrorMessage = false;
 					return;
 				}
@@ -1474,9 +1600,18 @@ async function startBot(loginWithEmail) {
 
 
 			// ———————————————————— RESTART LISTEN ———————————————————— //
+			// ZK Bot v2.4.0: scheduled MQTT restarts are floored at
+			// 6h (shipped config says 1h). Every restart is a fresh
+			// getSeqId probe against Facebook; hourly probes are
+			// churn a flagged session does not need. Explicit
+			// config.antiSuspend.mqttRestartMs overrides the floor.
+			const mqttRestart = effectiveMqttRestartMs(global.GoatBot.config);
+			global.GoatBot.zkMqttRestartMs = mqttRestart.intervalMs;
+			if (restartListenMqtt.enable == true && mqttRestart.floored)
+				log.info("LISTEN_MQTT", `Scheduled MQTT restart raised from ${Math.round(mqttRestart.configuredMs / 60000)}m to ${Math.round(mqttRestart.intervalMs / 3600000)}h for session stability (fewer Facebook probes). Set config.antiSuspend.mqttRestartMs to override. (ZK Bot)`);
 			if (restartListenMqtt.enable == true) {
 				if (restartListenMqtt.logNoti == true) {
-					log.info("LISTEN_MQTT", getText('login', 'restartListenMessage', convertTime(restartListenMqtt.timeRestart, true)));
+					log.info("LISTEN_MQTT", getText('login', 'restartListenMessage', convertTime(mqttRestart.intervalMs, true)));
 					log.info("BOT_STARTED", getText('login', 'startBotSuccess'));
 
 					logColor("#f5ab00", character);
@@ -1495,7 +1630,7 @@ async function startBot(loginWithEmail) {
 					catch (e) {
 						log.err("LISTEN_MQTT", getText('login', 'restartListenMessageError'), e);
 					}
-				}, restartListenMqtt.timeRestart);
+				}, mqttRestart.intervalMs);
 				global.intervalRestartListenMqtt = restart;
 			}
 			require('../autoUptime.js');
@@ -1504,16 +1639,34 @@ async function startBot(loginWithEmail) {
 
 	if (global.GoatBot.config.autoReloginWhenChangeAccount) {
 		setTimeout(function () {
-			watch(dirAccount, async (type) => {
-				if (type == 'change' && changeFbStateByCode == false && latestChangeContentAccount != fs.statSync(dirAccount).mtimeMs) {
-					clearInterval(global.intervalRestartListenMqtt);
-					global.compulsoryStopLisening = true;
-					// await stopListening();
-					latestChangeContentAccount = fs.statSync(dirAccount).mtimeMs;
-					// process.exit(2);
-					startBot();
-				}
-			});
+			// ZK Bot v2.4.0: fbstate writes are atomic renames,
+			// which replace the watched inode — re-arm the watch
+			// on rename events so manual account.txt edits keep
+			// triggering a re-login.
+			let accountWatcher = null;
+			const armAccountWatch = () => {
+				try {
+					accountWatcher = watch(dirAccount, async (type) => {
+						if (type == 'rename') {
+							try { accountWatcher.close(); } catch (_) {}
+							setTimeout(armAccountWatch, 100);
+						}
+						let mtimeMs;
+						try {
+							mtimeMs = fs.statSync(dirAccount).mtimeMs;
+						} catch (_) {
+							return;
+						}
+						if (changeFbStateByCode == false && latestChangeContentAccount != mtimeMs) {
+							clearInterval(global.intervalRestartListenMqtt);
+							global.compulsoryStopLisening = true;
+							latestChangeContentAccount = mtimeMs;
+							startBot();
+						}
+					});
+				} catch (_) { /* account file may not exist yet */ }
+			};
+			armAccountWatch();
 		}, 10000);
 	}
 }

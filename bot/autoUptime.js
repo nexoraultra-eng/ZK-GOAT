@@ -83,6 +83,15 @@ async function autoUptime() {
 			logThrottled("err", "Can't login account bot");
 			// Custome notification here
 		}
+		else if (err.statusAccountBot == "checkpoint") {
+			// ZK Bot v2.4.0: session status now distinguishes a
+			// Facebook checkpoint (needs app approval) from a
+			// plain re-login recovery.
+			logThrottled("err", `Facebook checkpoint on bot account — approve 'This was me' in the app${err.nextRetryAt ? `; next login try ${err.nextRetryAt}` : ""}`);
+		}
+		else if (err.statusAccountBot == "recovery") {
+			logThrottled("warn", `Bot session recovering${err.nextRetryAt ? ` — next login try ${err.nextRetryAt}` : ""}`);
+		}
 		else if (err.statusAccountBot == "block spam") {
 			logThrottled("err", "Your account is blocked");
 			// Custome notification here

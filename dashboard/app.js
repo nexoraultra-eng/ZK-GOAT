@@ -122,7 +122,16 @@ module.exports = async (api) => {
 		const handler = global.responseUptimeCurrent;
 		if (typeof handler === "function")
 			return handler(req, res);
-		return res.type("json").send({ status: "success", uptime: process.uptime(), unit: "seconds" });
+		// ZK Bot v2.4.0: no status handler yet means the session
+		// is still starting — report recovery, not a bare success.
+		return res.type("json").send({
+			status: "success",
+			uptime: process.uptime(),
+			unit: "seconds",
+			statusAccountBot: "recovery",
+			sessionState: "starting",
+			nextRetryAt: null
+		});
 	});
 
 	app.use(bodyParser.json());

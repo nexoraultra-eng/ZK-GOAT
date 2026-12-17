@@ -1,49 +1,78 @@
 "use strict";
 
 /**
- * ZK Bot — session-dead re-login recovery (by ZK Zihad, v2.3.1)
+ * ZK Bot — session-dead re-login recovery (by ZK Zihad).
  *
- * Live failure this fixes (Render, v2.3.0): FCA login succeeded and the
- * bot declared itself started, but Facebook then refused the session
- * for messaging (getSeqId error 1357004 "Not logged in"). The listener
- * was dead, no messages ever arrived, and nothing recovered — the old
- * error path surfaced a raw GraphQL errors array that login.js did not
- * recognise, and config autoReconnect=false disabled the FCA retry.
+ * v2.3.1 origin: FCA login succeeded and the bot declared itself
+ * started, but Facebook refused the session for messaging
+ * (getSeqId 1357004 "Not logged in") and nothing recovered.
  *
- * This controller owns the recovery policy for bot/login/login.js:
- *   - on a session-dead signal (auth/checkpoint from the FCA layer or
- *     from the post-login verification probe), schedule ONE re-login
- *     (startBot() re-runs the full login flow with the current,
- *     refreshed fbstate from account.txt)
- *   - escalating backoff between attempts: 1m -> 3m -> 10m -> 30m cap
- *     — never a hot loop against a checkpointed account
- *   - a healthy listen (FCA "zk_listen_healthy" on MQTT connect)
- *     resets the backoff and closes the episode
+ * v2.4.0 anti-suspension policy (live 2026-12-18: Facebook
+ * killed the session mid-run with login_blocked after several
+ * deploys/logins in one evening — login churn itself is a flag
+ * trigger, so recovery is now deliberately gentle):
+ *
+ *   - auth/checkpoint refusals back off 5m -> 15m -> 30m -> 60m
+ *     (cap). Hammering a checkpointed account with 1-minute
+ *     retries deepens the block; waiting does not.
+ *   - network-class failures keep the faster 1m -> 3m -> 10m
+ *     ladder — a transport hiccup is not an account problem.
+ *   - at most 4 re-login attempts per rolling hour across all
+ *     classes; a schedule that would break the cap is deferred
+ *     until the oldest attempt leaves the window.
+ *   - a healthy listen (FCA "zk_listen_healthy") resets the
+ *     backoff counters and closes the episode. Attempt
+ *     timestamps are kept for the hourly cap — recovery does
+ *     not earn a fresh burst allowance.
  *   - at most one pending timer; duplicate dead signals while a
- *     re-login is already scheduled are ignored
- *   - every step is logged (error class + delay only — never cookie,
- *     appState or token values)
+ *     re-login is already scheduled are ignored.
+ *   - getState() exposes nextRetryAt so /uptime can show
+ *     monitors when the next attempt happens.
+ *   - every step is logged (error class + delay only — never
+ *     cookie, appState or token values).
  *
- * Timers are injectable so the policy is unit-testable with mocks.
+ * Timers and the clock are injectable so the policy is
+ * unit-testable with mocks.
  */
 
-const DEFAULT_DELAYS_MS = Object.freeze([1, 3, 10, 30].map(m => m * 60 * 1000));
+const AUTH_DELAYS_MS = Object.freeze([5, 15, 30, 60].map(m => m * 60 * 1000));
+const NETWORK_DELAYS_MS = Object.freeze([1, 3, 10].map(m => m * 60 * 1000));
+const MAX_ATTEMPTS_PER_HOUR = 4;
+const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
+
+function isNetworkClass(errorClass) {
+	return errorClass === "network";
+}
 
 function createSessionRecovery(options = {}) {
 	const relogin = typeof options.relogin === "function" ? options.relogin : null;
 	const log = typeof options.log === "function" ? options.log : () => {};
-	const delaysMs = Array.isArray(options.delaysMs) && options.delaysMs.length
+	const authDelaysMs = Array.isArray(options.delaysMs) && options.delaysMs.length
 		? options.delaysMs
-		: DEFAULT_DELAYS_MS;
+		: AUTH_DELAYS_MS;
+	const networkDelaysMs = Array.isArray(options.networkDelaysMs) && options.networkDelaysMs.length
+		? options.networkDelaysMs
+		: NETWORK_DELAYS_MS;
+	const maxAttemptsPerHour = Number.isFinite(options.maxAttemptsPerHour) && options.maxAttemptsPerHour > 0
+		? Math.floor(options.maxAttemptsPerHour)
+		: MAX_ATTEMPTS_PER_HOUR;
+	const attemptWindowMs = Number.isFinite(options.attemptWindowMs) && options.attemptWindowMs > 0
+		? options.attemptWindowMs
+		: ATTEMPT_WINDOW_MS;
 	const setTimeoutFn = options.setTimeoutFn || setTimeout;
 	const clearTimeoutFn = options.clearTimeoutFn || clearTimeout;
+	const now = typeof options.now === "function" ? options.now : Date.now;
 
-	let attempt = 0; // consecutive session-dead episodes since last healthy listen
+	let authAttempt = 0; // consecutive auth/checkpoint refusals since last healthy listen
+	let networkAttempt = 0; // consecutive network failures since last healthy listen
+	let totalAttempts = 0; // attempts scheduled in the current episode (legacy `attempt`)
 	let timer = null; // the single pending re-login timer (or null)
 	let episode = false; // currently in a session-dead episode
 	let stopped = false;
 	let lastErrorClass = null;
 	let lastDelayMs = null;
+	let nextRetryAtMs = null;
+	const attemptTimestamps = []; // executed re-login times (rolling-hour cap)
 
 	function cancelTimer() {
 		if (timer !== null) {
@@ -52,51 +81,91 @@ function createSessionRecovery(options = {}) {
 			} catch (_) {}
 			timer = null;
 		}
+		nextRetryAtMs = null;
+	}
+
+	function pruneAttemptWindow(t) {
+		while (attemptTimestamps.length && t - attemptTimestamps[0] >= attemptWindowMs)
+			attemptTimestamps.shift();
 	}
 
 	/**
-	 * The session is not accepted by Facebook. Schedule a re-login with
-	 * escalating backoff. Returns { scheduled, delayMs, attempt }.
+	 * Extra wait needed so executing at (now + delayMs) keeps the
+	 * rolling-hour attempt count within the cap.
+	 */
+	function capWaitMs(t, delayMs) {
+		pruneAttemptWindow(t);
+		if (attemptTimestamps.length < maxAttemptsPerHour)
+			return 0;
+		const oldest = attemptTimestamps[0];
+		const allowedAt = oldest + attemptWindowMs;
+		const executeAt = t + delayMs;
+		return executeAt >= allowedAt ? 0 : allowedAt - executeAt;
+	}
+
+	/**
+	 * The session is not accepted by Facebook. Schedule a re-login
+	 * with class-appropriate backoff. Returns
+	 * { scheduled, delayMs, attempt, nextRetryAt }.
 	 */
 	function reportSessionDead(errorClass) {
-		if (stopped) return { scheduled: false, reason: "stopped", delayMs: null, attempt };
+		if (stopped) return { scheduled: false, reason: "stopped", delayMs: null, attempt: totalAttempts, nextRetryAt: null };
 		if (timer !== null) {
 			log(`[ZK Recovery] Session-dead signal (${errorClass || lastErrorClass || "auth"}) ignored — re-login already scheduled in ${Math.round(lastDelayMs / 1000)}s`);
-			return { scheduled: false, reason: "timer-pending", delayMs: lastDelayMs, attempt };
+			return { scheduled: false, reason: "timer-pending", delayMs: lastDelayMs, attempt: totalAttempts, nextRetryAt: nextRetryAtMs };
 		}
-		if (!relogin) return { scheduled: false, reason: "no-relogin", delayMs: null, attempt };
+		if (!relogin) return { scheduled: false, reason: "no-relogin", delayMs: null, attempt: totalAttempts, nextRetryAt: null };
 
 		lastErrorClass = errorClass || lastErrorClass || "auth";
 		episode = true;
-		const delayMs = delaysMs[Math.min(attempt, delaysMs.length - 1)];
-		attempt += 1;
-		lastDelayMs = delayMs;
+		const network = isNetworkClass(lastErrorClass);
+		const ladder = network ? networkDelaysMs : authDelaysMs;
+		const ladderIndex = network ? networkAttempt : authAttempt;
+		if (network) networkAttempt += 1;
+		else authAttempt += 1;
+		totalAttempts += 1;
+		const attemptNumber = network ? networkAttempt : authAttempt;
 
-		log(`[ZK Recovery] Session not accepted by Facebook [${lastErrorClass}] — re-login attempt ${attempt} in ${Math.round(delayMs / 1000)}s (backoff 1m/3m/10m/30m)`);
+		const t = now();
+		let delayMs = ladder[Math.min(ladderIndex, ladder.length - 1)];
+		const extraWait = capWaitMs(t, delayMs);
+		if (extraWait > 0) {
+			log(`[ZK Recovery] Login-attempt cap reached (${maxAttemptsPerHour}/hour) — deferring re-login by ${Math.round(extraWait / 1000)}s to avoid login churn against a flagged session`);
+			delayMs += extraWait;
+		}
+		lastDelayMs = delayMs;
+		nextRetryAtMs = t + delayMs;
+
+		const ladderLabel = network ? "1m/3m/10m" : "5m/15m/30m/60m";
+		log(`[ZK Recovery] Session not accepted by Facebook [${lastErrorClass}] — re-login attempt ${attemptNumber} in ${Math.round(delayMs / 1000)}s (backoff ${ladderLabel}, max ${maxAttemptsPerHour} logins/hour)`);
 		if (lastErrorClass === "auth" || lastErrorClass === "checkpoint")
-			log("[ZK Recovery] If this persists: open the Facebook app on the bot account, approve the login alert ('This was me') / clear any checkpoint for this host IP, then redeploy/restart.");
+			log("[ZK Recovery] If this persists: open the Facebook app on the bot account, approve the login alert ('This was me') / clear any checkpoint for this host IP, then redeploy/restart. Repeated logins will not clear a checkpoint.");
 
 		timer = setTimeoutFn(async () => {
 			timer = null;
+			nextRetryAtMs = null;
 			if (stopped) return;
-			log(`[ZK Recovery] Re-running Facebook login with the current fbstate (attempt ${attempt})...`);
+			attemptTimestamps.push(now());
+			log(`[ZK Recovery] Re-running Facebook login with the current fbstate (attempt ${attemptNumber})...`);
 			try {
 				await relogin();
 			} catch (err) {
-				log(`[ZK Recovery] Re-login attempt ${attempt} failed to start: ${(err && err.message) || "unknown error"} — scheduling next attempt`);
+				log(`[ZK Recovery] Re-login attempt ${attemptNumber} failed to start: ${(err && err.message) || "unknown error"} — scheduling next attempt`);
 				reportSessionDead(lastErrorClass);
 			}
 		}, delayMs);
 		if (timer && typeof timer.unref === "function") timer.unref();
 
-		return { scheduled: true, delayMs, attempt };
+		return { scheduled: true, delayMs, attempt: attemptNumber, nextRetryAt: nextRetryAtMs };
 	}
 
 	/** A healthy listen (MQTT connected): close the episode, reset backoff. */
 	function reportHealthy() {
-		const wasEpisode = episode || attempt > 0 || timer !== null;
+		const wasEpisode = episode || totalAttempts > 0 || timer !== null;
 		cancelTimer();
-		attempt = 0;
+		authAttempt = 0;
+		networkAttempt = 0;
+		totalAttempts = 0;
 		episode = false;
 		lastDelayMs = null;
 		lastErrorClass = null;
@@ -111,18 +180,31 @@ function createSessionRecovery(options = {}) {
 	}
 
 	function getState() {
+		pruneAttemptWindow(now());
 		return {
-			attempt,
+			attempt: totalAttempts,
+			authAttempt,
+			networkAttempt,
 			episode,
 			stopped,
 			timerPending: timer !== null,
 			lastErrorClass,
 			lastDelayMs,
-			delaysMs: [...delaysMs]
+			nextRetryAt: nextRetryAtMs,
+			attemptsInWindow: attemptTimestamps.length,
+			maxAttemptsPerHour,
+			delaysMs: [...authDelaysMs],
+			networkDelaysMs: [...networkDelaysMs]
 		};
 	}
 
 	return { reportSessionDead, reportHealthy, stop, getState };
 }
 
-module.exports = { createSessionRecovery, RECOVERY_DELAYS_MS: DEFAULT_DELAYS_MS };
+module.exports = {
+	createSessionRecovery,
+	RECOVERY_DELAYS_MS: AUTH_DELAYS_MS,
+	NETWORK_RECOVERY_DELAYS_MS: NETWORK_DELAYS_MS,
+	MAX_ATTEMPTS_PER_HOUR,
+	ATTEMPT_WINDOW_MS
+};

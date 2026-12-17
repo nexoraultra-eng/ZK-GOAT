@@ -105,8 +105,42 @@ function lengthWhiteSpacesStartLine(text) {
 }
 
 function setErrorUptime() {
-	global.statusAccountBot = 'block spam';
-	global.responseUptimeCurrent = global.responseUptimeError;
+	// ZK Bot v2.4.0: route through the session-status tracker
+	// when login.js installed it (statusAccountBot stays within
+	// online/checkpoint/recovery/can't login for monitors).
+	if (typeof global.zkSetSessionStatus === "function")
+		global.zkSetSessionStatus("can't login", { sessionState: "block-spam", errorClass: "rate-limit" });
+	else {
+		global.statusAccountBot = 'block spam';
+		global.responseUptimeCurrent = global.responseUptimeError;
+	}
+}
+
+// ZK Bot v2.4.0: human-like reply pacing. A small random delay
+// (200-800ms) before command replies keeps the account from
+// answering in the same millisecond every time, which reads as
+// automation to Facebook's anti-spam systems. Disable with
+// config.antiSuspend.humanDelay = false.
+let zkAntiSuspend = null;
+try {
+	zkAntiSuspend = require("./bot/login/zkAntiSuspend.js");
+} catch (_) { /* pacing is cosmetic; never block utils load */ }
+
+async function zkHumanDelay() {
+	try {
+		if (!zkAntiSuspend)
+			return;
+		const ms = zkAntiSuspend.humanJitterMs(global.GoatBot?.config);
+		if (ms > 0)
+			await new Promise(resolve => setTimeout(resolve, ms));
+	} catch (_) { /* pacing must never break a reply */ }
+}
+
+function zkMarkSessionOnline() {
+	if (typeof global.zkSetSessionStatus === "function")
+		global.zkSetSessionStatus("online");
+	else
+		global.statusAccountBot = 'good';
 }
 const defaultStderrClearLine = process.stderr.clearLine;
 
@@ -358,7 +392,8 @@ function message(api, event) {
 	return {
 		send: async (form, callback) => {
 			try {
-				global.statusAccountBot = 'good';
+				await zkHumanDelay();
+				zkMarkSessionOnline();
 				return await api.sendMessage(form, event.threadID, callback);
 			}
 			catch (err) {
@@ -370,7 +405,8 @@ function message(api, event) {
 		},
 		reply: async (form, callback) => {
 			try {
-				global.statusAccountBot = 'good';
+				await zkHumanDelay();
+				zkMarkSessionOnline();
 				return await api.sendMessage(form, event.threadID, callback, event.messageID);
 			}
 			catch (err) {
@@ -383,7 +419,7 @@ function message(api, event) {
 		unsend: async (messageID, callback) => await api.unsendMessage(messageID, callback),
 		reaction: async (emoji, messageID, callback) => {
 			try {
-				global.statusAccountBot = 'good';
+				zkMarkSessionOnline();
 				return await api.setMessageReaction(emoji, messageID, callback, true);
 			}
 			catch (err) {
@@ -1121,6 +1157,9 @@ const utils = {
 	log,
 	logColor: require("./logger/logColor.js"),
 	message,
+	// ZK Bot v2.4.0 anti-suspension pacing helpers
+	zkHumanDelay,
+	zkMarkSessionOnline,
 	randomString,
 	randomNumber,
 	removeHomeDir,

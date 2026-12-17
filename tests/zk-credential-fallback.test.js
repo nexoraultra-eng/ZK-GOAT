@@ -217,7 +217,9 @@ test("login.js wires the fallback into verification + recovery paths", () => {
 	assert.ok(src.includes("zkCredentialFallback.js"));
 	assert.ok(src.includes("tryCredentialFallback(verifyClass)"));
 	assert.ok(src.includes("getCredentialFallback().resetCycle()"));
-	assert.ok(src.includes("filterKeysAppState(result.appState)"));
+	// v2.4.0: fresh fbstate persists via the atomic session store
+	// (filterKeysAppState is applied inside persistFbstate).
+	assert.ok(src.includes("persistFbstate(result.appState)"));
 	// credentials are never logged
 	assert.ok(!/log\.(info|warn|err|error)\([^)]*facebookAccount\.password/.test(src));
 });

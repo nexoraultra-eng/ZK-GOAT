@@ -17,6 +17,11 @@ const { checkSessionLive, backupAppState, getFcaSessionState } = require("../cmd
  *    re-login/check loops that could escalate a checkpoint
  *  - reads (never overrides) config.facebookAccount.intervalGetNewCookie:
  *    cookie refresh stays owned by bot/login/login.js
+ *  - probes are classifier-only (checkLiveCookie HTTP probe):
+ *    the guard never attempts a login itself, so it adds no
+ *    login churn against a flagged session (v2.4.0)
+ *  - session state is published to /uptime via the v2.4.0
+ *    session-status tracker (online/checkpoint/recovery)
  *  - the guard never crashes the bot and never logs cookie values
  *
  * createGuard() is exported under _zk for offline mock tests.
@@ -103,7 +108,13 @@ function createGuard(deps = {}) {
         dead = false;
         if (wasDead) log("[zkSession] session live again — back to 30-minute checks");
         try {
-          if (global.statusAccountBot === "zk-session-dead") global.statusAccountBot = "live";
+          // v2.4.0: publish through the session-status tracker
+          // (online/checkpoint/recovery/can't login) when
+          // login.js installed it; legacy value otherwise.
+          if (wasDead && typeof global.zkSetSessionStatus === "function")
+            global.zkSetSessionStatus("online", { sessionState: "live" });
+          else if (global.statusAccountBot === "zk-session-dead")
+            global.statusAccountBot = "live";
         } catch (_) {}
         return { live: true, dead: false, alerted: false, nextDelayMs: LIVE_CHECK_MS };
       }
@@ -120,7 +131,13 @@ function createGuard(deps = {}) {
       const transitioned = !dead;
       dead = true;
       try {
-        global.statusAccountBot = "zk-session-dead";
+        if (typeof global.zkSetSessionStatus === "function")
+          global.zkSetSessionStatus(effective.class === "checkpoint" ? "checkpoint" : "recovery", {
+            sessionState: "zk-session-dead",
+            errorClass: effective.class || "auth"
+          });
+        else
+          global.statusAccountBot = "zk-session-dead";
       } catch (_) {}
 
       let alerted = false;
@@ -189,7 +206,7 @@ let guard = null;
 module.exports = {
   config: {
     name: "zkSession",
-    version: "1.1",
+    version: "1.2",
     author: "ZK Zihad",
     description: {
       en: "Session guard: periodic cookie check + appState backup + admin alert on session problem"

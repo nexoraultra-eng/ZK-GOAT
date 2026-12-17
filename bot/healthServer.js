@@ -36,7 +36,31 @@ const http = require("http");
 let instance = null;
 
 function uptimePayload() {
-	return { status: "success", uptime: process.uptime(), unit: "seconds" };
+	// ZK Bot v2.4.0: before login.js installs its status
+	// handler the session is by definition not online yet —
+	// say so (recovery/starting) instead of a bare success.
+	// When the tracker exists, surface its live values.
+	const tracker = global.zkSessionStatusTracker;
+	if (tracker && typeof tracker.getStatus === "function") {
+		const session = tracker.getStatus();
+		return {
+			status: session.statusAccountBot === "online" ? "success" : "error",
+			uptime: process.uptime(),
+			unit: "seconds",
+			...session
+		};
+	}
+	return {
+		status: "success",
+		uptime: process.uptime(),
+		unit: "seconds",
+		statusAccountBot: "recovery",
+		sessionState: "starting",
+		errorClass: null,
+		nextRetryAt: null,
+		retryInSeconds: null,
+		credentialPausedUntil: null
+	};
 }
 
 // Minimal Express-like response shim: login.js's

@@ -1,38 +1,44 @@
 "use strict";
 
 /**
- * ZK Bot — credential (email/password) login fallback (by ZK Zihad, v2.3.2)
+ * ZK Bot — credential (email/password) login fallback (by ZK Zihad).
  *
- * Live failure this addresses (Render, v2.3.1): cookie login succeeds
- * but Facebook refuses the session for messaging ([auth]
- * session-not-accepted, getSeqId 1357004) across repeated re-logins,
- * and no login alert appears in the account's notifications to
- * approve. A cookie exported from the user's browser carries a
- * session Facebook will not honour from the host's datacenter IP.
+ * v2.3.2 origin: cookie login succeeds but Facebook refuses the
+ * session for messaging ([auth] session-not-accepted) across
+ * repeated re-logins, with no login alert to approve. Logging in
+ * with email/password FROM the host establishes a fresh session
+ * bound to the host IP. Credentials come only from the FB_EMAIL /
+ * FB_PASSWORD environment variables (applied by zkEnv.js into the
+ * runtime config) — never from the repo or chat.
  *
- * Fallback: log in with email/password FROM the host itself (the
- * existing getFbstate flow in login.js), which establishes a fresh
- * session bound to the host IP. Credentials come only from the
- * FB_EMAIL / FB_PASSWORD environment variables (applied by zkEnv.js
- * into the runtime config) — never from the repo or chat.
+ * v2.4.0 anti-suspension policy (live 2026-12-18: session killed
+ * mid-run, credential path answered checkpoint=yes — password
+ * attempts against a checkpointed account deepen the block):
  *
- * Policy owned here (login.js wires in the real attempt):
  *   - cookie path stays primary; this runs only when the cookie
- *     session is refused for messaging with an auth/checkpoint class
- *   - at most ONE credential attempt per recovery cycle — the flag
- *     resets when a new cycle starts (recovery re-login, waiting-mode
- *     retry) or the session becomes healthy, so a checkpointed
- *     account is never hot-looped with password attempts
- *   - a checkpoint/2FA on the credential login logs a clear
- *     "approve in the Facebook app" line and falls back to the
- *     existing cookie recovery loop
- *   - the attempt is time-boxed so a stuck network call cannot wedge
- *     startup forever
+ *     session is refused for messaging with an auth/checkpoint
+ *     class, at most ONE credential attempt per recovery cycle
+ *   - a checkpoint/2FA classification PAUSES credential attempts
+ *     for 6 hours (cookie recovery keeps its slow retry). The
+ *     pause survives recovery-cycle resets; only a healthy
+ *     session (checkpoint cleared) or the 6h expiry ends it.
+ *   - wrong-password also pauses 6h (repeated wrong passwords
+ *     risk a harder lock; fix FB_EMAIL/FB_PASSWORD + redeploy —
+ *     a fresh process starts unpaused), rate-limit pauses 1h.
+ *   - pause start/resume are logged with the resume time; the
+ *     /uptime status surfaces credentialPausedUntil.
+ *   - the attempt is time-boxed so a stuck network call cannot
+ *     wedge startup forever
  *   - logs carry error classes only — never email, password or
  *     fbstate values
+ *
+ * The clock is injectable for tests.
  */
 
 const DEFAULT_TIMEOUT_MS = 120000;
+const CHECKPOINT_PAUSE_MS = 6 * 60 * 60 * 1000;
+const WRONG_PASSWORD_PAUSE_MS = 6 * 60 * 60 * 1000;
+const RATE_LIMIT_PAUSE_MS = 60 * 60 * 1000;
 
 function hasCredentials(facebookAccount) {
 	if (!facebookAccount || typeof facebookAccount !== "object")
@@ -71,18 +77,60 @@ function createCredentialFallback(options = {}) {
 	const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
 		? options.timeoutMs
 		: DEFAULT_TIMEOUT_MS;
+	const checkpointPauseMs = Number.isFinite(options.checkpointPauseMs) && options.checkpointPauseMs > 0
+		? options.checkpointPauseMs
+		: CHECKPOINT_PAUSE_MS;
+	const now = typeof options.now === "function" ? options.now : Date.now;
 
 	let attemptedThisCycle = false;
+	let pausedUntilMs = null;
+	let pauseReason = null;
+
+	function isPaused() {
+		return pausedUntilMs !== null && now() < pausedUntilMs;
+	}
+
+	function pause(reason, durationMs, source) {
+		const until = now() + durationMs;
+		// Never shorten an existing longer pause.
+		if (pausedUntilMs !== null && pausedUntilMs > until)
+			return pausedUntilMs;
+		pausedUntilMs = until;
+		pauseReason = reason;
+		log(`Credential login paused (${reason}${source ? `, via ${source}` : ""}) until ${new Date(until).toISOString()} — password attempts against a flagged account deepen the block; the cookie path keeps its slow retry meanwhile. (ZK Bot)`);
+		return pausedUntilMs;
+	}
+
+	/**
+	 * External checkpoint evidence (e.g. the periodic cookie
+	 * refresh hit a checkpoint): pause credential attempts the
+	 * same way a checkpoint-classified fallback attempt would.
+	 */
+	function noteCheckpoint(source) {
+		return pause("checkpoint", checkpointPauseMs, source || "external");
+	}
+
+	function checkPauseExpiry() {
+		if (pausedUntilMs !== null && now() >= pausedUntilMs) {
+			log(`Credential login pause ended (${pauseReason || "checkpoint"}) — credential login is available again if the cookie session is refused. (ZK Bot)`);
+			pausedUntilMs = null;
+			pauseReason = null;
+		}
+	}
 
 	/**
 	 * The cookie session was refused for messaging. Try ONE credential
 	 * login for this recovery cycle. Returns
-	 * { attempted, success, appState?, errorClass?, reason? }.
+	 * { attempted, success, appState?, errorClass?, reason?,
+	 *   credentialPausedUntil? }.
 	 * Callers must check hasCredentials() first.
 	 */
 	async function maybeFallback(errorClass) {
 		if (errorClass !== "auth" && errorClass !== "checkpoint")
 			return { attempted: false, success: false, reason: "error-class" };
+		checkPauseExpiry();
+		if (isPaused())
+			return { attempted: false, success: false, reason: "checkpoint-paused", credentialPausedUntil: pausedUntilMs };
 		if (attemptedThisCycle)
 			return { attempted: false, success: false, reason: "already-attempted" };
 		if (!attemptCredentialLogin)
@@ -110,13 +158,22 @@ function createCredentialFallback(options = {}) {
 			const zkClass = (err && err.zkClass) || null;
 			const wrongPassword = zkClass === "wrong-password"
 				|| (err && (err.name === "WRONG_ACCOUNT" || err.name === "OLD_PASSWORD"));
-			const checkpointLike = cls === "checkpoint" || isCheckpoint(err)
-				|| zkClass === "checkpoint" || zkClass === "two-factor"
-				|| (err && err.name === "ZK_CREDENTIAL_TIMEOUT");
-			if (wrongPassword)
+			const timedOut = Boolean(err && err.name === "ZK_CREDENTIAL_TIMEOUT");
+			const checkpointClassified = cls === "checkpoint" || isCheckpoint(err)
+				|| zkClass === "checkpoint" || zkClass === "two-factor";
+			const checkpointLike = checkpointClassified || timedOut;
+			if (wrongPassword) {
 				log("Facebook rejected the email/password on credential login — check FB_EMAIL/FB_PASSWORD in the host Variables (bot account email or phone + current password), then redeploy. (ZK Bot)");
-			else if (checkpointLike)
+				pause("wrong-password", WRONG_PASSWORD_PAUSE_MS, "credential login");
+			}
+			else if (checkpointLike) {
 				log("Checkpoint/2FA detected on credential login — approve it in the Facebook app on the bot account ('This was me' / enter the code), then redeploy/restart; the cookie path will keep retrying meanwhile. (ZK Bot)");
+				// A bare timeout is inconclusive, not checkpoint
+				// evidence — only a real checkpoint classification
+				// earns the 6h pause.
+				if (checkpointClassified)
+					pause("checkpoint", checkpointPauseMs, "credential login");
+			}
 			else if (zkClass === "login-rejected")
 				// v2.3.5 forensics: HTTP 400 at /login/ with no
 				// checkpoint/2FA/error markers — Facebook rejected
@@ -126,24 +183,55 @@ function createCredentialFallback(options = {}) {
 				log("Credential login POST was rejected by Facebook (HTTP 400, no checkpoint markers) — this is a generic login rejection, not an approvable checkpoint. The cookie path will keep retrying; a fresh cookie export or a different host IP is the fix if it persists. (ZK Bot)");
 			else if (zkClass === "missing-field")
 				log("Credential login failed on a missing/invalid form field — the login form flow changed; falling back to cookie recovery. (ZK Bot)");
-			else if (zkClass === "rate-limit")
+			else if (zkClass === "rate-limit") {
 				log("Credential login was rate-limited by Facebook — backing off to cookie recovery; avoid repeated password attempts. (ZK Bot)");
+				pause("rate-limit", RATE_LIMIT_PAUSE_MS, "credential login");
+			}
 			else
 				log(`Credential login failed [${cls}] — falling back to cookie recovery. (ZK Bot)`);
-			return { attempted: true, success: false, errorClass: wrongPassword ? "auth" : cls };
+			return {
+				attempted: true,
+				success: false,
+				errorClass: wrongPassword ? "auth" : cls,
+				credentialPausedUntil: isPaused() ? pausedUntilMs : null
+			};
 		}
 	}
 
-	/** Start a fresh recovery cycle: allow one credential attempt again. */
+	/** Start a fresh recovery cycle: allow one credential attempt again (pause survives). */
 	function resetCycle() {
 		attemptedThisCycle = false;
 	}
 
-	function getState() {
-		return { attemptedThisCycle, timeoutMs };
+	/** Healthy session: the checkpoint is cleared — end any pause. */
+	function reportHealthy() {
+		attemptedThisCycle = false;
+		if (pausedUntilMs !== null) {
+			log("Session healthy again — credential login pause cleared. (ZK Bot)");
+			pausedUntilMs = null;
+			pauseReason = null;
+		}
 	}
 
-	return { maybeFallback, resetCycle, getState };
+	function getState() {
+		checkPauseExpiry();
+		return {
+			attemptedThisCycle,
+			timeoutMs,
+			paused: isPaused(),
+			pausedUntil: isPaused() ? pausedUntilMs : null,
+			pauseReason: isPaused() ? pauseReason : null
+		};
+	}
+
+	return { maybeFallback, resetCycle, reportHealthy, noteCheckpoint, isPaused, getState };
 }
 
-module.exports = { createCredentialFallback, hasCredentials, CREDENTIAL_TIMEOUT_MS: DEFAULT_TIMEOUT_MS };
+module.exports = {
+	createCredentialFallback,
+	hasCredentials,
+	CREDENTIAL_TIMEOUT_MS: DEFAULT_TIMEOUT_MS,
+	CHECKPOINT_PAUSE_MS,
+	WRONG_PASSWORD_PAUSE_MS,
+	RATE_LIMIT_PAUSE_MS
+};

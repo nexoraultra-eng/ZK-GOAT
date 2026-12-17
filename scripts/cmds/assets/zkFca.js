@@ -65,6 +65,29 @@ function resolveEffect(name) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ZK Bot v2.4.0: shared anti-suspension pacing helpers (reply
+// jitter 200-800ms, config.antiSuspend.humanDelay). Fallback
+// stub keeps this helper loadable if the module moves.
+let zkAntiSuspend;
+try {
+  zkAntiSuspend = require(path.join(__dirname, "..", "..", "..", "bot", "login", "zkAntiSuspend.js"));
+} catch (_) {
+  zkAntiSuspend = {
+    humanJitterMs: () => 0,
+    isHumanDelayEnabled: () => false,
+    HUMAN_JITTER_MIN_MS: 200,
+    HUMAN_JITTER_MAX_MS: 800
+  };
+}
+
+function humanJitterMs(randomFn) {
+  try {
+    return zkAntiSuspend.humanJitterMs(global.GoatBot?.config, randomFn);
+  } catch (_) {
+    return 0;
+  }
+}
+
 // ---------- HTTP helpers (fetch first, axios fallback) ----------
 // fetch works reliably behind proxies and on modern Node; axios is the
 // fallback for very old Node versions.
@@ -167,7 +190,9 @@ async function typingDelay(api, threadID, textLength = 0) {
   let endFn = null;
   try {
     endFn = await safeTyping(api, threadID);
-    const delay = Math.min(400 + Math.floor(textLength / 12) * 60, 2200);
+    // v2.4.0: length-based typing time + random human jitter
+    // (200-800ms) so replies never land on a fixed cadence.
+    const delay = Math.min(400 + Math.floor(textLength / 12) * 60, 2200) + humanJitterMs();
     await sleep(delay);
   } catch (_) {
     // typingDelay must never throw into a command
@@ -255,6 +280,10 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
  * Send a Facebook sticker by sticker ID. Falls back to emoji text.
  */
 async function sendSticker({ api, message, event, stickerId, fallbackEmoji }) {
+  // v2.4.0: stickers get the same human-like pacing as text
+  // replies (typing indicator + jitter) instead of firing
+  // instantly.
+  if (api && event?.threadID) await typingDelay(api, event.threadID, 0);
   try {
     if (message && typeof message.reply === "function") {
       return await message.reply({ sticker: String(stickerId) });
@@ -520,7 +549,16 @@ async function backupAppState(api, options = {}) {
     const tmpFile = `${file}.tmp`;
     await fs.writeJson(tmpFile, appState, { spaces: 2 });
     await fs.rename(tmpFile, file);
-    // keep latest N backups
+    // v2.4.0: also refresh latest.json — bot/login/login.js
+    // prefers it on boot when it is newer/valid, so a restart
+    // reuses this session instead of re-logging in.
+    try {
+      const latestFile = path.join(dir, "latest.json");
+      const latestTmp = `${latestFile}.tmp`;
+      await fs.writeJson(latestTmp, appState, { spaces: 2 });
+      await fs.rename(latestTmp, latestFile);
+    } catch (_) { /* timestamped backup already saved */ }
+    // keep latest N timestamped backups (latest.json excluded)
     const files = (await fs.readdir(dir)).filter((f) => f.startsWith("appstate-") && f.endsWith(".json")).sort();
     while (files.length > keep) {
       await fs.remove(path.join(dir, files.shift())).catch(() => {});
@@ -603,6 +641,15 @@ module.exports = {
   classifyError,
   safeTyping,
   safeTypingEnd,
+  // ZK Bot v2.4.0 anti-suspension pacing
+  humanJitterMs,
+  isHumanDelayEnabled: () => {
+    try {
+      return zkAntiSuspend.isHumanDelayEnabled(global.GoatBot?.config);
+    } catch (_) {
+      return false;
+    }
+  },
   validateAttachment: zkErrors.validateAttachment,
   validateAttachments: zkErrors.validateAttachments,
   ATTACHMENT_LIMITS: zkErrors.ATTACHMENT_LIMITS,
