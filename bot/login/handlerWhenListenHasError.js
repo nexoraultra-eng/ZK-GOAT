@@ -1,4 +1,8 @@
 const axios = require('axios');
+// ZK Bot v2.3.3: error reports sent to mail/Telegram/Discord carry
+// only the sanitized one-line message — raw error objects can embed
+// request data (incl. credentials) and must never leave the host.
+const { safeErrorMessage } = require('../../logger/zkSanitize.js');
 function filterAddress(address) {
 	return address.split(/[,;\s]/).map(id => id.trim()).filter(id => id);
 }
@@ -14,11 +18,7 @@ module.exports = async function ({ api, threadModel, userModel, dashBoardModel, 
 	if (configNotiWhenListenMqttError.gmail?.enable == true) {
 		const { utils } = global;
 		const { sendMail, Prism } = utils;
-		let highlightCode = error;
-		if (typeof error == "object" && !error.stack)
-			highlightCode = Prism.highlight(JSON.stringify(error, null, 2), Prism.languages.json, 'json');
-		else if (error.stack)
-			highlightCode = Prism.highlight(error.stack, Prism.languages.jsstacktrace, 'jsstacktrace');
+		const highlightCode = Prism.highlight(safeErrorMessage(error), Prism.languages.json, 'json');
 
 		const mailAddress = filterAddress(configNotiWhenListenMqttError.gmail.emailGetNoti);
 		for (const mail of mailAddress) {
@@ -40,11 +40,7 @@ module.exports = async function ({ api, threadModel, userModel, dashBoardModel, 
 	/* ___ Example send a message to TELEGRAM when bot has error ___ */
 	if (configNotiWhenListenMqttError.telegram?.enable == true) {
 		const TELEBOT_TOKEN = configNotiWhenListenMqttError.telegram.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
-		let highlightCode = error;
-		if (typeof error == "object" && !error.stack)
-			highlightCode = JSON.stringify(error, null, 2);
-		else if (error.stack)
-			highlightCode = error.stack;
+		const highlightCode = safeErrorMessage(error);
 
 		const ADMIN_IDS_TELEGRAM = filterAddress(configNotiWhenListenMqttError.telegram.chatId);
 		for (const ADMIN_ID_TELEGRAM of ADMIN_IDS_TELEGRAM) {
@@ -73,13 +69,9 @@ module.exports = async function ({ api, threadModel, userModel, dashBoardModel, 
 
 	/* ___ Example send a message to WEBHOOK DISCORD when bot has error ___ */
 	if (configNotiWhenListenMqttError.discordHook?.enable == true) {
-		let highlightCode = error;
+		let highlightCode = safeErrorMessage(error);
 		const content = `**Has error when listen message in Goat Bot id: ${botID}:**\n\`\`\`json\n{highlightCode}\n\`\`\``;
 		const contentLength = content.replace("{highlightCode}").length;
-		if (typeof error == "object" && !error.stack)
-			highlightCode = JSON.stringify(error, null, 2);
-		else if (error.stack)
-			highlightCode = error.stack;
 
 		const MAX_LENGTH_DISCORD_MESSAGE = 2000; // 2000 is max length of message in discord webhook
 		if (highlightCode.length + contentLength > MAX_LENGTH_DISCORD_MESSAGE) {

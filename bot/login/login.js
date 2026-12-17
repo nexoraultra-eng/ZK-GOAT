@@ -49,6 +49,7 @@ const checkLiveCookie = require("./checkLiveCookie.js");
 const zkErrors = require("../../fb-chat-api/src/zkErrors.js");
 const { createSessionRecovery } = require("./zkRecovery.js");
 const { createCredentialFallback, hasCredentials } = require("./zkCredentialFallback.js");
+const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -242,6 +243,11 @@ qr.readQrCode = async function (filePath) {
 const { dirAccount } = global.client;
 // const { config, configCommands } = global.GoatBot;
 const { facebookAccount } = global.GoatBot.config;
+// ZK Bot v2.3.3: register credential values with the log sanitizer so
+// they can never be printed (raw HTTP errors once leaked the login
+// form, password included, into hosting logs).
+if (typeof log.setSecrets === "function")
+	log.setSecrets([facebookAccount.email, facebookAccount.password, facebookAccount["2FASecret"]]);
 
 function responseUptimeSuccess(req, res) {
 	res.type('json').send({
@@ -502,6 +508,10 @@ async function getAppStateToLogin(loginWithEmail) {
 					const code2FATemp = splitAccountText[2].replace(/ /g, "");
 					global.GoatBot.config.facebookAccount['2FASecret'] = code2FATemp;
 				}
+				// ZK Bot v2.3.3: credentials loaded from account.txt join
+				// the log-sanitizer registry before any login attempt.
+				if (typeof log.setSecrets === "function")
+					log.setSecrets([global.GoatBot.config.facebookAccount.email, global.GoatBot.config.facebookAccount.password, global.GoatBot.config.facebookAccount['2FASecret']]);
 				writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
 			}
 			// is json (cookies or appstate)
@@ -646,7 +656,7 @@ async function getAppStateToLogin(loginWithEmail) {
 		}
 
 		log.info("LOGIN FACEBOOK", getText('login', 'loginPassword'));
-		log.info("ACCOUNT INFO", `Email: ${facebookAccount.email}, I_User: ${facebookAccount.i_user || "(empty)"}`);
+		log.info("ACCOUNT INFO", `Email: ${facebookAccount.email ? "(set)" : "(empty)"}, I_User: ${facebookAccount.i_user || "(empty)"}`);
 		spin = createOraDots(getText('login', 'loginPassword'));
 		spin._start();
 
@@ -656,11 +666,11 @@ async function getAppStateToLogin(loginWithEmail) {
 		}
 		catch (err) {
 			spin._stop();
-			log.err("LOGIN FACEBOOK", getText('login', 'loginError'), err.message, err);
+			log.err("LOGIN FACEBOOK", getText('login', 'loginError'), safeErrorMessage(err));
 			// ZK Bot: on hosting, fall through to the waiting mode
 			// instead of exiting into a platform restart loop.
 			if (!IS_INTERACTIVE)
-				throw loginUnavailableError(`Email/password login failed: ${err.message}`);
+				throw loginUnavailableError(`Email/password login failed: ${safeErrorMessage(err)}`);
 			process.exit();
 		}
 	}
@@ -896,7 +906,7 @@ async function startBot(loginWithEmail) {
 							return startBot(appState);
 						}
 						catch (err) {
-							log.err("REFRESH COOKIE", getText('login', 'refreshCookieError'), err.message, err);
+							log.err("REFRESH COOKIE", getText('login', 'refreshCookieError'), safeErrorMessage(err));
 							setTimeout(refreshCookie, facebookAccount.intervalGetNewCookie * 60 * 1000);
 						}
 					}, facebookAccount.intervalGetNewCookie * 60 * 1000);
@@ -909,7 +919,7 @@ async function startBot(loginWithEmail) {
 
 			// Handle error
 			if (error) {
-				log.err("LOGIN FACEBOOK", getText('login', 'loginError'), error);
+				log.err("LOGIN FACEBOOK", getText('login', 'loginError'), safeErrorMessage(error));
 				if (isCheckpointError(error))
 					log.err("LOGIN FACEBOOK", "Facebook checkpoint detected. Open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 				global.statusAccountBot = 'can\'t login';
@@ -1046,7 +1056,7 @@ async function startBot(loginWithEmail) {
 			catch (e) {
 				// ZK Bot: GBAN list unreachable (network) should not kill a logged-in bot.
 				// When the list loads, bans are still enforced above.
-				console.log(e);
+				log.warn('GBAN', safeErrorMessage(e));
 				log.warn('GBAN', getText('login', 'checkGbanError'));
 			}
 			// ———————————————— NOTIFICATIONS ———————————————— //

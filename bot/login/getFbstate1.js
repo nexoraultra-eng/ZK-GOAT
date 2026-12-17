@@ -226,6 +226,7 @@ module.exports = async function (email, pass, userAgent, proxy) {
 
 	const error = new Error("Can't login to Facebook, please login to your account to check and fix this problem");
 	error.name = "LOGIN_FAILED";
-	error.response = res3;
+	// ZK Bot v2.3.3: never attach the raw response — it can carry
+	// set-cookie headers and page bodies into error dumps/logs.
 	throw error;
 };

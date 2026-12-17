@@ -1,5 +1,8 @@
 const { readdirSync, readFileSync, writeFileSync, existsSync } = require("fs-extra");
 const path = require("path");
+// ZK Bot v2.3.3: script-load errors print sanitized (raw error objects
+// can embed arbitrary request data).
+const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const exec = (cmd, options) => new Promise((resolve, reject) => {
 	require("child_process").exec(cmd, options, (err, stdout) => {
 		if (err)
@@ -228,7 +231,7 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 		if (commandError.length > 0) {
 			log.err("LOADED", getText('loadScripts', 'loadScriptsError', colors.yellow(text)));
 			for (const item of commandError)
-				console.log(` ${colors.red('✖ ' + item.name)}: ${item.error.message}\n`, item.error);
+				console.log(` ${colors.red('✖ ' + item.name)}: ${safeErrorMessage(item.error)}`);
 		}
 	}
 };
