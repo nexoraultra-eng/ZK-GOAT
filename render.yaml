@@ -1,0 +1,21 @@
+# ZK Bot v2.1 — Render.com deployment (by ZK Zihad)
+# Secrets go in env vars (sync: false = set them in the Render dashboard),
+# never in repo files.
+services:
+  - type: web
+    name: zk-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FB_COOKIE
+        sync: false
+      - key: ADMIN_UID
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false

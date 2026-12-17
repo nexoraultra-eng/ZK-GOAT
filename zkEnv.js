@@ -1,0 +1,55 @@
+/**
+ * ZK Bot — environment bootstrap (by ZK Zihad)
+ *
+ * Lets hosting platforms (Railway / Render / Docker) configure the bot
+ * through environment variables, so no secret ever has to live in the
+ * GitHub repo. That makes the repo safe to fork/share as a template.
+ *
+ * Supported variables:
+ *   FB_COOKIE     Facebook cookie header string ("c_user=...; xs=...; datr=...")
+ *                 or appstate JSON. Written to account.txt at startup.
+ *   ADMIN_UID     Your Facebook UID (comma-separated for multiple admins).
+ *   BOT_PREFIX    Command prefix, e.g. /
+ *   BOT_NAME      Bot nickname, e.g. ZK Bot
+ *   BOT_TIMEZONE  e.g. Asia/Dhaka
+ *   GEMINI_API_KEY / OPENAI_API_KEY  read directly by the gpt command.
+ *
+ * Secrets are never printed to the log.
+ */
+const fs = require("fs");
+const path = require("path");
+
+const root = __dirname;
+const accountPath = path.join(root, "account.txt");
+const configPath = path.join(root, "config.json");
+
+function log(msg) {
+	try { console.log(`[ZK Env] ${msg}`); } catch (e) { /* ignore */ }
+}
+
+try {
+	// 1) Facebook cookie / appstate from environment
+	const cookie = (process.env.FB_COOKIE || process.env.FB_APPSTATE || "").trim();
+	if (cookie) {
+		fs.writeFileSync(accountPath, cookie);
+		log("FB_COOKIE found — account.txt written from environment (cookie not logged).");
+	}
+
+	// 2) Config overrides from environment
+	let config = null;
+	try { config = JSON.parse(fs.readFileSync(configPath, "utf8")); } catch (e) { config = null; }
+	if (config) {
+		let changed = false;
+		const uids = (process.env.ADMIN_UID || "").split(",").map(s => s.trim()).filter(Boolean);
+		if (uids.length) { config.adminBot = uids; changed = true; log(`ADMIN_UID applied (${uids.length} admin).`); }
+		if (process.env.BOT_PREFIX) { config.prefix = process.env.BOT_PREFIX; changed = true; log("BOT_PREFIX applied."); }
+		if (process.env.BOT_NAME) { config.nickNameBot = process.env.BOT_NAME; changed = true; log("BOT_NAME applied."); }
+		if (process.env.BOT_TIMEZONE) { config.timeZone = process.env.BOT_TIMEZONE; changed = true; log("BOT_TIMEZONE applied."); }
+		if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+	}
+} catch (err) {
+	// Never block bot startup because of env bootstrap.
+	log("Env bootstrap skipped due to an error (bot will use files as-is).");
+}
+
+module.exports = {};

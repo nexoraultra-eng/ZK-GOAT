@@ -1,0 +1,8 @@
+node_modules
+.git
+*.zip
+database/data/*
+!database/data/.gitkeep
+database/zk-session-backups
+scripts/cmds/tmp/*
+!scripts/cmds/tmp/.gitkeep

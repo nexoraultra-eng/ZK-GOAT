@@ -1,0 +1,163 @@
+# 🤖 ZK Bot v2 — Messenger Chatbot (GoatBot Fork)
+
+**Owner:** ZK Zihad
+**Base:** [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang — original author er credit ar LICENSE file obosshoi rekho. Customization command plugin + ZK FCA layer diye kora.
+
+---
+
+## ✨ v2 te notun ja ja ache
+
+### 🎵 Music Cover Sticker + Send Effects
+- `/sing <song>` — gaan er sathe **music cover sticker card** (album cover + title + artist shoho design kora image) + MP3, magic ✨ effect shoho
+- `/video <video>` — MP4 download, confetti 🎉 effect shoho
+- `/effect <effect> <message>` — iPhone-style Messenger send effect: `love` ❤️, `gift` 🎁, `fire` 🔥, `confetti` 🎉, `magic` ✨
+- `/sticker music` / `/sticker heart` — Messenger sticker pathao
+- `/sticker cover <song name>` — jekono gaan er music cover sticker card banao
+
+### 🛡️ Session Guard (Anti-Suspend / Anti-Logout)
+- `/guard` — Facebook session live ache kina check (bot admin only)
+- `/guard backup` — cookie session er safe backup server e rakho
+- `/guard tips` — ID suspend/logout theke bachar tips
+- **Auto guard:** proti 30 min e session check + backup; problem hole admin ke alert
+- Human-like typing delay, daily auto-restart, MQTT auto-reconnect, cookie auto-refresh — shob on kora ache
+
+### 🔄 Shob API link notun kore refresh kora
+Dead API gula replace kore free/no-key API bosano hoise:
+
+| Command | Notun source |
+|---|---|
+| `/weather` | Open-Meteo (API key lage na) |
+| `/emojimix` | Emoji Kitchen (Google) |
+| `/avatar` | DiceBear + signature frame |
+| `/dhbc` | Local emoji word game (API lage na, kokhono down hobe na) |
+| `/moon` | Local moon phase calculation |
+| `/hubble` | NASA Science live image |
+| `/gpt` | Free AI chat + image (key charai chole; `OPENAI_API_KEY` dile OpenAI use hobe) |
+| `/sing` `/video` | 3-layer fallback: API → ytdl-core → video API |
+
+### 🚀 Hosting ready
+Docker, Render, Railway, VPS (PM2), Replit — shob config ready. Details: **DEPLOY.md**
+
+### ⚙️ ZK FCA
+`fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
+
+---
+
+## 📋 Command list (custom)
+
+| Command | Kaj |
+|---|---|
+| `/help` | Category menu (number diye reply = category open) |
+| `/help <command>` / `/help search <word>` / `/help all` | Details / search / shob command |
+| `/sing <song name/link>` | MP3 + music cover sticker card |
+| `/video <video name/link>` | MP4 download |
+| `/effect <effect> <message>` | Send effect shoho message |
+| `/sticker cover <song>` | Music cover sticker card |
+| `/guard` | Session guard (admin) |
+| `/ping` | Bot speed + uptime |
+| `/botinfo` | Bot info card |
+
+Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`
+
+Upstream er shob default command o ache — `/help all` dile shob dekhte paba.
+
+**Ready-made settings:**
+- Bot name: `ZK Bot`
+- Prefix: `/`
+- Timezone: `Asia/Dhaka`
+- Node: **18 ba 20** use koro (22/24 eo cholbe)
+
+---
+
+## 🚀 Setup
+
+### 1. Install
+```bash
+npm install
+```
+
+### 2. Bot account cookie boshao
+- Bot er jonno **alt Facebook account** use koro (main ID na — checkpoint/suspend risk)
+- Account er cookie JSON `account.txt` te boshao (format: `account.txt.example`)
+- ⚠️ Cookie karo sathe share koiro na, GitHub e public upload koiro na
+
+### 3. Admin UID boshao
+`config.json` → `"adminBot": ["tomar_facebook_uid"]`
+
+### 4. Start
+```bash
+npm start
+```
+Dashboard: http://localhost:3001
+
+### 5. Test
+```
+/ping
+/help
+/sing Tumi Robe Nirobe
+/effect confetti Happy Birthday!
+/sticker cover Tumi Robe Nirobe
+/guard
+```
+
+### 6. Hosting
+DEPLOY.md dekho — Render/Railway/VPS/Docker shob step-by-step ache.
+
+---
+
+## 🛡️ ID suspend/logout theke bachar niyom
+
+1. Alt account use koro, main ID diye bot chalio na
+2. Bot ek server/IP theke chalao — bar bar IP change = checkpoint
+3. Group e spam command chalio na (bot e cooldown + typing delay ache)
+4. `/guard` diye majhe majhe session check koro, `/guard backup` diye backup rakho
+5. Checkpoint ashle browser e login kore verify koro, notun cookie boshao
+
+## 📁 Custom file list
+
+```
+scripts/cmds/help.js            — custom help menu
+scripts/cmds/sing.js            — song download (MP3 + cover sticker)
+scripts/cmds/video.js           — video download (MP4)
+scripts/cmds/effect.js          — Messenger send effects
+scripts/cmds/sticker.js         — stickers + music cover card
+scripts/cmds/guard.js           — session guard (admin)
+scripts/cmds/ping.js            — ping/uptime
+scripts/cmds/botinfo.js         — bot info
+scripts/cmds/weather.js         — Open-Meteo weather (v2)
+scripts/cmds/emojimix.js        — Emoji Kitchen mix (v2)
+scripts/cmds/avatar.js          — DiceBear avatar (v2)
+scripts/cmds/dhbc.js            — local word game (v2)
+scripts/cmds/moon.js            — local moon phase (v2)
+scripts/cmds/hubble.js          — NASA Hubble (v2)
+scripts/cmds/gpt.js             — free GPT chat/image (v2)
+scripts/cmds/assets/zkMedia.js  — song/video download engine
+scripts/cmds/assets/zkFca.js    — effects, stickers, cover card, session guard helpers
+scripts/events/zkSession.js     — auto session guard (30 min check)
+fb-chat-api/src/zkTextEffects.js — ZK FCA effect support
+Dockerfile / render.yaml / railway.json / ecosystem.config.js — hosting
+```
+
+## 📝 Notun command banate chaile
+
+`scripts/cmds/` folder e notun `.js` file banao:
+
+```js
+module.exports = {
+  config: {
+    name: "hello",
+    version: "1.0",
+    author: "ZK Zihad",
+    countDown: 5,
+    role: 0,
+    description: { en: "Say hello" },
+    category: "fun",
+    guide: { en: "{pn} — say hello" }
+  },
+  onStart: async function ({ message }) {
+    return message.reply("Hello! 👋 Ami ZK Bot.");
+  }
+};
+```
+
+Bot restart dilei command kaj korbe. `/help` e auto dekhabe.
