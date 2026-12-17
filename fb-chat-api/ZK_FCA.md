@@ -5,6 +5,27 @@ Base: NTKhang's Goat-Bot-V2 / fb-chat-api (LICENSE + Copyright.txt preserved).
 All hardening below keeps the public `api.*` surface backward compatible:
 same function names, signatures and callback conventions.
 
+## Engine selection (v2.3.5)
+
+Login+listen engine is selectable with `ZK_FCA_ENGINE`:
+
+| Value | Engine |
+|---|---|
+| `nx` (default) | fca-nx 7.7.0 via `fb-chat-api/zkEngine.js` adapter |
+| `legacy` | bundled ZK fb-chat-api (this folder's `src/`) |
+
+The adapter preserves the legacy surface: `login({appState})`,
+`zkVerifyMessagingSession()` (fca-nx getSeqID + MQTT healthy),
+`listenMqtt` (`ready` → `zk_listen_healthy`, `account_inactive` →
+session-dead, 90s watchdog → `stop_listen`), `sendMessage` effects
+(love→LOVE, gift→GIFT_WRAP, fire→FIRE, confetti→CELEBRATION;
+magic/sparkles sends plain on nx), typing `end(cb)` contract,
+normalised `getAppState()`, `httpPostFormData` alias. fca-nx
+auto-update/auto-login/remote-control/E2EE are off
+(`fca-config.json`); recovery stays with `zkRecovery`.
+fca-nx is AGPL-3.0-or-later, used unmodified as an npm dependency.
+Details: `CHANGELOG_v2.3.5.md`.
+
 ## Messenger Send Effects
 
 ```js

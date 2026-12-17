@@ -7,6 +7,7 @@ const websocket = require('websocket-stream');
 const HttpsProxyAgent = require('https-proxy-agent');
 const EventEmitter = require('events');
 const zkErrors = require("./zkErrors");
+const zkForensics = require("./zkForensics");
 const { createReconnectController } = require("./zkReconnect");
 
 // ZK FCA hardening (see ZK_FCA.md):
@@ -1010,14 +1011,41 @@ module.exports = function (defaultFuncs, api, ctx) {
 	function logProbeDiagnostic(err) {
 		const classified = zkErrors.classifyError(err);
 		log.error("getSeqId", `probe diagnostic: httpStatus=${probeHttpStatus(err)} fbCode=${classified.code == null ? "none" : classified.code} class=${classified.class} dtsgFound=${ctx.fb_dtsg ? "yes" : "no"} (ZK Bot)`);
+		// ZK v2.3.5: httpStatus=0 meant the probe request itself threw
+		// (or the parsed payload carried no status) — log WHY: error
+		// class/name/scrubbed message + page markers, never bodies.
+		log.error("getSeqId", zkForensics.formatProbeLine({
+			phase: "error",
+			status: probeHttpStatus(err),
+			error: err,
+			dtsgFound: Boolean(ctx.fb_dtsg),
+			fbCode: classified.code == null ? "none" : classified.code,
+			errorClass: classified.class
+		}));
 		return classified;
 	}
 
 	function fetchSeqId() {
 		const probeForm = buildSeqIdProbeForm(ctx);
+		// ZK v2.3.5: keep the RAW response so the probe outcome is
+		// loggable (HTTP status, final pathname, login/checkpoint
+		// markers) instead of collapsing to httpStatus=0 after
+		// parseAndCheckLogin throws the status away.
 		return defaultFuncs
 			.post("https://www.facebook.com/api/graphqlbatch/", ctx.jar, probeForm)
-			.then(utils.parseAndCheckLogin(ctx, defaultFuncs))
+			.then((rawRes) => {
+				const rawBody = rawRes && typeof rawRes.body === "string" ? rawRes.body : "";
+				const finalUrl = (rawRes && rawRes.request && rawRes.request.uri && rawRes.request.uri.href)
+					|| "https://www.facebook.com/api/graphqlbatch/";
+				log.info("getSeqId", zkForensics.formatProbeLine({
+					phase: "response",
+					status: (rawRes && rawRes.statusCode) || 0,
+					finalUrl,
+					html: rawBody,
+					dtsgFound: Boolean(ctx.fb_dtsg)
+				}));
+				return utils.parseAndCheckLogin(ctx, defaultFuncs)(rawRes);
+			})
 			.then((resData) => {
 				if (utils.getType(resData) != "Array") throw { error: "Not logged in", res: resData };
 				if (resData && resData[resData.length - 1].error_results > 0) throw resData[0].o0.errors;

@@ -41,6 +41,8 @@ Dead API gula replace kore free/no-key API bosano hoise:
 ### ⚙️ ZK FCA
 `fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
 
+v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine.js` adapter; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti nx te chole, magic plain jay. Details: **CHANGELOG_v2.3.5.md**
+
 ---
 
 ## 📋 Command list (custom)

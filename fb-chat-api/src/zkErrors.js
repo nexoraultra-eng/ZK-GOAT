@@ -92,6 +92,11 @@ function collectText(err, depth = 0) {
   if (err.error != null && typeof err.error !== "object") parts.push(String(err.error));
   if (err.code) parts.push(String(err.code));
   if (err.type) parts.push(String(err.type));
+  // ZK v2.3.5: fca-nx account_inactive events carry the machine
+  // reason here (verification_required / login_blocked /
+  // not_logged_in / auth_error) — classify on it too.
+  if (err.reason) parts.push(String(err.reason));
+  if (err.zkReason) parts.push(String(err.zkReason));
   if (err.error && typeof err.error === "object") parts.push(collectText(err.error, depth + 1));
   if (err.res && typeof err.res === "object") parts.push(collectText(err.res, depth + 1));
   if (err.detail) parts.push(collectText(err.detail, depth + 1));
@@ -157,7 +162,7 @@ function classifyError(err) {
     message = redactSecrets(err.error || err.message || "Classified error");
   } else if (
     (code != null && FB_CHECKPOINT_CODES.has(code)) ||
-    /checkpoint|account_inactive|account (is )?(locked|disabled|suspended|blocked)|verify your identity|confirm your identity|security check|unusual activity|blocked login|please login and check/.test(text)
+    /checkpoint|account_inactive|verification_required|login_blocked|manual account review|account (is )?(locked|disabled|suspended|blocked)|verify your identity|confirm your identity|security check|unusual activity|blocked login|please login and check/.test(text)
   ) {
     cls = "checkpoint";
     message = "Facebook checkpoint / locked account — browser verification needed";
@@ -171,7 +176,7 @@ function classifyError(err) {
   } else if (
     (code != null && FB_AUTH_CODES.has(code)) ||
     statusCode === 401 ||
-    /not logged in|session (expired|invalid|not accepted)|login required|invalid (session|cookie|token|access token)|error retrieving userid|not authorized|unauthorized|cookie invalid|empty appstate|no api|1357004/.test(text)
+    /not logged in|not_logged_in|auth_error|session (expired|invalid|not accepted)|login required|invalid (session|cookie|token|access token)|error retrieving userid|not authorized|unauthorized|cookie invalid|empty appstate|no api|1357004/.test(text)
   ) {
     cls = "auth";
     message = "Session not accepted (logged out or cookie expired)";
@@ -179,7 +184,7 @@ function classifyError(err) {
     (code != null && FB_TRANSIENT_CODES.has(code)) ||
     (err && typeof err === "object" && NETWORK_CODES.has(String(err.code || ""))) ||
     (statusCode != null && statusCode >= 500) ||
-    /econnreset|econnrefused|etimedout|enotfound|eai_again|socket hang up|network|fetch failed|connection (refused|reset|closed|timed out)|timed? ?out|server unavailable|tms_timeout|mqtt.*(disconnect|closed|offline)|getaddrinfo/.test(text)
+    /econnreset|econnrefused|etimedout|enotfound|eai_again|socket hang up|network|fetch failed|connection (refused|reset|closed|timed out)|timed? ?out|server unavailable|tms_timeout|mqtt.*(disconnect|closed|offline)|getaddrinfo|login_in_progress|login attempt .* already in progress/.test(text)
   ) {
     cls = "network";
     message = statusCode != null && statusCode >= 500

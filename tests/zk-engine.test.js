@@ -1,0 +1,396 @@
+"use strict";
+
+/**
+ * ZK Bot v2.3.5 — fca-nx engine adapter mock tests.
+ *
+ * No real Facebook connection and no real fca-nx load: a fake
+ * fca-nx login/api is injected through createEngineLogin deps.
+ * Covers: engine selection + legacy fallback, login success/failure
+ * classification, appstate normalisation, listen event mapping
+ * (ready/account_inactive/stop_listen/watchdog), session
+ * verification gating, sendMessage effect mapping + plain fallback,
+ * sticker fallback, typing contract, getAppState normalisation.
+ *
+ * Run: node --test tests/zk-engine.test.js
+ */
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
+const path = require("node:path");
+
+const FORK = path.join(__dirname, "..");
+const zkEngine = require(path.join(FORK, "fb-chat-api/zkEngine.js"));
+const zkErrors = require(path.join(FORK, "fb-chat-api/src/zkErrors.js"));
+const { createSessionRecovery } = require(path.join(FORK, "bot/login/zkRecovery.js"));
+
+const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function fakeLog() {
+	const lines = [];
+	return {
+		lines,
+		info: (...a) => lines.push(a.join(" ")),
+		warn: (...a) => lines.push(a.join(" ")),
+		error: (...a) => lines.push(a.join(" "))
+	};
+}
+
+function makeFakeNxApi(overrides = {}) {
+	const api = {
+		_sent: [],
+		_listenCallback: null,
+		_stopped: false,
+		getCurrentUserID: () => "100000000000001",
+		getAppState: () => ([
+			{ key: "c_user", value: "100000000000001", domain: ".facebook.com", path: "/", hostOnly: false, creation: "2026-01-01T00:00:00.000Z", lastAccessed: "2026-01-01T00:00:00.000Z", secure: true, httpOnly: true, expires: "Infinity" },
+			{ key: "xs", value: "fake-xs", domain: ".facebook.com", path: "/", hostOnly: false },
+			{ key: "xs", value: "fake-xs-2", domain: ".facebook.com", path: "/", hostOnly: false },
+			{ key: "datr", value: "fake-datr", domain: ".facebook.com", path: "/" }
+		]),
+		setOptions: (opts) => { api._options = opts; },
+		postFormData: async () => ({ ok: true }),
+		sendMessage: async (msg, threadID) => {
+			api._sent.push({ msg, threadID });
+			return { threadID: String(threadID), messageID: "mid.1" };
+		},
+		sendTypingIndicator: (threadID, isTyping, options, callback) => {
+			api._typing = { threadID, isTyping, options };
+			if (typeof callback === "function") callback(null, true);
+			return Promise.resolve(true);
+		},
+		listenMqtt: (callback) => {
+			api._listenCallback = callback;
+			const emitter = new EventEmitter();
+			emitter.stopListening = (cb) => { api._stopped = true; if (cb) cb(); };
+			emitter.stopListeningAsync = async () => { api._stopped = true; };
+			api.stopListening = emitter.stopListening;
+			return emitter;
+		},
+		...overrides
+	};
+	return api;
+}
+
+function makeEngine({ nxApi, nxError, env = {}, legacyImpl, ...deps } = {}) {
+	const log = fakeLog();
+	const calls = { legacy: 0, nx: 0, nxCredentials: null, nxOptions: null };
+	const legacyLogin = legacyImpl || ((creds, opts, cb) => {
+		calls.legacy++;
+		cb(null, { legacy: true });
+	});
+	const loadNxLogin = () => (creds, opts, cb) => {
+		calls.nx++;
+		calls.nxCredentials = creds;
+		calls.nxOptions = opts;
+		if (nxError) return cb(nxError);
+		cb(null, nxApi);
+	};
+	const engineLogin = zkEngine.createEngineLogin(legacyLogin, {
+		loadNxLogin,
+		env,
+		log,
+		verifyTimeoutMs: deps.verifyTimeoutMs || 500,
+		listenWatchdogMs: deps.listenWatchdogMs || 80
+	});
+	return { engineLogin, calls, log };
+}
+
+const APPSTATE = [
+	{ key: "c_user", value: "100000000000001", domain: "facebook.com", path: "/" },
+	{ name: "xs", value: "fake-xs" },
+	{ key: "empty", value: "" }
+];
+
+/* ---------------- engine selection ---------------- */
+
+test("engine selection: default nx, legacy aliases, invalid → legacy", () => {
+	assert.equal(zkEngine.normalizeEngineName(undefined), "nx");
+	assert.equal(zkEngine.normalizeEngineName(""), "nx");
+	assert.equal(zkEngine.normalizeEngineName("nx"), "nx");
+	assert.equal(zkEngine.normalizeEngineName("fca-nx"), "nx");
+	assert.equal(zkEngine.normalizeEngineName("legacy"), "legacy");
+	assert.equal(zkEngine.normalizeEngineName("bogus"), "legacy");
+});
+
+test("legacy engine delegates untouched", async () => {
+	const { engineLogin, calls } = makeEngine({ env: { ZK_FCA_ENGINE: "legacy" } });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	assert.equal(api.legacy, true);
+	assert.equal(calls.legacy, 1);
+	assert.equal(calls.nx, 0);
+});
+
+test("fca-nx load failure falls back to legacy with sanitised log", async () => {
+	const log = fakeLog();
+	let legacyCalls = 0;
+	const engineLogin = zkEngine.createEngineLogin(
+		(creds, opts, cb) => { legacyCalls++; cb(null, { legacy: true }); },
+		{ loadNxLogin: () => { throw new Error("Cannot find module 'fca-nx'"); }, env: {}, log }
+	);
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	assert.equal(api.legacy, true);
+	assert.equal(legacyCalls, 1);
+	assert.ok(log.lines.some((l) => l.includes("falling back to legacy")));
+	assert.ok(!log.lines.join(" ").includes("fake-xs"), "appstate values never logged");
+});
+
+/* ---------------- login ---------------- */
+
+test("nx login success: appstate normalised, options mapped, api adapted", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin, calls, log } = makeEngine({
+		nxApi,
+		env: {},
+	});
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, { listenEvents: true, autoReconnect: true, logLevel: "error", userAgent: "UA/1" }, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	assert.equal(calls.nx, 1);
+	assert.deepEqual(calls.nxCredentials.appState.map((c) => c.key), ["c_user", "xs"]);
+	assert.equal(calls.nxOptions.listenEvents, true);
+	assert.equal(calls.nxOptions.autoReconnect, false, "zkRecovery owns reconnect");
+	assert.equal(calls.nxOptions.emitReady, true);
+	assert.equal(calls.nxOptions.userAgent, "UA/1");
+	assert.ok(!("logLevel" in calls.nxOptions), "fca-nx rejects unknown options");
+	assert.equal(api.zkEngine, "nx");
+	assert.equal(api.getCurrentUserID(), "100000000000001");
+	assert.equal(typeof api.httpPostFormData, "function", "legacy alias present");
+	assert.equal(typeof api.zkVerifyMessagingSession, "function");
+	assert.ok(!log.lines.join(" ").includes("fake-xs"));
+});
+
+test("nx login failure classification: checkpoint / auth / network", async () => {
+	const cases = [
+		{ err: Object.assign(new Error("Facebook requires manual account review"), { error: "verification_required" }), cls: "checkpoint", dead: true },
+		{ err: new Error("Not logged in"), cls: "auth", dead: true },
+		{ err: Object.assign(new Error("fetch failed"), { code: "ENOTFOUND" }), cls: "network", dead: false },
+		{ err: Object.assign(new Error("A login attempt for this account is already in progress."), { error: "login_in_progress" }), cls: "network", dead: false }
+	];
+	for (const { err, cls, dead } of cases) {
+		const { engineLogin } = makeEngine({ nxError: err, env: {} });
+		const failure = await new Promise((resolve) => {
+			engineLogin({ appState: APPSTATE }, {}, (e) => resolve(e));
+		});
+		assert.equal(failure.zkErrorClass, cls, `class for ${err.message}`);
+		assert.equal(failure.zkSessionDead, dead);
+		assert.ok(!String(failure.message).includes("fake-xs"));
+	}
+});
+
+test("getAppState normalised to legacy shape with dedupe", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const state = api.getAppState();
+	assert.deepEqual(state.map((c) => c.key), ["c_user", "xs", "datr"]);
+	assert.equal(state.find((c) => c.key === "xs").value, "fake-xs-2", "last duplicate wins");
+	assert.ok(state.every((c) => c.domain && c.path && c.creation && c.lastAccessed));
+});
+
+/* ---------------- listen mapping + verification ---------------- */
+
+test("listen mapping: ready → healthy, message passes through", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const events = [];
+	api.listenMqtt((err, event) => events.push({ err, event }));
+	nxApi._listenCallback({ type: "ready", error: null });
+	nxApi._listenCallback(null, { type: "message", threadID: "123", senderID: "456", body: "_ping", messageID: "m1" });
+	assert.equal(events[0].err, null);
+	assert.equal(events[0].event.type, "zk_listen_healthy");
+	assert.equal(events[1].event.body, "_ping");
+	assert.equal(zkErrors.getSessionState().state, "live");
+	assert.equal(api.zkGetEngineState().healthy, true);
+	await api.stopListeningAsync();
+});
+
+test("account_inactive maps to session-dead and drives zkRecovery", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const timers = [];
+	const recovery = createSessionRecovery({
+		relogin: async () => {},
+		setTimeoutFn: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
+		clearTimeoutFn: () => {}
+	});
+	const received = [];
+	api.listenMqtt((err, event) => {
+		received.push({ err, event });
+		if (err && err.zkSessionDead) recovery.reportSessionDead(err.zkErrorClass);
+	});
+	nxApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 1 }, null);
+	nxApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 2 }, null);
+	assert.equal(received.length, 1, "session-dead delivered once per episode");
+	assert.equal(received[0].err.zkSessionDead, true);
+	assert.equal(received[0].err.zkErrorClass, "checkpoint");
+	assert.equal(timers.length, 1);
+	assert.equal(timers[0].ms, 60000, "recovery backoff starts at 1m");
+	assert.equal(zkErrors.getSessionState().state, "dead");
+});
+
+test("stop_listen passes through; watchdog fires when never healthy", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {}, listenWatchdogMs: 40 });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const received = [];
+	api.listenMqtt((err, event) => received.push({ err, event }));
+	await tick(90);
+	assert.equal(received.length, 1);
+	assert.equal(received[0].err.type, "stop_listen");
+	await api.stopListeningAsync();
+});
+
+test("zkVerifyMessagingSession resolves on healthy, rejects auth, times out network", async () => {
+	// healthy
+	{
+		const nxApi = makeFakeNxApi();
+		const { engineLogin } = makeEngine({ nxApi, env: {} });
+		const api = await new Promise((resolve, reject) => {
+			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+		});
+		const verifyPromise = api.zkVerifyMessagingSession();
+		await tick(5);
+		nxApi._listenCallback({ type: "ready", error: null });
+		const result = await verifyPromise;
+		assert.equal(result.verifiedVia, "mqtt");
+		assert.equal(nxApi._stopped, true, "probe listener stopped after verification");
+	}
+	// auth refusal gates startup
+	{
+		const nxApi = makeFakeNxApi();
+		const { engineLogin } = makeEngine({ nxApi, env: {} });
+		const api = await new Promise((resolve, reject) => {
+			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+		});
+		const verifyPromise = api.zkVerifyMessagingSession();
+		await tick(5);
+		nxApi._listenCallback({ type: "account_inactive", reason: "not_logged_in", error: "Not logged in" }, null);
+		await assert.rejects(verifyPromise, (err) => err.zkErrorClass === "auth" && err.zkSessionDead === true);
+	}
+	// timeout is inconclusive network, not session-dead
+	{
+		const nxApi = makeFakeNxApi();
+		const { engineLogin } = makeEngine({ nxApi, env: {}, verifyTimeoutMs: 40 });
+		const api = await new Promise((resolve, reject) => {
+			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+		});
+		await assert.rejects(
+			() => api.zkVerifyMessagingSession(),
+			(err) => err.zkErrorClass === "network" && err.zkSessionDead === false
+		);
+	}
+});
+
+/* ---------------- sendMessage ---------------- */
+
+test("sendMessage effect mapping: legacy names/ids → fca-nx effects, magic plain", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	await api.sendMessage({ body: "hi", effect: "confetti", text_effect_id: "4", text_effect_ids: ["4"] }, "123");
+	await api.sendMessage({ body: "hi", effect: "gift" }, "123");
+	await api.sendMessage({ body: "hi", textEffect: 3 }, "123");
+	await api.sendMessage({ body: "hi", effect: "magic" }, "123");
+	await api.sendMessage("plain string", "123");
+	const effects = nxApi._sent.map((s) => s.msg.effect || null);
+	assert.deepEqual(effects, ["CELEBRATION", "GIFT_WRAP", "FIRE", null, null]);
+	assert.ok(!("text_effect_id" in nxApi._sent[0].msg), "legacy effect keys stripped for fca-nx");
+	assert.equal(nxApi._sent[4].msg.body, "plain string");
+});
+
+test("sendMessage effect failure falls back to plain; auth failure does not", async () => {
+	let attempts = 0;
+	const nxApi = makeFakeNxApi({
+		sendMessage: async (msg, threadID) => {
+			attempts++;
+			nxApi._sent.push({ msg, threadID });
+			if (msg.effect) throw new Error("effect not supported here");
+			return { threadID: String(threadID), messageID: "mid.plain" };
+		}
+	});
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const result = await api.sendMessage({ body: "hi", effect: "love" }, "123");
+	assert.equal(result.messageID, "mid.plain");
+	assert.equal(attempts, 2);
+	assert.equal(nxApi._sent[1].msg.effect, undefined);
+
+	const authApi = makeFakeNxApi({
+		sendMessage: async () => { throw new Error("Not logged in"); }
+	});
+	const { engineLogin: engine2 } = makeEngine({ nxApi: authApi, env: {} });
+	const api2 = await new Promise((resolve, reject) => {
+		engine2({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	await assert.rejects(() => api2.sendMessage({ body: "hi", effect: "love" }, "123"), /Not logged in/);
+	assert.equal(zkErrors.getSessionState().state, "dead");
+});
+
+test("sendMessage sticker+body fallback and attachment size pre-check", async () => {
+	const nxApi = makeFakeNxApi({
+		sendMessage: async (msg, threadID) => {
+			nxApi._sent.push({ msg, threadID });
+			if (msg.sticker) throw new Error("sticker rejected");
+			return { threadID: String(threadID), messageID: "mid.body" };
+		}
+	});
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const result = await api.sendMessage({ body: "🎵", sticker: "369239263222822" }, "123");
+	assert.equal(result.messageID, "mid.body");
+	assert.equal(nxApi._sent[1].msg.sticker, undefined);
+
+	await assert.rejects(
+		() => api.sendMessage({ attachment: { path: "song.mp3", size: 40 * 1024 * 1024 } }, "123"),
+		(err) => err.zkErrorClass === "validation"
+	);
+});
+
+test("typing indicator restores legacy end(cb) contract", async () => {
+	const nxApi = makeFakeNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	let endFn;
+	const end = await new Promise((resolve) => {
+		endFn = api.sendTypingIndicator("123", () => setImmediate(() => resolve(endFn)));
+	});
+	assert.equal(typeof end, "function");
+	assert.equal(nxApi._typing.isTyping, true);
+	await new Promise((resolve) => end(resolve));
+	assert.equal(nxApi._typing.isTyping, false);
+});
+
+test("mapListenSignal unit mapping", () => {
+	assert.equal(zkEngine.mapListenSignal({ type: "ready", error: null }, null).kind, "healthy");
+	assert.equal(zkEngine.mapListenSignal({ type: "account_inactive", reason: "login_blocked" }, null).error.zkErrorClass, "checkpoint");
+	assert.equal(zkEngine.mapListenSignal({ type: "account_inactive", reason: "auth_error" }, null).error.zkErrorClass, "auth");
+	assert.equal(zkEngine.mapListenSignal({ type: "stop_listen", error: "socket closed" }, null).kind, "stop");
+	assert.equal(zkEngine.mapListenSignal({ type: "stop_listen", error: "Not logged in" }, null).kind, "session-dead");
+	assert.equal(zkEngine.mapListenSignal(null, { type: "message", body: "x" }).kind, "event");
+	assert.equal(zkEngine.resolveNxEffect({ effect: "sparkles" }), null);
+	assert.equal(zkEngine.resolveNxEffect({ effect: "LOVE" }), "LOVE");
+	assert.equal(zkEngine.resolveNxEffect({ text_effect_ids: ["2"] }), "GIFT_WRAP");
+});

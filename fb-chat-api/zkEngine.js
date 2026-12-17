@@ -1,0 +1,661 @@
+"use strict";
+
+/**
+ * ZK FCA engine adapter (by ZK Zihad, v2.3.5)
+ *
+ * The bundled legacy fb-chat-api is aging: on Render its login
+ * handshake succeeds but Facebook refuses the session for messaging
+ * (getSeqId 1357004 / probe httpStatus=0, dtsgFound=no) and its
+ * credential POSTs are rejected with bare HTTP 400s. fca-nx 7.x is
+ * the maintained fork whose login/session/MQTT flows track current
+ * Facebook behaviour, so v2.3.5 swaps the login+listen engine to
+ * fca-nx behind this adapter while preserving the exact api.*
+ * surface GoatBot commands and bot/login/login.js already use:
+ *
+ *   - login({ appState }, options, callback) — same signature;
+ *     credential fallback stays in login.js (it produces an
+ *     appstate, then this adapter logs in with it)
+ *   - api.zkVerifyMessagingSession() — verifies via fca-nx's own
+ *     getSeqID + MQTT connect (healthy = /t_ms sync received),
+ *     rejecting auth/checkpoint exactly like the legacy probe so
+ *     login.js recovery wiring is unchanged
+ *   - api.listenMqtt(callback) — fca-nx control signals are mapped
+ *     to the legacy shapes: ready -> { type: "zk_listen_healthy" },
+ *     account_inactive -> session-dead error (zkSessionDead +
+ *     zkErrorClass), stop_listen -> stop_listen; a watchdog emits
+ *     stop_listen if the listener never becomes healthy so login.js
+ *     re-listen/recovery always engages
+ *   - api.sendMessage(msg, threadID, callback, replyToMessage) —
+ *     ZK effect names map to fca-nx effects (love->LOVE,
+ *     gift->GIFT_WRAP, fire->FIRE, confetti->CELEBRATION; magic/
+ *     sparkles has no fca-nx equivalent and sends plain), with the
+ *     legacy plain-send fallback on effect/sticker failure and
+ *     attachment size pre-checks preserved
+ *   - api.sendTypingIndicator(threadID, callback) -> end(cb) —
+ *     legacy contract restored over fca-nx's (threadID, isTyping)
+ *   - api.getAppState() normalised to the legacy key/value shape;
+ *     api.httpPostFormData aliased to fca-nx postFormData;
+ *     api.stopListening/stopListeningAsync always present
+ *
+ * Engine selection: ZK_FCA_ENGINE=legacy|nx (default nx). If the
+ * fca-nx package fails to load on a host (native module issue), the
+ * adapter logs a sanitised summary and falls back to the legacy
+ * engine instead of crashing. fca-nx's own auto-update, credential
+ * auto-login, remote control and E2EE are disabled via
+ * fca-config.json — session recovery remains owned by
+ * bot/login/zkRecovery.js (autoReconnect is forced off unless
+ * ZK_FCA_AUTO_RECONNECT=1).
+ *
+ * SECURITY: appstate/cookie VALUES are never logged here — only
+ * key names, counts, classes and sanitised messages.
+ */
+
+const { EventEmitter } = require("events");
+const zkErrors = require("./src/zkErrors");
+const zkForensics = require("./src/zkForensics");
+const { getTextEffectId } = require("./src/zkTextEffects");
+const { scrubString } = require("../logger/zkSanitize.js");
+
+const NX_EFFECT_NAMES = new Set([
+	"LOVE", "GIFT_WRAP", "CELEBRATION", "FIRE",
+	"AVATAR_LOVE", "AVATAR_ANGER", "AVATAR_LAUGH", "AVATAR_CRY"
+]);
+
+// Legacy ZK effect ids (zkTextEffects): 1 love, 2 gift, 3 fire,
+// 4 confetti, 5 sparkles/magic. fca-nx ids differ (FIRE=4,
+// CELEBRATION=3) and it has no sparkles equivalent.
+const NX_EFFECT_BY_LEGACY_ID = {
+	"1": "LOVE",
+	"2": "GIFT_WRAP",
+	"3": "FIRE",
+	"4": "CELEBRATION"
+};
+
+const NX_EFFECT_BY_NAME = {
+	love: "LOVE",
+	hearts: "LOVE",
+	heart: "LOVE",
+	gift: "GIFT_WRAP",
+	present: "GIFT_WRAP",
+	box: "GIFT_WRAP",
+	giftbox: "GIFT_WRAP",
+	gift_wrap: "GIFT_WRAP",
+	fire: "FIRE",
+	flame: "FIRE",
+	hot: "FIRE",
+	confetti: "CELEBRATION",
+	party: "CELEBRATION",
+	celebrate: "CELEBRATION",
+	celebration: "CELEBRATION"
+	// magic / sparkles / star: no fca-nx equivalent -> plain send
+};
+
+const LEGACY_EFFECT_KEYS = [
+	"text_effect_ids", "textEffect", "text_effect", "text_effect_id",
+	"textEffectId", "textEffectID", "effect_id", "effectID",
+	"text_effect_name", "effectName", "effect_name"
+];
+
+function normalizeEngineName(value) {
+	if (value == null || String(value).trim() === "") return "nx";
+	const v = String(value).trim().toLowerCase();
+	if (["nx", "fca-nx", "fcanx", "new"].includes(v)) return "nx";
+	if (["legacy", "old", "classic", "zk"].includes(v)) return "legacy";
+	return "legacy";
+}
+
+function resolveNxEffect(msg) {
+	if (!msg || typeof msg !== "object") return null;
+	if (typeof msg.effect === "string") {
+		const raw = msg.effect.trim();
+		if (NX_EFFECT_NAMES.has(raw.toUpperCase())) return raw.toUpperCase();
+		const byName = NX_EFFECT_BY_NAME[raw.toLowerCase()];
+		if (byName) return byName;
+	}
+	const legacyId = getTextEffectId(msg);
+	if (legacyId && NX_EFFECT_BY_LEGACY_ID[legacyId]) return NX_EFFECT_BY_LEGACY_ID[legacyId];
+	return null;
+}
+
+function normalizeAppState(appState) {
+	if (typeof appState === "string") {
+		return appState.split(";").map((pair) => {
+			const eq = pair.indexOf("=");
+			if (eq <= 0) return null;
+			return {
+				key: pair.slice(0, eq).trim(),
+				value: pair.slice(eq + 1).trim(),
+				domain: "facebook.com",
+				path: "/"
+			};
+		}).filter((c) => c && c.key && c.value);
+	}
+	if (!Array.isArray(appState)) return appState;
+	return appState
+		.filter((c) => c && (c.key || c.name) && c.value != null && String(c.value) !== "")
+		.map((c) => {
+			const out = {
+				key: String(c.key || c.name),
+				value: String(c.value),
+				domain: c.domain || "facebook.com",
+				path: c.path || "/",
+				hostOnly: Boolean(c.hostOnly)
+			};
+			if (c.creation) out.creation = c.creation;
+			if (c.lastAccessed) out.lastAccessed = c.lastAccessed;
+			if (c.expires) out.expires = c.expires;
+			if (c.secure != null) out.secure = Boolean(c.secure);
+			if (c.httpOnly != null) out.httpOnly = Boolean(c.httpOnly);
+			return out;
+		});
+}
+
+function normalizeGetAppState(raw) {
+	if (!Array.isArray(raw)) return [];
+	const byKey = new Map();
+	for (const c of raw) {
+		if (!c || !(c.key || c.name) || c.value == null || String(c.value) === "") continue;
+		const item = {
+			key: String(c.key || c.name),
+			value: String(c.value),
+			domain: c.domain || "facebook.com",
+			path: c.path || "/",
+			hostOnly: Boolean(c.hostOnly),
+			creation: c.creation || new Date().toISOString(),
+			lastAccessed: c.lastAccessed || new Date().toISOString()
+		};
+		if (c.expires) item.expires = c.expires instanceof Date ? c.expires.toISOString() : String(c.expires);
+		if (c.secure != null) item.secure = Boolean(c.secure);
+		if (c.httpOnly != null) item.httpOnly = Boolean(c.httpOnly);
+		byKey.set(`${item.key}|${item.domain}|${item.path}`, item);
+	}
+	return [...byKey.values()];
+}
+
+function mapNxOptions(options, env = process.env) {
+	const src = options && typeof options === "object" ? options : {};
+	const out = {};
+	for (const key of ["online", "selfListen", "selfListenEvent", "listenEvents", "listenTyping", "updatePresence", "forceLogin", "autoMarkRead"]) {
+		if (typeof src[key] === "boolean") out[key] = src[key];
+	}
+	if (typeof src.userAgent === "string" && src.userAgent) out.userAgent = src.userAgent;
+	if (typeof src.proxy === "string" && src.proxy) out.proxy = src.proxy;
+	// ZK recovery (bot/login/zkRecovery.js) owns re-login backoff;
+	// fca-nx internal reconnect would double-drive recovery.
+	out.autoReconnect = env && env.ZK_FCA_AUTO_RECONNECT === "1" ? Boolean(src.autoReconnect) : false;
+	// Healthy-listen detection depends on the ready signal.
+	out.emitReady = true;
+	return out;
+}
+
+function sessionDeadError(reason, detail) {
+	let cls;
+	if (reason === "verification_required" || reason === "login_blocked") cls = "checkpoint";
+	else if (reason === "not_logged_in" || reason === "auth_error") cls = "auth";
+	else cls = zkErrors.classifyError({ error: detail || reason || "" }).class;
+	if (cls !== "auth" && cls !== "checkpoint") cls = "auth";
+	return {
+		type: "account_inactive",
+		error: cls === "checkpoint" ? "Checkpoint / verification required" : "Not logged in",
+		zkErrorClass: cls,
+		zkSessionDead: true,
+		zkReason: reason || null
+	};
+}
+
+function classifyNxLoginError(err) {
+	const classified = zkErrors.classifyError(err);
+	const summary = zkForensics.summarizeError(err);
+	const safe = new Error(classified.message || "Facebook login failed");
+	safe.name = classified.class === "checkpoint" ? "CHECKPOINT"
+		: classified.class === "auth" ? "NOT_LOGGED_IN"
+			: (summary.errorName || "Error");
+	safe.error = classified.message;
+	safe.zkErrorClass = classified.class;
+	safe.zkSessionDead = classified.class === "auth" || classified.class === "checkpoint";
+	safe.code = classified.code;
+	safe.zkErrorName = summary.errorName;
+	safe.zkErrorMessage = summary.errorMessage;
+	return safe;
+}
+
+/**
+ * Map one fca-nx listen callback invocation to the legacy shapes
+ * bot/login/login.js consumes. Returns { kind, error, event } with
+ * kind: healthy | session-dead | stop | error | event.
+ */
+function mapListenSignal(err, event) {
+	if ((err && err.type === "ready") || (event && event.type === "ready"))
+		return { kind: "healthy", error: null, event: { type: "zk_listen_healthy", engine: "nx" } };
+	if (err && err.type === "account_inactive")
+		return { kind: "session-dead", error: sessionDeadError(err.reason, err.error), event: null };
+	if (event && event.type === "account_inactive")
+		return { kind: "session-dead", error: sessionDeadError(event.reason, event.error), event: null };
+	if (err && err.type === "stop_listen") {
+		const classified = zkErrors.classifyError(err);
+		if (classified.class === "auth" || classified.class === "checkpoint")
+			return { kind: "session-dead", error: sessionDeadError(null, err.error), event: null };
+		return {
+			kind: "stop",
+			error: {
+				type: "stop_listen",
+				error: scrubString(String(err.error || "Connection refused: Server unavailable")).slice(0, 160),
+				zkErrorClass: classified.class
+			},
+			event: null
+		};
+	}
+	if (err) {
+		const classified = zkErrors.classifyError(err);
+		if (classified.class === "auth" || classified.class === "checkpoint")
+			return { kind: "session-dead", error: sessionDeadError(err.reason || err.zkReason, err.error || err.message), event: null };
+		return {
+			kind: "error",
+			error: { error: classified.message, zkErrorClass: classified.class, code: classified.code },
+			event: null
+		};
+	}
+	return { kind: "event", error: null, event };
+}
+
+function fallbackHelps(classified) {
+	return classified.class !== "auth"
+		&& classified.class !== "checkpoint"
+		&& classified.class !== "rate-limit";
+}
+
+function adaptApi(api, deps = {}) {
+	const env = deps.env || process.env;
+	const log = deps.log || require("npmlog");
+	const verifyTimeoutMs = deps.verifyTimeoutMs || 60000;
+	const listenWatchdogMs = deps.listenWatchdogMs || 90000;
+
+	const rawListen = typeof api.listenMqtt === "function" ? api.listenMqtt : null;
+	const rawSend = typeof api.sendMessage === "function" ? api.sendMessage : null;
+	const rawGetAppState = typeof api.getAppState === "function" ? api.getAppState : null;
+	const rawSetOptions = typeof api.setOptions === "function" ? api.setOptions : null;
+	const rawTyping = typeof api.sendTypingIndicator === "function" ? api.sendTypingIndicator : null;
+	const rawGetCurrentUserID = typeof api.getCurrentUserID === "function" ? api.getCurrentUserID : null;
+
+	const state = {
+		activeCallback: null,
+		activeEmitter: null,
+		rawEmitter: null,
+		rawStop: null,
+		healthy: false,
+		deadNotified: false,
+		stopped: true,
+		watchdog: null
+	};
+
+	api.zkEngine = "nx";
+
+	if (!api.httpPostFormData && typeof api.postFormData === "function")
+		api.httpPostFormData = api.postFormData;
+
+	api.getCurrentUserID = function () {
+		if (rawGetCurrentUserID) {
+			const id = rawGetCurrentUserID.call(api);
+			if (id != null && String(id) !== "") return String(id);
+		}
+		const appState = normalizeGetAppState(rawGetAppState ? rawGetAppState.call(api) : []);
+		const c = appState.find((x) => x.key === "c_user" || x.key === "i_user");
+		return c ? String(c.value) : "";
+	};
+
+	api.getAppState = function () {
+		return normalizeGetAppState(rawGetAppState ? rawGetAppState.call(api) : []);
+	};
+
+	api.setOptions = function (options) {
+		if (rawSetOptions) rawSetOptions(mapNxOptions(options, env));
+	};
+
+	api.sendTypingIndicator = function (threadID, callback) {
+		let called = false;
+		const done = (err) => {
+			if (called) return;
+			called = true;
+			try { if (typeof callback === "function") callback(err || null); } catch (_) { /* typing must not crash commands */ }
+		};
+		if (!rawTyping || !threadID) {
+			done(null);
+			return function end(cb) { if (typeof cb === "function") cb(null); };
+		}
+		try {
+			const p = rawTyping.call(api, threadID, true, { duration: 3000, autoStop: false }, (err) => done(err));
+			if (p && typeof p.catch === "function") p.catch((err) => done(err));
+		} catch (err) {
+			done(err);
+		}
+		return function end(cb) {
+			try {
+				const p2 = rawTyping.call(api, threadID, false, {}, () => {});
+				if (p2 && typeof p2.catch === "function") p2.catch(() => {});
+			} catch (_) { /* best effort */ }
+			if (typeof cb === "function") cb(null);
+		};
+	};
+
+	function normalizeOutgoing(msg) {
+		const source = typeof msg === "string" ? { body: msg } : (msg && typeof msg === "object" ? msg : { body: msg });
+		const effectName = resolveNxEffect(source);
+		const out = { ...source };
+		for (const key of LEGACY_EFFECT_KEYS) delete out[key];
+		if (effectName) out.effect = effectName;
+		else delete out.effect;
+		return { out, effectName };
+	}
+
+	async function doSend(msg, threadID, replyToMessage, isSingleUser) {
+		if (!rawSend) {
+			const err = new Error("fca-nx sendMessage is unavailable");
+			err.zkErrorClass = "unknown";
+			throw err;
+		}
+		const { out, effectName } = normalizeOutgoing(msg);
+		if (out.attachment) {
+			const validation = zkErrors.validateAttachments(out.attachment);
+			if (!validation.ok) {
+				const err = new Error(validation.error);
+				err.zkErrorClass = "validation";
+				throw err;
+			}
+		}
+		try {
+			const result = await rawSend.call(api, out, threadID, null, replyToMessage, isSingleUser);
+			if (result && typeof result === "object" && !result.threadID && threadID != null)
+				result.threadID = String(threadID);
+			return result;
+		} catch (err) {
+			const classified = zkErrors.classifyError(err);
+			if (err && typeof err === "object" && !err.zkErrorClass) {
+				try { err.zkErrorClass = classified.class; } catch (_) { /* frozen error */ }
+			}
+			if (classified.class === "auth" || classified.class === "checkpoint")
+				zkErrors.setSessionState("dead", classified.class);
+			if (effectName && fallbackHelps(classified)) {
+				log.warn("sendMessage", `Effect send failed [${classified.class}] — falling back to plain send (ZK Bot)`);
+				const plain = { ...out };
+				delete plain.effect;
+				return rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
+			}
+			if (out.sticker && out.body && fallbackHelps(classified)) {
+				log.warn("sendMessage", `Sticker send failed [${classified.class}] — falling back to plain body (ZK Bot)`);
+				const plain = { ...out };
+				delete plain.sticker;
+				return rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
+			}
+			throw err;
+		}
+	}
+
+	api.sendMessage = function (msg, threadID, callback, replyToMessage, isSingleUser) {
+		const promise = doSend(msg, threadID, replyToMessage, isSingleUser);
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
+	};
+
+	function clearWatchdog() {
+		if (state.watchdog) {
+			clearTimeout(state.watchdog);
+			state.watchdog = null;
+		}
+	}
+
+	function deliver(err, event) {
+		if (state.stopped || typeof state.activeCallback !== "function") return;
+		const mapped = mapListenSignal(err, event);
+		if (mapped.kind === "healthy") {
+			if (!state.healthy) {
+				state.healthy = true;
+				zkErrors.setSessionState("live", null);
+				clearWatchdog();
+				state.activeCallback(null, mapped.event);
+			}
+			return;
+		}
+		if (mapped.kind === "session-dead") {
+			zkErrors.setSessionState("dead", mapped.error.zkErrorClass);
+			clearWatchdog();
+			if (!state.deadNotified) {
+				state.deadNotified = true;
+				state.activeCallback(mapped.error, null);
+			}
+			return;
+		}
+		if (mapped.kind === "stop") {
+			clearWatchdog();
+			state.activeCallback(mapped.error, null);
+			return;
+		}
+		if (mapped.kind === "error") {
+			state.activeCallback(mapped.error, null);
+			return;
+		}
+		// A normal event also proves the session was accepted.
+		if (!state.healthy) {
+			state.healthy = true;
+			zkErrors.setSessionState("live", null);
+			clearWatchdog();
+			state.activeCallback(null, { type: "zk_listen_healthy", engine: "nx" });
+		}
+		state.activeCallback(null, mapped.event);
+	}
+
+	function startWatchdog() {
+		clearWatchdog();
+		state.watchdog = setTimeout(() => {
+			state.watchdog = null;
+			if (state.stopped || state.healthy || state.deadNotified) return;
+			log.warn("listenMqtt", "fca-nx listener did not become healthy in time — signalling stop_listen for re-listen/recovery (ZK Bot)");
+			if (typeof state.activeCallback === "function")
+				state.activeCallback({ type: "stop_listen", error: "Connection refused: Server unavailable", zkErrorClass: "network" }, null);
+		}, listenWatchdogMs);
+		if (state.watchdog && typeof state.watchdog.unref === "function") state.watchdog.unref();
+	}
+
+	function stopActive(cb) {
+		state.stopped = true;
+		clearWatchdog();
+		let doneCalled = false;
+		const done = () => {
+			if (doneCalled) return;
+			doneCalled = true;
+			if (typeof cb === "function") cb();
+		};
+		try {
+			if (state.rawEmitter && typeof state.rawEmitter.stopListening === "function")
+				state.rawEmitter.stopListening(done);
+			else if (typeof state.rawStop === "function")
+				state.rawStop(done);
+			else if (typeof api.stopListenMqtt === "function")
+				api.stopListenMqtt(done);
+			else done();
+		} catch (_) {
+			done();
+		}
+		// Never hang shutdown on a stuck emitter.
+		const guard = setTimeout(done, 5000);
+		if (guard && typeof guard.unref === "function") guard.unref();
+	}
+
+	function zkListenMqtt(callback) {
+		const emitter = new EventEmitter();
+		emitter.stopListening = (cb) => stopActive(cb);
+		emitter.stopListeningAsync = () => new Promise((resolve) => stopActive(resolve));
+		if (typeof callback !== "function") {
+			callback = (err, event) => {
+				if (err) emitter.emit("error", err);
+				else emitter.emit("message", event);
+			};
+		}
+		state.stopped = false;
+		state.healthy = false;
+		state.deadNotified = false;
+		state.activeCallback = callback;
+		state.activeEmitter = emitter;
+		state.rawEmitter = null;
+		state.rawStop = null;
+		if (!rawListen) {
+			deliver(new Error("fca-nx listenMqtt is unavailable"), null);
+			return emitter;
+		}
+		try {
+			state.rawEmitter = rawListen.call(api, (err, event) => deliver(err, event));
+		} catch (err) {
+			deliver(err, null);
+			return emitter;
+		}
+		// fca-nx installs its own api.stopListening during listen;
+		// capture it for stopActive, then restore the adapter's.
+		if (typeof api.stopListening === "function" && api.stopListening !== emitter.stopListening)
+			state.rawStop = api.stopListening;
+		api.stopListening = (cb) => stopActive(cb);
+		api.stopListeningAsync = () => new Promise((resolve) => stopActive(resolve));
+		startWatchdog();
+		return emitter;
+	}
+
+	api.listenMqtt = zkListenMqtt;
+	api.listen = zkListenMqtt;
+	api.stopListening = (cb) => stopActive(cb);
+	api.stopListeningAsync = () => new Promise((resolve) => stopActive(resolve));
+
+	api.zkVerifyMessagingSession = function (callback) {
+		const promise = new Promise((resolve, reject) => {
+			if (state.activeEmitter && state.healthy && !state.stopped) {
+				resolve({ seqId: null, engine: "nx", verifiedVia: "mqtt" });
+				return;
+			}
+			let settled = false;
+			const finish = (err, value) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				stopActive(() => {
+					if (err) reject(err);
+					else resolve(value);
+				});
+			};
+			const timer = setTimeout(() => {
+				const err = new Error("Messaging session verification timed out (fca-nx listener did not become healthy)");
+				err.zkErrorClass = "network";
+				err.zkSessionDead = false;
+				finish(err);
+			}, verifyTimeoutMs);
+			if (timer && typeof timer.unref === "function") timer.unref();
+			zkListenMqtt((err, event) => {
+				if (err) {
+					const cls = err.zkErrorClass || zkErrors.classifyError(err).class;
+					const wrapped = new Error(err.error || err.message || "Session verification failed");
+					wrapped.zkErrorClass = cls;
+					wrapped.zkSessionDead = cls === "auth" || cls === "checkpoint";
+					finish(wrapped);
+					return;
+				}
+				if (event && event.type === "zk_listen_healthy") {
+					zkErrors.setSessionState("live", null);
+					finish(null, { seqId: null, engine: "nx", verifiedVia: "mqtt" });
+				}
+			});
+		});
+		if (typeof callback === "function") {
+			promise.then((v) => callback(null, v), (e) => callback(e));
+			return undefined;
+		}
+		return promise;
+	};
+
+	api.zkGetEngineState = function () {
+		return {
+			engine: "nx",
+			healthy: state.healthy,
+			deadNotified: state.deadNotified,
+			listening: Boolean(state.activeEmitter && !state.stopped)
+		};
+	};
+
+	return api;
+}
+
+function createEngineLogin(legacyLogin, deps = {}) {
+	const env = deps.env || process.env;
+	const log = deps.log || require("npmlog");
+	const loadNxLogin = typeof deps.loadNxLogin === "function"
+		? deps.loadNxLogin
+		: () => require("fca-nx");
+
+	return function engineLogin(credentials, options, callback) {
+		if (typeof options === "function") {
+			callback = options;
+			options = {};
+		}
+		let returnPromise;
+		if (typeof callback !== "function") {
+			returnPromise = new Promise((resolve, reject) => {
+				callback = (err, api) => (err ? reject(err) : resolve(api));
+			});
+		}
+		const engine = normalizeEngineName(env.ZK_FCA_ENGINE);
+		log.info("zkEngine", `FCA engine: ${engine} (ZK_FCA_ENGINE=${env.ZK_FCA_ENGINE || "default"}) (ZK Bot)`);
+		if (engine === "legacy") {
+			const legacyResult = legacyLogin(credentials, options, callback);
+			return returnPromise || legacyResult;
+		}
+		let nxModule;
+		try {
+			nxModule = loadNxLogin();
+		} catch (loadErr) {
+			const summary = zkForensics.summarizeError(loadErr);
+			log.error("zkEngine", `fca-nx failed to load [${summary.errorClass}] ${summary.errorName}: ${summary.errorMessage} — falling back to legacy engine (ZK Bot)`);
+			const legacyResult = legacyLogin(credentials, options, callback);
+			return returnPromise || legacyResult;
+		}
+		const nxLogin = (nxModule && (nxModule.login || nxModule.default)) || nxModule;
+		if (typeof nxLogin !== "function") {
+			log.error("zkEngine", "fca-nx module has no login function — falling back to legacy engine (ZK Bot)");
+			const legacyResult = legacyLogin(credentials, options, callback);
+			return returnPromise || legacyResult;
+		}
+		const src = credentials && typeof credentials === "object" ? credentials : {};
+		const nxCredentials = {};
+		if (src.appState != null) nxCredentials.appState = normalizeAppState(src.appState);
+		else if (src.Cookie) nxCredentials.Cookie = src.Cookie;
+		else if (src.email && src.password) {
+			nxCredentials.email = src.email;
+			nxCredentials.password = src.password;
+		}
+		const keyNames = Array.isArray(nxCredentials.appState)
+			? nxCredentials.appState.map((c) => c.key).filter(Boolean)
+			: [];
+		log.info("zkEngine", `fca-nx login with appstate keys: ${keyNames.join(", ") || "(none)"} (values not logged) (ZK Bot)`);
+		nxLogin(nxCredentials, mapNxOptions(options, env), (err, api) => {
+			if (err) return callback(classifyNxLoginError(err));
+			try {
+				adaptApi(api, deps);
+			} catch (adaptErr) {
+				const summary = zkForensics.summarizeError(adaptErr);
+				log.error("zkEngine", `fca-nx adapter failed [${summary.errorClass}] ${summary.errorName}: ${summary.errorMessage} (ZK Bot)`);
+				return callback(classifyNxLoginError(adaptErr));
+			}
+			log.info("zkEngine", "fca-nx login OK — adapter active (ZK Bot)");
+			return callback(null, api);
+		});
+		return returnPromise;
+	};
+}
+
+module.exports = {
+	createEngineLogin,
+	adaptApi,
+	normalizeEngineName,
+	normalizeAppState,
+	normalizeGetAppState,
+	mapNxOptions,
+	resolveNxEffect,
+	mapListenSignal,
+	classifyNxLoginError,
+	sessionDeadError
+};

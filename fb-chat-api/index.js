@@ -3,6 +3,10 @@
 const utils = require("./utils");
 const cheerio = require("cheerio");
 const log = require("npmlog");
+// ZK Bot v2.3.5: homepage/probe forensics + safe error summaries so a
+// failed login never collapses to a bare status=0 again.
+const zkForensics = require("./src/zkForensics");
+const { safeErrorMessage } = require("../logger/zkSanitize.js");
 
 let checkVerified = null;
 
@@ -529,6 +533,20 @@ function loginHelper(appState, email, password, globalOptions, callback, prCallb
 		.then(res => checkAndFixErr(res))
 		.then(function (res) {
 			const html = res.body;
+			// ZK Bot v2.3.5: log the homepage outcome that feeds
+			// makeDefaults (status, final pathname, loginForm /
+			// checkpoint / dtsgFound / loggedInMarkers) so a probe
+			// failure with dtsgFound=no can be traced to what
+			// Facebook actually served. Flags only — no body/tokens.
+			try {
+				const hasCUser = utils.getAppState(jar).some((c) => c && c.key === "c_user" && c.value);
+				log.info("login", zkForensics.formatHomepageLine({
+					status: res.statusCode || 0,
+					finalUrl: (res.request && res.request.uri && res.request.uri.href) || "https://www.facebook.com/",
+					html,
+					hasCUser
+				}));
+			} catch (_) { /* diagnostics must never break login */ }
 			const stuff = buildAPI(globalOptions, html, jar);
 			ctx = stuff[0];
 			api = stuff[2];
@@ -555,7 +573,13 @@ function loginHelper(appState, email, password, globalOptions, callback, prCallb
 			return callback(null, api);
 		})
 		.catch(function (e) {
-			log.error("login", e.error || e);
+			// ZK Bot v2.3.5: never log the raw error object (HTTP
+			// libraries attach request/response data). Log the
+			// homepage-fetch outcome + a sanitised summary instead.
+			try {
+				log.error("login", zkForensics.formatHomepageLine({ error: e, finalUrl: "https://www.facebook.com/" }));
+			} catch (_) { /* diagnostics must never break login */ }
+			log.error("login", safeErrorMessage(e));
 			callback(e);
 		});
 }
@@ -605,4 +629,12 @@ function login(loginData, options, callback) {
 	return returnPromise;
 }
 
-module.exports = login;
+// ZK Bot v2.3.5: engine selection. Default is the fca-nx adapter
+// (fb-chat-api/zkEngine.js); ZK_FCA_ENGINE=legacy restores this
+// bundled engine. The legacy login stays exported for the adapter's
+// fallback path and for tests.
+const { createEngineLogin } = require("./zkEngine");
+const engineLogin = createEngineLogin(login);
+module.exports = engineLogin;
+module.exports.login = engineLogin;
+module.exports.legacyLogin = login;

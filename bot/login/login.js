@@ -413,7 +413,14 @@ async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { }
 		catch (mbasicErr) {
 			logDiagnostics(mbasicErr);
 			const mbasicClass = mbasicErr && mbasicErr.zkClass;
-			if (mbasicClass !== "unknown" && mbasicClass !== "checkpoint" && mbasicErr.name !== "LOGIN_FAILED")
+			// v2.3.5: a generic 400 rejection / missing-field outcome
+			// on mbasic may be flow-specific (stale hidden fields), so
+			// the www flow still gets its one attempt. Wrong-password,
+			// 2FA and rate-limit outcomes would only repeat — or make
+			// throttling worse — on www, so they stop here.
+			const tryWww = ["unknown", "checkpoint", "login-rejected", "missing-field"].includes(mbasicClass)
+				|| mbasicErr.name === "LOGIN_FAILED";
+			if (!tryWww)
 				throw mbasicErr;
 			log.warn("LOGIN FACEBOOK", "mbasic credential login did not complete — trying the www.facebook.com login flow. (ZK Bot)");
 			appState = await loginMbasic.loginWww(credentialOptions);
@@ -1010,7 +1017,7 @@ async function startBot(loginWithEmail) {
 			if (typeof api.zkVerifyMessagingSession === "function") {
 				try {
 					await api.zkVerifyMessagingSession();
-					log.info("LOGIN FACEBOOK", "Session verified for messaging (getSeqId probe OK). (ZK Bot)");
+					log.info("LOGIN FACEBOOK", "Session verified for messaging (probe OK). (ZK Bot)");
 					getCredentialFallback().resetCycle();
 				}
 				catch (verifyErr) {

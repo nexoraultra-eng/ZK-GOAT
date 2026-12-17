@@ -1,1 +1,7 @@
-{"description":"ZK FCA - custom fb-chat-api layer for ZK Bot v2 (based on Goat-Bot-V2 by NTKhang)","license":"MIT","main":"index.js","name":"fb-chat-api","version":"2.1.0"}
+{
+  "description": "ZK FCA - custom fb-chat-api layer for ZK Bot v2 (based on Goat-Bot-V2 by NTKhang)",
+  "license": "MIT",
+  "main": "index.js",
+  "name": "fb-chat-api",
+  "version": "2.3.5"
+}

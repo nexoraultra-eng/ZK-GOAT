@@ -117,6 +117,17 @@ function createCredentialFallback(options = {}) {
 				log("Facebook rejected the email/password on credential login — check FB_EMAIL/FB_PASSWORD in the host Variables (bot account email or phone + current password), then redeploy. (ZK Bot)");
 			else if (checkpointLike)
 				log("Checkpoint/2FA detected on credential login — approve it in the Facebook app on the bot account ('This was me' / enter the code), then redeploy/restart; the cookie path will keep retrying meanwhile. (ZK Bot)");
+			else if (zkClass === "login-rejected")
+				// v2.3.5 forensics: HTTP 400 at /login/ with no
+				// checkpoint/2FA/error markers — Facebook rejected
+				// the login POST itself (stale hidden form fields
+				// or a datacenter-IP login block). There is nothing
+				// to approve in the app for this class.
+				log("Credential login POST was rejected by Facebook (HTTP 400, no checkpoint markers) — this is a generic login rejection, not an approvable checkpoint. The cookie path will keep retrying; a fresh cookie export or a different host IP is the fix if it persists. (ZK Bot)");
+			else if (zkClass === "missing-field")
+				log("Credential login failed on a missing/invalid form field — the login form flow changed; falling back to cookie recovery. (ZK Bot)");
+			else if (zkClass === "rate-limit")
+				log("Credential login was rate-limited by Facebook — backing off to cookie recovery; avoid repeated password attempts. (ZK Bot)");
 			else
 				log(`Credential login failed [${cls}] — falling back to cookie recovery. (ZK Bot)`);
 			return { attempted: true, success: false, errorClass: wrongPassword ? "auth" : cls };

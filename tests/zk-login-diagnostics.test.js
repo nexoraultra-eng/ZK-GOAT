@@ -296,3 +296,122 @@ test("probeHttpStatus reads status from common error shapes", () => {
 	assert.equal(probeHttpStatus(new Error("x")), 0);
 	assert.equal(probeHttpStatus(null), 0);
 });
+
+/* ---------------- v2.3.5: 400-response forensics ---------------- */
+
+const zkForensics = require(path.join(FORK, "fb-chat-api/src/zkForensics.js"));
+
+test("bare HTTP 400 at /login/ → login-rejected, not checkpoint", () => {
+	const m = diag.collectMarkers({
+		finalUrl: "https://mbasic.facebook.com/login/",
+		html: "<html><head><title>Log in to Facebook</title></head><body>Log in</body></html>",
+		status: 400,
+		hasCUser: false
+	});
+	assert.equal(m.checkpoint, false);
+	assert.equal(m.twoFactor, false);
+	assert.equal(m.loginError, false);
+	assert.equal(m.genericRejection, true);
+	assert.equal(m.title, "Log in to Facebook");
+	assert.equal(diag.classifyMarkers(m), "login-rejected");
+	const line = diag.formatMarkerLine(m, "mbasic");
+	assert.match(line, /status=400 path=\/login\/ checkpoint=no 2fa=no loginError=no saveDevice=no c_user=no class=login-rejected/);
+	assert.match(line, /title="Log in to Facebook"/);
+});
+
+test("400 with confirm-identity markers → checkpoint interstitial", () => {
+	const m = diag.collectMarkers({
+		finalUrl: "https://www.facebook.com/login/",
+		html: "<title>Checkpoint</title><p>Confirm your identity to continue. Was this you?</p>",
+		status: 400,
+		hasCUser: false
+	});
+	assert.equal(m.confirmIdentity, true);
+	assert.equal(m.suspicious, true);
+	assert.equal(diag.classifyMarkers(m), "checkpoint");
+});
+
+test("400 with login-approvals markers → two-factor", () => {
+	const m = diag.collectMarkers({
+		finalUrl: "https://www.facebook.com/login/",
+		html: "<title>Login approvals</title><p>Enter the code from your authentication app</p>",
+		status: 400,
+		hasCUser: false
+	});
+	assert.equal(m.loginApprovals, true);
+	assert.equal(diag.classifyMarkers(m), "two-factor");
+});
+
+test("400 missing-field and rate-limit phrases classify distinctly", () => {
+	const missing = diag.collectMarkers({
+		finalUrl: "https://mbasic.facebook.com/login/",
+		html: "<title>Error</title><p>Invalid request: a required field is missing. Please fill in all fields.</p>",
+		status: 400,
+		hasCUser: false
+	});
+	assert.equal(missing.missingField, true);
+	assert.equal(diag.classifyMarkers(missing), "missing-field");
+	const limited = diag.collectMarkers({
+		finalUrl: "https://mbasic.facebook.com/login/",
+		html: "<title>Temporarily blocked</title><p>Too many attempts. Try again later.</p>",
+		status: 400,
+		hasCUser: false
+	});
+	assert.equal(limited.rateLimit, true);
+	assert.equal(diag.classifyMarkers(limited), "rate-limit");
+	const incorrect = diag.collectMarkers({
+		finalUrl: "https://www.facebook.com/login/",
+		html: "<title>Log in</title><p>The password you entered is incorrect.</p>",
+		status: 400,
+		hasCUser: false
+	});
+	assert.equal(incorrect.incorrect, true);
+	assert.equal(diag.classifyMarkers(incorrect), "wrong-password");
+});
+
+test("title sanitisation strips tokens, emails, urls and digit runs", () => {
+	const title = zkForensics.sanitizeTitle("Checkpoint ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 user@example.com https://x.test/?a=1 12345678901234");
+	assert.ok(!title.includes("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+	assert.ok(!title.includes("user@example.com"));
+	assert.ok(!title.includes("12345678901234"));
+	assert.match(title, /Checkpoint/);
+	const m = diag.collectMarkers({
+		finalUrl: "https://www.facebook.com/login/?token=secretquery",
+		html: "<title>Log in ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789</title>",
+		status: 400,
+		hasCUser: false
+	});
+	const line = diag.formatMarkerLine(m, "www");
+	assert.ok(!line.includes("secretquery"));
+	assert.ok(!line.includes("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+});
+
+/* ---------------- v2.3.5: probe forensics ---------------- */
+
+test("homepage forensics: login form vs logged-in markers + dtsg presence", () => {
+	const loginPage = zkForensics.collectPageMarkers('<form id="login_form" action="/login/"><input name="email"><input name="pass"></form>');
+	assert.equal(loginPage.loginForm, true);
+	assert.equal(loginPage.loggedInMarkers, false);
+	assert.equal(loginPage.dtsgFound, false);
+	const home = zkForensics.collectPageMarkers('<script>["DTSGInitData",[],{"token":"x"}]</script>"USER_ID":"100000000000001" Log Out');
+	assert.equal(home.dtsgFound, true);
+	assert.equal(home.loggedInMarkers, true);
+	const line = zkForensics.formatHomepageLine({ status: 200, finalUrl: "https://www.facebook.com/?ref=secret", html: "<title>Facebook</title>", hasCUser: true });
+	assert.match(line, /\[ZK Probe\] homepage status=200 path=\/ loginForm=no checkpoint=no dtsgFound=no loggedInMarkers=yes c_user=yes title="Facebook"/);
+	assert.ok(!line.includes("secret"));
+});
+
+test("probe error forensics: thrown request reports class/name/message, no body", () => {
+	const err = new Error("fetch failed");
+	err.code = "ENOTFOUND";
+	const summary = zkForensics.summarizeError(err);
+	assert.equal(summary.errorClass, "network");
+	assert.equal(summary.status, 0);
+	const line = zkForensics.formatProbeLine({ phase: "error", error: err, dtsgFound: false });
+	assert.match(line, /graphql error status=0 path=\/api\/graphqlbatch\//);
+	assert.match(line, /errorClass=network/);
+	assert.match(line, /errorMessage="fetch failed"/);
+	const httpErr = new Error("Request failed with status code 403");
+	httpErr.response = { status: 403 };
+	assert.equal(zkForensics.summarizeError(httpErr).status, 403);
+});
