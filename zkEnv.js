@@ -47,6 +47,22 @@ try {
 		if (process.env.BOT_TIMEZONE) { config.timeZone = process.env.BOT_TIMEZONE; changed = true; log("BOT_TIMEZONE applied."); }
 		if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
 	}
+
+	// 3) Goat.js reads *.dev.json / account.dev.txt when NODE_ENV is
+	// "production" or "development" (Docker/Railway set production).
+	// Mirror the env-applied files so startup works in every mode.
+	if (["production", "development"].includes(process.env.NODE_ENV)) {
+		const mirror = (from, to) => {
+			try {
+				const src = path.join(root, from);
+				if (fs.existsSync(src)) fs.copyFileSync(src, path.join(root, to));
+			} catch (e) { /* ignore */ }
+		};
+		mirror("config.json", "config.dev.json");
+		mirror("configCommands.json", "configCommands.dev.json");
+		mirror("account.txt", "account.dev.txt");
+		log("Production/development mode: config mirrored for Goat.js (.dev files).");
+	}
 } catch (err) {
 	// Never block bot startup because of env bootstrap.
 	log("Env bootstrap skipped due to an error (bot will use files as-is).");

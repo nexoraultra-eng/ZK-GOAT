@@ -219,73 +219,94 @@ if (config.autoRestart) {
 
 (async () => {
 	// ———————————————— SETUP MAIL ———————————————— //
+	// ZK Bot: Gmail is OPTIONAL. If credentials are empty or the token
+	// fails, mail is disabled with a stub instead of blocking login.
 	const { gmailAccount } = config.credentials;
 	const { email, clientId, clientSecret, refreshToken } = gmailAccount;
-	const OAuth2 = google.auth.OAuth2;
-	const OAuth2_client = new OAuth2(clientId, clientSecret);
-	OAuth2_client.setCredentials({ refresh_token: refreshToken });
-	let accessToken;
-	try {
-		accessToken = await OAuth2_client.getAccessToken();
-	}
-	catch (err) {
-		throw new Error(getText("Goat", "googleApiTokenExpired"));
-	}
-	const transporter = nodemailer.createTransport({
-		host: 'smtp.gmail.com',
-		service: 'Gmail',
-		auth: {
-			type: 'OAuth2',
-			user: email,
-			clientId,
-			clientSecret,
-			refreshToken,
-			accessToken
-		}
-	});
+	const hasGmailCredentials = Boolean(email && clientId && clientSecret && refreshToken);
+	let transporter = {
+		sendMail: async () => { throw new Error("Gmail is not configured (credentials empty in config) — mail features are disabled in ZK Bot"); }
+	};
+	let sendMail = async () => { throw new Error("Gmail is not configured (credentials empty in config) — mail features are disabled in ZK Bot"); };
 
-	async function sendMail({ to, subject, text, html, attachments }) {
-		const transporter = nodemailer.createTransport({
-			host: 'smtp.gmail.com',
-			service: 'Gmail',
-			auth: {
-				type: 'OAuth2',
-				user: email,
-				clientId,
-				clientSecret,
-				refreshToken,
-				accessToken
-			}
-		});
-		const mailOptions = {
-			from: email,
-			to,
-			subject,
-			text,
-			html,
-			attachments
-		};
-		const info = await transporter.sendMail(mailOptions);
-		return info;
+	if (hasGmailCredentials) {
+		try {
+			const OAuth2 = google.auth.OAuth2;
+			const OAuth2_client = new OAuth2(clientId, clientSecret);
+			OAuth2_client.setCredentials({ refresh_token: refreshToken });
+			const accessToken = await OAuth2_client.getAccessToken();
+			transporter = nodemailer.createTransport({
+				host: 'smtp.gmail.com',
+				service: 'Gmail',
+				auth: {
+					type: 'OAuth2',
+					user: email,
+					clientId,
+					clientSecret,
+					refreshToken,
+					accessToken
+				}
+			});
+			sendMail = async ({ to, subject, text, html, attachments }) => {
+				const mailTransporter = nodemailer.createTransport({
+					host: 'smtp.gmail.com',
+					service: 'Gmail',
+					auth: {
+						type: 'OAuth2',
+						user: email,
+						clientId,
+						clientSecret,
+						refreshToken,
+						accessToken
+					}
+				});
+				const mailOptions = {
+					from: email,
+					to,
+					subject,
+					text,
+					html,
+					attachments
+				};
+				const info = await mailTransporter.sendMail(mailOptions);
+				return info;
+			};
+		}
+		catch (err) {
+			utils.log.warn("MAIL", "Gmail setup failed (token expired or invalid) — mail features disabled, bot continues. (ZK Bot)");
+		}
+	}
+	else {
+		utils.log.warn("MAIL", "Gmail credentials are not set — mail features disabled, bot continues. (ZK Bot)");
 	}
 
 	global.utils.sendMail = sendMail;
 	global.utils.transporter = transporter;
 
 	// ———————————————— CHECK VERSION ———————————————— //
-	const { data: { version } } = await axios.get("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/package.json");
-	const currentVersion = require("./package.json").version;
-	if (compareVersion(version, currentVersion) === 1)
-		utils.log.master("NEW VERSION", getText(
-			"Goat",
-			"newVersionDetected",
-			colors.gray(currentVersion),
-			colors.hex("#eb6a07", version),
-			colors.hex("#eb6a07", "node update")
-		));
+	try {
+		const { data: { version } } = await axios.get("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/package.json");
+		const currentVersion = require("./package.json").version;
+		if (compareVersion(version, currentVersion) === 1)
+			utils.log.master("NEW VERSION", getText(
+				"Goat",
+				"newVersionDetected",
+				colors.gray(currentVersion),
+				colors.hex("#eb6a07", version),
+				colors.hex("#eb6a07", "node update")
+			));
+	}
+	catch (err) {
+		// Version check is best-effort only; never block login. (ZK Bot)
+	}
 	// —————————— CHECK FOLDER GOOGLE DRIVE —————————— //
-	const parentIdGoogleDrive = await utils.drive.checkAndCreateParentFolder("GoatBot");
-	utils.drive.parentID = parentIdGoogleDrive;
+	try {
+		const parentIdGoogleDrive = await utils.drive.checkAndCreateParentFolder("GoatBot");
+		utils.drive.parentID = parentIdGoogleDrive;
+	}
+	catch (err) {
+		utils.drive.parentID = "";
+	}
 	// ———————————————————— LOGIN ———————————————————— //
 	require(`./bot/login/login${NODE_ENV === 'development' ? '.dev.js' : '.js'}`);
 })();

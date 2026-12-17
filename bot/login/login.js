@@ -626,7 +626,11 @@ function stopListening(keyListen) {
 async function startBot(loginWithEmail) {
 	console.log(colors.hex("#f5ab00")(createLine("START LOGGING IN", true)));
 	const currentVersion = require("../../package.json").version;
-	const tooOldVersion = (await axios.get("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2-Storage/main/tooOldVersions.txt")).data || "0.0.0";
+	// ZK Bot: version-age check is best-effort; a network hiccup must not block login.
+	let tooOldVersion = "0.0.0";
+	try {
+		tooOldVersion = (await axios.get("https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2-Storage/main/tooOldVersions.txt")).data || "0.0.0";
+	} catch (e) { /* continue with default */ }
 	// nếu version cũ hơn
 	if ([-1, 0].includes(compareVersion(currentVersion, tooOldVersion))) {
 		log.err("VERSION", getText('version', 'tooOldVersion', colors.yellowBright('node update')));
@@ -768,9 +772,10 @@ async function startBot(loginWithEmail) {
 					process.exit();
 			}
 			catch (e) {
+				// ZK Bot: GBAN list unreachable (network) should not kill a logged-in bot.
+				// When the list loads, bans are still enforced above.
 				console.log(e);
-				log.err('GBAN', getText('login', 'checkGbanError'));
-				process.exit();
+				log.warn('GBAN', getText('login', 'checkGbanError'));
 			}
 			// ———————————————— NOTIFICATIONS ———————————————— //
 			let notification;
@@ -779,8 +784,9 @@ async function startBot(loginWithEmail) {
 				notification = getNoti.data;
 			}
 			catch (err) {
-				log.err("ERROR", "Can't get notifications data");
-				process.exit();
+				// ZK Bot: notification fetch is cosmetic; never block startup.
+				log.warn("ERROR", "Can't get notifications data");
+				notification = "";
 			}
 			if (global.GoatBot.config.autoRefreshFbstate == true) {
 				changeFbStateByCode = true;

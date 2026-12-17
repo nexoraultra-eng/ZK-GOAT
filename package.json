@@ -1,7 +1,7 @@
 {
   "name": "zk-goatbot",
-  "version": "2.1.0",
-  "description": "ZK Bot v2 \u2014 Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad: song/video download with music cover stickers, Messenger send effects (ZK FCA), session guard anti-suspend, refreshed APIs and ready hosting configs.",
+  "version": "2.1.1",
+  "description": "ZK Bot v2 — Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad: song/video download with music cover stickers, Messenger send effects (ZK FCA), session guard anti-suspend, refreshed APIs and ready hosting configs.",
   "main": "index.js",
   "engines": {
     "node": ">=18.0.0",
@@ -11,7 +11,9 @@
     "@distube/ytdl-core": "^4.16.12",
     "axios": "^1.4.0",
     "bcrypt": "^5.0.1",
+    "body-parser": "^1.20.1",
     "canvas": "^3.1.0",
+    "chalk": "^4.1.2",
     "cheerio": "^1.0.0-rc.12",
     "child_process": "^1.0.2",
     "connect-flash": "^0.1.1",
@@ -28,6 +30,8 @@
     "graphql-query-to-json": "^2.0.1",
     "https": "^1.0.0",
     "jsonlint-mod": "^1.7.6",
+    "lodash": "^4.17.21",
+    "mime-db": "^1.52.0",
     "moment-timezone": "^0.5.34",
     "mongoose": "^6.3.1",
     "mqtt": "^4.3.7",

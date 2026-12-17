@@ -1,17 +1,21 @@
-# ZK Bot v2 — by ZK Zihad
+# ZK Bot v2.1 — Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad
+# Used by: Railway, Render, VPS (docker-compose / plain docker run)
 FROM node:20-bookworm-slim
 
-# Canvas native dependencies
+# Canvas native dependencies + build tools (canvas/sqlite3/bcrypt fall back
+# to node-gyp source builds when no prebuilt binary matches)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl python3 make g++ pkg-config \
+    ca-certificates curl python3 make g++ pkg-config \
     libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
     fonts-noto fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
+# Install dependencies first (better layer caching).
+# --omit=dev: eslint/pm2/etc. are not needed at runtime inside Docker.
 COPY package*.json ./
-RUN npm install --no-audit --no-fund
+RUN npm install --omit=dev --no-audit --no-fund
 
 COPY . .
 
@@ -27,10 +31,29 @@ RUN mkdir -p scripts/cmds/assets/font scripts/cmds/assets/image dashboard/images
       dashboard/images/logo-non-bg-.png \
       dashboard/images/logo-non-bg.png \
       dashboard/images/logo.png ; do \
-      [ -f "$f" ] || curl -fsSL "https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/$f" -o "$f" || true; \
+      if [ ! -f "$f" ]; then \
+        curl -fsSL "https://raw.githubusercontent.com/ntkhang03/Goat-Bot-V2/main/$f" -o "$f" \
+          || echo "WARNING: could not fetch asset $f (some image commands may degrade)"; \
+      fi; \
     done
 
-ENV NODE_ENV=production
+# account.txt must exist at boot (login.js stats it). The repo copy is empty;
+# zkEnv.js overwrites it from FB_COOKIE/FB_APPSTATE env at startup.
+# Never bake a real cookie into the image — use env vars.
+RUN touch account.txt account.dev.txt
+
+# NOTE: do not set NODE_ENV=production here. Goat-Bot-V2 switches to
+# *.dev.json config files in production mode; zkEnv.js mirrors them if a
+# platform sets NODE_ENV anyway, but the tested default path is unset.
+
+# Dashboard/uptime server binds process.env.PORT (Railway/Render/Replit
+# inject their own); 3001 is the local/VPS default.
+ENV PORT=3001
 EXPOSE 3001
+
+# Lets Docker/VPS see whether the dashboard is actually serving.
+# start-period is generous: the dashboard binds after the Facebook login flow.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/" >/dev/null || exit 1
 
 CMD ["node", "index.js"]

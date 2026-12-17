@@ -18,17 +18,13 @@ const Prism = require("./func/prism.js");
 const { config } = global.GoatBot;
 const { gmailAccount } = config.credentials;
 const { clientId, clientSecret, refreshToken, apiKey: googleApiKey } = gmailAccount;
-if (!clientId) {
-	log.err("CREDENTIALS", `Please provide a valid clientId in file ${path.normalize(global.client.dirConfig)}`);
-	process.exit();
-}
-if (!clientSecret) {
-	log.err("CREDENTIALS", `Please provide a valid clientSecret in file ${path.normalize(global.client.dirConfig)}`);
-	process.exit();
-}
-if (!refreshToken) {
-	log.err("CREDENTIALS", `Please provide a valid refreshToken in file ${path.normalize(global.client.dirConfig)}`);
-	process.exit();
+// ZK Bot: Gmail/Google Drive are OPTIONAL. Upstream Goat-Bot-V2 exited here
+// when credentials were empty, which made the bot impossible to start on
+// hosting (Railway/Render) without a Google OAuth setup. Now the bot runs
+// without them; only mail + Drive attachment features stay disabled.
+const hasGoogleCredentials = Boolean(clientId && clientSecret && refreshToken);
+if (!hasGoogleCredentials) {
+	log.warn("CREDENTIALS", "Gmail/Google Drive credentials are not set — mail and Drive features are disabled, bot continues without them. (ZK Bot)");
 }
 
 const oauth2ClientForGGDrive = new google.auth.OAuth2(clientId, clientSecret, "https://developers.google.com/oauthplayground");
@@ -440,13 +436,66 @@ function splitPage(arr, limit) {
 	};
 }
 
+// ZK Bot v2.2: fetch-first HTTP helpers. Global fetch (Node 18+) works
+// reliably behind hosting proxies where axios can fail; axios stays as
+// the fallback for very old Node versions.
+const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+async function zkFetchText(url, options = {}) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { redirect: "follow", ...options, headers: { "User-Agent": ZK_UA, ...(options.headers || {}) } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.text();
+	}
+	const res = await axios.get(url, { timeout: 30000, headers: { "User-Agent": ZK_UA } });
+	return String(res.data);
+}
+
+async function zkFetchJson(url, options = {}) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { redirect: "follow", ...options, headers: { "User-Agent": ZK_UA, ...(options.headers || {}) } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return await res.json();
+	}
+	const res = await axios.get(url, { timeout: 30000, headers: { "User-Agent": ZK_UA } });
+	return res.data;
+}
+
+async function zkFetchBuffer(url, options = {}) {
+	if (typeof fetch === "function") {
+		const res = await fetch(url, { redirect: "follow", ...options, headers: { "User-Agent": ZK_UA, ...(options.headers || {}) } });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		return { buffer: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get("content-type") || "" };
+	}
+	const res = await axios.get(url, { responseType: "arraybuffer", timeout: 60000, headers: { "User-Agent": ZK_UA } });
+	return { buffer: Buffer.from(res.data), contentType: res.headers["content-type"] || "" };
+}
+
 async function translateAPI(text, lang) {
+	// Primary: Google Translate gtx endpoint (free, no key) with retry.
+	// Fallback: MyMemory free API. Both were live-tested in the v2.2 audit;
+	// gtx can rate-limit (HTTP 429) shared hosting IPs, hence the fallback.
+	let lastErr;
+	for (let attempt = 1; attempt <= 2; attempt++) {
+		try {
+			const data = await zkFetchJson(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(lang)}&dt=t&q=${encodeURIComponent(text)}`);
+			const translated = data?.[0]?.map(item => item?.[0] || "").join("");
+			if (translated) return translated;
+			throw new Error("Empty translation");
+		}
+		catch (err) {
+			lastErr = err;
+			await new Promise(r => setTimeout(r, 1500));
+		}
+	}
 	try {
-		const res = await axios.get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${lang}&dt=t&q=${encodeURIComponent(text)}`);
-		return res.data[0][0][0];
+		const data = await zkFetchJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=autodetect|${encodeURIComponent(lang)}`);
+		const translated = data?.responseData?.translatedText;
+		if (translated && !/MYMEMORY WARNING/i.test(translated)) return translated;
+		throw new Error(data?.responseDetails || "MyMemory quota reached");
 	}
 	catch (err) {
-		throw new CustomError(err.response ? err.response.data : err);
+		throw new CustomError(lastErr?.message || err.message || "Translate failed");
 	}
 }
 
@@ -457,48 +506,49 @@ async function downloadFile(url = "", path = "") {
 		throw new Error(`The second argument (path) must be a string`);
 	let getFile;
 	try {
-		getFile = await axios.get(url, {
-			responseType: "arraybuffer"
-		});
+		getFile = await zkFetchBuffer(url);
 	}
 	catch (err) {
 		throw new CustomError(err.response ? err.response.data : err);
 	}
-	fs.writeFileSync(path, Buffer.from(getFile.data));
+	fs.writeFileSync(path, getFile.buffer);
 	return path;
 }
 
 async function findUid(link) {
+	// ZK Bot v2.2: seomagnifier.com/fbid now answers "Not a valid facebook
+	// url" for standard profile links (live-tested), so resolve locally
+	// first (profile.php?id=, /people/<name>/<id>, trailing numeric id),
+	// then fall back to seomagnifier and profile-page scraping.
+	const raw = String(link || "").trim();
+	if (/^\d{5,}$/.test(raw)) return raw;
+	const localMatch =
+		raw.match(/[?&]id=(\d{5,})/) ||
+		raw.match(/facebook\.com\/people\/[^/]+\/(\d{5,})/i) ||
+		raw.match(/facebook\.com\/(\d{5,})(?:[/?#]|$)/i);
+	if (localMatch) return localMatch[1];
+
 	try {
-		const response = await axios.post(
-			'https://seomagnifier.com/fbid',
-			new URLSearchParams({
-				'facebook': '1',
-				'sitelink': link
-			}),
-			{
-				headers: {
-					'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-					'Cookie': 'PHPSESSID=0d8feddd151431cf35ccb0522b056dc6'
-				}
-			}
-		);
-		const id = response.data;
-		// try another method if this one fails
-		if (isNaN(id)) {
-			const html = await axios.get(link);
-			const $ = cheerio.load(html.data);
-			const el = $('meta[property="al:android:url"]').attr('content');
-			if (!el) {
-				throw new Error('UID not found');
-			}
-			const number = el.split('/').pop();
-			return number;
-		}
-		return id;
-	} catch (error) {
-		throw new Error('An unexpected error occurred. Please try again.');
-	}
+		const body = await zkFetchText('https://seomagnifier.com/fbid', {
+			method: "POST",
+			headers: { 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+			body: new URLSearchParams({ 'facebook': '1', 'sitelink': raw }).toString()
+		});
+		const id = String(body).trim();
+		if (/^\d{5,}$/.test(id)) return id;
+	} catch (_) {}
+
+	try {
+		const html = await zkFetchText(raw.startsWith("http") ? raw : `https://${raw}`);
+		const $ = cheerio.load(html);
+		const el = $('meta[property="al:android:url"]').attr('content') || $('meta[property="al:ios:url"]').attr('content');
+		const fromMeta = el?.match(/(\d{5,})/)?.[1];
+		if (fromMeta) return fromMeta;
+		const fromHtml = html.match(/"userID":"(\d{5,})"/)?.[1] || html.match(/profile\.php\?id=(\d{5,})/)?.[1];
+		if (fromHtml) return fromHtml;
+	} catch (_) {}
+
+	throw new Error('UID not found. Tip: use a profile link with the numeric ID (profile.php?id=...) or @tag the user.');
 }
 
 async function getStreamsFromAttachment(attachments) {
@@ -508,18 +558,16 @@ async function getStreamsFromAttachment(attachments) {
 		const ext = utils.getExtFromUrl(url);
 		const fileName = `${utils.randomString(10)}.${ext}`;
 		streams.push({
-			pending: axios({
-				url,
-				method: "GET",
-				responseType: "stream"
-			}),
+			pending: zkFetchBuffer(url),
 			fileName
 		});
 	}
 	for (let i = 0; i < streams.length; i++) {
-		const stream = await streams[i].pending;
-		stream.data.path = streams[i].fileName;
-		streams[i] = stream.data;
+		const { buffer } = await streams[i].pending;
+		const { Readable } = require("stream");
+		const stream = Readable.from(buffer);
+		stream.path = streams[i].fileName;
+		streams[i] = stream;
 	}
 	return streams;
 }
@@ -532,16 +580,13 @@ async function getStreamFromURL(url = "", pathName = "", options = {}) {
 	try {
 		if (!url || typeof url !== "string")
 			throw new Error(`The first argument (url) must be a string`);
-		const response = await axios({
-			url,
-			method: "GET",
-			responseType: "stream",
-			...options
-		});
+		const { buffer, contentType } = await zkFetchBuffer(url, options.headers ? { headers: options.headers } : {});
 		if (!pathName)
-			pathName = utils.randomString(10) + (response.headers["content-type"] ? '.' + utils.getExtFromMimeType(response.headers["content-type"]) : ".noext");
-		response.data.path = pathName;
-		return response.data;
+			pathName = utils.randomString(10) + (contentType ? '.' + utils.getExtFromMimeType(contentType) : ".noext");
+		const { Readable } = require("stream");
+		const stream = Readable.from(buffer);
+		stream.path = pathName;
+		return stream;
 	}
 	catch (err) {
 		throw err;
@@ -633,19 +678,9 @@ async function translate(text, lang) {
 }
 
 async function shortenURL(url) {
-	try {
-		const result = await axios.get(`https://tinyurl.com/api-create.php?url=${encodeURIComponent(url)}`);
-		return result.data;
-	}
-	catch (err) {
-		let error;
-		if (err.response) {
-			error = new Error();
-			Object.assign(error, err.response.data);
-		}
-		else
-			error = new Error(err.message);
-	}
+	// TinyURL api-create verified live in the v2.2 audit (HTTP 200).
+	const result = await zkFetchText(`https://tinyurl.com/api-create.php?url=${encodeURIComponent(url)}`);
+	return result.trim();
 }
 
 async function uploadImgbb(file /* stream or image url */) {
@@ -660,6 +695,34 @@ async function uploadImgbb(file /* stream or image url */) {
 			|| (type == "url" && !regCheckURL.test(file))
 		)
 			throw new Error('The first argument (file) must be a stream or an image URL');
+
+		// ZK Bot v2.2: fetch-first upload (imgbb.com homepage + auth_token
+		// extraction live-verified; axios kept as fallback).
+		if (typeof fetch === "function") {
+			const homeHtml = await zkFetchText('https://imgbb.com');
+			const auth_token = homeHtml.match(/auth_token="([^"]+)"/)?.[1];
+			if (!auth_token) throw new Error("ImgBB auth token not found");
+			const form = new FormData();
+			if (type == "url") {
+				form.append("source", file);
+			}
+			else {
+				const chunks = [];
+				for await (const chunk of file) chunks.push(chunk);
+				form.append("source", new Blob([Buffer.concat(chunks)]), "image.png");
+			}
+			form.append("type", type);
+			form.append("action", "upload");
+			form.append("timestamp", String(Date.now()));
+			form.append("auth_token", auth_token);
+			const res = await fetch('https://imgbb.com/json', {
+				method: 'POST',
+				headers: { "User-Agent": ZK_UA },
+				body: form
+			});
+			if (!res.ok) throw new Error(`ImgBB upload failed (HTTP ${res.status})`);
+			return await res.json();
+		}
 
 		const res_ = await axios({
 			method: 'GET',
@@ -762,38 +825,28 @@ async function uploadImgbb(file /* stream or image url */) {
 }
 
 async function uploadZippyshare(stream) {
-	const res = await axios({
-		method: 'POST',
-		url: 'https://api.zippysha.re/upload',
-		httpsAgent: agent,
-		headers: {
-			'Content-Type': 'multipart/form-data'
-		},
+	// ZK Bot v2.2: api.zippysha.re is dead (connection fails, live-tested).
+	// No command calls this helper anymore (rank.js only destructures it),
+	// so delegate to ImgBB to keep the export working if ever called.
+	const info = await uploadImgbb(stream);
+	return {
 		data: {
-			file: stream
+			file: {
+				url: {
+					full: info?.image?.url_viewer || info?.image?.url,
+					download: info?.image?.url
+				}
+			}
 		}
-	});
-
-	const fullUrl = res.data.data.file.url.full;
-	const res_ = await axios({
-		method: 'GET',
-		url: fullUrl,
-		httpsAgent: agent,
-		headers: {
-			"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.43"
-		}
-	});
-
-	const downloadUrl = res_.data.match(/id="download-url"(?:.|\n)*?href="(.+?)"/)[1];
-	res.data.data.file.url.download = downloadUrl;
-
-	return res.data;
+	};
 }
 
 const drive = {
 	default: driveApi,
 	parentID: "",
 	async uploadFile(fileName, mimeType, file) {
+		if (!hasGoogleCredentials)
+			throw new Error("Google Drive is not configured (Gmail credentials empty) — Drive features are disabled in ZK Bot");
 		if (!file && typeof fileName === "string") {
 			file = mimeType;
 			mimeType = undefined;
@@ -813,13 +866,15 @@ const drive = {
 			})).data;
 		}
 		catch (err) {
-			throw new Error(err.errors.map(e => e.message).join("\n"));
+			throw new Error(err.errors ? err.errors.map(e => e.message).join("\n") : (err.message || String(err)));
 		}
 		await utils.drive.makePublic(response.id);
 		return response;
 	},
 
 	async deleteFile(id) {
+		if (!hasGoogleCredentials)
+			return true;
 		if (!id || typeof id !== "string")
 			throw new Error('The first argument (id) must be a string');
 		try {
@@ -829,7 +884,7 @@ const drive = {
 			return true;
 		}
 		catch (err) {
-			throw new Error(err.errors.map(e => e.message).join("\n"));
+			throw new Error(err.errors ? err.errors.map(e => e.message).join("\n") : (err.message || String(err)));
 		}
 	},
 
@@ -840,6 +895,8 @@ const drive = {
 	},
 
 	async getFile(id, responseType) {
+		if (!hasGoogleCredentials)
+			throw new Error("Google Drive is not configured (Gmail credentials empty) — Drive features are disabled in ZK Bot");
 		if (!id || typeof id !== "string")
 			throw new Error('The first argument (id) must be a string');
 		if (!responseType)
@@ -867,6 +924,8 @@ const drive = {
 	},
 
 	async getFileName(id) {
+		if (!hasGoogleCredentials)
+			throw new Error("Google Drive is not configured (Gmail credentials empty) — Drive features are disabled in ZK Bot");
 		if (!id || typeof id !== "string")
 			throw new Error('The first argument (id) must be a string');
 		const { fileNames: tempFileNames } = global.temp.filesOfGoogleDrive;
@@ -881,11 +940,13 @@ const drive = {
 			return response.name;
 		}
 		catch (err) {
-			throw new Error(err.errors.map(e => e.message).join("\n"));
+			throw new Error(err.errors ? err.errors.map(e => e.message).join("\n") : (err.message || String(err)));
 		}
 	},
 
 	async makePublic(id) {
+		if (!hasGoogleCredentials)
+			return id;
 		if (!id || typeof id !== "string")
 			throw new Error('The first argument (id) must be a string');
 		try {
@@ -899,13 +960,15 @@ const drive = {
 			return id;
 		}
 		catch (err) {
-			const error = new Error(err.errors.map(e => e.message).join("\n"));
+			const error = new Error(err.errors ? err.errors.map(e => e.message).join("\n") : (err.message || String(err)));
 			error.name = 'CAN\'T_MAKE_PUBLIC';
-			throw new Error(err.errors.map(e => e.message).join("\n"));
+			throw new Error(err.errors ? err.errors.map(e => e.message).join("\n") : (err.message || String(err)));
 		}
 	},
 
 	async checkAndCreateParentFolder(folderName) {
+		if (!hasGoogleCredentials)
+			return "";
 		if (!folderName || typeof folderName !== "string")
 			throw new Error('The first argument (folderName) must be a string');
 		let parentID;
