@@ -12,13 +12,15 @@
 	"antiInbox": false,
 	"language": "en",
 	"notesLanguage": "change to your language with ISO 639-1 code, available languages: vi (Vietnamese), en (English)",
-	"nickNameBot": "ZK Bot",
-	"prefix": "/",
+	"nickNameBot": "ZK Bot💀",
+	"prefix": "_",
 	"adminOnly": {
 		"enable": false,
 		"ignoreCommand": []
 	},
-	"adminBot": [],
+	"adminBot": [
+		"61572117462630"
+	],
 	"whiteListMode": {
 		"enable": false,
 		"whiteListIds": [],
