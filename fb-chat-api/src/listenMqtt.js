@@ -92,7 +92,9 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 		ctx.zkDeadNotified = true;
 		globalCallback({
 			type: "account_inactive",
-			error: "Maybe your account is blocked by facebook, please login and check at https://facebook.com",
+			// "Not logged in" keeps the legacy GoatBot login.js match working;
+			// zkSessionDead is the explicit signal for the recovery path.
+			error: "Not logged in",
 			zkErrorClass: errorClass || "auth",
 			zkSessionDead: true
 		}, null);
@@ -107,7 +109,20 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 		if (!isCurrent()) return;
 		const classified = zkErrors.classifyError(err);
 		if (classified.class === "auth" || classified.class === "checkpoint") {
+			// ZK v2.3.1: the session itself is not accepted (e.g. 1357004
+			// "Not logged in"). Re-dialling MQTT or re-running getSeqId with
+			// the same session can never fix this — stop here and hand over
+			// to the re-login recovery in bot/login/login.js (fresh login
+			// with the current fbstate, escalating backoff). This path is
+			// deliberately NOT gated on autoReconnect: with autoReconnect
+			// off (the shipped config), the old code fell through to a
+			// callback shape login.js did not recognise and the listener
+			// stayed dead while the bot claimed to be started.
 			ctx.loggedIn = false;
+			zkErrors.setSessionState("dead", classified.class);
+			log.error("listenMqtt", `Session not accepted by Facebook [${classified.class}] — stopping listener, re-login recovery required`);
+			ctx.zkNotifyDead(classified.class);
+			return;
 		}
 		if (!ctx.globalOptions.autoReconnect) {
 			utils.checkLiveCookie(ctx, defaultFuncs)
@@ -253,6 +268,12 @@ function listenMqtt(defaultFuncs, api, ctx, globalCallback) {
 		ctx.zkDeadNotified = false;
 		ctx.loggedIn = true;
 		zkErrors.setSessionState("live", null);
+		// ZK v2.3.1: tell the login layer the listen is healthy so the
+		// re-login recovery backoff resets (first successful MQTT connect
+		// after a getSeqId probe). login.js intercepts this event type.
+		try {
+			globalCallback(null, { type: "zk_listen_healthy" });
+		} catch (_) {}
 		topics.forEach(function (topicsub) {
 			mqttClient.subscribe(topicsub);
 		});
@@ -928,31 +949,130 @@ function markDelivery(ctx, api, threadID, messageID) {
 
 module.exports = function (defaultFuncs, api, ctx) {
 	let globalCallback = identity;
-	getSeqId = function getSeqId() {
-		ctx.t_mqttCalled = false;
-		defaultFuncs
-			.post("https://www.facebook.com/api/graphqlbatch/", ctx.jar, form)
+
+	// ZK v2.3.1: single implementation of the messaging-session probe
+	// (the same GraphQL batch getSeqId has always used). Resolves with
+	// the sync_sequence_id when Facebook accepts the session for
+	// messaging; rejects with the raw Facebook error otherwise.
+	// Used by getSeqId below and by api.zkVerifyMessagingSession so the
+	// post-login verification in bot/login/login.js tests exactly the
+	// call that failed live (1357004 "Not logged in").
+	function fetchSeqId() {
+		const probeForm = {
+			"av": ctx.globalOptions.pageID,
+			"queries": JSON.stringify({
+				"o0": {
+					"doc_id": "3336396659757871",
+					"query_params": {
+						"limit": 1,
+						"before": null,
+						"tags": ["INBOX"],
+						"includeDeliveryReceipts": false,
+						"includeSeqID": true
+					}
+				}
+			})
+		};
+		return defaultFuncs
+			.post("https://www.facebook.com/api/graphqlbatch/", ctx.jar, probeForm)
 			.then(utils.parseAndCheckLogin(ctx, defaultFuncs))
 			.then((resData) => {
 				if (utils.getType(resData) != "Array") throw { error: "Not logged in", res: resData };
 				if (resData && resData[resData.length - 1].error_results > 0) throw resData[0].o0.errors;
 				if (resData[resData.length - 1].successful_results === 0) throw { error: "getSeqId: there was no successful_results", res: resData };
-				if (resData[0].o0.data.viewer.message_threads.sync_sequence_id) {
-					ctx.lastSeqId = resData[0].o0.data.viewer.message_threads.sync_sequence_id;
-					listenMqtt(defaultFuncs, api, ctx, globalCallback);
-				} else throw { error: "getSeqId: no sync_sequence_id found.", res: resData };
+				const seqId = resData[0].o0.data.viewer.message_threads.sync_sequence_id;
+				if (seqId) return seqId;
+				throw { error: "getSeqId: no sync_sequence_id found.", res: resData };
+			});
+	}
+
+	// ZK v2.3.1: post-login session verification. FCA login can succeed
+	// (BOT ID issued, fbstate refreshed) while Facebook still refuses
+	// the session for messaging from the host IP (login alert /
+	// checkpoint). login.js calls this before declaring the bot
+	// started; an auth/checkpoint failure routes to re-login recovery
+	// instead of a false "started successfully" state with a dead
+	// listener. Callback style (err, { seqId }) or Promise.
+	api.zkVerifyMessagingSession = function (callback) {
+		const promise = fetchSeqId()
+			.then((seqId) => {
+				ctx.lastSeqId = seqId;
+				zkErrors.setSessionState("live", null);
+				return { seqId };
+			})
+			.catch((err) => {
+				const classified = zkErrors.classifyError(err);
+				if (classified.class === "auth" || classified.class === "checkpoint") {
+					ctx.loggedIn = false;
+					zkErrors.setSessionState("dead", classified.class);
+				}
+				throw {
+					error: classified.message,
+					zkErrorClass: classified.class,
+					zkSessionDead: classified.class === "auth" || classified.class === "checkpoint",
+					code: classified.code
+				};
+			});
+		if (typeof callback === "function") {
+			promise.then(
+				(result) => callback(null, result),
+				(err) => callback(err)
+			);
+			return undefined;
+		}
+		return promise;
+	};
+
+	// ZK v2.3.1: one session-dead notification per episode, in the shape
+	// bot/login/login.js recovery listens for. Stops any live MQTT
+	// client first so a half-dead listener cannot linger.
+	function notifySessionDead(errorClass) {
+		if (ctx.mqttClient) {
+			const client = ctx.mqttClient;
+			ctx.mqttClient = undefined;
+			try {
+				client.end(true);
+			} catch (_) {}
+		}
+		if (ctx.zkDeadNotified) return;
+		ctx.zkDeadNotified = true;
+		globalCallback({
+			type: "account_inactive",
+			error: "Not logged in",
+			zkErrorClass: errorClass || "auth",
+			zkSessionDead: true
+		}, null);
+	}
+
+	getSeqId = function getSeqId() {
+		ctx.t_mqttCalled = false;
+		fetchSeqId()
+			.then((seqId) => {
+				ctx.lastSeqId = seqId;
+				zkErrors.setSessionState("live", null);
+				listenMqtt(defaultFuncs, api, ctx, globalCallback);
 			})
 			.catch((err) => {
 				const classified = zkErrors.classifyError(err);
 				log.error("getSeqId", zkErrors.formatErrorForLog(err));
 				if (classified.class === "auth" || classified.class === "checkpoint") {
+					// ZK v2.3.1: session not accepted for messaging.
+					// Retrying getSeqId with the same session cannot fix
+					// this (and with autoReconnect off the old code
+					// surfaced a raw GraphQL errors array that login.js
+					// did not recognise — no recovery ever ran). Stop
+					// the dead listener and hand over to the re-login
+					// recovery in bot/login/login.js.
 					ctx.loggedIn = false;
 					zkErrors.setSessionState("dead", classified.class);
+					log.error("getSeqId", `Session not accepted by Facebook [${classified.class}] — stopping listener, re-login recovery required`);
+					if (!ctx.zkListenStopping) notifySessionDead(classified.class);
+					return;
 				}
-				// ZK hardening: transient getSeqId failures retry through the
-				// same backoff controller instead of killing the listener;
-				// auth/checkpoint failures escalate to session-dead probes
-				// (clean re-login path) when autoReconnect is enabled.
+				// ZK hardening: transient (network/unknown) getSeqId failures
+				// retry through the same backoff controller instead of
+				// killing the listener. Auth/checkpoint failures never reach
+				// here — they take the session-dead path above (v2.3.1).
 				if (ctx.globalOptions.autoReconnect && !ctx.zkListenStopping) {
 					const reconnect = getReconnectController(ctx);
 					ctx.zkNotifyDead = function (errorClass) {
@@ -960,7 +1080,7 @@ module.exports = function (defaultFuncs, api, ctx) {
 						ctx.zkDeadNotified = true;
 						globalCallback({
 							type: "account_inactive",
-							error: "Maybe your account is blocked by facebook, please login and check at https://facebook.com",
+							error: "Not logged in",
 							zkErrorClass: errorClass || classified.class,
 							zkSessionDead: true
 						}, null);

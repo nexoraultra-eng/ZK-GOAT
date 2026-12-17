@@ -46,6 +46,8 @@ function compareVersion(version1, version2) {
 const { writeFileSync, readFileSync, existsSync, watch } = require("fs-extra");
 const handlerWhenListenHasError = require("./handlerWhenListenHasError.js");
 const checkLiveCookie = require("./checkLiveCookie.js");
+const zkErrors = require("../../fb-chat-api/src/zkErrors.js");
+const { createSessionRecovery } = require("./zkRecovery.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -697,6 +699,49 @@ function startStatusServer() {
 	statusServer.listen(port, () => log.info("STATUS SERVER", `Listening on port ${port} while waiting for a valid FB_COOKIE.`));
 }
 
+// ZK Bot: start the dashboard (or the minimal status server) so the
+// hosting PORT binds while the bot cannot listen. Shared by the
+// waiting mode and the v2.3.1 session-verification failure path.
+async function ensureDashboardOrStatusServer(apiForDashboard) {
+	if (global.GoatBot.config.dashBoard?.enable == true && dashBoardIsRunning == false) {
+		try {
+			await require("../../dashboard/app.js")(apiForDashboard || null);
+			dashBoardIsRunning = true;
+			log.info("DASHBOARD", getText('login', 'openDashboardSuccess'));
+		}
+		catch (dashErr) {
+			log.err("DASHBOARD", getText('login', 'openDashboardError'), dashErr);
+			startStatusServer();
+		}
+	}
+	else if (dashBoardIsRunning == false) {
+		startStatusServer();
+	}
+}
+
+// ZK Bot v2.3.1: session-dead re-login recovery. When Facebook refuses
+// the session for messaging (1357004 "Not logged in" from getSeqId, or
+// the post-login verification probe below), the dead listener is
+// stopped and the full login flow re-runs with the current (refreshed)
+// fbstate from account.txt, with escalating backoff 1m -> 3m -> 10m ->
+// 30m. A healthy MQTT listen resets the backoff. One controller for
+// the whole process so backoff state survives startBot() re-entry.
+let sessionRecovery = null;
+function getSessionRecovery() {
+	if (!sessionRecovery) {
+		sessionRecovery = createSessionRecovery({
+			log: (line) => log.warn("ZK RECOVERY", line.replace(/^\[ZK Recovery\] /, "")),
+			relogin: async () => {
+				clearInterval(global.intervalRestartListenMqtt);
+				await stopListening();
+				await startBot();
+			}
+		});
+		global.GoatBot.zkSessionRecovery = sessionRecovery;
+	}
+	return sessionRecovery;
+}
+
 // ZK Bot: non-interactive fallback when login cannot proceed (missing /
 // invalid / expired cookie on hosting). Logs exactly what to fix, starts
 // the dashboard so PORT binds, and retries login gently every 10 minutes
@@ -711,20 +756,7 @@ async function handleLoginUnavailable(err) {
 	const reason = err && (err.message || err.error);
 	if (reason)
 		log.err("LOGIN FACEBOOK", `Reason: ${reason}`);
-	if (global.GoatBot.config.dashBoard?.enable == true && dashBoardIsRunning == false) {
-		try {
-			await require("../../dashboard/app.js")(null);
-			dashBoardIsRunning = true;
-			log.info("DASHBOARD", getText('login', 'openDashboardSuccess'));
-		}
-		catch (dashErr) {
-			log.err("DASHBOARD", getText('login', 'openDashboardError'), dashErr);
-			startStatusServer();
-		}
-	}
-	else if (dashBoardIsRunning == false) {
-		startStatusServer();
-	}
+	await ensureDashboardOrStatusServer(null);
 	if (!loginRetryTimer) {
 		const retryMs = nextLoginRetryMs(err);
 		log.info("LOGIN FACEBOOK", `Will retry login in ${retryMs / 60000} minutes.`);
@@ -864,6 +896,34 @@ async function startBot(loginWithEmail) {
 			global.GoatBot.fcaApi = api;
 			global.GoatBot.botID = api.getCurrentUserID();
 			log.info("LOGIN FACEBOOK", getText('login', 'loginSuccess'));
+			// ZK Bot v2.3.1: verify the session is actually accepted for
+			// MESSAGING before declaring the bot started. Live failure
+			// (Render): login succeeded, BOT_STARTED logged, then getSeqId
+			// failed with 1357004 "Not logged in" and the listener stayed
+			// dead forever. The probe is the same GraphQL call getSeqId
+			// uses, so a session Facebook refuses for messaging is caught
+			// here and routed to re-login recovery instead of a false
+			// "started successfully" state. Network-class probe failures
+			// do not block startup (transient; the listen path handles
+			// them) — only auth/checkpoint classifications gate.
+			if (typeof api.zkVerifyMessagingSession === "function") {
+				try {
+					await api.zkVerifyMessagingSession();
+					log.info("LOGIN FACEBOOK", "Session verified for messaging (getSeqId probe OK). (ZK Bot)");
+				}
+				catch (verifyErr) {
+					const verifyClass = (verifyErr && verifyErr.zkErrorClass) || zkErrors.classifyError(verifyErr).class;
+					if (verifyClass === "auth" || verifyClass === "checkpoint") {
+						log.err("LOGIN FACEBOOK", `Session not accepted by Facebook for messaging [${verifyClass}] — login succeeded but messaging is refused, likely a login alert/checkpoint for this host IP. Open the Facebook app on the bot account, approve 'This was me' / clear the checkpoint, then redeploy/restart. (ZK Bot)`);
+						global.statusAccountBot = 'can\'t login';
+						global.responseUptimeCurrent = responseUptimeError;
+						await ensureDashboardOrStatusServer(api);
+						getSessionRecovery().reportSessionDead(verifyClass);
+						return;
+					}
+					log.warn("LOGIN FACEBOOK", `Session verification probe inconclusive [${verifyClass}] — continuing startup; the listen path will retry. (ZK Bot)`);
+				}
+			}
 			let hasBanned = false;
 			global.botID = api.getCurrentUserID();
 			logColor("#f5ab00", createLine("BOT INFO"));
@@ -1056,12 +1116,26 @@ async function startBot(loginWithEmail) {
 			async function callBackListen(error, event) {
 				if (error) {
 					global.responseUptimeCurrent = responseUptimeError;
-					if (
-						error.error == "Not logged in" ||
-						error.error == "Not logged in." ||
-						error.error == "Connection refused: Server unavailable"
-					) {
-						log.err("NOT LOGGEG IN", getText('login', 'notLoggedIn'), error);
+					// ZK Bot v2.3.1: classify first. The FCA layer now
+					// normalises session-dead failures (getSeqId 1357004
+					// "Not logged in", checkpoint, ...) into
+					// { error: "Not logged in", zkSessionDead: true }, but
+					// raw GraphQL error arrays are classified too, so no
+					// shape of auth failure can fall through unhandled
+					// again (that fall-through left the listener dead in
+					// v2.3.0 while the bot claimed to be started).
+					const classified = zkErrors.classifyError(error);
+					const isSessionDead =
+						error?.zkSessionDead === true ||
+						classified.class === "auth" ||
+						classified.class === "checkpoint" ||
+						error?.error == "Not logged in" ||
+						error?.error == "Not logged in.";
+					const isStopListen =
+						error?.type === "stop_listen" ||
+						error?.error == "Connection refused: Server unavailable";
+					if (isSessionDead) {
+						log.err("NOT LOGGEG IN", getText('login', 'notLoggedIn'), `[${classified.class}] ${classified.message}`);
 						global.responseUptimeCurrent = responseUptimeError;
 						global.statusAccountBot = 'can\'t login';
 						if (!isSendNotiErrorMessage) {
@@ -1072,46 +1146,43 @@ async function startBot(loginWithEmail) {
 						if (global.GoatBot.config.autoRestartWhenListenMqttError)
 							process.exit(2);
 						else {
-							// log.dev("ACCOUNT LOCKED, start relogin...");
-							// await stopListening();
-							// log.dev("STOP LISTENING SUCCESS");
+							// Invalidate the dead listener's callback so a
+							// stale emitter cannot deliver twice, then hand
+							// over to re-login recovery: stop the listener,
+							// re-run the login flow with the current
+							// (refreshed) fbstate, restart listening —
+							// backoff 1m/3m/10m/30m, reset on healthy
+							// listen. (Replaces the old 5s probe loop over
+							// a stale pre-login cookie string, which could
+							// declare the cookie "valid" on mbasic markers
+							// while messaging stayed refused.)
 							const keyListen = Object.keys(callbackListenTime).pop();
 							if (callbackListenTime[keyListen])
 								callbackListenTime[keyListen] = () => { };
-							const cookieString = appState.map(i => i.key + "=" + i.value).join("; ");
-							// log.dev("GET COOKIE SUCCESS");
-							// log.dev(cookieString);
-
-							let times = 5;
-
-							const spin = createOraDots(getText('login', 'retryCheckLiveCookie', times));
-							const countTimes = setInterval(() => {
-								times--;
-								if (times == 0)
-									times = 5;
-								spin.text = getText('login', 'retryCheckLiveCookie', times);
-							}, 1000);
-
-							if (intervalCheckLiveCookieAndRelogin == false) {
-								intervalCheckLiveCookieAndRelogin = true;
-								let checkpointLogged = false;
-								const interval = setInterval(async () => {
-									const probe = await checkLiveCookie(cookieString, facebookAccount.userAgent);
-									if (probe.status === "checkpoint" && !checkpointLogged) {
-										checkpointLogged = true;
-										log.warn("LOGIN FACEBOOK", "Facebook checkpoint detected while waiting to relogin. Approve the login alert / clear the checkpoint in the Facebook app. (ZK Bot)");
-									}
-									const cookieIsLive = probe.status === "valid";
-									if (cookieIsLive) {
-										clearInterval(interval);
-										clearInterval(countTimes);
-										intervalCheckLiveCookieAndRelogin = false;
-										const keyListen = Date.now();
-										isSendNotiErrorMessage = false;
-										global.GoatBot.Listening = api.listenMqtt(createCallBackListen(keyListen));
-									}
-								}, 5000);
-							}
+							getSessionRecovery().reportSessionDead(classified.class);
+						}
+						return;
+					}
+					else if (isStopListen) {
+						// FCA stopped listening after a transport failure
+						// while the cookie itself checked live — a plain
+						// re-listen (not a full re-login) is the right
+						// recovery; single pending timer, 30s delay.
+						global.statusAccountBot = 'can\'t login';
+						if (!intervalCheckLiveCookieAndRelogin) {
+							intervalCheckLiveCookieAndRelogin = true;
+							log.warn("LISTEN_MQTT", "Listener stopped (server unavailable) — restarting listening in 30s. (ZK Bot)");
+							setTimeout(async () => {
+								intervalCheckLiveCookieAndRelogin = false;
+								try {
+									await stopListening();
+									global.GoatBot.Listening = api.listenMqtt(createCallBackListen());
+								}
+								catch (relistenErr) {
+									log.err("LISTEN_MQTT", "Re-listen failed — escalating to re-login recovery", relistenErr);
+									getSessionRecovery().reportSessionDead("network");
+								}
+							}, 30000);
 						}
 						return;
 					}
@@ -1125,6 +1196,14 @@ async function startBot(loginWithEmail) {
 				}
 				global.responseUptimeCurrent = responseUptimeSuccess;
 				global.statusAccountBot = 'good';
+				// ZK Bot v2.3.1: FCA healthy-listen signal (MQTT connected
+				// after a successful getSeqId probe) — close any recovery
+				// episode and reset the re-login backoff.
+				if (event?.type === "zk_listen_healthy") {
+					getSessionRecovery().reportHealthy();
+					isSendNotiErrorMessage = false;
+					return;
+				}
 				const configLog = global.GoatBot.config.logEvents;
 				if (isSendNotiErrorMessage == true)
 					isSendNotiErrorMessage = false;

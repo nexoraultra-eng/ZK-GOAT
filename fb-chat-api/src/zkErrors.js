@@ -53,7 +53,11 @@ const NETWORK_CODES = new Set([
 
 // Facebook numeric error codes we recognise (from resData.error / err.error)
 const FB_CHECKPOINT_CODES = new Set([1357001]); // blocked login / checkpoint
-const FB_AUTH_CODES = new Set([190]); // invalid OAuth access token
+// 190 = invalid OAuth access token; 1357004 = "Not logged in" — the
+// session was accepted for the login handshake but is NOT accepted for
+// messaging (seen live on Render: login succeeded, then getSeqId failed
+// with 1357004 and the listener stayed dead).
+const FB_AUTH_CODES = new Set([190, 1357004]);
 const FB_RATE_LIMIT_CODES = new Set([4, 17, 32, 368, 613]); // app/user throttling, temporary block
 
 function redactSecrets(value) {
@@ -77,6 +81,9 @@ function collectText(err, depth = 0) {
   if (err == null || depth > 3) return "";
   if (typeof err === "string") return err;
   if (typeof err === "number") return String(err);
+  // GraphQL batch failures arrive as an ARRAY of error objects
+  // (getSeqId throws resData[0].o0.errors) — walk the items too.
+  if (Array.isArray(err)) return err.map(item => collectText(item, depth + 1)).join(" ");
   const parts = [];
   if (err.message) parts.push(String(err.message));
   if (err.error != null && typeof err.error !== "object") parts.push(String(err.error));
@@ -88,10 +95,24 @@ function collectText(err, depth = 0) {
   return parts.join(" ");
 }
 
-function numericCode(err) {
-  if (err == null) return null;
+function numericCode(err, depth = 0) {
+  if (err == null || depth > 3) return null;
   if (typeof err === "number") return err;
-  const candidates = [err.error, err.code, err.errorCode, err.error_code];
+  if (Array.isArray(err)) {
+    for (const item of err) {
+      const found = numericCode(item, depth + 1);
+      if (found != null) return found;
+    }
+    return null;
+  }
+  if (typeof err !== "object") return null;
+  const candidates = [
+    err.error,
+    err.code,
+    err.errorCode,
+    err.error_code,
+    err.extensions && err.extensions.code
+  ];
   for (const c of candidates) {
     if (typeof c === "number" && Number.isFinite(c)) return c;
     if (typeof c === "string" && /^\d+$/.test(c.trim())) return Number(c.trim());
@@ -147,7 +168,7 @@ function classifyError(err) {
   } else if (
     (code != null && FB_AUTH_CODES.has(code)) ||
     statusCode === 401 ||
-    /not logged in|session (expired|invalid)|login required|invalid (session|cookie|token|access token)|error retrieving userid|not authorized|unauthorized|cookie invalid|empty appstate|no api/.test(text)
+    /not logged in|session (expired|invalid|not accepted)|login required|invalid (session|cookie|token|access token)|error retrieving userid|not authorized|unauthorized|cookie invalid|empty appstate|no api|1357004/.test(text)
   ) {
     cls = "auth";
     message = "Session not accepted (logged out or cookie expired)";
@@ -183,6 +204,17 @@ function classifyError(err) {
 
 function isRetryable(err) {
   return classifyError(err).retryable;
+}
+
+/**
+ * True when the error means the Facebook session itself is not accepted
+ * (auth / checkpoint): retrying sends or re-dialling MQTT with the same
+ * session cannot help — only a fresh login (after any checkpoint is
+ * cleared) can. Callers route these to the re-login recovery path.
+ */
+function isSessionDeadError(err) {
+  const cls = classifyError(err).class;
+  return cls === "auth" || cls === "checkpoint";
 }
 
 /**
@@ -327,6 +359,7 @@ module.exports = {
   ATTACHMENT_LIMITS,
   classifyError,
   isRetryable,
+  isSessionDeadError,
   backoffDelay,
   redactSecrets,
   formatErrorForLog,
