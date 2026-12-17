@@ -204,6 +204,7 @@ test("listen mapping: ready → healthy, message passes through", async () => {
 	});
 	const events = [];
 	api.listenMqtt((err, event) => events.push({ err, event }));
+	await tick(5);
 	nxApi._listenCallback({ type: "ready", error: null });
 	nxApi._listenCallback(null, { type: "message", threadID: "123", senderID: "456", body: "_ping", messageID: "m1" });
 	assert.equal(events[0].err, null);
@@ -231,6 +232,7 @@ test("account_inactive maps to session-dead and drives zkRecovery", async () => 
 		received.push({ err, event });
 		if (err && err.zkSessionDead) recovery.reportSessionDead(err.zkErrorClass);
 	});
+	await tick(5);
 	nxApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 1 }, null);
 	nxApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 2 }, null);
 	assert.equal(received.length, 1, "session-dead delivered once per episode");
@@ -268,7 +270,10 @@ test("zkVerifyMessagingSession resolves on healthy, rejects auth, times out netw
 		nxApi._listenCallback({ type: "ready", error: null });
 		const result = await verifyPromise;
 		assert.equal(result.verifiedVia, "mqtt");
-		assert.equal(nxApi._stopped, true, "probe listener stopped after verification");
+		assert.equal(nxApi._stopped, false, "v2.3.6: probe listener kept alive for handover, not stopped");
+		assert.equal(api.zkGetEngineState().probeHeld, true);
+		await api.stopListeningAsync();
+		assert.equal(nxApi._stopped, true, "explicit stop still ends the raw listener");
 	}
 	// auth refusal gates startup
 	{
@@ -381,6 +386,150 @@ test("typing indicator restores legacy end(cb) contract", async () => {
 	assert.equal(nxApi._typing.isTyping, true);
 	await new Promise((resolve) => end(resolve));
 	assert.equal(nxApi._typing.isTyping, false);
+});
+
+/* ---------------- v2.3.6 listener lifecycle ---------------- */
+
+// Fake fca-nx that reproduces the live poison: stopListening sets
+// ctx._ending=true and only clears it when the async end completes;
+// a listen started while _ending is true skips getSeqID and never
+// becomes healthy (autoReconnect off in the adapter).
+function makeEndingNxApi({ stopDelayMs = 60 } = {}) {
+	const ctx = { ending: false, listenStarts: 0, skipped: 0, stops: 0, connected: false };
+	const api = makeFakeNxApi({
+		isMqttConnected: () => ctx.connected,
+		listenMqtt: (callback) => {
+			ctx.listenStarts++;
+			const emitter = new EventEmitter();
+			emitter.stopListening = (cb) => {
+				ctx.stops++;
+				ctx.ending = true;
+				ctx.connected = false;
+				setTimeout(() => {
+					ctx.ending = false;
+					api._stopped = true;
+					if (cb) cb();
+				}, stopDelayMs);
+			};
+			emitter.stopListeningAsync = () => new Promise((r) => emitter.stopListening(r));
+			api.stopListening = emitter.stopListening;
+			if (ctx.ending) {
+				ctx.skipped++;
+				api._listenCallback = () => {};
+				return emitter;
+			}
+			api._listenCallback = callback;
+			setTimeout(() => {
+				if (!ctx.ending) {
+					ctx.connected = true;
+					callback({ type: "ready", error: null });
+				}
+			}, 5);
+			return emitter;
+		}
+	});
+	api._ctx = ctx;
+	return api;
+}
+
+test("v2.3.6 probe handover: verify keeps listener, main listen adopts it", async () => {
+	const nxApi = makeEndingNxApi();
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const result = await api.zkVerifyMessagingSession();
+	assert.equal(result.verifiedVia, "mqtt");
+	assert.equal(nxApi._ctx.listenStarts, 1);
+	assert.equal(nxApi._ctx.stops, 0, "probe success must not stop the raw listener");
+	// Event arriving during handover is buffered, not lost.
+	nxApi._listenCallback(null, { type: "message", threadID: "1", senderID: "2", body: "_ping", messageID: "m9" });
+	const events = [];
+	api.listenMqtt((err, event) => events.push({ err, event }));
+	await tick(10);
+	assert.equal(nxApi._ctx.listenStarts, 1, "adoption reuses the probe listener (no second raw listen)");
+	assert.equal(events[0].event.type, "zk_listen_healthy");
+	assert.equal(events[1].event.body, "_ping", "buffered event replayed on adoption");
+	await api.stopListeningAsync();
+});
+
+test("v2.3.6 stop→listen serialization: slow fca-nx end cannot poison next listen", async () => {
+	const nxApi = makeEndingNxApi({ stopDelayMs: 80 });
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const first = [];
+	api.listenMqtt((err, event) => first.push({ err, event }));
+	await tick(30);
+	assert.equal(first[0].event.type, "zk_listen_healthy");
+	// login.js pattern: await stopListening(); listenMqtt(...) — with
+	// an 80ms async end, the old 5s-guard adapter resolved stop early
+	// only via guard; the queue must hold the new listen until the
+	// real end callback fired.
+	await api.stopListeningAsync();
+	const second = [];
+	api.listenMqtt((err, event) => second.push({ err, event }));
+	await tick(40);
+	assert.equal(nxApi._ctx.skipped, 0, "getSeqID never skipped: listen waited for stop completion");
+	assert.equal(second[0].event.type, "zk_listen_healthy", "second listener becomes healthy");
+	await api.stopListeningAsync();
+});
+
+test("v2.3.6 double-listen guard: previous generation fully ended first", async () => {
+	const nxApi = makeEndingNxApi({ stopDelayMs: 50 });
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const first = [];
+	const second = [];
+	api.listenMqtt((err, event) => first.push({ err, event }));
+	api.listenMqtt((err, event) => second.push({ err, event }));
+	await tick(160);
+	assert.equal(nxApi._ctx.skipped, 0);
+	assert.equal(second[0].event.type, "zk_listen_healthy", "latest generation is the live one");
+	assert.ok(!first.some((e) => e.event && e.event.type === "zk_listen_healthy") || first.length <= 1);
+	assert.equal(api.zkGetEngineState().healthy, true);
+	await api.stopListeningAsync();
+});
+
+test("v2.3.6 watchdog: connected MQTT counts as healthy, no stop_listen", async () => {
+	const nxApi = makeEndingNxApi();
+	nxApi._ctx.connected = true; // socket up, /t_ms ready never arrives
+	nxApi.listenMqtt = (callback) => {
+		nxApi._listenCallback = callback;
+		const emitter = new EventEmitter();
+		emitter.stopListening = (cb) => { if (cb) cb(); };
+		return emitter;
+	};
+	const { engineLogin } = makeEngine({ nxApi, env: {}, listenWatchdogMs: 40 });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const received = [];
+	api.listenMqtt((err, event) => received.push({ err, event }));
+	await tick(90);
+	assert.equal(received.length, 1);
+	assert.equal(received[0].err, null, "watchdog must not stop_listen a connected listener");
+	assert.equal(received[0].event.type, "zk_listen_healthy");
+	await api.stopListeningAsync();
+});
+
+test("v2.3.6 session-dead enqueues raw stop for recovery", async () => {
+	const nxApi = makeEndingNxApi({ stopDelayMs: 10 });
+	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	const received = [];
+	api.listenMqtt((err, event) => received.push({ err, event }));
+	await tick(30);
+	nxApi._listenCallback({ type: "account_inactive", reason: "not_logged_in", error: "Not logged in" }, null);
+	await tick(40);
+	assert.equal(received.filter((r) => r.err && r.err.zkSessionDead).length, 1);
+	assert.equal(nxApi._ctx.stops, 1, "dead listener raw-stopped via queue");
+	assert.equal(api.zkGetEngineState().rawListening, false);
 });
 
 test("mapListenSignal unit mapping", () => {

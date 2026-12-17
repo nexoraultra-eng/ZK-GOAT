@@ -18,13 +18,18 @@
  *   - api.zkVerifyMessagingSession() — verifies via fca-nx's own
  *     getSeqID + MQTT connect (healthy = /t_ms sync received),
  *     rejecting auth/checkpoint exactly like the legacy probe so
- *     login.js recovery wiring is unchanged
+ *     login.js recovery wiring is unchanged. On success the probe
+ *     listener is KEPT and adopted by the main listenMqtt call
+ *     (v2.3.6 probe handover — stop/start raced fca-nx's async
+ *     MQTT end and poisoned the real listener)
  *   - api.listenMqtt(callback) — fca-nx control signals are mapped
  *     to the legacy shapes: ready -> { type: "zk_listen_healthy" },
  *     account_inactive -> session-dead error (zkSessionDead +
- *     zkErrorClass), stop_listen -> stop_listen; a watchdog emits
- *     stop_listen if the listener never becomes healthy so login.js
- *     re-listen/recovery always engages
+ *     zkErrorClass), stop_listen -> stop_listen; raw start/stop
+ *     operations are serialized through one queue with generation
+ *     guards (exactly one raw listener at a time), and the
+ *     watchdog treats a connected MQTT client as healthy instead
+ *     of stop_listen-ing it
  *   - api.sendMessage(msg, threadID, callback, replyToMessage) —
  *     ZK effect names map to fca-nx effects (love->LOVE,
  *     gift->GIFT_WRAP, fire->FIRE, confetti->CELEBRATION; magic/
@@ -285,7 +290,22 @@ function adaptApi(api, deps = {}) {
 		healthy: false,
 		deadNotified: false,
 		stopped: true,
-		watchdog: null
+		watchdog: null,
+		// v2.3.6: listen/stop lifecycle serialization. fca-nx ends its
+		// MQTT client asynchronously (unsubscribe up to 5s, then
+		// client.end) and only resets its internal _ending flag when
+		// that finishes; a listen started before then sees
+		// "getSeqID skipped - ending" and stays dead (autoReconnect
+		// is off, so nothing retries). All raw start/stop operations
+		// therefore run through one promise queue, each listen gets a
+		// generation, and a stop only resolves once fca-nx's own end
+		// callback fired.
+		gen: 0,
+		rawGen: 0,
+		queue: Promise.resolve(),
+		stopPromise: null,
+		probeHeld: false,
+		pendingEvents: []
 	};
 
 	api.zkEngine = "nx";
@@ -404,51 +424,99 @@ function adaptApi(api, deps = {}) {
 		}
 	}
 
-	function deliver(err, event) {
-		if (state.stopped || typeof state.activeCallback !== "function") return;
+	function callerFrame() {
+		try {
+			const lines = String(new Error().stack || "").split("\n");
+			const frame = (lines[3] || lines[2] || "").trim();
+			return scrubString(frame).slice(0, 140);
+		} catch (_) {
+			return "";
+		}
+	}
+
+	function listenLog(message) {
+		log.info("listenMqtt", `[ZK Listen] ${message} (ZK Bot)`);
+	}
+
+	// Serialize every raw fca-nx start/stop so a new listen can
+	// never begin while a previous stop is still ending inside
+	// fca-nx (its _ending flag would skip getSeqID and, with
+	// autoReconnect off, the listener would stay dead).
+	function enqueue(op) {
+		const run = () => Promise.resolve().then(op);
+		state.queue = state.queue.then(run, run);
+		return state.queue;
+	}
+
+	function markHealthy(gen, via) {
+		if (gen !== state.gen || state.stopped || state.healthy) return;
+		state.healthy = true;
+		zkErrors.setSessionState("live", null);
+		clearWatchdog();
+		listenLog(`healthy gen=${gen} via=${via}`);
+		if (typeof state.activeCallback === "function")
+			state.activeCallback(null, { type: "zk_listen_healthy", engine: "nx" });
+	}
+
+	function deliver(gen, err, event) {
+		if (gen !== state.gen || state.stopped || typeof state.activeCallback !== "function") return;
 		const mapped = mapListenSignal(err, event);
 		if (mapped.kind === "healthy") {
-			if (!state.healthy) {
-				state.healthy = true;
-				zkErrors.setSessionState("live", null);
-				clearWatchdog();
-				state.activeCallback(null, mapped.event);
-			}
+			markHealthy(gen, "ready");
 			return;
 		}
 		if (mapped.kind === "session-dead") {
 			zkErrors.setSessionState("dead", mapped.error.zkErrorClass);
 			clearWatchdog();
+			listenLog(`session-dead gen=${gen} class=${mapped.error.zkErrorClass}`);
 			if (!state.deadNotified) {
 				state.deadNotified = true;
 				state.activeCallback(mapped.error, null);
 			}
+			// Clean the dead client up (queued, so a recovery
+			// re-login/listen cannot race its teardown).
+			stopActive();
 			return;
 		}
 		if (mapped.kind === "stop") {
 			clearWatchdog();
+			listenLog(`stop_listen gen=${gen} class=${mapped.error.zkErrorClass}`);
 			state.activeCallback(mapped.error, null);
 			return;
 		}
 		if (mapped.kind === "error") {
+			listenLog(`error gen=${gen} class=${mapped.error.zkErrorClass}`);
 			state.activeCallback(mapped.error, null);
 			return;
 		}
 		// A normal event also proves the session was accepted.
-		if (!state.healthy) {
-			state.healthy = true;
-			zkErrors.setSessionState("live", null);
-			clearWatchdog();
-			state.activeCallback(null, { type: "zk_listen_healthy", engine: "nx" });
+		markHealthy(gen, "event");
+		if (state.probeHeld) {
+			// Between probe success and main-listen adoption, buffer
+			// real events so none are lost in the handover.
+			if (state.pendingEvents.length < 50) state.pendingEvents.push(mapped.event);
+			return;
 		}
 		state.activeCallback(null, mapped.event);
 	}
 
-	function startWatchdog() {
+	function startWatchdog(gen) {
 		clearWatchdog();
 		state.watchdog = setTimeout(() => {
 			state.watchdog = null;
-			if (state.stopped || state.healthy || state.deadNotified) return;
+			if (gen !== state.gen || state.stopped || state.healthy || state.deadNotified) return;
+			// fca-nx knows its own socket state: a connected MQTT
+			// client is healthy even if /t_ms (the ready signal) is
+			// slow, so never stop_listen a connected listener.
+			let connected = false;
+			try {
+				connected = typeof api.isMqttConnected === "function" && api.isMqttConnected() === true;
+			} catch (_) { connected = false; }
+			if (connected) {
+				listenLog(`watchdog gen=${gen}: MQTT connected but no ready yet — treating as healthy`);
+				markHealthy(gen, "watchdog-connected");
+				return;
+			}
 			log.warn("listenMqtt", "fca-nx listener did not become healthy in time — signalling stop_listen for re-listen/recovery (ZK Bot)");
 			if (typeof state.activeCallback === "function")
 				state.activeCallback({ type: "stop_listen", error: "Connection refused: Server unavailable", zkErrorClass: "network" }, null);
@@ -456,76 +524,139 @@ function adaptApi(api, deps = {}) {
 		if (state.watchdog && typeof state.watchdog.unref === "function") state.watchdog.unref();
 	}
 
+	// Stop the raw fca-nx listener of one generation and resolve
+	// only when fca-nx's own end callback fired (its _ending flag
+	// is reset by then). Idempotent per generation: a second stop
+	// never re-invokes fca-nx's stopListening.
+	function rawStop(gen) {
+		if (!state.rawEmitter || state.rawGen !== gen) return Promise.resolve();
+		if (state.stopPromise && state.stopGen === gen) return state.stopPromise;
+		const rawEmitter = state.rawEmitter;
+		const rawStopFn = state.rawStop;
+		listenLog(`stop requested gen=${gen} caller=${callerFrame()}`);
+		state.stopGen = gen;
+		state.stopPromise = new Promise((resolve) => {
+			let doneCalled = false;
+			const done = () => {
+				if (doneCalled) return;
+				doneCalled = true;
+				clearTimeout(cap);
+				if (state.rawGen === gen) {
+					state.rawEmitter = null;
+					state.rawStop = null;
+				}
+				listenLog(`stop completed gen=${gen}`);
+				resolve();
+			};
+			// Hard cap only against a truly stuck emitter; fca-nx
+			// ends in ~5s worst case (unsubscribe timeout), so 30s
+			// keeps the next listen safely behind the real end.
+			const cap = setTimeout(() => {
+				log.warn("listenMqtt", `[ZK Listen] stop gen=${gen} did not complete in 30s — proceeding (ZK Bot)`);
+				done();
+			}, 30000);
+			if (cap && typeof cap.unref === "function") cap.unref();
+			try {
+				if (typeof rawEmitter.stopListening === "function")
+					rawEmitter.stopListening(done);
+				else if (typeof rawStopFn === "function")
+					rawStopFn(done);
+				else if (typeof api.stopListenMqtt === "function")
+					api.stopListenMqtt(done);
+				else done();
+			} catch (_) {
+				done();
+			}
+		});
+		return state.stopPromise;
+	}
+
 	function stopActive(cb) {
 		state.stopped = true;
+		state.probeHeld = false;
+		state.pendingEvents = [];
 		clearWatchdog();
-		let doneCalled = false;
-		const done = () => {
-			if (doneCalled) return;
-			doneCalled = true;
-			if (typeof cb === "function") cb();
-		};
-		try {
-			if (state.rawEmitter && typeof state.rawEmitter.stopListening === "function")
-				state.rawEmitter.stopListening(done);
-			else if (typeof state.rawStop === "function")
-				state.rawStop(done);
-			else if (typeof api.stopListenMqtt === "function")
-				api.stopListenMqtt(done);
-			else done();
-		} catch (_) {
-			done();
-		}
-		// Never hang shutdown on a stuck emitter.
-		const guard = setTimeout(done, 5000);
-		if (guard && typeof guard.unref === "function") guard.unref();
+		const gen = state.rawGen;
+		const promise = enqueue(() => rawStop(gen));
+		if (typeof cb === "function") promise.then(() => cb(), () => cb());
+		return promise;
 	}
 
 	function zkListenMqtt(callback) {
 		const emitter = new EventEmitter();
 		emitter.stopListening = (cb) => stopActive(cb);
-		emitter.stopListeningAsync = () => new Promise((resolve) => stopActive(resolve));
+		emitter.stopListeningAsync = () => stopActive();
 		if (typeof callback !== "function") {
 			callback = (err, event) => {
 				if (err) emitter.emit("error", err);
 				else emitter.emit("message", event);
 			};
 		}
+		// Probe handover: the verification probe already holds a
+		// healthy raw listener — adopt it instead of stop/start.
+		if (state.probeHeld && state.rawEmitter && state.healthy && !state.stopped) {
+			state.probeHeld = false;
+			state.activeCallback = callback;
+			state.activeEmitter = emitter;
+			listenLog(`adopted probe listener gen=${state.gen}`);
+			const buffered = state.pendingEvents;
+			state.pendingEvents = [];
+			setImmediate(() => {
+				if (state.stopped || state.activeCallback !== callback) return;
+				callback(null, { type: "zk_listen_healthy", engine: "nx" });
+				for (const event of buffered) callback(null, event);
+			});
+			return emitter;
+		}
+		const gen = ++state.gen;
 		state.stopped = false;
 		state.healthy = false;
 		state.deadNotified = false;
+		state.probeHeld = false;
+		state.pendingEvents = [];
 		state.activeCallback = callback;
 		state.activeEmitter = emitter;
-		state.rawEmitter = null;
-		state.rawStop = null;
-		if (!rawListen) {
-			deliver(new Error("fca-nx listenMqtt is unavailable"), null);
-			return emitter;
-		}
-		try {
-			state.rawEmitter = rawListen.call(api, (err, event) => deliver(err, event));
-		} catch (err) {
-			deliver(err, null);
-			return emitter;
-		}
-		// fca-nx installs its own api.stopListening during listen;
-		// capture it for stopActive, then restore the adapter's.
-		if (typeof api.stopListening === "function" && api.stopListening !== emitter.stopListening)
-			state.rawStop = api.stopListening;
-		api.stopListening = (cb) => stopActive(cb);
-		api.stopListeningAsync = () => new Promise((resolve) => stopActive(resolve));
-		startWatchdog();
+		listenLog(`start queued gen=${gen}`);
+		enqueue(async () => {
+			// Exactly one raw listener at a time: fully end the
+			// previous generation before starting this one.
+			if (state.rawEmitter && state.rawGen !== gen)
+				await rawStop(state.rawGen);
+			if (gen !== state.gen || state.stopped) return;
+			if (!rawListen) {
+				deliver(gen, new Error("fca-nx listenMqtt is unavailable"), null);
+				return;
+			}
+			try {
+				state.rawGen = gen;
+				state.rawEmitter = rawListen.call(api, (err, event) => deliver(gen, err, event));
+				listenLog(`raw listen started gen=${gen}`);
+			} catch (err) {
+				deliver(gen, err, null);
+				return;
+			}
+			// fca-nx installs its own api.stopListening during
+			// listen; capture it for rawStop, then restore ours.
+			if (typeof api.stopListening === "function" && api.stopListening !== emitter.stopListening)
+				state.rawStop = api.stopListening;
+			api.stopListening = (cb) => stopActive(cb);
+			api.stopListeningAsync = () => stopActive();
+			if (gen === state.gen && !state.stopped) startWatchdog(gen);
+		});
 		return emitter;
 	}
 
 	api.listenMqtt = zkListenMqtt;
 	api.listen = zkListenMqtt;
 	api.stopListening = (cb) => stopActive(cb);
-	api.stopListeningAsync = () => new Promise((resolve) => stopActive(resolve));
+	api.stopListeningAsync = () => stopActive();
 
 	api.zkVerifyMessagingSession = function (callback) {
 		const promise = new Promise((resolve, reject) => {
-			if (state.activeEmitter && state.healthy && !state.stopped) {
+			if (state.rawEmitter && state.healthy && !state.stopped) {
+				// Already listening healthily: adoptable by the main
+				// listen call, no stop/start needed.
+				state.probeHeld = true;
 				resolve({ seqId: null, engine: "nx", verifiedVia: "mqtt" });
 				return;
 			}
@@ -534,10 +665,19 @@ function adaptApi(api, deps = {}) {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timer);
-				stopActive(() => {
-					if (err) reject(err);
-					else resolve(value);
-				});
+				if (err) {
+					// Failed probe: end the raw listener (queued)
+					// before rejecting, so recovery re-login never
+					// races its teardown.
+					stopActive().then(() => reject(err), () => reject(err));
+				} else {
+					// Success: KEEP the listener alive for the main
+					// listen call to adopt (probe handover) — the
+					// old stop-then-relisten raced fca-nx's async
+					// end and poisoned the real listener.
+					state.probeHeld = true;
+					resolve(value);
+				}
 			};
 			const timer = setTimeout(() => {
 				const err = new Error("Messaging session verification timed out (fca-nx listener did not become healthy)");
@@ -573,7 +713,11 @@ function adaptApi(api, deps = {}) {
 			engine: "nx",
 			healthy: state.healthy,
 			deadNotified: state.deadNotified,
-			listening: Boolean(state.activeEmitter && !state.stopped)
+			listening: Boolean(state.activeEmitter && !state.stopped),
+			gen: state.gen,
+			rawGen: state.rawGen,
+			probeHeld: state.probeHeld,
+			rawListening: Boolean(state.rawEmitter)
 		};
 	};
 
