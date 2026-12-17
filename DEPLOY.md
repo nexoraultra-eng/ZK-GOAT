@@ -33,6 +33,7 @@ Base: Goat-Bot-V2 by NTKhang. ZK Bot **4 ta hosting target** e ready: Railway, R
 | `BOT_NAME` | ❌ | Default `ZK Bot` |
 | `BOT_TIMEZONE` | ❌ | Default `Asia/Dhaka` |
 | `BOT_UA` | ❌ | Cookie je browser theke niyecho tar user-agent (checkpoint risk kome) |
+| `FB_EMAIL` + `FB_PASSWORD` | ❌ | Credential-login fallback (v2.3.2): cookie session messaging e refuse hole bot host thekei email/password diye fresh login kore. Dui tai boshao ba ektao na. **Shudhu host Variables e** — GitHub e commit koro na, chat e pathaio na. Alt account use koro; checkpoint/2FA ashle Facebook app e approve lagte pare |
 | `TELEGRAM_BOT_TOKEN` | ❌ | Session error alert er jonno |
 | `PORT` | ❌ | Dashboard port (hosting nijei dey; VPS e default 3001) |
 

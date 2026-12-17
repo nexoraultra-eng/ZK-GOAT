@@ -23,8 +23,10 @@ Railway service → **Variables** ট্যাব → একে একে যো
 | `BOT_PREFIX` | (ঐচ্ছিক) ডিফল্ট `/` |
 | `BOT_NAME` | (ঐচ্ছিক) ডিফল্ট `ZK Bot` |
 | `BOT_TIMEZONE` | (ঐচ্ছিক) ডিফল্ট `Asia/Dhaka` |
+| `FB_EMAIL` + `FB_PASSWORD` | (ঐচ্ছিক, v2.3.2) Credential-login fallback: কুকি session messaging-এ refuse হলে বট host থেকেই email/password দিয়ে fresh login করে। দুটোই বসাও বা একটাও না |
 
 ⚠️ কুকি শুধু Railway Variables-এ বসাও — GitHub ফাইলে বা কারো সাথে শেয়ার করো না।
+⚠️ `FB_EMAIL`/`FB_PASSWORD`-ও শুধু Variables-এই বসাও — কখনো GitHub-এ commit করো না, chat-এ পাঠিও না। Alt অ্যাকাউন্ট ব্যবহার করো; checkpoint/2FA আসলে Facebook app-এ approve করতে হতে পারে।
 
 ## ধাপ ৪: চালু ও টেস্ট
 1. Variables সেভ হলে Railway নিজে redeploy করবে

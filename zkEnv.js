@@ -16,6 +16,12 @@
  *                 user-agent of the browser the cookie was exported
  *                 from — Facebook is less likely to checkpoint a
  *                 session whose UA suddenly changes.
+ *   FB_EMAIL      Bot alt-account email (optional fallback, v2.3.2).
+ *   FB_PASSWORD   Bot alt-account password. Set BOTH or neither.
+ *                 When the cookie session is refused for messaging,
+ *                 the bot logs in with these credentials from the
+ *                 host itself to establish a fresh session. Host
+ *                 Variables only — never commit them.
  *   GEMINI_API_KEY / OPENAI_API_KEY  read directly by the gpt command.
  *
  * Secrets are never printed to the log.
@@ -54,6 +60,21 @@ try {
 			config.facebookAccount.userAgent = process.env.BOT_UA;
 			changed = true;
 			log("BOT_UA applied (Facebook user-agent overridden).");
+		}
+		// ZK Bot v2.3.2: optional credential-login fallback. Both
+		// FB_EMAIL and FB_PASSWORD must be set; values are written to
+		// the runtime config only and never logged.
+		const fbEmail = (process.env.FB_EMAIL || "").trim();
+		const fbPassword = (process.env.FB_PASSWORD || "").trim();
+		if (fbEmail && fbPassword) {
+			config.facebookAccount = config.facebookAccount || {};
+			config.facebookAccount.email = fbEmail;
+			config.facebookAccount.password = fbPassword;
+			changed = true;
+			log("FB_EMAIL/FB_PASSWORD found — credential login fallback enabled (values not logged).");
+		}
+		else if (fbEmail || fbPassword) {
+			log("WARNING: FB_EMAIL and FB_PASSWORD must both be set — only one found, credential login fallback ignored.");
 		}
 		if (changed) fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
 	}
