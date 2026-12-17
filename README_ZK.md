@@ -58,7 +58,7 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 | `/guard` | Session guard (admin) |
 | `/ping` | Bot speed + uptime |
 | `/uptime` | Bot koto khon cholche + start time, memory, CPU, latency |
-| `/pending` | Pending message request list/approve/reject (admin) |
+| `/pending` | Pending message request list (admin) — list e reply diye number dile approve, `reject <number>` dile reject; direct `approve/reject <number>` o chole |
 | `/botinfo` | Bot info card |
 | `/namaz [city]` | Namaz er somoy + next prayer (Aladhan) |
 | `/quran [surah:ayah]` | Random/specific ayah, Arabic + Bangla onubad |
@@ -135,7 +135,7 @@ scripts/cmds/sticker.js         — stickers + music cover card
 scripts/cmds/guard.js           — session guard (admin)
 scripts/cmds/ping.js            — ping/uptime
 scripts/cmds/uptime.js          — uptime + system status (v2.3.8)
-scripts/cmds/pending.js         — pending message requests, admin (v2.3.8)
+scripts/cmds/pending.js         — pending message requests, admin (v2.3.8; reply-number approve v2.3.9)
 scripts/cmds/botinfo.js         — bot info
 scripts/cmds/weather.js         — Open-Meteo weather (v2)
 scripts/cmds/emojimix.js        — Emoji Kitchen mix (v2)

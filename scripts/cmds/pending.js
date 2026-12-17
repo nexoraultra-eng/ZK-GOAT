@@ -5,6 +5,8 @@
 //
 //  Bot admin only (role 2, same as guard).
 //    {p}pending             → list pending/other-folder threads
+//    reply <number>         → approve thread #n (reply to the list)
+//    reply reject <number>  → reject thread #n (reply to the list)
 //    {p}pending approve <n> → move thread #n to inbox
 //    {p}pending reject <n>  → move thread #n back to other/spam
 //
@@ -12,7 +14,12 @@
 //  api.handleMessageRequest(threadID, accept). Both exist on the
 //  legacy fb-chat-api and on fca-nx (normalised by zkEngine).
 //  The last list is cached per sender (5 min TTL) so the number
-//  in approve/reject resolves to the thread the admin saw.
+//  in approve/reject resolves to the thread the admin saw. The
+//  list message also registers an onReply handler (GoatBot
+//  convention: global.GoatBot.onReply keyed by messageID) so the
+//  admin can approve by simply replying with the number. Only
+//  one list stays active per thread+admin; after an action the
+//  refreshed list is sent with a fresh onReply registration.
 // ============================================
 
 const LIST_LIMIT = 10;
@@ -20,6 +27,9 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 
 // senderID -> { at: number, threads: [{ threadID, name, count, folder }] }
 const listCache = new Map();
+
+// `${threadID}:${ownerID}` -> messageID of the active list message
+const activeLists = new Map();
 
 function cacheList(senderID, threads) {
   listCache.set(String(senderID), { at: Date.now(), threads });
@@ -128,11 +138,83 @@ function formatList(threads, prefix) {
   });
   lines.push(
     "━━━━━━━━━━━━━━━━━━━━",
-    `✅ Approve: ${prefix}pending approve <number>`,
-    `🚫 Reject: ${prefix}pending reject <number>`,
+    "💬 Reply diye number dao — approve hoye jabe (reject korte: reject <number>)",
+    `✅ Direct: ${prefix}pending approve <number> | 🚫 ${prefix}pending reject <number>`,
     "⏳ List ta 5 minute valid — erpor abar /pending dao."
   );
   return lines.join("\n");
+}
+
+// --- onReply list registration (one active list per thread+admin) ---
+
+function activeKey(threadID, ownerID) {
+  return `${threadID}:${ownerID}`;
+}
+
+function registerListReply(sent, event, threads) {
+  const store = global.GoatBot?.onReply;
+  if (!sent?.messageID || !store) return;
+  const key = activeKey(event.threadID, event.senderID);
+  const previous = activeLists.get(key);
+  if (previous && previous !== sent.messageID) store.delete(previous);
+  store.set(sent.messageID, {
+    commandName: "pending",
+    messageID: sent.messageID,
+    author: event.senderID,
+    threadID: event.threadID,
+    threads,
+    at: Date.now()
+  });
+  activeLists.set(key, sent.messageID);
+}
+
+function clearListReply(threadID, ownerID, messageID) {
+  const store = global.GoatBot?.onReply;
+  const key = activeKey(threadID, ownerID);
+  const active = activeLists.get(key);
+  if (store) {
+    if (messageID) store.delete(messageID);
+    if (active && active !== messageID) store.delete(active);
+  }
+  activeLists.delete(key);
+}
+
+async function sendList({ event, message, api, prefix }) {
+  const threads = await fetchPendingThreads(api);
+  cacheList(event.senderID, threads);
+  const sent = await message.reply(formatList(threads, prefix));
+  if (threads.length) registerListReply(sent, event, threads);
+  else clearListReply(event.threadID, event.senderID);
+  return threads;
+}
+
+// Reply grammar: "1".."10" → approve; "approve <n>"/"a <n>" →
+// approve; "reject <n>"/"r <n>" → reject. Anything else → null
+// (unrelated chat on the list message stays silent).
+function parseReplyAction(body) {
+  const text = String(body || "").trim().toLowerCase();
+  let m = text.match(/^(\d{1,2})$/);
+  if (m) return { action: "approve", n: parseInt(m[1], 10) };
+  m = text.match(/^(?:approve|accept|a)\s+(\d{1,2})$/);
+  if (m) return { action: "approve", n: parseInt(m[1], 10) };
+  m = text.match(/^(?:reject|decline|r)\s+(\d{1,2})$/);
+  if (m) return { action: "reject", n: parseInt(m[1], 10) };
+  return null;
+}
+
+async function performAction(api, thread, accept) {
+  if (!api || typeof api.handleMessageRequest !== "function") {
+    const err = new Error("handleMessageRequest unavailable");
+    err.zkErrorClass = "unknown";
+    throw err;
+  }
+  await callApi(api.handleMessageRequest, api, [thread.threadID, accept]);
+}
+
+function confirmationLine(thread, accept) {
+  return accept
+    ? `✅ Approved: "${thread.name}" ekhon inbox e ache. Bot ekhon oi thread e reply dite parbe.`
+    : `🚫 Rejected: "${thread.name}" pending theke soriye deya hoyeche.`;
 }
 
 async function resolveThread(api, senderID, indexArg) {
@@ -154,7 +236,7 @@ module.exports = {
   config: {
     name: "pending",
     aliases: ["pend"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
@@ -163,11 +245,12 @@ module.exports = {
     },
     shortDescription: "Pending message requests (admin)",
     longDescription:
-      "List threads waiting in the pending/other folder and approve (move to inbox) or reject them by number. Bot admin only.",
+      "List threads waiting in the pending/other folder and approve (move to inbox) or reject them by number — reply to the list with a number to approve, or use approve/reject commands. Bot admin only.",
     category: "owner",
     guide: {
       en:
         "{pn} — pending thread list\n" +
+        "List e reply diye number dile approve (reject korte: reject <number>)\n" +
         "{pn} approve <number> — thread ta inbox e nao\n" +
         "{pn} reject <number> — thread ta reject koro"
     }
@@ -178,26 +261,17 @@ module.exports = {
     const sub = (args[0] || "").toLowerCase();
 
     try {
-      if (sub === "approve" || sub === "accept") {
+      if (sub === "approve" || sub === "accept" || sub === "reject" || sub === "decline") {
+        const accept = sub === "approve" || sub === "accept";
         const { thread, error } = await resolveThread(api, event.senderID, args[1]);
         if (error) return message.reply(error);
         if (typeof api.handleMessageRequest !== "function") {
           return message.reply("❌ Ei engine e message request handle korar API nai.");
         }
-        await callApi(api.handleMessageRequest, api, [thread.threadID, true]);
+        await performAction(api, thread, accept);
         listCache.delete(String(event.senderID));
-        return message.reply(`✅ Approved: "${thread.name}" ekhon inbox e ache. Bot ekhon oi thread e reply dite parbe.`);
-      }
-
-      if (sub === "reject" || sub === "decline") {
-        const { thread, error } = await resolveThread(api, event.senderID, args[1]);
-        if (error) return message.reply(error);
-        if (typeof api.handleMessageRequest !== "function") {
-          return message.reply("❌ Ei engine e message request handle korar API nai.");
-        }
-        await callApi(api.handleMessageRequest, api, [thread.threadID, false]);
-        listCache.delete(String(event.senderID));
-        return message.reply(`🚫 Rejected: "${thread.name}" pending theke soriye deya hoyeche.`);
+        clearListReply(event.threadID, event.senderID);
+        return message.reply(confirmationLine(thread, accept));
       }
 
       if (sub && sub !== "list") {
@@ -209,14 +283,70 @@ module.exports = {
         );
       }
 
-      const threads = await fetchPendingThreads(api);
-      cacheList(event.senderID, threads);
-      return message.reply(formatList(threads, prefix));
+      await sendList({ event, message, api, prefix });
+      return;
+    } catch (err) {
+      return message.reply(errorLine(err));
+    }
+  },
+
+  onReply: async function ({ event, message, Reply, api }) {
+    const prefix = global.GoatBot?.config?.prefix || "/";
+    const parsed = parseReplyAction(event.body);
+    if (!parsed) return; // unrelated chat on the list message — stay silent
+
+    const owner = Reply.author;
+    if (String(event.senderID) !== String(owner)) {
+      return message.reply("⚠️ Shudhu admin approve korte parbe — jini list ta ber korechen, tini reply dilei hobe.");
+    }
+
+    if (Reply.at && Date.now() - Reply.at > CACHE_TTL_MS) {
+      clearListReply(event.threadID, owner, Reply.messageID);
+      return message.reply(`⏳ List ta expire hoye geche. ${prefix}pending diye abar list dao.`);
+    }
+
+    const threads = Array.isArray(Reply.threads) && Reply.threads.length
+      ? Reply.threads
+      : getCachedList(owner);
+    if (!threads || !threads.length) {
+      clearListReply(event.threadID, owner, Reply.messageID);
+      return message.reply(`⏳ List ta expire hoye geche. ${prefix}pending diye abar list dao.`);
+    }
+
+    const thread = threads[parsed.n - 1];
+    if (!thread) {
+      return message.reply(`❌ ${parsed.n} number e kono thread nai (mot ${threads.length} ta). List er number diye reply dao.`);
+    }
+
+    const accept = parsed.action === "approve";
+    try {
+      await performAction(api, thread, accept);
+    } catch (err) {
+      return message.reply(errorLine(err)); // list stays active so the admin can retry
+    }
+
+    listCache.delete(String(owner));
+    clearListReply(event.threadID, owner, Reply.messageID);
+    await message.reply(confirmationLine(thread, accept));
+
+    // Refresh: send the remaining list with a fresh onReply, or say none remain.
+    try {
+      const remaining = await fetchPendingThreads(api);
+      cacheList(owner, remaining);
+      if (!remaining.length) {
+        return message.reply("📥 Ar kono pending request nai. ✅");
+      }
+      const sent = await message.reply(formatList(remaining, prefix));
+      registerListReply(sent, event, remaining);
     } catch (err) {
       return message.reply(errorLine(err));
     }
   },
 
   // Exported for tests
-  _test: { classifyError, threadName, participantCount, formatList, cacheList, getCachedList, fetchPendingThreads, listCache }
+  _test: {
+    classifyError, threadName, participantCount, formatList,
+    cacheList, getCachedList, fetchPendingThreads, listCache,
+    parseReplyAction, registerListReply, clearListReply, activeLists
+  }
 };
