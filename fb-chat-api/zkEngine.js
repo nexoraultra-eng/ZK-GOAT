@@ -540,6 +540,64 @@ function adaptApi(api, deps = {}) {
 		}
 	};
 
+	// v2.3.8: thread-folder APIs for the pending command. fca-nx
+	// ships getThreadList + handleMessageRequest, but their error
+	// shapes are raw; wrap both so callers always get a classified
+	// error (zkErrorClass) and either a callback or a promise,
+	// matching the legacy surface. Session-dead classes also mark
+	// the session state, like sendMessage does.
+	const rawGetThreadList = typeof api.getThreadList === "function" ? api.getThreadList : null;
+	const rawHandleMessageRequest = typeof api.handleMessageRequest === "function" ? api.handleMessageRequest : null;
+
+	function wrapThreadCall(rawFn, name, args, callback) {
+		const promise = new Promise((resolve, reject) => {
+			if (!rawFn) {
+				const err = new Error(`${name} is unavailable on this engine`);
+				err.zkErrorClass = "unknown";
+				reject(err);
+				return;
+			}
+			let settled = false;
+			const done = (err, data) => {
+				if (settled) return;
+				settled = true;
+				if (err) {
+					const classified = zkErrors.classifyError(err);
+					if (err && typeof err === "object" && !err.zkErrorClass) {
+						try { err.zkErrorClass = classified.class; } catch (_) { /* frozen error */ }
+					}
+					if (classified.class === "auth" || classified.class === "checkpoint")
+						zkErrors.setSessionState("dead", classified.class);
+					reject(err);
+				} else {
+					resolve(data);
+				}
+			};
+			try {
+				const result = rawFn.call(api, ...args, done);
+				if (result && typeof result.then === "function")
+					result.then((data) => done(null, data), (err) => done(err));
+			} catch (err) {
+				done(err);
+			}
+		});
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
+	}
+
+	api.getThreadList = function (limit, timestamp, tags, callback) {
+		if (typeof tags === "function") {
+			callback = tags;
+			tags = [""];
+		}
+		return wrapThreadCall(rawGetThreadList, "getThreadList", [limit, timestamp == null ? null : timestamp, tags], callback);
+	};
+
+	api.handleMessageRequest = function (threadID, accept, callback) {
+		return wrapThreadCall(rawHandleMessageRequest, "handleMessageRequest", [threadID, Boolean(accept)], callback);
+	};
+
 	api.sendMessage = function (msg, threadID, callback, replyToMessage, isSingleUser) {
 		const promise = doSend(msg, threadID, replyToMessage, isSingleUser);
 		if (typeof callback === "function")

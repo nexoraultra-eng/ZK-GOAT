@@ -57,13 +57,15 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 | `/sticker cover <song>` | Music cover sticker card |
 | `/guard` | Session guard (admin) |
 | `/ping` | Bot speed + uptime |
+| `/uptime` | Bot koto khon cholche + start time, memory, CPU, latency |
+| `/pending` | Pending message request list/approve/reject (admin) |
 | `/botinfo` | Bot info card |
 | `/namaz [city]` | Namaz er somoy + next prayer (Aladhan) |
 | `/quran [surah:ayah]` | Random/specific ayah, Arabic + Bangla onubad |
 | `/lyrics <song> [- artist]` | Gaan er lyrics (LRCLIB) |
 | `/songinfo <song>` | Gaan er info + cover art (iTunes) |
 
-Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`, `/prayer`, `/ayah`, `/lyric`, `/musicinfo`
+Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`, `/prayer`, `/ayah`, `/lyric`, `/musicinfo`, `/upt`, `/runtime`, `/pend`
 
 Upstream er shob default command o ache — `/help all` dile shob dekhte paba.
 
@@ -132,6 +134,8 @@ scripts/cmds/effect.js          — Messenger send effects
 scripts/cmds/sticker.js         — stickers + music cover card
 scripts/cmds/guard.js           — session guard (admin)
 scripts/cmds/ping.js            — ping/uptime
+scripts/cmds/uptime.js          — uptime + system status (v2.3.8)
+scripts/cmds/pending.js         — pending message requests, admin (v2.3.8)
 scripts/cmds/botinfo.js         — bot info
 scripts/cmds/weather.js         — Open-Meteo weather (v2)
 scripts/cmds/emojimix.js        — Emoji Kitchen mix (v2)
