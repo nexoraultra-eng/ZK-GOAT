@@ -69,7 +69,7 @@ module.exports = {
         if (card) {
           const fs = require("fs-extra");
           const path = require("path");
-          const tmpPath = path.join(__dirname, "tmp", `cover_${song.id}_${Date.now()}.png`);
+          const tmpPath = path.join(__dirname, "tmp", `cover_${song.id}_${Date.now()}.jpg`);
           await fs.ensureDir(path.dirname(tmpPath));
           await fs.writeFile(tmpPath, card);
           try {

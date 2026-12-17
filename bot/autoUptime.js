@@ -1,8 +1,46 @@
+"use strict";
+
+/**
+ * ZK Bot v2.3.7 — auto-uptime self-ping (by ZK Zihad).
+ *
+ * Root-cause fix: the old code created its interval with
+ * `setInterval(autoUptime, config.autoUptime.timeInterval)` —
+ * setInterval takes MILLISECONDS but timeInterval is documented
+ * in SECONDS (180), so the bot pinged its own /uptime every
+ * 180ms (~5.5 req/s, forever). Every hit ran the full dashboard
+ * middleware chain and, with express-session's
+ * saveUninitialized:true, stored a new session in the default
+ * MemoryStore — unbounded growth until the 512MB Render host
+ * OOM-killed the bot, with health-check timeouts and ~5-minute
+ * restart loops along the way (live v2.3.6 evidence).
+ *
+ * Now: the interval is computed in ms with a 300s floor, the
+ * target is the cheap /uptime health endpoint (answered by
+ * bot/healthServer.js without dashboard middleware), requests
+ * time out at 10s, and status logs fire only on transitions
+ * (throttled to at most one per minute).
+ */
+
 const axios = require('axios');
 const { config } = global.GoatBot;
 const { log, getText } = global.utils;
-if (global.timeOutUptime != undefined)
+
+const MIN_INTERVAL_SEC = 300;
+const LOG_THROTTLE_MS = 60000;
+
+function computeIntervalMs(cfg) {
+	const sec = Number(cfg && cfg.autoUptime ? cfg.autoUptime.timeInterval : NaN);
+	const effectiveSec = Number.isFinite(sec) && sec >= MIN_INTERVAL_SEC ? sec : MIN_INTERVAL_SEC;
+	return effectiveSec * 1000;
+}
+
+module.exports = { computeIntervalMs, MIN_INTERVAL_SEC };
+
+if (global.timeOutUptime != undefined) {
 	clearTimeout(global.timeOutUptime);
+	clearInterval(global.timeOutUptime);
+	global.timeOutUptime = undefined;
+}
 if (!config.autoUptime.enable)
 	return;
 
@@ -17,12 +55,21 @@ myUrl.includes('localhost') && (myUrl = myUrl.replace('https', 'http'));
 myUrl += '/uptime';
 
 let status = 'ok';
-setTimeout(async function autoUptime() {
+let lastLogAt = 0;
+function logThrottled(level, message) {
+	const now = Date.now();
+	if (now - lastLogAt < LOG_THROTTLE_MS)
+		return;
+	lastLogAt = now;
+	log[level]("UPTIME", message);
+}
+
+async function autoUptime() {
 	try {
-		await axios.get(myUrl);
+		await axios.get(myUrl, { timeout: 10000 });
 		if (status != 'ok') {
 			status = 'ok';
-			log.info("UPTIME", "Bot is online");
+			logThrottled("info", "Bot is online");
 			// Custome notification here
 		}
 	}
@@ -33,14 +80,17 @@ setTimeout(async function autoUptime() {
 		status = 'failed';
 
 		if (err.statusAccountBot == "can't login") {
-			log.err("UPTIME", "Can't login account bot");
+			logThrottled("err", "Can't login account bot");
 			// Custome notification here
 		}
 		else if (err.statusAccountBot == "block spam") {
-			log.err("UPTIME", "Your account is blocked");
+			logThrottled("err", "Your account is blocked");
 			// Custome notification here
 		}
 	}
-	global.timeOutUptime = setInterval(autoUptime, config.autoUptime.timeInterval);
-}, (config.autoUptime.timeInterval || 180) * 1000);
+}
+
+global.timeOutUptime = setInterval(autoUptime, computeIntervalMs(config));
+if (typeof global.timeOutUptime.unref === "function")
+	global.timeOutUptime.unref();
 log.info("AUTO UPTIME", getText("autoUptime", "autoUptimeTurnedOn", myUrl));

@@ -737,6 +737,13 @@ function stopListening(keyListen) {
 function startStatusServer() {
 	if (statusServer)
 		return;
+	// ZK Bot v2.3.7: the health server (started in Goat.js) already
+	// owns the port and answers /healthz + /uptime while waiting —
+	// binding a second server here would only EADDRINUSE.
+	if (global.healthServer && global.healthServer.server) {
+		log.info("STATUS SERVER", "Health server already listening — status page covered by /healthz and /uptime.");
+		return;
+	}
 	const port = process.env.PORT || global.GoatBot.config.dashBoard?.port || global.GoatBot.config.serverUptime?.port || 3001;
 	statusServer = require("http").createServer((req, res) => {
 		res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -1434,14 +1441,13 @@ async function startBot(loginWithEmail) {
 			global.GoatBot.callBackListen = callBackListen;
 			// ——————————————————— UPTIME ——————————————————— //
 			if (global.GoatBot.config.serverUptime.enable == true && !global.GoatBot.config.dashBoard?.enable && !global.serverUptimeRunning) {
-				const http = require('http');
-				const express = require('express');
-				const app = express();
-				const server = http.createServer(app);
-				const { data: html } = await axios.get("https://raw.githubusercontent.com/ntkhang03/resources-goat-bot/master/homepage/home.html");
+				// ZK Bot v2.3.7: reuse the health server started in
+				// Goat.js instead of building a second Express app
+				// here. The old block also awaited a remote HTML
+				// fetch (raw.githubusercontent.com) before binding
+				// the port — a slow network stalled the health
+				// endpoint it existed to provide.
 				const PORT = process.env.PORT || global.GoatBot.config.dashBoard?.port || (!isNaN(global.GoatBot.config.serverUptime.port) && global.GoatBot.config.serverUptime.port) || 3001;
-				app.get('/', (req, res) => res.send(html));
-				app.get('/uptime', global.responseUptimeCurrent);
 				let nameUpTime;
 				try {
 					nameUpTime = `https://${process.env.REPL_OWNER ?
@@ -1450,10 +1456,15 @@ async function startBot(loginWithEmail) {
 							`${process.env.PROJECT_DOMAIN}.glitch.me` :
 							`localhost:${PORT}`}`;
 					nameUpTime.includes('localhost') && (nameUpTime = nameUpTime.replace('https', 'http'));
-					await server.listen(PORT);
+					const health = global.healthServer && global.healthServer.server
+						? global.healthServer
+						: require("../healthServer.js").startHealthServer({ port: PORT, log });
+					if (!health || !health.server)
+						throw new Error("health server unavailable");
+					global.healthServer = health;
 					log.info("UPTIME", getText('login', 'openServerUptimeSuccess', nameUpTime));
 					if (global.GoatBot.config.serverUptime.socket?.enable == true)
-						require('./socketIO.js')(server);
+						require('./socketIO.js')(health.server);
 					global.serverUptimeRunning = true;
 				}
 				catch (err) {

@@ -24,7 +24,14 @@ function startProject() {
 	const child = spawn("node", ["Goat.js"], {
 		cwd: __dirname,
 		stdio: "inherit",
-		shell: true
+		shell: true,
+		// ZK Bot v2.3.7: cap V8 old-space below the 512MB free-host
+		// limit so GC runs before the platform OOM-kills the bot.
+		// An explicit NODE_OPTIONS from the host always wins.
+		env: {
+			...process.env,
+			NODE_OPTIONS: process.env.NODE_OPTIONS || "--max-old-space-size=384"
+		}
 	});
 
 	child.on("close", (code) => {

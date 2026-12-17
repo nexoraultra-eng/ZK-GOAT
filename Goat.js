@@ -136,6 +136,36 @@ const utils = require("./utils.js");
 global.utils = utils;
 const { colors } = utils;
 
+// ZK Bot v2.3.7: bind the hosting PORT immediately with a tiny
+// health server (before the Facebook login flow), so Render/
+// Railway health checks pass from process start and never queue
+// behind dashboard rendering or login retries. The dashboard
+// attaches itself to this server later (dashboard/app.js).
+// The watchdog logs memory/event-loop lag every 60s and sweeps
+// stale reply/reaction caches — the v2.3.6 OOM + health-timeout
+// restart loop was invisible without it.
+try {
+	global.healthServer = require("./bot/healthServer.js").startHealthServer({
+		port: process.env.PORT || config.dashBoard?.port || config.serverUptime?.port || 3001,
+		log: utils.log
+	});
+}
+catch (err) {
+	utils.log.warn("HEALTH", `Health server failed to start (dashboard will bind the port itself): ${err.message}`);
+}
+try {
+	global.zkWatchdog = require("./bot/watchdog.js").startWatchdog({ log: utils.log });
+}
+catch (err) {
+	utils.log.warn("WATCHDOG", `Watchdog failed to start: ${err.message}`);
+}
+// Prime canvas/fontconfig at boot so the first /sing cover render
+// doesn't pay the one-off font scan inside a user command.
+try {
+	require("./scripts/cmds/assets/zkFca.js").warmUpCanvas().catch(() => {});
+}
+catch (_) { /* canvas warmup is best-effort */ }
+
 global.temp = {
 	createThreadData: [],
 	createUserData: [],

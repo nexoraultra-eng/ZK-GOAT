@@ -19,7 +19,9 @@ module.exports = {
       name: "zk-bot",
       script: "index.js",
       cwd: __dirname,
-      node_args: "--env-file=.env",
+      // --max-old-space-size: GC before the host OOM-kills the bot
+      // on small (512MB) instances (ZK Bot v2.3.7).
+      node_args: "--env-file=.env --max-old-space-size=384",
       instances: 1, // a Messenger bot must run exactly one instance
       exec_mode: "fork",
       autorestart: true,

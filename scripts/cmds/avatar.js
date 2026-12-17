@@ -74,7 +74,13 @@ async function addSignatureFrame(avatarBuffer, signature, bgText) {
     ctx.font = "26px sans-serif";
     ctx.fillText("ZK Bot • by ZK Zihad", W / 2, H - 35);
 
-    return canvas.toBuffer("image/png");
+    // v2.3.7: async JPEG encode — the old synchronous PNG encode
+    // of a 720x860 canvas blocked the event loop long enough to
+    // starve hosting health checks on a 512MB host.
+    await new Promise((resolve) => setImmediate(resolve));
+    return await new Promise((resolve, reject) => {
+      canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.88 });
+    });
   } catch (_) {
     return avatarBuffer;
   }
@@ -125,10 +131,14 @@ module.exports = {
     }
 
     const waitMsg = await message.reply("🎨 Avatar banacchi, ektu wait koro...");
-    const tmpPath = path.join(__dirname, "tmp", `avatar_${Date.now()}.png`);
+    let tmpPath = path.join(__dirname, "tmp", `avatar_${Date.now()}.jpg`);
     try {
       const avatar = await fetchAvatar(style, seed, bgColor);
       const framed = await addSignatureFrame(avatar, signature, seed);
+      // Canvas-failure fallback returns the raw DiceBear PNG —
+      // keep the file extension honest for the uploader's mime pick.
+      if (!(framed[0] === 0xff && framed[1] === 0xd8))
+        tmpPath = tmpPath.replace(/\.jpg$/, ".png");
       await fs.ensureDir(path.dirname(tmpPath));
       await fs.writeFile(tmpPath, framed);
       await message.reply({

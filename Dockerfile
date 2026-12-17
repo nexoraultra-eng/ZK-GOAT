@@ -51,9 +51,16 @@ RUN touch account.txt account.dev.txt
 ENV PORT=3001
 EXPOSE 3001
 
-# Lets Docker/VPS see whether the dashboard is actually serving.
-# start-period is generous: the dashboard binds after the Facebook login flow.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT}/" >/dev/null || exit 1
+# ZK Bot v2.3.7: cap the V8 old-space below the 512MB free-host
+# limit so GC runs before the platform OOM-kills the bot (live
+# v2.3.6 evidence: "Ran out of memory (used over 512MB)").
+ENV NODE_OPTIONS=--max-old-space-size=384
+
+# Lets Docker/VPS see whether the process is actually serving.
+# /healthz is answered by bot/healthServer.js from process start
+# (before Facebook login), so the start-period only covers Node
+# boot + dependency load, not the login flow.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null || exit 1
 
 CMD ["node", "index.js"]

@@ -109,13 +109,33 @@ module.exports = async (api) => {
 	app.engine("eta", eta.renderFile);
 	app.set("view engine", "eta");
 
+	// ZK Bot v2.3.7: health endpoints FIRST — before body parsing,
+	// session, passport and fileUpload middleware — so hosting
+	// health checks and uptime pingers never queue behind dashboard
+	// work and never create sessions. (When bot/healthServer.js is
+	// running it answers these before the dashboard is even
+	// attached; these registrations cover the standalone path.)
+	app.get("/healthz", (req, res) => {
+		res.type("json").send({ status: "ok", uptime: process.uptime(), unit: "seconds" });
+	});
+	app.get("/uptime", (req, res) => {
+		const handler = global.responseUptimeCurrent;
+		if (typeof handler === "function")
+			return handler(req, res);
+		return res.type("json").send({ status: "success", uptime: process.uptime(), unit: "seconds" });
+	});
+
 	app.use(bodyParser.json());
 	app.use(bodyParser.urlencoded({ extended: true }));
 	app.use(cookieParser());
 	app.use(session({
 		secret: randomStringApikey(10),
 		resave: false,
-		saveUninitialized: true,
+		// ZK Bot v2.3.7: was true — every anonymous hit (health
+		// checks, uptime pingers, crawlers) stored a fresh session
+		// in the default MemoryStore, growing it without bound
+		// until the 512MB host OOM-killed the bot.
+		saveUninitialized: false,
 		cookie: {
 			secure: false,
 			httpOnly: true,
@@ -276,8 +296,6 @@ module.exports = async (api) => {
 			process.exit(2);
 		});
 	});
-	app.get("/uptime", global.responseUptimeCurrent);
-
 	app.get("/changefbstate", isAuthenticated, isVeryfiUserIDFacebook, isAdmin, (req, res) => {
 		res.render("changeFbstate", {
 			currentFbstate: fs.readFileSync(process.cwd() + (process.env.NODE_ENV == "production" || process.env.NODE_ENV == "development" ? "/account.dev.txt" : "/account.txt"), "utf8")
@@ -309,10 +327,22 @@ module.exports = async (api) => {
 			? `${process.env.PROJECT_DOMAIN}.glitch.me`
 			: `localhost:${PORT}`}`;
 	dashBoardUrl.includes("localhost") && (dashBoardUrl = dashBoardUrl.replace("https", "http"));
-	await server.listen(PORT);
-	utils.log.info("DASHBOARD", `Dashboard is running: ${dashBoardUrl}`);
+	// ZK Bot v2.3.7: when the health server already owns the port
+	// (started in Goat.js before login), attach this app to it
+	// instead of listening twice; socket.io rides the same server.
+	const healthServer = global.healthServer && global.healthServer.server ? global.healthServer : null;
+	let activeServer = server;
+	if (healthServer) {
+		healthServer.setDashboardHandler(app);
+		activeServer = healthServer.server;
+		utils.log.info("DASHBOARD", `Dashboard is running: ${dashBoardUrl}`);
+	}
+	else {
+		await server.listen(PORT);
+		utils.log.info("DASHBOARD", `Dashboard is running: ${dashBoardUrl}`);
+	}
 	if (config.serverUptime.socket.enable == true)
-		require("../bot/login/socketIO.js")(server);
+		require("../bot/login/socketIO.js")(activeServer);
 };
 
 function randomStringApikey(max) {

@@ -12,9 +12,12 @@ services:
     plan: free
     numInstances: 1
     autoDeploy: true
-    # Dashboard/uptime server serves "/" on process.env.PORT (Render injects
-    # PORT; the app binds it after the Facebook login flow starts).
-    healthCheckPath: /
+    # ZK Bot v2.3.7: /healthz is answered by bot/healthServer.js
+    # from process start (before Facebook login) with a tiny JSON
+    # body — no template render, no session middleware. The old
+    # "/" check rendered the dashboard home page and timed out
+    # under load, restart-looping the instance every ~5 minutes.
+    healthCheckPath: /healthz
     envVars:
       # REQUIRED: bot alt-account cookie (Cookie-Editor -> Export -> Header String)
       - key: FB_COOKIE

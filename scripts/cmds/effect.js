@@ -50,6 +50,21 @@ module.exports = {
       return message.reply(`✨ ${resolved.emoji} ${resolved.label} effect diye message pathate likho:\n/effect ${resolved.name} <tomar message>`);
     }
 
-    await sendWithEffect({ api, message, event, body, effect: resolved.name });
+    // v2.3.7: the user must always get a reply — if the effect
+    // send and its plain fallback both fail (e.g. MQTT ack
+    // timeout), send the text plain over HTTP as a last resort.
+    try {
+      await sendWithEffect({ api, message, event, body, effect: resolved.name });
+    } catch (err) {
+      const plainBody = `${resolved.emoji} ${body}`;
+      try {
+        if (api && typeof api.zkSendHttp === "function")
+          await api.zkSendHttp({ body: plainBody }, event.threadID, event.messageID);
+        else
+          await message.reply(plainBody);
+      } catch (_) {
+        try { await message.reply(plainBody); } catch (_) { /* nothing else to try */ }
+      }
+    }
   }
 };

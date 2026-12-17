@@ -230,10 +230,18 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
   } catch (err) {
     const classified = tagErrorClass(err);
     if (!resolved || !fallbackHelps(classified)) throw err;
-    // Fallback: plain message without effect fields
+    // Fallback: plain message without effect fields. v2.3.7: go
+    // straight to the adapter's HTTP send when available — a plain
+    // retry through sendMessage would re-enter the MQTT ack chain
+    // (18s + retry) that just failed.
     const plain = { body };
     if (attachment) plain.attachment = attachment;
     try {
+      if (api && typeof api.zkSendHttp === "function" && event?.threadID) {
+        const result = await api.zkSendHttp(plain, event.threadID, event.messageID);
+        try { global.utils?.log?.info("ZK FCA", `[ZK Send] effect fallback via=http class=${classified.class}`); } catch (_) {}
+        return result;
+      }
       if (message && typeof message.reply === "function") return await message.reply(plain);
       return await api.sendMessage(plain, event.threadID, null, event.messageID);
     } catch (plainErr) {
@@ -257,6 +265,8 @@ async function sendSticker({ api, message, event, stickerId, fallbackEmoji }) {
     if (!fallbackHelps(classified)) throw err;
     const body = fallbackEmoji || "🎵";
     try {
+      if (api && typeof api.zkSendHttp === "function" && event?.threadID)
+        return await api.zkSendHttp({ body }, event.threadID, event.messageID);
       if (message && typeof message.reply === "function") return await message.reply(body);
       return await api.sendMessage(body, event.threadID, null, event.messageID);
     } catch (fallbackErr) {
@@ -300,11 +310,30 @@ function roundRect(ctx, x, y, w, h, r) {
 }
 
 /**
- * Build a Messenger-style music cover sticker card (PNG buffer):
+ * Build a Messenger-style music cover sticker card (JPEG buffer):
  * album cover + title + artist + duration + ZK Bot branding.
  * Returns null if canvas is unavailable (caller falls back to thumbnail).
+ *
+ * v2.3.7 stability: 720x416 (was 900x520) + JPEG encode (was PNG)
+ * cuts both the synchronous encode block and the buffer size on a
+ * 512MB host; renders are serialized through a 1-deep queue so
+ * parallel /sing calls can't stack canvas surfaces, and the encode
+ * yields to the event loop first so /healthz stays responsive.
  */
-async function buildMusicCoverCard({ title, channel, duration, thumbnailBuffer }) {
+let renderQueue = Promise.resolve();
+function enqueueRender(fn) {
+  const run = () => fn();
+  renderQueue = renderQueue.then(run, run);
+  return renderQueue;
+}
+
+const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+async function buildMusicCoverCard(args) {
+  return enqueueRender(() => renderMusicCoverCard(args || {}));
+}
+
+async function renderMusicCoverCard({ title, channel, duration, thumbnailBuffer }) {
   let Canvas;
   try {
     Canvas = require("canvas");
@@ -312,10 +341,17 @@ async function buildMusicCoverCard({ title, channel, duration, thumbnailBuffer }
     return null;
   }
 
+  let canvas = null;
   try {
-    const W = 900;
-    const H = 520;
-    const canvas = Canvas.createCanvas(W, H);
+    // Never start synchronous draw work in the caller's tick, and
+    // yield between draw phases below: each chunk stays a few ms
+    // so /healthz and MQTT acks are never starved by a render.
+    await yieldToLoop();
+    const W = 720;
+    const H = 416;
+    const S = W / 900; // layout scale vs the original 900x520 card
+    const px = (n) => Math.round(n * S);
+    canvas = Canvas.createCanvas(W, H);
     const ctx = canvas.getContext("2d");
 
     // Background gradient (deep purple -> blue, Messenger vibe)
@@ -329,19 +365,20 @@ async function buildMusicCoverCard({ title, channel, duration, thumbnailBuffer }
     // Decorative circles
     ctx.globalAlpha = 0.16;
     ctx.fillStyle = "#ffffff";
-    ctx.beginPath(); ctx.arc(W - 90, 60, 130, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.arc(60, H - 40, 90, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(W - px(90), px(60), px(130), 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(px(60), H - px(40), px(90), 0, Math.PI * 2); ctx.fill();
     ctx.globalAlpha = 1;
 
     // Cover art (left, rounded)
-    const coverSize = 360;
-    const coverX = 50;
-    const coverY = 80;
+    const coverSize = px(360);
+    const coverX = px(50);
+    const coverY = px(80);
     ctx.save();
-    roundRect(ctx, coverX, coverY, coverSize, coverSize, 28);
+    roundRect(ctx, coverX, coverY, coverSize, coverSize, px(28));
     ctx.clip();
     if (thumbnailBuffer) {
       const img = await Canvas.loadImage(thumbnailBuffer);
+      await yieldToLoop();
       // center-crop square
       const side = Math.min(img.width, img.height);
       const sx = (img.width - side) / 2;
@@ -350,77 +387,112 @@ async function buildMusicCoverCard({ title, channel, duration, thumbnailBuffer }
     } else {
       ctx.fillStyle = "#241047";
       ctx.fillRect(coverX, coverY, coverSize, coverSize);
-      ctx.font = "150px sans-serif";
+      ctx.font = `${px(150)}px sans-serif`;
       ctx.textAlign = "center";
-      ctx.fillText("🎵", coverX + coverSize / 2, coverY + coverSize / 2 + 55);
+      ctx.fillText("🎵", coverX + coverSize / 2, coverY + coverSize / 2 + px(55));
     }
     ctx.restore();
+    await yieldToLoop();
 
     // Play badge on cover
     ctx.fillStyle = "rgba(0,0,0,0.55)";
     ctx.beginPath();
-    ctx.arc(coverX + coverSize / 2, coverY + coverSize / 2, 46, 0, Math.PI * 2);
+    ctx.arc(coverX + coverSize / 2, coverY + coverSize / 2, px(46), 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = "#ffffff";
     ctx.beginPath();
-    ctx.moveTo(coverX + coverSize / 2 - 14, coverY + coverSize / 2 - 22);
-    ctx.lineTo(coverX + coverSize / 2 - 14, coverY + coverSize / 2 + 22);
-    ctx.lineTo(coverX + coverSize / 2 + 24, coverY + coverSize / 2);
+    ctx.moveTo(coverX + coverSize / 2 - px(14), coverY + coverSize / 2 - px(22));
+    ctx.lineTo(coverX + coverSize / 2 - px(14), coverY + coverSize / 2 + px(22));
+    ctx.lineTo(coverX + coverSize / 2 + px(24), coverY + coverSize / 2);
     ctx.closePath();
     ctx.fill();
 
     // Text block (right)
-    const textX = coverX + coverSize + 45;
-    const textW = W - textX - 45;
+    const textX = coverX + coverSize + px(45);
+    const textW = W - textX - px(45);
     ctx.textAlign = "left";
 
     ctx.fillStyle = "#c9b8ff";
-    ctx.font = "bold 26px sans-serif";
-    ctx.fillText("🎧 NOW PLAYING", textX, 130);
+    ctx.font = `bold ${px(26)}px sans-serif`;
+    ctx.fillText("🎧 NOW PLAYING", textX, px(130));
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = "bold 40px sans-serif";
+    ctx.font = `bold ${px(40)}px sans-serif`;
     const titleLines = wrapText(ctx, title, textW, 3);
-    let y = 185;
+    let y = px(185);
     for (const line of titleLines) {
       ctx.fillText(line, textX, y);
-      y += 48;
+      y += px(48);
     }
 
     ctx.fillStyle = "#d7d2ff";
-    ctx.font = "28px sans-serif";
+    ctx.font = `${px(28)}px sans-serif`;
     if (channel) {
       const chLines = wrapText(ctx, channel, textW, 1);
-      ctx.fillText("🎤 " + chLines[0], textX, y + 6);
-      y += 44;
+      ctx.fillText("🎤 " + chLines[0], textX, y + px(6));
+      y += px(44);
     }
     if (duration) {
-      ctx.fillText("⏱️ " + duration, textX, y + 6);
-      y += 44;
+      ctx.fillText("⏱️ " + duration, textX, y + px(6));
+      y += px(44);
     }
 
     // Waveform bars
     const bars = 26;
-    const barW = 9;
-    const gap = 6;
-    const baseY = H - 72;
+    const barW = px(9);
+    const gap = px(6);
+    const baseY = H - px(72);
     ctx.fillStyle = "#8f7bff";
     for (let i = 0; i < bars; i++) {
-      const h = 14 + Math.round(Math.abs(Math.sin(i * 1.7)) * 42) + (i % 5 === 0 ? 12 : 0);
+      const h = px(14) + Math.round(Math.abs(Math.sin(i * 1.7)) * px(42)) + (i % 5 === 0 ? px(12) : 0);
       const x = textX + i * (barW + gap);
-      if (x + barW > W - 45) break;
+      if (x + barW > W - px(45)) break;
       roundRect(ctx, x, baseY - h, barW, h, 4);
       ctx.fill();
     }
 
     // Footer branding
     ctx.fillStyle = "rgba(255,255,255,0.85)";
-    ctx.font = "bold 24px sans-serif";
-    ctx.fillText("ZK Bot • by ZK Zihad", textX, H - 45);
+    ctx.font = `bold ${px(24)}px sans-serif`;
+    ctx.fillText("ZK Bot • by ZK Zihad", textX, H - px(45));
 
-    return canvas.toBuffer("image/png");
+    // Async encode (callback form) so health checks and MQTT acks
+    // are never queued behind a synchronous JPEG encode.
+    await yieldToLoop();
+    const buffer = await new Promise((resolve, reject) => {
+      canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.85 });
+    });
+    return buffer;
   } catch (_) {
     return null;
+  } finally {
+    // Drop the surface promptly; the returned Buffer is a copy.
+    canvas = null;
+  }
+}
+
+/**
+ * Prime node-canvas + fontconfig once at boot. The first text
+ * render in a process pays a one-off fontconfig scan (~100-200ms
+ * of synchronous work); doing it at startup keeps that cost out
+ * of the first user command — and out of hosting health checks.
+ * Fire-and-forget: never throws.
+ */
+async function warmUpCanvas() {
+  try {
+    const Canvas = require("canvas");
+    const canvas = Canvas.createCanvas(64, 64);
+    const ctx = canvas.getContext("2d");
+    ctx.font = "bold 20px sans-serif";
+    ctx.fillText("ZK", 4, 32);
+    ctx.font = "16px sans-serif";
+    ctx.fillText("warmup 🎵", 4, 54);
+    await new Promise((resolve, reject) => {
+      canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.8 });
+    });
+    return true;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -524,6 +596,7 @@ module.exports = {
   sendWithEffect,
   sendSticker,
   buildMusicCoverCard,
+  warmUpCanvas,
   backupAppState,
   checkSessionLive,
   // ZK FCA hardening (additive — existing exports unchanged)

@@ -320,7 +320,7 @@ async function fetchAndSend({ type, videoId, title, message }) {
           thumbnailBuffer: thumbBuffer
         });
         if (card) {
-          coverPath = path.join(TMP_DIR, `zk_cover_${videoId}_${Date.now()}.png`);
+          coverPath = path.join(TMP_DIR, `zk_cover_${videoId}_${Date.now()}.jpg`);
           await fs.writeFile(coverPath, card);
           attachments.push(fs.createReadStream(coverPath));
         }

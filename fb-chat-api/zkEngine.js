@@ -367,8 +367,57 @@ function adaptApi(api, deps = {}) {
 		return { out, effectName };
 	}
 
+	// v2.3.7 send reliability: fca-nx's MQTT send waits 18s for an
+	// ack, soft-retries once (up to 25s) and only then falls back
+	// to its HTTP OldMessage path — live _effect replies took
+	// ~45s through that chain. The adapter now: (1) sends straight
+	// over HTTP when the MQTT client is known-disconnected, (2)
+	// makes ONE immediate HTTP attempt on ack-timeout/network
+	// failure instead of re-entering the MQTT chain for fallbacks,
+	// and (3) logs the final per-send result (via + ms + class).
+	function isAckTimeout(err) {
+		const text = String((err && (err.error || err.message)) || err || "");
+		return /timeout waiting for ack|mqtt sendmessage timed out|ack timeout|mqtt response timeout/i.test(text);
+	}
+
+	function mqttKnownDisconnected() {
+		try {
+			return typeof api.isMqttConnected === "function" && api.isMqttConnected() !== true;
+		} catch (_) {
+			return false;
+		}
+	}
+
+	function httpAvailable() {
+		return typeof api.OldMessage === "function";
+	}
+
+	function httpSend(out, threadID, replyToMessage, isSingleUser) {
+		return new Promise((resolve, reject) => {
+			try {
+				api.OldMessage(out, threadID, (err, data) => {
+					if (err) reject(err);
+					else resolve(data);
+				}, replyToMessage, isSingleUser);
+			} catch (err) {
+				reject(err);
+			}
+		});
+	}
+
+	function logSendResult(via, startedAt, effectName, cls) {
+		log.info("sendMessage", `[ZK Send] via=${via} ms=${Date.now() - startedAt} effect=${effectName || "none"}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
+	}
+
+	function finishResult(result, threadID) {
+		if (result && typeof result === "object" && !result.threadID && threadID != null)
+			result.threadID = String(threadID);
+		return result;
+	}
+
 	async function doSend(msg, threadID, replyToMessage, isSingleUser) {
-		if (!rawSend) {
+		const startedAt = Date.now();
+		if (!rawSend && !httpAvailable()) {
 			const err = new Error("fca-nx sendMessage is unavailable");
 			err.zkErrorClass = "unknown";
 			throw err;
@@ -382,11 +431,26 @@ function adaptApi(api, deps = {}) {
 				throw err;
 			}
 		}
+		// MQTT known-disconnected: the publish could only queue and
+		// time out — go straight to HTTP (effects are MQTT-only,
+		// so the HTTP send is plain; the user still gets a reply).
+		if (mqttKnownDisconnected() && httpAvailable()) {
+			const plain = { ...out };
+			delete plain.effect;
+			try {
+				const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
+				logSendResult("http", startedAt, effectName, "mqtt-disconnected");
+				return finishResult(result, threadID);
+			} catch (httpErr) {
+				const classified = zkErrors.classifyError(httpErr);
+				logSendResult("failed", startedAt, effectName, classified.class);
+				throw httpErr;
+			}
+		}
 		try {
 			const result = await rawSend.call(api, out, threadID, null, replyToMessage, isSingleUser);
-			if (result && typeof result === "object" && !result.threadID && threadID != null)
-				result.threadID = String(threadID);
-			return result;
+			logSendResult("mqtt", startedAt, effectName, null);
+			return finishResult(result, threadID);
 		} catch (err) {
 			const classified = zkErrors.classifyError(err);
 			if (err && typeof err === "object" && !err.zkErrorClass) {
@@ -394,21 +458,87 @@ function adaptApi(api, deps = {}) {
 			}
 			if (classified.class === "auth" || classified.class === "checkpoint")
 				zkErrors.setSessionState("dead", classified.class);
+			// One immediate HTTP attempt on ack timeout / network
+			// failure — never a second trip through the MQTT chain.
+			if ((isAckTimeout(err) || classified.class === "network") && fallbackHelps(classified) && httpAvailable()) {
+				log.warn("sendMessage", `MQTT send failed [${classified.class}] — one HTTP fallback attempt (ZK Bot)`);
+				const plain = { ...out };
+				delete plain.effect;
+				try {
+					const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
+					logSendResult("http", startedAt, effectName, classified.class);
+					return finishResult(result, threadID);
+				} catch (httpErr) {
+					const httpClassified = zkErrors.classifyError(httpErr);
+					logSendResult("failed", startedAt, effectName, httpClassified.class);
+					throw httpErr;
+				}
+			}
 			if (effectName && fallbackHelps(classified)) {
 				log.warn("sendMessage", `Effect send failed [${classified.class}] — falling back to plain send (ZK Bot)`);
 				const plain = { ...out };
 				delete plain.effect;
-				return rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
+				try {
+					const result = httpAvailable()
+						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
+						: await rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
+					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class);
+					return finishResult(result, threadID);
+				} catch (plainErr) {
+					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class);
+					throw plainErr;
+				}
 			}
 			if (out.sticker && out.body && fallbackHelps(classified)) {
 				log.warn("sendMessage", `Sticker send failed [${classified.class}] — falling back to plain body (ZK Bot)`);
 				const plain = { ...out };
 				delete plain.sticker;
-				return rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
+				try {
+					const result = httpAvailable()
+						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
+						: await rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
+					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class);
+					return finishResult(result, threadID);
+				} catch (plainErr) {
+					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class);
+					throw plainErr;
+				}
 			}
+			logSendResult("failed", startedAt, effectName, classified.class);
 			throw err;
 		}
 	}
+
+	// Direct HTTP send (fca-nx OldMessage, /messaging/send/) for
+	// callers that already know MQTT failed — e.g. zkFca's effect
+	// fallback — so they don't re-enter the 18s+25s MQTT ack chain.
+	api.zkSendHttp = async function (msg, threadID, replyToMessage, isSingleUser) {
+		const startedAt = Date.now();
+		const { out, effectName } = normalizeOutgoing(msg);
+		if (out.attachment) {
+			const validation = zkErrors.validateAttachments(out.attachment);
+			if (!validation.ok) {
+				const err = new Error(validation.error);
+				err.zkErrorClass = "validation";
+				throw err;
+			}
+		}
+		if (!httpAvailable()) {
+			const err = new Error("HTTP send (OldMessage) is unavailable");
+			err.zkErrorClass = "unknown";
+			throw err;
+		}
+		const plain = { ...out };
+		delete plain.effect;
+		try {
+			const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
+			logSendResult("http", startedAt, effectName, null);
+			return finishResult(result, threadID);
+		} catch (err) {
+			logSendResult("failed", startedAt, effectName, zkErrors.classifyError(err).class);
+			throw err;
+		}
+	};
 
 	api.sendMessage = function (msg, threadID, callback, replyToMessage, isSingleUser) {
 		const promise = doSend(msg, threadID, replyToMessage, isSingleUser);
@@ -801,5 +931,7 @@ module.exports = {
 	resolveNxEffect,
 	mapListenSignal,
 	classifyNxLoginError,
-	sessionDeadError
+	sessionDeadError,
+	// v2.3.7 send reliability (exported for tests)
+	isAckTimeout: (err) => /timeout waiting for ack|mqtt sendmessage timed out|ack timeout|mqtt response timeout/i.test(String((err && (err.error || err.message)) || err || ""))
 };
