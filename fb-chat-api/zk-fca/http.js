@@ -275,15 +275,148 @@ function hasHeader(headers, name) {
 	return Object.keys(headers).some((k) => k.toLowerCase() === name);
 }
 
+/**
+ * ZK v2.8.1 — Node http/https transport (the proven legacy wire
+ * shape). The global fetch (undici) forcibly adds
+ * `sec-fetch-mode: cors` and forbids overriding it or setting Host;
+ * Facebook's edge answers that contradictory navigation shape with
+ * HTTP 400 "Error" (live v2.7.3: every www surface 400 with a
+ * session fca-nx logged in with minutes earlier). The legacy
+ * `request`-based transport sends no sec-fetch-mode at all, which
+ * is why it works. This transport reproduces that wire format with
+ * original code: explicit legacy headers (built in request()),
+ * gzip/deflate decompression, manual redirects handled by the
+ * caller loop, Set-Cookie capture via the returned header object.
+ */
+function nodeTransport(url, opts = {}) {
+	return new Promise((resolve, reject) => {
+		let parsed;
+		try {
+			parsed = new URL(String(url));
+		} catch (err) {
+			reject(err);
+			return;
+		}
+		const lib = parsed.protocol === "http:" ? require("http") : require("https");
+		const body = opts.body;
+		const headers = { ...(opts.headers || {}) };
+		let payload = null;
+		if (body != null && opts.method !== "GET" && opts.method !== "HEAD") {
+			payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
+			if (!hasHeader(headers, "content-length")) headers["Content-Length"] = String(payload.length);
+		}
+		const req = lib.request({
+			protocol: parsed.protocol,
+			hostname: parsed.hostname,
+			port: parsed.port || undefined,
+			path: `${parsed.pathname || "/"}${parsed.search || ""}`,
+			method: opts.method || "GET",
+			headers,
+			timeout: opts.timeoutMs > 0 ? opts.timeoutMs : undefined
+		}, (res) => {
+			const chunks = [];
+			res.on("data", (chunk) => chunks.push(chunk));
+			res.on("error", reject);
+			res.on("end", () => {
+				let buf = Buffer.concat(chunks);
+				const encoding = String(res.headers["content-encoding"] || "").toLowerCase();
+				const finish = (finalBuf) => {
+					const rawHeaders = res.headers || {};
+					resolve({
+						status: res.statusCode || 0,
+						headers: {
+							get(name) {
+								const v = rawHeaders[String(name).toLowerCase()];
+								if (Array.isArray(v)) return v.join(", ");
+								return v == null ? null : v;
+							},
+							getSetCookie() {
+								const v = rawHeaders["set-cookie"];
+								return Array.isArray(v) ? v : v ? [v] : [];
+							},
+							forEach(cb) {
+								for (const k of Object.keys(rawHeaders)) cb(rawHeaders[k], k);
+							},
+							...rawHeaders
+						},
+						text: async () => finalBuf.toString("utf8")
+					});
+				};
+				if (encoding.includes("gzip") || encoding.includes("deflate") || encoding.includes("br")) {
+					const zlib = require("zlib");
+					const inflate = encoding.includes("br") ? zlib.brotliDecompress
+						: encoding.includes("gzip") ? zlib.gunzip : zlib.inflate;
+					inflate(buf, (err, out) => finish(err ? buf : out));
+				} else {
+					finish(buf);
+				}
+			});
+		});
+		req.on("timeout", () => {
+			const err = new Error(`Request timed out after ${opts.timeoutMs}ms`);
+			err.code = "ETIMEDOUT";
+			err.name = "TimeoutError";
+			req.destroy(err);
+		});
+		req.on("error", reject);
+		if (opts.signal) {
+			if (opts.signal.aborted) {
+				req.destroy(new Error("aborted"));
+				return;
+			}
+			opts.signal.addEventListener("abort", () => req.destroy(new Error("aborted")), { once: true });
+		}
+		if (payload) req.write(payload);
+		req.end();
+	});
+}
+
+/** Serialise a FormData body for the Node transport. */
+async function serializeMultipart(formData) {
+	const boundary = `----ZKFormBoundary${require("crypto").randomBytes(12).toString("hex")}`;
+	const chunks = [];
+	for (const [name, value] of formData.entries()) {
+		if (value != null && typeof value === "object" && typeof value.arrayBuffer === "function") {
+			const filename = value.name || "file";
+			const type = value.type || "application/octet-stream";
+			chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`, "utf8"));
+			chunks.push(Buffer.from(await value.arrayBuffer()));
+			chunks.push(Buffer.from("\r\n", "utf8"));
+		} else {
+			chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${String(value)}\r\n`, "utf8"));
+		}
+	}
+	chunks.push(Buffer.from(`--${boundary}--\r\n`, "utf8"));
+	return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/** Sanitized diagnostics logger for HTTP 400 forensics (names only). */
+function makeHttpDiag(deps) {
+	const injected = deps && deps.log;
+	return function diag(line) {
+		const text = `[ZK FCA] ${line} (ZK Bot)`;
+		try {
+			if (typeof injected === "function") injected(text);
+			else if (injected && typeof injected.info === "function") injected.info("zk-fca", text);
+			else require("npmlog").info("zk-fca", text);
+		} catch (_) {
+			/* diagnostics must never break requests */
+		}
+	};
+}
+
 function createHttpClient(session, deps = {}) {
-	const fetchImpl = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+	// ZK v2.8.1: default transport is the Node http/https wire
+	// shape (see nodeTransport). deps.fetchImpl remains as an
+	// explicit test seam only — live traffic never uses undici
+	// fetch, whose forced `sec-fetch-mode: cors` Facebook 400s.
+	const fetchImpl = deps.fetchImpl || null;
+	const useNodeTransport = !fetchImpl;
 	const timeoutMs = deps.timeoutMs != null ? deps.timeoutMs : 30000;
 	const defaultMaxRedirects = deps.maxRedirects != null ? deps.maxRedirects : 5;
+	const diag = makeHttpDiag(deps);
 
 	async function request(opts = {}) {
-		if (!fetchImpl) {
-			throw new HttpError("No fetch implementation available", { zkErrorClass: "network", code: "NO_FETCH" });
-		}
 		const method0 = String(opts.method || "GET").toUpperCase();
 		let currentUrl = String(opts.url || "");
 		if (!currentUrl) throw new HttpError("Request URL is required", { zkErrorClass: "validation", code: "NO_URL" });
@@ -295,7 +428,14 @@ function createHttpClient(session, deps = {}) {
 		let body;
 		const baseHeaders = { ...(opts.headers || {}) };
 		if (opts.multipart != null) {
-			body = await buildMultipart(opts.multipart);
+			const fd = await buildMultipart(opts.multipart);
+			if (useNodeTransport) {
+				const serialized = await serializeMultipart(fd);
+				body = serialized.body;
+				if (!hasHeader(baseHeaders, "content-type")) baseHeaders["Content-Type"] = serialized.contentType;
+			} else {
+				body = fd;
+			}
 		} else if (opts.json !== undefined) {
 			body = typeof opts.json === "string" ? opts.json : JSON.stringify(opts.json);
 			if (!hasHeader(baseHeaders, "content-type")) baseHeaders["Content-Type"] = "application/json";
@@ -316,17 +456,30 @@ function createHttpClient(session, deps = {}) {
 		try {
 			// manual redirect loop so cookies update on every hop
 			while (true) {
+				// ZK v2.8.1: header set matched to the proven legacy
+				// getHeaders (fb-chat-api/utils.js): Content-Type,
+				// Referer, Host, Origin, User-Agent, Connection,
+				// sec-fetch-site — on every method, GET included.
+				// No Accept/Accept-Language (legacy sends none) and
+				// no sec-fetch-mode (undici forced "cors", which
+				// Facebook's edge rejects with HTTP 400).
 				const headers = { ...baseHeaders };
+				let host = "";
+				try {
+					host = new URL(currentUrl).host;
+				} catch (_) { /* host stays empty; transport will fail loudly */ }
+				if (!hasHeader(headers, "content-type")) headers["Content-Type"] = "application/x-www-form-urlencoded";
+				if (!hasHeader(headers, "referer")) headers.Referer = "https://www.facebook.com/";
+				if (host && !hasHeader(headers, "host")) headers.Host = host;
+				if (!hasHeader(headers, "origin")) headers.Origin = "https://www.facebook.com";
 				if (!hasHeader(headers, "user-agent")) {
 					headers["User-Agent"] = (session && session.options && session.options.userAgent) || "Mozilla/5.0";
 				}
-				if (!hasHeader(headers, "accept")) headers.Accept = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8";
-				if (!hasHeader(headers, "accept-language")) headers["Accept-Language"] = "en-US,en;q=0.9";
-				if (method !== "GET" && method !== "HEAD" && !hasHeader(headers, "referer")) {
-					headers.Referer = "https://www.facebook.com/";
-				}
-				if (method !== "GET" && method !== "HEAD" && !hasHeader(headers, "origin")) {
-					headers.Origin = "https://www.facebook.com";
+				if (!hasHeader(headers, "connection")) headers.Connection = "keep-alive";
+				if (!hasHeader(headers, "sec-fetch-site")) headers["sec-fetch-site"] = "same-origin";
+				if (!hasHeader(headers, "accept-encoding")) headers["Accept-Encoding"] = "gzip, deflate";
+				if (session && session.region && !hasHeader(headers, "x-msgr-region")) {
+					headers["X-MSGR-Region"] = session.region;
 				}
 				if (!hasHeader(headers, "cookie") && session && session.jar) {
 					const cookieHeader = session.jar.headerFor(currentUrl);
@@ -335,13 +488,21 @@ function createHttpClient(session, deps = {}) {
 				const sendBody = method === "GET" || method === "HEAD" ? undefined : body;
 				let res;
 				try {
-					res = await fetchImpl(currentUrl, {
-						method,
-						headers,
-						body: sendBody,
-						redirect: "manual",
-						signal: controller.signal
-					});
+					res = useNodeTransport
+						? await nodeTransport(currentUrl, {
+							method,
+							headers,
+							body: sendBody,
+							timeoutMs: perRequestTimeout,
+							signal: controller.signal
+						})
+						: await fetchImpl(currentUrl, {
+							method,
+							headers,
+							body: sendBody,
+							redirect: "manual",
+							signal: controller.signal
+						});
 				} catch (err) {
 					if (controller.signal.aborted || (err && (err.name === "AbortError" || err.code === "ABORT_ERR"))) {
 						throw new HttpError(`Request timed out after ${perRequestTimeout}ms`, {
@@ -361,6 +522,18 @@ function createHttpClient(session, deps = {}) {
 					});
 				}
 				const status = typeof res.status === "number" ? res.status : 0;
+				if (status === 400) {
+					// ZK v2.8.1: 400 forensics — exactly what went out
+					// (host/path, cookie key NAMES, header NAMES; never
+					// values) so a live run can diff against legacy.
+					const cookieKeys = headers.Cookie
+						? headers.Cookie.split(";").map((p) => p.split("=")[0].trim()).filter(Boolean).join(",")
+						: "(none)";
+					diag(
+						`http 400 host=${host || "?"} path=${pathnameOf(currentUrl)} method=${method} ` +
+						`cookieKeys=${cookieKeys} headerNames=${Object.keys(headers).map((k) => k.toLowerCase()).join(",")}`
+					);
+				}
 				if (session && session.jar) {
 					const setCookies = extractSetCookies(res.headers);
 					for (const sc of setCookies) session.jar.setCookieHeader(sc, currentUrl);
@@ -461,5 +634,7 @@ module.exports = {
 	computeJazoest,
 	parseFacebookJson,
 	extractSetCookies,
+	nodeTransport,
+	serializeMultipart,
 	HttpError
 };

@@ -303,7 +303,13 @@ class CookieJar {
 			}
 			if (this._matches(cookie, parsed)) matched.push(cookie);
 		}
-		matched.sort((a, b) => (b.path.length - a.path.length) || (a.key < b.key ? -1 : 1));
+		// ZK v2.8.1: legacy tough-cookie ordering — longest path
+		// first, then insertion (creation) order. The old
+		// alphabetical tiebreak produced a different Cookie header
+		// byte sequence than the proven legacy jar for the same
+		// appstate. Array.prototype.sort is stable, so sorting by
+		// path length alone preserves Map insertion order.
+		matched.sort((a, b) => b.path.length - a.path.length);
 		return matched.map((c) => `${c.key}=${c.value}`).join("; ");
 	}
 
