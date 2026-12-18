@@ -46,6 +46,10 @@ function currentPrefix(threadID, utilsImpl) {
   return global.GoatBot?.config?.prefix || "_";
 }
 
+function aliveReplyText(prefix) {
+  return `ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ ${prefix}ʜᴇʟᴘ`;
+}
+
 async function onChat({ event, message, prefix, utils }) {
   if (!event?.body) return;
   const body = String(event.body).trim();
@@ -53,7 +57,7 @@ async function onChat({ event, message, prefix, utils }) {
   if (body !== "-" && !(threadPrefix && body === threadPrefix)) return;
   if (seenRecently(event.messageID)) return;
   if (threadCoolingDown(event.threadID)) return;
-  return () => message.reply("✅ ZK Bot is online");
+  return () => message.reply(aliveReplyText(threadPrefix));
 }
 
 function formatUptime(seconds) {
@@ -106,5 +110,5 @@ module.exports = {
 
   onChat,
 
-  _test: { onChat, currentPrefix, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS }
+  _test: { onChat, aliveReplyText, currentPrefix, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS }
 };

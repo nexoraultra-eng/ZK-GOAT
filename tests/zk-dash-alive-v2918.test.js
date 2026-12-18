@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const ping = require("../scripts/cmds/ping.js");
-const { onChat, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS } = ping._test;
+const { onChat, aliveReplyText, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS } = ping._test;
 
 function makeMessage() {
   const replies = [];
@@ -21,29 +21,35 @@ async function runChat(event, prefix) {
   return message.replies;
 }
 
-test("exact '-' gets the online reply", async () => {
+test("alive reply text uses exact small-caps glyphs with the current prefix", () => {
+  assert.equal(aliveReplyText("_"), "ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ");
+  assert.equal(aliveReplyText("!"), "ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ !ʜᴇʟᴘ");
+  assert.equal(aliveReplyText(""), "ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ ʜᴇʟᴘ");
+});
+
+test("exact '-' gets the prefix alive reply (default prefix)", async () => {
   const replies = await runChat({ body: "-", messageID: "m1", threadID: "t1" });
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
 });
 
 test("'-' with surrounding spaces still counts (trimmed)", async () => {
   const replies = await runChat({ body: "  -  ", messageID: "m2", threadID: "t2" });
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
 });
 
-test("exact '_' gets the online reply on a default-prefix thread", async () => {
+test("exact '_' gets the prefix alive reply on a default-prefix thread", async () => {
   const replies = await runChat({ body: "_", messageID: "u1", threadID: "tu1" }, "_");
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
 });
 
 test("'_' with surrounding spaces still counts (trimmed)", async () => {
   const replies = await runChat({ body: "  _  ", messageID: "u2", threadID: "tu2" }, "_");
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
 });
 
-test("thread prefix '!' -> '!' gets the online reply", async () => {
+test("thread prefix '!' -> '!' gets the prefix alive reply with '!'", async () => {
   const replies = await runChat({ body: "!", messageID: "b1", threadID: "tb1" }, "!");
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ !ʜᴇʟᴘ"]);
 });
 
 test("thread prefix '!' -> '_' and '!h'/'!!' get no reply", async () => {
@@ -53,19 +59,19 @@ test("thread prefix '!' -> '_' and '!h'/'!!' get no reply", async () => {
   }
 });
 
-test("'-' still replies on a '!' prefix thread", async () => {
+test("'-' still replies on a '!' prefix thread (with '!')", async () => {
   const replies = await runChat({ body: "-", messageID: "b2", threadID: "tb2" }, "!");
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ !ʜᴇʟᴘ"]);
 });
 
-test("no-prefix thread: only '-' replies", async () => {
-  assert.deepEqual(await runChat({ body: "-", messageID: "np1", threadID: "tnp1" }, ""), ["✅ ZK Bot is online"]);
+test("no-prefix thread: only '-' replies (no prefix in help hint)", async () => {
+  assert.deepEqual(await runChat({ body: "-", messageID: "np1", threadID: "tnp1" }, ""), ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ ʜᴇʟᴘ"]);
   assert.deepEqual(await runChat({ body: "_", messageID: "np2", threadID: "tnp2" }, ""), []);
 });
 
 test("without a prefix param, falls back to utils/global prefix", async () => {
   const replies = await runChat({ body: "_", messageID: "fb1", threadID: "tfb1" });
-  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+  assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
 });
 
 test("'- hello' and other text get no reply", async () => {

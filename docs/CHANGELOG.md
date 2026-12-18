@@ -1,5 +1,9 @@
 # ZK Bot Changelog
 
+## v2.9.23 — Alive-check reply text: small-caps prefix hint (2026-12-18)
+
+- The "-"/prefix alive check in `ping.js` now replies `ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ {prefix}ʜᴇʟᴘ` using the thread's current prefix (e.g. `ᴛʏᴘᴇ !ʜᴇʟᴘ` on "!"-prefix groups, `ᴛʏᴘᴇ _ʜᴇʟᴘ` on default threads, `ᴛʏᴘᴇ ʜᴇʟᴘ` on no-prefix threads), replacing "✅ ZK Bot is online". Trigger, 30s dedupe and 10s per-thread cooldown unchanged.
+
 ## v2.9.22 — Fast video: probe-first single-winner downloads + event-loop unblocking (2026-12-18)
 
 - **Why:** a live video took 6 minutes (choice 22:15:31 → delivered 22:21:35). The old race ran up to 7 full downloads at once on one small pipe, then a sequential chain of 60–120s timeouts; the watchdog showed event-loop blocks of 12–21s during download/process, RSS peaking at 382MB, and the Messenger send alone took 31s for a ~28MB file. There was no per-source/winner/size logging to diagnose any of it.
