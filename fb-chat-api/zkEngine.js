@@ -64,7 +64,7 @@
 const { EventEmitter } = require("events");
 const zkErrors = require("./src/zkErrors");
 const zkForensics = require("./src/zkForensics");
-const { getTextEffectId } = require("./src/zkTextEffects");
+const { getTextEffectId, resolveEffectInfo, getEffectInfo } = require("./src/zkTextEffects");
 const { scrubString } = require("../logger/zkSanitize.js");
 
 const NX_EFFECT_NAMES = new Set([
@@ -97,7 +97,18 @@ const NX_EFFECT_BY_NAME = {
 	confetti: "CELEBRATION",
 	party: "CELEBRATION",
 	celebrate: "CELEBRATION",
-	celebration: "CELEBRATION"
+	celebration: "CELEBRATION",
+	// v2.8.0: avatar effects pass through to fca-nx natively;
+	// seasonal names degrade to the closest nx effect.
+	avatar_love: "AVATAR_LOVE",
+	avatar_anger: "AVATAR_ANGER",
+	avatar_laugh: "AVATAR_LAUGH",
+	avatar_cry: "AVATAR_CRY",
+	halloween: "FIRE",
+	nom_nom_dash: "CELEBRATION",
+	new_years: "CELEBRATION",
+	valentines_day: "LOVE",
+	anti_valentines: "FIRE"
 	// magic / sparkles / star: no fca-nx equivalent -> plain send
 };
 
@@ -120,7 +131,11 @@ const ZK_EFFECT_BY_NX_NAME = {
 	LOVE: "1",
 	GIFT_WRAP: "2",
 	FIRE: "3",
-	CELEBRATION: "4"
+	CELEBRATION: "4",
+	AVATAR_LOVE: "1",
+	AVATAR_ANGER: "3",
+	AVATAR_LAUGH: "4",
+	AVATAR_CRY: "5"
 };
 
 function resolveZkEffectId(msg) {
@@ -144,6 +159,8 @@ function resolveNxEffect(msg) {
 		if (NX_EFFECT_NAMES.has(raw.toUpperCase())) return raw.toUpperCase();
 		const byName = NX_EFFECT_BY_NAME[raw.toLowerCase()];
 		if (byName) return byName;
+		const info = resolveEffectInfo(raw);
+		if (info && NX_EFFECT_BY_NAME[info.name]) return NX_EFFECT_BY_NAME[info.name];
 	}
 	const legacyId = getTextEffectId(msg);
 	if (legacyId && NX_EFFECT_BY_LEGACY_ID[legacyId]) return NX_EFFECT_BY_LEGACY_ID[legacyId];
@@ -410,13 +427,22 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		if (engineName === "zk") {
 			// ZK FCA speaks numeric Messenger effect ids natively,
 			// including magic/sparkles (5), which fca-nx lacks.
+			const effectInfo = getEffectInfo(source);
 			const effectId = resolveZkEffectId(source);
 			const out = stripEffectFields(source);
 			if (effectId) {
 				out.text_effect_id = effectId;
 				out.text_effect_ids = [effectId];
 			}
-			return { out, effectName: effectId ? `zk-effect-${effectId}` : null, effectId };
+			// v2.8.0 avatar effects: ZK FCA's send layer attaches
+			// the bot avatar itself; keep the canonical effect
+			// name on the form so it can do so.
+			if (effectInfo && effectInfo.kind === "avatar") out.effect = effectInfo.name;
+			return {
+				out,
+				effectName: effectInfo ? effectInfo.name : effectId ? `zk-effect-${effectId}` : null,
+				effectId
+			};
 		}
 		const effectName = resolveNxEffect(source);
 		const out = { ...source };
@@ -651,6 +677,49 @@ function adaptApi(api, deps = {}, engine = "nx") {
 
 	api.handleMessageRequest = function (threadID, accept, callback) {
 		return wrapThreadCall(rawHandleMessageRequest, "handleMessageRequest", [threadID, Boolean(accept)], callback);
+	};
+
+	// v2.8.0 music: ZK FCA ships searchMusic/sendMusicSticker.
+	// On nx/legacy the adapter supplies the same surface with
+	// the iTunes + cover/preview fallback so _music works on
+	// every engine.
+	const rawSearchMusic = typeof api.searchMusic === "function" ? api.searchMusic : null;
+	const rawSendMusicSticker = typeof api.sendMusicSticker === "function" ? api.sendMusicSticker : null;
+
+	api.searchMusic = function (query, opts, callback) {
+		if (typeof opts === "function") {
+			callback = opts;
+			opts = {};
+		}
+		const promise = (async () => {
+			if (rawSearchMusic) return rawSearchMusic.call(api, query, opts || {});
+			const { searchMusicItunes } = require("./zk-fca/music");
+			const tracks = await searchMusicItunes(query, {
+				limit: (opts && opts.limit) || 5,
+				fetchImpl: deps.fetchImpl || null
+			});
+			return { tracks, source: "itunes", rateLimited: false };
+		})();
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
+	};
+
+	api.sendMusicSticker = function (track, threadID, opts, callback) {
+		if (typeof opts === "function") {
+			callback = opts;
+			opts = {};
+		}
+		const promise = (async () => {
+			if (rawSendMusicSticker) return rawSendMusicSticker.call(api, track, threadID, opts || {});
+			const { buildMusicFallbackMessage } = require("./zk-fca/music");
+			const form = buildMusicFallbackMessage(track);
+			const result = await api.sendMessage(form, threadID, null, (opts && opts.replyToMessage) || null, opts && opts.isSingleUser);
+			return { ...result, via: "fallback" };
+		})();
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
 	};
 
 	api.sendMessage = function (msg, threadID, callback, replyToMessage, isSingleUser) {

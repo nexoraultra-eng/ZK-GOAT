@@ -27,40 +27,131 @@ try {
 
 const classifyError = zkErrors.classifyError;
 
-const EFFECTS = {
-  hearts: { id: "1", emoji: "❤️", label: "Hearts / Love" },
-  heart: { id: "1", emoji: "❤️", label: "Hearts / Love" },
-  love: { id: "1", emoji: "❤️", label: "Hearts / Love" },
-  gift: { id: "2", emoji: "🎁", label: "Gift Box" },
-  present: { id: "2", emoji: "🎁", label: "Gift Box" },
-  fire: { id: "3", emoji: "🔥", label: "Fire" },
-  flame: { id: "3", emoji: "🔥", label: "Fire" },
-  confetti: { id: "4", emoji: "🎉", label: "Confetti / Party" },
-  party: { id: "4", emoji: "🎉", label: "Confetti / Party" },
-  celebrate: { id: "4", emoji: "🎉", label: "Confetti / Party" },
-  sparkles: { id: "5", emoji: "✨", label: "Sparkles / Magic" },
-  sparkle: { id: "5", emoji: "✨", label: "Sparkles / Magic" },
-  star: { id: "5", emoji: "✨", label: "Sparkles / Magic" },
-  magic: { id: "5", emoji: "✨", label: "Sparkles / Magic" }
-};
+// v2.8.0: the effect catalog lives in fb-chat-api/src/
+// zkTextEffects.js (single source of truth for ids, kinds
+// and honest verified/fallback mapping). This helper mirrors
+// it for command-layer use.
+let zkTextEffects = null;
+try {
+  zkTextEffects = require(path.join(__dirname, "..", "..", "..", "fb-chat-api", "src", "zkTextEffects.js"));
+} catch (_) {
+  zkTextEffects = null;
+}
 
-const EFFECT_LIST = [
-  { name: "love", emoji: "❤️", label: "Hearts / Love" },
-  { name: "gift", emoji: "🎁", label: "Gift Box" },
-  { name: "fire", emoji: "🔥", label: "Fire" },
-  { name: "confetti", emoji: "🎉", label: "Confetti / Party" },
-  { name: "magic", emoji: "✨", label: "Sparkles / Magic" }
+const FALLBACK_CATALOG = [
+  { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, emoji: "❤️", label: "Hearts / Love" },
+  { name: "gift_wrap", kind: "text", id: "2", fallbackId: "2", verified: true, emoji: "🎁", label: "Gift Wrap" },
+  { name: "fire", kind: "text", id: "3", fallbackId: "3", verified: true, emoji: "🔥", label: "Fire" },
+  { name: "celebration", kind: "text", id: "4", fallbackId: "4", verified: true, emoji: "🎉", label: "Celebration / Confetti" },
+  { name: "magic", kind: "text", id: "5", fallbackId: "5", verified: true, emoji: "✨", label: "Sparkles / Magic" }
 ];
 
+const EFFECT_CATALOG =
+  zkTextEffects && Array.isArray(zkTextEffects.EFFECT_CATALOG)
+    ? zkTextEffects.EFFECT_CATALOG
+    : FALLBACK_CATALOG;
+
+const EFFECTS = {};
+for (const entry of EFFECT_CATALOG) {
+  EFFECTS[entry.name] = {
+    id: entry.id || entry.fallbackId,
+    fallbackId: entry.fallbackId,
+    kind: entry.kind,
+    verified: entry.verified,
+    emoji: entry.emoji,
+    label: entry.label
+  };
+}
+// Friendly aliases kept for existing command wording.
+Object.assign(EFFECTS, {
+  hearts: EFFECTS.love,
+  heart: EFFECTS.love,
+  gift: EFFECTS.gift_wrap,
+  present: EFFECTS.gift_wrap,
+  flame: EFFECTS.fire,
+  confetti: EFFECTS.celebration,
+  party: EFFECTS.celebration,
+  celebrate: EFFECTS.celebration,
+  sparkles: EFFECTS.magic,
+  sparkle: EFFECTS.magic,
+  star: EFFECTS.magic
+});
+
+const EFFECT_LIST = EFFECT_CATALOG.map((e) => ({
+  name: e.name,
+  emoji: e.emoji,
+  label: e.label,
+  kind: e.kind
+}));
+
 function resolveEffect(name) {
-  if (!name) return null;
+  if (name == null || String(name).trim() === "") return null;
+  if (zkTextEffects && typeof zkTextEffects.resolveEffectInfo === "function") {
+    const info = zkTextEffects.resolveEffectInfo(name);
+    if (info) {
+      return {
+        name: info.name,
+        id: info.id || info.fallbackId,
+        fallbackId: info.fallbackId,
+        kind: info.kind,
+        verified: info.verified,
+        emoji: info.emoji,
+        label: info.label
+      };
+    }
+    return null;
+  }
   const key = String(name).trim().toLowerCase();
   if (EFFECTS[key]) return { name: key, ...EFFECTS[key] };
-  if (/^[1-5]$/.test(key)) {
-    const found = EFFECT_LIST[Number(key) - 1];
-    return found ? { name: found.name, id: key, emoji: found.emoji, label: found.label } : null;
-  }
   return null;
+}
+
+function randomEffect(kind, randomFn) {
+  const pool = EFFECT_CATALOG.filter((e) => !kind || e.kind === kind);
+  const pick = typeof randomFn === "function" ? randomFn : Math.random;
+  const entry = pool[Math.floor(pick() * pool.length)] || pool[0];
+  return entry ? resolveEffect(entry.name) : null;
+}
+
+function randomTextEffect(randomFn) {
+  return randomEffect("text", randomFn);
+}
+
+function randomAvatarEffect(randomFn) {
+  return randomEffect("avatar", randomFn);
+}
+
+/**
+ * Reaction feedback: ⏳ while work runs, ✅ on success,
+ * ❌ on failure. Reactions are cosmetic — every failure is
+ * swallowed so feedback can never break a command.
+ */
+async function setReactionSafe(message, api, event, emoji) {
+  try {
+    if (message && typeof message.reaction === "function" && event && event.messageID) {
+      await message.reaction(emoji, event.messageID);
+      return true;
+    }
+    if (api && typeof api.setMessageReaction === "function" && event && event.messageID) {
+      await api.setMessageReaction(emoji, event.messageID);
+      return true;
+    }
+  } catch (_) {
+    /* cosmetic only */
+  }
+  return false;
+}
+
+async function withReactionFeedback({ message, api, event }, fn) {
+  await setReactionSafe(message, api, event, "⏳");
+  try {
+    const result = await fn();
+    await setReactionSafe(message, api, event, "✅");
+    return result;
+  } catch (err) {
+    await setReactionSafe(message, api, event, "❌");
+    throw err;
+  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -245,6 +336,24 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
     form.effect = resolved.name;
     form.text_effect_id = resolved.id;
     form.text_effect_ids = [resolved.id];
+    // v2.8.0 avatar effects: attach the bot avatar image so
+    // the send looks like Messenger's animated avatar effect
+    // (ZK FCA's send layer does the same; an explicit caller
+    // attachment always wins). Body may be empty for avatar
+    // effects — the emoji keeps the message non-empty on
+    // engines that require one.
+    if (resolved.kind === "avatar" && !form.attachment) {
+      try {
+        const botID =
+          api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : "";
+        if (botID) {
+          form.attachment = `https://graph.facebook.com/${encodeURIComponent(String(botID))}/picture?type=large&width=720&height=720`;
+        }
+      } catch (_) {
+        /* avatar image is best-effort */
+      }
+      if (!form.body) form.body = resolved.emoji || "";
+    }
   }
 
   if (api && event?.threadID) await typingDelay(api, event.threadID, (body || "").length);
@@ -259,7 +368,7 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
     // straight to the adapter's HTTP send when available — a plain
     // retry through sendMessage would re-enter the MQTT ack chain
     // (18s + retry) that just failed.
-    const plain = { body };
+    const plain = { body: form.body || body || (resolved ? resolved.emoji : "") };
     if (attachment) plain.attachment = attachment;
     try {
       if (api && typeof api.zkSendHttp === "function" && event?.threadID) {
@@ -624,7 +733,13 @@ async function checkSessionLive(api) {
 module.exports = {
   EFFECTS,
   EFFECT_LIST,
+  EFFECT_CATALOG,
   resolveEffect,
+  randomEffect,
+  randomTextEffect,
+  randomAvatarEffect,
+  setReactionSafe,
+  withReactionFeedback,
   sleep,
   httpGetJson,
   httpGetBuffer,

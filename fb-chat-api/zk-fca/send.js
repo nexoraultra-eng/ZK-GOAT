@@ -22,7 +22,7 @@
 const fs = require("fs");
 const path = require("path");
 const zkErrors = require("../src/zkErrors");
-const { getTextEffectId } = require("../src/zkTextEffects");
+const { getTextEffectId, getEffectInfo } = require("../src/zkTextEffects");
 
 const SEND_URL = "https://www.facebook.com/messaging/send/";
 const UPLOAD_URL = "https://www.facebook.com/ajax/mercury/upload.php?__a=1";
@@ -408,18 +408,38 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       const validation = zkErrors.validateAttachments(attachments);
       if (!validation.ok) throw validationError(validation.error);
     }
+    const earlyEffectInfo = getEffectInfo(out);
     const hasContent =
       out.body.trim() !== "" ||
       attachments.length > 0 ||
       (out.sticker != null && String(out.sticker) !== "") ||
       (out.emoji != null && String(out.emoji) !== "") ||
       out.location != null ||
+      (earlyEffectInfo && earlyEffectInfo.kind === "avatar") ||
       (out.url != null && String(out.url) !== "");
     if (!hasContent) {
       throw validationError("Message should have a body, attachment, sticker or emoji");
     }
     out.mentionsList = normalizeMentionsForSend(out, out.body);
     out.textEffectId = getTextEffectId(out);
+    out.effectInfo = getEffectInfo(out);
+    // ZK v2.8.0 avatar effects: Messenger animates the sender
+    // avatar. ZK FCA emulates it by attaching the bot avatar
+    // image (fetched by attachmentToFile) and applying the
+    // closest verified text effect. An explicit attachment
+    // from the caller always wins.
+    if (out.effectInfo && out.effectInfo.kind === "avatar" && !attachments.length) {
+      const botID =
+        session && typeof session.getCurrentUserID === "function"
+          ? session.getCurrentUserID()
+          : (session && session.userID) || "";
+      if (botID) {
+        out.attachment = [
+          `https://graph.facebook.com/${encodeURIComponent(String(botID))}/picture?type=large&width=720&height=720`
+        ];
+        if (!out.body) out.body = out.effectInfo.emoji || "";
+      }
+    }
     return out;
   }
 
@@ -736,15 +756,41 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
 
   // ---------- public send API ----------
 
+  // ZK v2.8.0: unverified seasonal candidate ids degrade to
+  // their verified fallback id once, then to whatever the
+  // caller/adapter does next. Auth/checkpoint/rate-limit
+  // failures never retry (they are not effect problems).
+  async function withSeasonalFallback(normalized, attempt) {
+    try {
+      return await attempt(normalized);
+    } catch (err) {
+      const info = normalized && normalized.effectInfo;
+      const cls = (err && err.zkErrorClass) || null;
+      const retryable =
+        info &&
+        info.verified === false &&
+        info.fallbackId &&
+        String(info.fallbackId) !== String(normalized.textEffectId) &&
+        cls !== "auth" &&
+        cls !== "checkpoint" &&
+        cls !== "rate-limit";
+      if (!retryable) throw err;
+      const retryMsg = { ...normalized, textEffectId: String(info.fallbackId) };
+      return attempt(retryMsg);
+    }
+  }
+
   function sendMessage(msg, threadID, callback, replyToMessage, isSingleUser) {
     const promise = (async () => {
       const tid = assertThreadID(threadID);
       const normalized = normalizeMessage(msg);
-      const mqtt = mqttOf();
-      if (mqtt && mqttConnected(mqtt)) {
-        return sendViaMqtt(normalized, tid, replyToMessage, isSingleUser);
-      }
-      return sendViaHttp(normalized, tid, replyToMessage, isSingleUser);
+      return withSeasonalFallback(normalized, async (m) => {
+        const mqtt = mqttOf();
+        if (mqtt && mqttConnected(mqtt)) {
+          return sendViaMqtt(m, tid, replyToMessage, isSingleUser);
+        }
+        return sendViaHttp(m, tid, replyToMessage, isSingleUser);
+      });
     })().catch((e) => { throw classifiedError(e); });
     return dual(promise, callback);
   }
@@ -753,7 +799,9 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     const promise = (async () => {
       const tid = assertThreadID(threadID);
       const normalized = normalizeMessage(msg);
-      return sendViaHttp(normalized, tid, replyToMessage, isSingleUser);
+      return withSeasonalFallback(normalized, (m) =>
+        sendViaHttp(m, tid, replyToMessage, isSingleUser)
+      );
     })().catch((e) => { throw classifiedError(e); });
     return dual(promise, callback);
   }

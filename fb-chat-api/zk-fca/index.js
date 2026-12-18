@@ -38,6 +38,7 @@ const { createInfo } = require("./info");
 const { createMqttListener } = require("./mqtt");
 const { createSender } = require("./send");
 const { createActions } = require("./actions");
+const { createMusic } = require("./music");
 
 function dual(promise, callback) {
 	if (typeof callback === "function")
@@ -73,6 +74,7 @@ function buildApi(session, deps = {}) {
 	const mqtt = createMqttListener(session, graphql, deps);
 	const sender = createSender(session, http, graphql, () => mqtt, deps);
 	const actions = createActions(session, http, graphql, sender);
+	const music = createMusic(session, http, graphql, sender, deps);
 
 	// GoatBot commands (all/ban) read event.participantIDs, but
 	// Messenger message deltas do not always carry the roster.
@@ -209,6 +211,8 @@ function buildApi(session, deps = {}) {
 		zkSendHttp: sender.zkSendHttp,
 		sendTypingIndicator: sender.sendTypingIndicator,
 		uploadAttachment: sender.uploadAttachment,
+		searchMusic: music.searchMusic,
+		sendMusicSticker: music.sendMusicSticker,
 
 		getUserInfo: info.getUserInfo,
 		getThreadInfo(threadID, callback) {

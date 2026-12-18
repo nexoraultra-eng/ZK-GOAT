@@ -75,12 +75,43 @@ api.sendMessage({ body: "Custom", text_effect_id: 3 }, threadID);
 | Effect name | ID | Animation |
 |---|---|---|
 | `love` / `heart` / `hearts` | 1 | ❤️ Hearts |
-| `gift` / `present` | 2 | 🎁 Gift box |
+| `gift_wrap` / `gift` / `present` | 2 | 🎁 Gift box |
 | `fire` / `flame` | 3 | 🔥 Fire |
-| `confetti` / `party` / `celebrate` | 4 | 🎉 Confetti |
+| `celebration` / `confetti` / `party` | 4 | 🎉 Confetti |
 | `magic` / `sparkles` / `star` | 5 | ✨ Sparkles |
+| `halloween` | 6* | 🎃 Halloween (fallback: fire) |
+| `nom_nom_dash` | 7* | 🍬 Nom Nom Dash (fallback: celebration) |
+| `new_years` | 8* | 🎆 New Years (fallback: celebration) |
+| `valentines_day` | 9* | 💝 Valentines Day (fallback: love) |
+| `anti_valentines` | 10* | 💔 Anti Valentines (fallback: fire) |
+| `avatar_love` | — | 😍 Avatar + love |
+| `avatar_anger` | — | 😡 Avatar + fire |
+| `avatar_laugh` | — | 😂 Avatar + celebration |
+| `avatar_cry` | — | 😢 Avatar + magic |
 
-Implementation: `src/zkTextEffects.js` + `src/sendMessage.js` (`handleEffect`).
+\* Seasonal ids are best-effort candidates (unverified); on a
+non-session rejection ZK FCA retries once with the verified
+fallback id, so the message is never lost. Avatar effects
+attach the bot avatar image with the closest verified text
+effect (fca-nx receives its native `AVATAR_*` names instead).
+
+Implementation: `src/zkTextEffects.js` (catalog) +
+`zk-fca/send.js` / `src/sendMessage.js` (`handleEffect`).
+
+## Music stickers (v2.8.0)
+
+```js
+const { tracks } = await api.searchMusic("Tumi Robe Nirobe", { limit: 5 });
+await api.sendMusicSticker(tracks[0], threadID);
+```
+
+`searchMusic` tries Facebook's GraphQL music search first
+(best effort) and falls back to the iTunes Search API;
+Facebook rate limits surface as `rateLimited: true` (class
+`rate-limit`, code `RATE_LIMITED`). `sendMusicSticker` tries
+the native music-sticker payload for tracks with an
+`fbMusicId` (unverified live) and otherwise sends cover +
+preview attachments, so a musical reply always lands.
 
 **Client-dependent:** whether the animation actually plays depends on
 Meta's server accepting `text_effect_id` and on the receiving Messenger

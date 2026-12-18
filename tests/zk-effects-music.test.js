@@ -1,0 +1,447 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const zkTextEffects = require("../fb-chat-api/src/zkTextEffects");
+const zkFca = require("../scripts/cmds/assets/zkFca.js");
+const { createSender } = require("../fb-chat-api/zk-fca/send");
+const musicEngine = require("../fb-chat-api/zk-fca/music");
+const zkEngine = require("../fb-chat-api/zkEngine");
+const effectCmd = require("../scripts/cmds/effect.js");
+const uptimeCmd = require("../scripts/cmds/uptime.js");
+// prefix.js captures global.utils at load time.
+global.utils = { getPrefix: () => "_" };
+const prefixCmd = require("../scripts/cmds/prefix.js");
+const musicCmd = require("../scripts/cmds/music.js");
+
+function mockMessage(captured, reactions) {
+  return {
+    reply: async (form) => {
+      captured.push(form);
+      return { messageID: `sent-${captured.length}`, threadID: "t1" };
+    },
+    reaction: async (emoji) => {
+      reactions.push(emoji);
+    },
+    SyntaxError: async () => ({ messageID: "syntax" })
+  };
+}
+
+const baseEvent = () => ({
+  threadID: "t1",
+  messageID: "e1",
+  senderID: "u1",
+  body: "",
+  timestamp: Date.now()
+});
+
+// ---------- effect catalog ----------
+
+test("effect catalog resolves all 14 v2.8.0 effects plus aliases", () => {
+  const names = [
+    "love", "gift_wrap", "fire", "celebration", "magic",
+    "halloween", "nom_nom_dash", "new_years", "valentines_day", "anti_valentines",
+    "avatar_love", "avatar_anger", "avatar_laugh", "avatar_cry"
+  ];
+  for (const name of names) {
+    const info = zkTextEffects.resolveEffectInfo(name);
+    assert.ok(info, `missing effect ${name}`);
+    assert.equal(info.name, name);
+  }
+  assert.equal(zkTextEffects.resolveEffectInfo("confetti").name, "celebration");
+  assert.equal(zkTextEffects.resolveEffectInfo("gift").name, "gift_wrap");
+  assert.equal(zkTextEffects.resolveEffectInfo("Gift Wrap").name, "gift_wrap");
+  assert.equal(zkTextEffects.resolveEffectInfo("sparkles").name, "magic");
+  assert.equal(zkTextEffects.resolveEffectInfo("nope"), null);
+  assert.equal(zkTextEffects.resolveEffectInfo(""), null);
+});
+
+test("verified ids 1-5; seasonal unverified with fallback; avatar uses fallback id", () => {
+  assert.equal(zkTextEffects.getTextEffectId({ effect: "love" }), "1");
+  assert.equal(zkTextEffects.getTextEffectId({ effect: "magic" }), "5");
+  const seasonal = zkTextEffects.resolveEffectInfo("halloween");
+  assert.equal(seasonal.verified, false);
+  assert.equal(seasonal.fallbackId, "3");
+  const avatar = zkTextEffects.resolveEffectInfo("avatar_love");
+  assert.equal(avatar.kind, "avatar");
+  assert.equal(avatar.id, null);
+  assert.equal(zkTextEffects.getTextEffectId({ effect: "avatar_love" }), "1");
+  assert.equal(zkTextEffects.getTextEffectId({ effect: "unknown-effect" }), null);
+  assert.equal(zkTextEffects.getTextEffectId({ body: "hi" }), null);
+});
+
+test("random effect helpers stay in their pools", () => {
+  assert.equal(zkTextEffects.randomTextEffect(() => 0).kind, "text");
+  assert.equal(zkTextEffects.randomAvatarEffect(() => 0).kind, "avatar");
+  assert.equal(zkFca.randomAvatarEffect(() => 0.99).kind, "avatar");
+  assert.equal(zkFca.resolveEffect("avatar_cry").kind, "avatar");
+  assert.equal(zkFca.EFFECT_LIST.length, 14);
+});
+
+test("withReactionFeedback sets hourglass then check, cross on failure", async () => {
+  const reactions = [];
+  const message = mockMessage([], reactions);
+  const event = baseEvent();
+  const ok = await zkFca.withReactionFeedback({ message, api: {}, event }, async () => "done");
+  assert.equal(ok, "done");
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+
+  reactions.length = 0;
+  await assert.rejects(
+    zkFca.withReactionFeedback({ message, api: {}, event }, async () => {
+      throw new Error("boom");
+    })
+  );
+  assert.deepEqual(reactions, ["⏳", "❌"]);
+});
+
+test("sendWithEffect avatar attaches bot avatar image", async () => {
+  const captured = [];
+  const message = mockMessage(captured, []);
+  const api = { getCurrentUserID: () => "4242" };
+  await zkFca.sendWithEffect({
+    api,
+    message,
+    event: baseEvent(),
+    body: "",
+    effect: "avatar_laugh"
+  });
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].effect, "avatar_laugh");
+  assert.match(String(captured[0].attachment), /graph\.facebook\.com\/4242\/picture/);
+  assert.equal(captured[0].body, "😂");
+});
+
+// ---------- ZK FCA sender: seasonal fallback + avatar shape ----------
+
+function fakeSession() {
+  return {
+    userID: "111",
+    fbDtsg: "dtsg",
+    lsd: "lsd",
+    spinR: "1",
+    getCurrentUserID: () => "111",
+    jar: { headerFor: async () => "c_user=111" }
+  };
+}
+
+test("ZK sender retries unverified seasonal effect with fallback id", async () => {
+  const forms = [];
+  let calls = 0;
+  const http = {
+    postForm: async (url, form) => {
+      forms.push({ ...form });
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error("invalid text effect");
+        err.zkErrorClass = "unknown";
+        throw err;
+      }
+      return { status: 200, body: JSON.stringify({ payload: { message_id: "mid.1" } }) };
+    }
+  };
+  const sender = createSender(fakeSession(), http, null, () => null, {});
+  const result = await sender.sendMessage({ body: "boo", effect: "halloween" }, "t1");
+  assert.equal(result.messageID, "mid.1");
+  assert.equal(forms.length, 2);
+  assert.equal(forms[0].text_effect_id, "6");
+  assert.equal(forms[1].text_effect_id, "3");
+});
+
+test("ZK sender avatar effect uploads avatar image with fallback effect id", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "image/jpeg" },
+    arrayBuffer: async () => Buffer.from("fake-jpeg")
+  });
+  try {
+    const forms = [];
+    const http = {
+      postMultipart: async () => ({ status: 200, body: JSON.stringify({ payload: { metadata: [{ image_id: "img9" }] } }) }),
+      postForm: async (url, form) => {
+        forms.push({ ...form });
+        return { status: 200, body: JSON.stringify({ payload: { message_id: "mid.2" } }) };
+      }
+    };
+    const sender = createSender(fakeSession(), http, null, () => null, {});
+    const result = await sender.sendMessage({ body: "", effect: "avatar_love" }, "t1");
+    assert.equal(result.messageID, "mid.2");
+    assert.equal(forms[0].text_effect_id, "1");
+    assert.equal(forms[0]["image_ids[0]"], "img9");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("ZK sender unknown effect sends plain, never fails", async () => {
+  const forms = [];
+  const http = {
+    postForm: async (url, form) => {
+      forms.push({ ...form });
+      return { status: 200, body: JSON.stringify({ payload: { message_id: "mid.3" } }) };
+    }
+  };
+  const sender = createSender(fakeSession(), http, null, () => null, {});
+  const result = await sender.sendMessage({ body: "hi", effect: "does-not-exist" }, "t1");
+  assert.equal(result.messageID, "mid.3");
+  assert.equal(forms[0].text_effect_id, undefined);
+});
+
+// ---------- zkEngine adapter effect mapping ----------
+
+function fakeRawApi(captured) {
+  return {
+    getCurrentUserID: () => "111",
+    getAppState: () => [{ key: "c_user", value: "111" }],
+    sendMessage: async (form) => {
+      captured.push(form);
+      return { messageID: "raw1", threadID: "t1" };
+    },
+    OldMessage: async (form) => {
+      captured.push(form);
+      return { messageID: "raw2", threadID: "t1" };
+    }
+  };
+}
+
+test("zkEngine zk: avatar effect keeps name + numeric fallback id", async () => {
+  const captured = [];
+  const api = fakeRawApi(captured);
+  zkEngine.adaptApi(api, {}, "zk");
+  await api.sendMessage({ body: "hi", effect: "avatar_anger" }, "t1");
+  assert.equal(captured[0].effect, "avatar_anger");
+  assert.equal(captured[0].text_effect_id, "3");
+});
+
+test("zkEngine nx: avatar passes through, seasonal degrades to closest nx effect", async () => {
+  const captured = [];
+  const api = fakeRawApi(captured);
+  zkEngine.adaptApi(api, {}, "nx");
+  await api.sendMessage({ body: "hi", effect: "avatar_love" }, "t1");
+  assert.equal(captured[0].effect, "AVATAR_LOVE");
+  await api.sendMessage({ body: "hi", effect: "halloween" }, "t1");
+  assert.equal(captured[1].effect, "FIRE");
+  await api.sendMessage({ body: "hi", effect: "magic" }, "t1");
+  assert.equal(captured[2].effect, undefined);
+});
+
+// ---------- music engine ----------
+
+const itunesPayload = {
+  results: [
+    {
+      trackId: 123,
+      trackName: "Tumi Robe Nirobe",
+      artistName: "Rabindra Sangeet",
+      collectionName: "Album",
+      trackTimeMillis: 214000,
+      artworkUrl100: "https://img.example/100x100bb.jpg",
+      previewUrl: "https://audio.example/preview.m4a",
+      trackViewUrl: "https://music.example/track"
+    }
+  ]
+};
+
+test("searchMusicItunes maps iTunes results", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
+  const tracks = await musicEngine.searchMusicItunes("tumi", { limit: 5, fetchImpl });
+  assert.equal(tracks.length, 1);
+  assert.equal(tracks[0].title, "Tumi Robe Nirobe");
+  assert.equal(tracks[0].coverUrl, "https://img.example/600x600bb.jpg");
+  assert.equal(tracks[0].source, "itunes");
+  assert.equal(musicEngine.formatDuration(214000), "3:34");
+});
+
+test("searchMusic falls back to iTunes and maps FB rate limit", async () => {
+  const graphql = {
+    postGraphql: async () => {
+      const err = new Error("rate limit exceeded");
+      err.zkErrorClass = "rate-limit";
+      throw err;
+    }
+  };
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const result = await music.searchMusic("tumi", { limit: 3 });
+  assert.equal(result.source, "itunes");
+  assert.equal(result.rateLimited, true);
+  assert.equal(result.tracks[0].title, "Tumi Robe Nirobe");
+});
+
+test("searchMusic extracts Facebook tracks when GraphQL answers", async () => {
+  const graphql = {
+    postGraphql: async () => ({
+      data: {
+        music_search: {
+          results: [
+            { music_id: "fb9", title: "FB Song", artist: "FB Artist", duration_ms: 180000, cover_url: "https://img.example/c.jpg" }
+          ]
+        }
+      }
+    })
+  };
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, {});
+  const result = await music.searchMusic("fb", { limit: 5 });
+  assert.equal(result.source, "facebook");
+  assert.equal(result.tracks[0].fbMusicId, "fb9");
+});
+
+test("sendMusicSticker falls back to cover + preview when native send fails", async () => {
+  const sent = [];
+  const sender = {
+    sendMessage: async (form, threadID) => {
+      sent.push({ form, threadID });
+      return { messageID: "fb1", threadID };
+    }
+  };
+  const http = {
+    postForm: async () => {
+      throw new Error("native sticker rejected");
+    }
+  };
+  const music = musicEngine.createMusic(fakeSession(), http, null, sender, {});
+  const result = await music.sendMusicSticker(
+    { fbMusicId: "fb9", title: "FB Song", artist: "FB Artist", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
+    "t1"
+  );
+  assert.equal(result.via, "fallback");
+  assert.deepEqual(sent[0].form.attachment, ["https://img.example/c.jpg", "https://audio.example/p.m4a"]);
+  assert.match(sent[0].form.body, /FB Song/);
+});
+
+test("sendMusicSticker native success reports music-sticker via", async () => {
+  const http = {
+    postForm: async () => ({ status: 200, json: () => ({ payload: {} }) })
+  };
+  const music = musicEngine.createMusic(fakeSession(), http, null, null, {});
+  const result = await music.sendMusicSticker({ fbMusicId: "fb9", title: "S", artist: "A" }, "t1");
+  assert.equal(result.via, "music-sticker");
+});
+
+// ---------- commands ----------
+
+test("effect command list shows every effect; avatar works without body", async () => {
+  const captured = [];
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
+  const api = { getCurrentUserID: () => "111" };
+  await effectCmd.onStart({ args: ["list"], message, event: baseEvent(), api });
+  const listText = String(captured[0]);
+  for (const name of effectCmd._test.EFFECT_NAMES) assert.ok(listText.includes(name), `list missing ${name}`);
+
+  captured.length = 0;
+  reactions.length = 0;
+  await effectCmd.onStart({ args: ["avatar_love"], message, event: baseEvent(), api });
+  assert.equal(captured[0].effect, "avatar_love");
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+
+  captured.length = 0;
+  await effectCmd.onStart({ args: ["bogus", "hi"], message, event: baseEvent(), api });
+  assert.match(String(captured[0]), /kono effect nai/);
+});
+
+test("uptime replies with a random avatar effect + reaction feedback", async () => {
+  const captured = [];
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
+  const api = { getCurrentUserID: () => "111" };
+  await uptimeCmd.onStart({
+    event: baseEvent(),
+    message,
+    api,
+    usersData: { getAll: async () => [{}, {}] },
+    threadsData: { getAll: async () => [{}] }
+  });
+  assert.equal(captured.length, 1);
+  assert.match(String(captured[0].effect), /^avatar_/);
+  assert.match(String(captured[0].body), /ZK Bot Uptime/);
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+});
+
+test("prefix replies use a random text effect; NTKhang author kept", async () => {
+  assert.equal(prefixCmd.config.author, "NTKhang");
+  const captured = [];
+  const message = mockMessage(captured, []);
+  const api = { getCurrentUserID: () => "111" };
+  global.GoatBot = global.GoatBot || {};
+  global.GoatBot.config = { prefix: "_" };
+  const getLang = (key, ...vals) => `${key}:${vals.join(",")}`;
+  const onChat = await prefixCmd.onChat({ event: { ...baseEvent(), body: "prefix" }, message, getLang, api });
+  await onChat();
+  assert.equal(captured.length, 1);
+  assert.ok(["love", "gift_wrap", "fire", "celebration", "magic"].includes(captured[0].effect));
+  assert.match(String(captured[0].body), /myPrefix/);
+});
+
+test("music command: best match sends sticker with reaction feedback", async () => {
+  const reactions = [];
+  const sent = [];
+  const message = mockMessage([], reactions);
+  const api = {
+    searchMusic: async () => ({
+      tracks: [{ id: "1", title: "Song A", artist: "Artist A", coverUrl: "", previewUrl: "" }],
+      source: "itunes"
+    }),
+    sendMusicSticker: async (track, threadID) => {
+      sent.push({ track, threadID });
+      return { messageID: "ms1", via: "fallback" };
+    }
+  };
+  await musicCmd.onStart({ args: ["Song", "A"], message, event: baseEvent(), api });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].track.title, "Song A");
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+});
+
+test("music command: -c list registers reply; number reply sends chosen track", async () => {
+  const captured = [];
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
+  const sent = [];
+  const tracks = [
+    { id: "1", title: "One", artist: "A", coverUrl: "", previewUrl: "" },
+    { id: "2", title: "Two", artist: "B", coverUrl: "", previewUrl: "" }
+  ];
+  const api = {
+    searchMusic: async () => ({ tracks, source: "itunes" }),
+    sendMusicSticker: async (track) => {
+      sent.push(track);
+      return { messageID: "ms2", via: "fallback" };
+    }
+  };
+  global.GoatBot = global.GoatBot || {};
+  global.GoatBot.onReply = new Map();
+
+  await musicCmd.onStart({ args: ["-c", "2", "song"], message, event: baseEvent(), api });
+  assert.match(String(captured[0]), /Music Search/);
+  const registration = [...global.GoatBot.onReply.values()][0];
+  assert.ok(registration, "onReply registered");
+  assert.equal(registration.commandName, "music");
+
+  await musicCmd.onReply({
+    event: { ...baseEvent(), body: "2" },
+    message,
+    Reply: registration,
+    api
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].title, "Two");
+
+  captured.length = 0;
+  await musicCmd.onReply({
+    event: { ...baseEvent(), body: "9" },
+    message,
+    Reply: registration,
+    api
+  });
+  assert.match(String(captured[0]), /kono gan nai/);
+});
+
+test("music parseArgs handles -c forms", () => {
+  assert.deepEqual(musicCmd._test.parseArgs(["-c", "5", "a", "b"]), { count: 5, query: "a b" });
+  assert.deepEqual(musicCmd._test.parseArgs(["a", "b"]), { count: 0, query: "a b" });
+  assert.deepEqual(musicCmd._test.parseArgs(["-c", "99", "x"]), { count: 10, query: "x" });
+});

@@ -29,7 +29,8 @@ function fakeMessage() {
 	return {
 		replies,
 		reply: async (text) => {
-			replies.push(String(text));
+			// v2.8.0: keep the raw form (uptime replies are { body, effect })
+			replies.push(text);
 			return { messageID: `m${replies.length}` };
 		}
 	};
@@ -83,7 +84,10 @@ test("uptime: formatDuration covers d/h/m/s", () => {
 test("uptime: report contains runtime, Dhaka start, node, memory, cpu, latency", async () => {
 	const message = fakeMessage();
 	await uptime.onStart({ event: EVENT, message });
-	const text = message.replies[0];
+	// v2.8.0: the report goes out as an effect form ({ body, effect })
+	const reply = message.replies[0];
+	const text = typeof reply === "string" ? reply : reply.body;
+	assert.match(String(reply.effect || ""), /^avatar_/);
 	assert.match(text, /ZK Bot Uptime/);
 	assert.match(text, /Running for: /);
 	assert.match(text, /Asia\/Dhaka/);
@@ -97,7 +101,8 @@ test("uptime: report contains runtime, Dhaka start, node, memory, cpu, latency",
 test("uptime: missing/stale timestamp shows n/a latency, never crashes", async () => {
 	const message = fakeMessage();
 	await uptime.onStart({ event: { senderID: "1" }, message });
-	assert.match(message.replies[0], /Message latency: n\/a/);
+	const reply = message.replies[0];
+	assert.match(typeof reply === "string" ? reply : reply.body, /Message latency: n\/a/);
 	const report = uptime._test.buildUptimeReport({ timestamp: "not-a-number" });
 	assert.match(report, /Message latency: n\/a/);
 });

@@ -10,7 +10,8 @@
 ### 🎵 Music Cover Sticker + Send Effects
 - `/sing <song>` — gaan er sathe **music cover sticker card** (album cover + title + artist shoho design kora image) + MP3, magic ✨ effect shoho
 - `/video <video>` — MP4 download, confetti 🎉 effect shoho
-- `/effect <effect> <message>` — iPhone-style Messenger send effect: `love` ❤️, `gift` 🎁, `fire` 🔥, `confetti` 🎉, `magic` ✨
+- `/effect <effect> <message>` — iPhone-style Messenger send effect (14 ta): text `love` ❤️, `gift_wrap` 🎁, `fire` 🔥, `celebration` 🎉, `magic` ✨; seasonal `halloween` 🎃, `nom_nom_dash` 🍬, `new_years` 🎆, `valentines_day` 💝, `anti_valentines` 💔; avatar `avatar_love` 😍, `avatar_anger` 😡, `avatar_laugh` 😂, `avatar_cry` 😢 (message na dileo chole). `/effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback
+- `/music <song>` — music sticker pathay (best match); `/music -c <n> <song>` — cover thumbnail shoho list, reply diye number dile oi gan jay
 - `/sticker music` / `/sticker heart` — Messenger sticker pathao
 - `/sticker cover <song name>` — jekono gaan er music cover sticker card banao
 
@@ -50,6 +51,8 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 
 **v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **CHANGELOG_v2.6.0.md**
 
+**v2.8.0 — Effect + music sticker upgrade:** effect ekhon 14 ta — text (love, gift_wrap, fire, celebration, magic), seasonal (halloween, nom_nom_dash, new_years, valentines_day, anti_valentines — candidate id, na cholle verified fallback), avatar (avatar_love/anger/laugh/cry — bot avatar image + closest effect; nx te native AVATAR_*). `_effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback, avatar effect e message na dileo chole. `_uptime` reply random avatar effect shoho jay, `prefix` reply random text effect shoho (upstream file, NTKhang credit thakbe). Notun `_music` command: `_music <song>` best match music sticker pathay, `_music -c <n> <song>` cover thumbnail shoho list dey — reply diye number dile oi gan jay. ZK FCA te `api.searchMusic` (Facebook GraphQL best-effort → iTunes fallback, rate-limit mapping shoho) ar `api.sendMusicSticker` (native payload best-effort, na hole cover + preview fallback) add hoise. Live effect animation ar native music sticker payload deploy test e verify hobe. Details: **CHANGELOG_v2.8.0.md**
+
 **v2.7.1 — Bump (forward) command:** message e reply diye `_bump` dile forward hobe — target na dile bot admin er inbox e, `_bump <threadID>` dile oi thread e, `_bump all` (sudhu bot admin) bot er sob thread e (max 20, delay soho). Text, attachment ar sticker forward hoy; attachment na gele text + note jay. Cooldown: single 30s, all 5 min. Details: **CHANGELOG_v2.7.1.md**
 
 **v2.7.0 — Notun command batch:** 14 ta notun original command (author ZK Zihad): `noprefix` (prefix chara command on/off, group admin), `tiktok` (video download/search), `anisearch` (anime info + cover), `pinterest` (pin image search), `fact`, `joke`, `quote`, `define`, `currency`, `calc` (safe parser, eval nai), `qr`, `wallpaper`, `meme`, `aniwallpaper`. Shob external API live-test kora (TikWM, Kitsu, Pinterest public JSON, Dictionary, open.er-api, QRServer, Picsum, Meme API, nekos.best); attachment size check + link fallback ache. Details: **CHANGELOG_v2.7.0.md**
@@ -64,7 +67,8 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 | `/help <command>` / `/help search <word>` | Command details / search |
 | `/sing <song name/link>` | MP3 + music cover sticker card |
 | `/video <video name/link>` | MP4 download |
-| `/effect <effect> <message>` | Send effect shoho message |
+| `/effect <effect> <message>` | 14 ta send effect (text/seasonal/avatar) + reaction feedback |
+| `/music <song>` / `/music -c <n> <song>` | Music sticker / cover shoho list, reply diye number dile gan jay |
 | `/sticker cover <song>` | Music cover sticker card |
 | `/guard` | Session guard (admin) |
 | `/ping` | Bot speed + uptime |
@@ -163,7 +167,8 @@ scripts/cmds/help.js            — simple help: shob command ek list e (v2.6.0)
 scripts/cmds/assets/zkBox.js    — simple framed-box reply formatter (v2.6.0)
 scripts/cmds/sing.js            — song download (MP3 + cover sticker)
 scripts/cmds/video.js           — video download (MP4)
-scripts/cmds/effect.js          — Messenger send effects
+scripts/cmds/effect.js          — Messenger send effects: 14 ta text/seasonal/avatar (v2.8.0)
+scripts/cmds/music.js           — music sticker search/send, -c list + reply-choose (v2.8.0)
 scripts/cmds/sticker.js         — stickers + music cover card
 scripts/cmds/guard.js           — session guard (admin)
 scripts/cmds/ping.js            — ping/uptime

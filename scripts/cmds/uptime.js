@@ -11,6 +11,7 @@
 
 const os = require("os");
 const { zkBox } = require("./assets/zkBox.js");
+const { sendWithEffect, randomAvatarEffect, withReactionFeedback } = require("./assets/zkFca.js");
 
 function formatDuration(totalSeconds) {
   const sec = Math.max(0, Math.floor(totalSeconds));
@@ -150,9 +151,26 @@ module.exports = {
     }
   },
 
-  onStart: async function ({ event, message, usersData, threadsData }) {
+  onStart: async function ({ event, message, api, usersData, threadsData }) {
     const stats = await collectStats(usersData, threadsData);
-    return message.reply(buildUptimeReport(event, Date.now(), stats));
+    const report = buildUptimeReport(event, Date.now(), stats);
+    // v2.8.0: the uptime card goes out with a random avatar
+    // effect (plain fallback inside sendWithEffect), wrapped
+    // in ⏳ → ✅/❌ reaction feedback.
+    const avatar = randomAvatarEffect();
+    await withReactionFeedback({ message, api, event }, async () => {
+      try {
+        await sendWithEffect({
+          api,
+          message,
+          event,
+          body: report,
+          effect: avatar ? avatar.name : "magic"
+        });
+      } catch (_) {
+        await message.reply(report);
+      }
+    });
   },
 
   // Exported for tests

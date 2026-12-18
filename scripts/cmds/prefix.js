@@ -1,5 +1,18 @@
 const fs = require("fs-extra");
 const { utils } = global;
+// ZK Bot v2.8.0 patch (upstream file, NTKhang credit kept):
+// prefix replies go out with a random Messenger text effect
+// via ZK Bot's sendWithEffect helper, plain fallback inside.
+const { sendWithEffect, randomTextEffect } = require("./assets/zkFca.js");
+
+async function replyWithEffect(message, api, event, body) {
+	const effect = randomTextEffect();
+	try {
+		return await sendWithEffect({ api, message, event, body, effect: effect ? effect.name : "magic" });
+	} catch (_) {
+		return message.reply(body);
+	}
+}
 
 module.exports = {
 	config: {
@@ -49,7 +62,7 @@ module.exports = {
 		}
 	},
 
-	onStart: async function ({ message, role, args, commandName, event, threadsData, getLang }) {
+	onStart: async function ({ message, role, args, commandName, event, threadsData, getLang, api }) {
 		if (!args[0])
 			return message.SyntaxError();
 
@@ -58,7 +71,7 @@ module.exports = {
 			// ZK Bot v2.7.0: reset also turns no-prefix mode off.
 			await threadsData.set(event.threadID, false, "data.noPrefix");
 			await threadsData.set(event.threadID, null, "data.prefixBeforeNoPrefix");
-			return message.reply(getLang("reset", global.GoatBot.config.prefix));
+			return replyWithEffect(message, api, event, getLang("reset", global.GoatBot.config.prefix));
 		}
 
 		const newPrefix = args[0];
@@ -70,41 +83,43 @@ module.exports = {
 
 		if (args[1] === "-g")
 			if (role < 2)
-				return message.reply(getLang("onlyAdmin"));
+				return replyWithEffect(message, api, event, getLang("onlyAdmin"));
 			else
 				formSet.setGlobal = true;
 		else
 			formSet.setGlobal = false;
 
-		return message.reply(args[1] === "-g" ? getLang("confirmGlobal") : getLang("confirmThisThread"), (err, info) => {
+		const info = await replyWithEffect(message, api, event, args[1] === "-g" ? getLang("confirmGlobal") : getLang("confirmThisThread"));
+		if (info && info.messageID) {
 			formSet.messageID = info.messageID;
 			global.GoatBot.onReaction.set(info.messageID, formSet);
-		});
+		}
+		return info;
 	},
 
-	onReaction: async function ({ message, threadsData, event, Reaction, getLang }) {
+	onReaction: async function ({ message, threadsData, event, Reaction, getLang, api }) {
 		const { author, newPrefix, setGlobal } = Reaction;
 		if (event.userID !== author)
 			return;
 		if (setGlobal) {
 			global.GoatBot.config.prefix = newPrefix;
 			fs.writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
-			return message.reply(getLang("successGlobal", newPrefix));
+			return replyWithEffect(message, api, event, getLang("successGlobal", newPrefix));
 		}
 		else {
 			await threadsData.set(event.threadID, newPrefix, "data.prefix");
 			// ZK Bot v2.7.0: choosing a prefix turns no-prefix off.
 			await threadsData.set(event.threadID, false, "data.noPrefix");
 			await threadsData.set(event.threadID, null, "data.prefixBeforeNoPrefix");
-			return message.reply(getLang("successThisThread", newPrefix));
+			return replyWithEffect(message, api, event, getLang("successThisThread", newPrefix));
 		}
 	},
 
-	onChat: async function ({ event, message, getLang }) {
+	onChat: async function ({ event, message, getLang, api }) {
 		if (event.body && event.body.toLowerCase() === "prefix")
 			return () => {
 				const threadPrefix = utils.getPrefix(event.threadID);
-				return message.reply(getLang("myPrefix", global.GoatBot.config.prefix, threadPrefix === "" ? "(no prefix)" : threadPrefix));
+				return replyWithEffect(message, api, event, getLang("myPrefix", global.GoatBot.config.prefix, threadPrefix === "" ? "(no prefix)" : threadPrefix));
 			};
 	}
 };
