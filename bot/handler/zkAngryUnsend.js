@@ -8,18 +8,32 @@
  * that message. Non-admin angry reactions do nothing, and
  * messages from anyone else are never touched.
  *
- * Reaction events (all engines) carry { threadID, messageID
- * (the reacted message), reaction, userID/senderID (the
- * reactor) } — they do NOT say who wrote the reacted
- * message, so bot-ownership is proven two ways:
- *   1. a sent-message registry: handlerEvents wraps
- *      message.reply/message.send so every messageID the bot
- *      sends through the handler is remembered here;
- *   2. api.getMessage(threadID, messageID).senderID compared
- *      with the bot's own ID (covers direct api.sendMessage
- *      sends; ZK FCA has no getMessage, so the registry is
- *      its path).
+ * Reaction events do NOT all carry the same fields:
+ *   - fca-nx (nx engine): senderID = the reacted message's
+ *     AUTHOR, userID = the reactor (deltaMessageReaction
+ *     senderId/userId). So senderID === botID proves the
+ *     message is the bot's — no fetch needed.
+ *   - ZK FCA: senderID = userID = the reactor; no author
+ *     info, so ownership falls back to (1) a sent-message
+ *     registry (handlerEvents wraps message.reply/send) and
+ *     (2) api.getMessage(threadID, messageID) sender/author
+ *     compared with the bot's own ID (ZK FCA has no
+ *     getMessage, so the registry is its path).
  * If ownership cannot be proven, nothing is unsent.
+ *
+ * Unsend wire: fca-nx unsendMessage(messageID, threadID)
+ * needs the threadID (LS task label 33 thread_key); the
+ * legacy/ZK unsendMessage(messageID) does not. zkEngine's
+ * adapter normalizes both to (messageID, threadID,
+ * callback) and sets api.__zkUnsendThreadAware. This module
+ * passes threadID only to thread-aware/3-arity unsend
+ * functions, and bounds the call with a timeout (the nx
+ * unsend promise only settles on an /ls_resp ack, so a
+ * server-ignored task would otherwise hang forever).
+ *
+ * Every angry event logs one diagnostic line:
+ *   [ZK Angry] userID=.. role=.. own=.. via=.. action=..
+ * so live behavior is visible in the Render logs.
  *
  * Angry = 😡 (U+1F621); ZK FCA also exposes the numeric
  * reactionID (5 = angry, see fb-chat-api/zk-fca/events.js).
@@ -30,9 +44,11 @@ const ANGRY_REACTION_ID = 5;
 const SENT_CAP = 2000;
 const SENT_TTL_MS = 24 * 60 * 60 * 1000;
 const GET_MESSAGE_TIMEOUT_MS = 6000;
+const UNSEND_TIMEOUT_MS = 10000;
 
 const sentMessages = new Map(); // messageID -> sentAt
-const unsentDone = new Map(); // messageID -> unsentAt (dedupe)
+const unsentDone = new Map(); // messageID -> unsentAt (dedupe, success only)
+const unsendInFlight = new Set(); // messageIDs with an unsend in progress
 
 function prune(map, cap, ttlMs) {
   const now = Date.now();
@@ -113,16 +129,30 @@ function senderOfMessage(msg, messageID) {
     const hit = msg.find((m) => m && String(m.messageID || m.messageId || "") === String(messageID)) || msg[0];
     return senderOfMessage(hit, messageID);
   }
-  const sender = msg.senderID != null ? msg.senderID : msg.senderId;
+  const sender = msg.senderID != null ? msg.senderID
+    : msg.senderId != null ? msg.senderId
+    : msg.author;
   return sender == null ? null : String(sender);
 }
 
-/** Prove the reacted message belongs to the bot. */
-async function isBotOwnMessage(api, event, botID) {
+/**
+ * Prove the reacted message belongs to the bot.
+ * Returns { own, via } — via: "event-sender" | "registry" |
+ * "getMessage" | "none".
+ */
+async function proveBotOwnMessage(api, event, botID) {
   const messageID = String((event && event.messageID) || "");
-  if (!messageID) return false;
-  if (sentMessages.has(messageID)) return true;
-  if (botID == null || String(botID) === "") return false;
+  if (!messageID) return { own: false, via: "none" };
+  const bot = botID == null ? "" : String(botID);
+  // fca-nx reaction shape: senderID = message author,
+  // userID = reactor. Author proof only counts when the two
+  // differ (ZK FCA sets both to the reactor).
+  if (bot && event.senderID != null && event.userID != null
+    && String(event.senderID) === bot
+    && String(event.userID) !== String(event.senderID))
+    return { own: true, via: "event-sender" };
+  if (sentMessages.has(messageID)) return { own: true, via: "registry" };
+  if (!bot) return { own: false, via: "none" };
   if (api && typeof api.getMessage === "function") {
     try {
       const msg = await withTimeout(
@@ -131,38 +161,82 @@ async function isBotOwnMessage(api, event, botID) {
         "AngryUnsend getMessage"
       );
       const sender = senderOfMessage(msg, messageID);
-      if (sender != null) return sender === String(botID);
+      if (sender != null) return { own: sender === bot, via: "getMessage" };
     } catch (_) { /* unproven -> do not unsend */ }
   }
-  return false;
+  return { own: false, via: "none" };
+}
+
+/** Prove the reacted message belongs to the bot. */
+async function isBotOwnMessage(api, event, botID) {
+  return (await proveBotOwnMessage(api, event, botID)).own;
+}
+
+/**
+ * Unsend via the engine api (thread-aware when supported),
+ * else message.unsend. Bounded: the nx unsend promise only
+ * settles on an /ls_resp ack.
+ */
+async function unsendTarget(api, message, event, messageID) {
+  if (api && typeof api.unsendMessage === "function") {
+    const threadAware = api.__zkUnsendThreadAware === true || api.unsendMessage.length >= 3;
+    const call = threadAware
+      ? api.unsendMessage(messageID, event && event.threadID)
+      : api.unsendMessage(messageID);
+    await withTimeout(call, UNSEND_TIMEOUT_MS, "AngryUnsend unsend");
+    return;
+  }
+  if (message && typeof message.unsend === "function") {
+    await withTimeout(message.unsend(messageID), UNSEND_TIMEOUT_MS, "AngryUnsend unsend");
+    return;
+  }
+  throw new Error("no unsend surface");
+}
+
+function angryLog(log, line) {
+  try {
+    if (typeof log === "function") log(line);
+    else if (log && typeof log.info === "function") log.info("ZK Angry", line);
+    else console.log(line);
+  } catch (_) { /* diagnostics only */ }
 }
 
 /**
  * Handle one reaction event. Returns true when the target
  * message was unsent (or already unsent by an earlier admin
  * angry reaction), false otherwise. Never throws.
+ * `role` must be the REACTOR's role (event.userID), computed
+ * by the caller.
  */
-async function handleAngryUnsend({ event, role, api, message, botID } = {}) {
+async function handleAngryUnsend({ event, role, api, message, botID, log } = {}) {
+  const reactorID = String((event && (event.userID || event.senderID)) || "");
+  const messageID = String((event && event.messageID) || "");
+  const diag = (own, via, action) => angryLog(log,
+    `[ZK Angry] userID=${reactorID || "?"} role=${Number(role) || 0} own=${own} via=${via} action=${action} messageID=${messageID || "?"} threadID=${(event && event.threadID) || "?"}`);
   try {
     if (!isAngry(event)) return false;
-    if (!(Number(role) >= 1)) return false; // admins only
-    const messageID = String((event && event.messageID) || "");
-    if (!messageID) return false;
-    if (unsentDone.has(messageID)) return true;
+    if (!messageID) { diag(false, "none", "skip-no-message"); return false; }
+    if (!(Number(role) >= 1)) { diag(false, "none", "skip-role"); return false; }
+    if (unsentDone.has(messageID)) { diag(true, "dedupe", "already-unsent"); return true; }
+    if (unsendInFlight.has(messageID)) { diag(true, "inflight", "already-unsent"); return true; }
 
-    const own = await isBotOwnMessage(api, event, botID);
-    if (!own) return false;
+    const { own, via } = await proveBotOwnMessage(api, event, botID);
+    if (!own) { diag(false, via, "skip-not-own"); return false; }
 
-    if (message && typeof message.unsend === "function")
-      await message.unsend(messageID);
-    else if (api && typeof api.unsendMessage === "function")
-      await api.unsendMessage(messageID);
-    else
-      return false;
+    unsendInFlight.add(messageID);
+    try {
+      await unsendTarget(api, message, event, messageID);
+    } catch (err) {
+      diag(true, via, `unsend-failed:${(err && err.message) || err}`);
+      return false; // not deduped: a later 😡 may retry
+    } finally {
+      unsendInFlight.delete(messageID);
+    }
 
     unsentDone.set(messageID, Date.now());
     prune(unsentDone, SENT_CAP, SENT_TTL_MS);
     sentMessages.delete(messageID);
+    diag(true, via, "unsent");
     return true;
   } catch (_) {
     return false;
@@ -176,10 +250,11 @@ module.exports = {
   trackMessage,
   isAngry,
   isBotOwnMessage,
+  proveBotOwnMessage,
   handleAngryUnsend,
   _test: {
     sentMessages,
     unsentDone,
-    reset() { sentMessages.clear(); unsentDone.clear(); }
+    reset() { sentMessages.clear(); unsentDone.clear(); unsendInFlight.clear(); }
   }
 };

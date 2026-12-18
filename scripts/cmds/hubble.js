@@ -76,12 +76,12 @@ module.exports = {
 
   onStart: async function ({ message, args }) {
     const dateText = parseDateText(args[0]);
-    if (!dateText) return message.reply(simpleBox("Hubble", ["Date dao mm-dd format e.", "Example: _hubble 01-01"], "🔭"));
+    if (!dateText) return message.reply(simpleBox("Hubble", ["Enter a date in mm-dd format.", "Example: _hubble 01-01"], "🔭"));
 
     try {
       const data = await loadData();
       const entry = data.find((e) => e.date.startsWith(dateText + " ") || e.date === dateText);
-      if (!entry) return message.reply(errorBox("Hubble", "Ei date e kono Hubble image pawa jayni."));
+      if (!entry) return message.reply(errorBox("Hubble", "No Hubble image found for this date."));
 
       const msg =
         `📅 Date: ${entry.date}\n`
@@ -114,7 +114,7 @@ module.exports = {
         await fs.remove(tmpPath).catch(() => {});
       }
     } catch (err) {
-      return message.reply(errorBox("Hubble", `Hubble image ante parlam na: ${safeErrorMessage(err, "NASA server response dey ni")}. Ektu pore abar try koro.`));
+      return message.reply(errorBox("Hubble", `Could not fetch the Hubble image: ${safeErrorMessage(err, "NASA server did not respond")}. Try again in a bit.`));
     }
   },
 

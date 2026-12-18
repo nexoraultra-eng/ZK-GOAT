@@ -65,13 +65,20 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 30000, fetchImpl)
       signal: options.signal || controller?.signal
     });
   } catch (err) {
-    if (err?.name === "AbortError") {
-      throw makeError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`, "ZK_TIMEOUT");
-    }
-    throw err;
-  } finally {
-    if (timer) clearTimeout(timer);
+    throw asTimeoutError(err, timeoutMs);
   }
+  // NOTE: the timer is intentionally NOT cleared here. It
+  // must stay armed while the caller reads the response
+  // body — clearing it at headers let a stalled/trickling
+  // body hang forever (Pinterest video 30-minute hang,
+  // v2.9.15). The timer is unref'd and aborting a completed
+  // request is a harmless no-op.
+}
+
+function asTimeoutError(err, timeoutMs) {
+  if (err?.name === "AbortError" || err?.code === 20)
+    return makeError(`Request timed out after ${Math.round(timeoutMs / 1000)}s`, "ZK_TIMEOUT");
+  return err;
 }
 
 function buildUrl(url, params) {
@@ -93,7 +100,7 @@ async function assertOk(res, label = "API") {
     text = await readResponseText(res);
   } catch (_) {}
   if (isCloudflareText(text)) {
-    throw makeError(`${label} Cloudflare diye block koreche (HTTP ${res.status})`, "ZK_CLOUDFLARE", {
+    throw makeError(`${label} blocked by Cloudflare (HTTP ${res.status})`, "ZK_CLOUDFLARE", {
       status: res.status
     });
   }
@@ -110,12 +117,17 @@ async function fetchJson(url, options = {}) {
     headers: { "User-Agent": APP_UA, Accept: "application/json", ...headers }
   }, timeoutMs, fetchImpl);
   await assertOk(res, label);
-  const text = await readResponseText(res);
+  let text;
+  try {
+    text = await readResponseText(res);
+  } catch (err) {
+    throw asTimeoutError(err, timeoutMs);
+  }
   try {
     return JSON.parse(text);
   } catch (_) {
-    if (isCloudflareText(text)) throw makeError(`${label} Cloudflare diye block koreche`, "ZK_CLOUDFLARE");
-    throw makeError(`${label} theke sothik JSON asheni`, "ZK_BAD_JSON");
+    if (isCloudflareText(text)) throw makeError(`${label} blocked by Cloudflare`, "ZK_CLOUDFLARE");
+    throw makeError(`${label} did not return valid JSON`, "ZK_BAD_JSON");
   }
 }
 
@@ -126,7 +138,11 @@ async function fetchText(url, options = {}) {
     headers: { "User-Agent": BROWSER_UA, ...headers }
   }, timeoutMs, fetchImpl);
   await assertOk(res, label);
-  return await readResponseText(res);
+  try {
+    return await readResponseText(res);
+  } catch (err) {
+    throw asTimeoutError(err, timeoutMs);
+  }
 }
 
 function contentLengthOf(res) {
@@ -137,7 +153,7 @@ function contentLengthOf(res) {
 
 function tooLargeError(size, maxBytes) {
   return makeError(
-    `File ta Messenger er limit er cheye boro (${formatBytes(size)} > ${formatBytes(maxBytes)})`,
+    `File is larger than Messenger's limit (${formatBytes(size)} > ${formatBytes(maxBytes)})`,
     "ZK_TOO_LARGE",
     { size, maxBytes }
   );
@@ -163,20 +179,24 @@ async function fetchBuffer(url, options = {}) {
   if (declared && declared > maxBytes) throw tooLargeError(declared, maxBytes);
 
   let buffer;
-  if (typeof res.arrayBuffer === "function") {
-    buffer = Buffer.from(await res.arrayBuffer());
-  } else if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
-    const chunks = [];
-    let total = 0;
-    for await (const chunk of res.body) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.length;
-      if (total > maxBytes) throw tooLargeError(total, maxBytes);
-      chunks.push(buf);
+  try {
+    if (typeof res.arrayBuffer === "function") {
+      buffer = Buffer.from(await res.arrayBuffer());
+    } else if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of res.body) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > maxBytes) throw tooLargeError(total, maxBytes);
+        chunks.push(buf);
+      }
+      buffer = Buffer.concat(chunks);
+    } else {
+      throw makeError(`${label} response body could not be read`, "ZK_BAD_RESPONSE");
     }
-    buffer = Buffer.concat(chunks);
-  } else {
-    throw makeError(`${label} response body pora jayni`, "ZK_BAD_RESPONSE");
+  } catch (err) {
+    throw asTimeoutError(err, timeoutMs);
   }
 
   if (buffer.length > maxBytes) throw tooLargeError(buffer.length, maxBytes);
@@ -286,7 +306,7 @@ async function downloadToTemp(url, options = {}) {
     } else if (typeof res.arrayBuffer === "function") {
       await writeChunk(Buffer.from(await res.arrayBuffer()));
     } else {
-      throw makeError(`${label} response body pora jayni`, "ZK_BAD_RESPONSE");
+      throw makeError(`${label} response body could not be read`, "ZK_BAD_RESPONSE");
     }
     await new Promise((resolve, reject) => {
       writeStream.end(resolve);
@@ -295,7 +315,7 @@ async function downloadToTemp(url, options = {}) {
   } catch (err) {
     writeStream.destroy();
     await fs.remove(filePath).catch(() => {});
-    throw err;
+    throw asTimeoutError(err, timeoutMs);
   }
 
   return { path: filePath, size, contentType, finalUrl };
@@ -333,7 +353,7 @@ async function fetchImageToTemp(url, options = {}) {
   const ct = String(result.contentType || "").toLowerCase();
   const ext = extensionFromContentType(ct) || extensionFromUrl(result.finalUrl) || ".jpg";
   if (ct && !ct.startsWith("image/") && ![".jpg", ".jpeg", ".png", ".gif", ".webp"].includes(ext)) {
-    throw makeError("Download kora file ta image na", "ZK_NOT_IMAGE");
+    throw makeError("Downloaded file is not an image", "ZK_NOT_IMAGE");
   }
   const filePath = await writeBufferToTemp(result.buffer, { prefix: options.prefix || "zkimage", ext });
   return { ...result, path: filePath };
@@ -378,10 +398,10 @@ function pickRandom(items, random = Math.random) {
   return items[idx];
 }
 
-function safeErrorMessage(err, fallback = "Kaj ta korte parlam na") {
+function safeErrorMessage(err, fallback = "Could not complete the task") {
   if (!err) return fallback;
-  if (err.code === "ZK_CLOUDFLARE") return "Service ta ekhon bot request block koreche, pore abar try koro";
-  if (err.code === "ZK_TIMEOUT") return "Server response dite deri koreche, abar try koro";
+  if (err.code === "ZK_CLOUDFLARE") return "This service is blocking bot requests right now, try again later";
+  if (err.code === "ZK_TIMEOUT") return "Server took too long to respond, try again";
   if (err.code === "ZK_TOO_LARGE") return err.message;
   if (err.code === "ZK_NOT_IMAGE") return err.message;
   const message = cleanText(err.message || err);

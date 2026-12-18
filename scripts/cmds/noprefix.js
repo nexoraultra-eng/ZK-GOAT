@@ -81,9 +81,9 @@ async function clearNoPrefix(threadsData, threadID, data) {
 
 async function run({ event, args = [], message, threadsData, prefix }) {
   const threadID = event?.threadID;
-  if (!threadID) return message.reply(errorBox("No Prefix", "Thread ID pawa jayni."));
+  if (!threadID) return message.reply(errorBox("No Prefix", "Thread ID not found."));
   if (!threadsData || typeof threadsData.set !== "function") {
-    return message.reply(errorBox("No Prefix", "Thread database ready na, pore abar try koro."));
+    return message.reply(errorBox("No Prefix", "Thread database is not ready, try again later."));
   }
 
   const usagePrefix = typeof prefix === "string" ? prefix : globalPrefix();
@@ -115,7 +115,7 @@ async function run({ event, args = [], message, threadsData, prefix }) {
     await clearNoPrefix(threadsData, threadID, data);
     return message.reply("✅ No Prefix OFF");
   } catch (err) {
-    return message.reply(errorBox("No Prefix", `Setting save korte parlam na: ${err.message || err}`));
+    return message.reply(errorBox("No Prefix", `Could not save setting: ${err.message || err}`));
   }
 }
 
@@ -130,12 +130,12 @@ module.exports = {
     description: {
       en: "Turn prefix-less command use on/off for this thread (group admin)"
     },
-    shortDescription: "Prefix chara command on/off",
+    shortDescription: "Commands without prefix on/off",
     longDescription:
       "Enable or disable prefix-less commands for this thread. When on, commands work by name only (help, ping, uptime); normal chat messages that are not command names stay silent. Turning it off restores the previous prefix.",
     category: "config",
     guide: {
-      en: "{pn} on — prefix chara command on\n{pn} off — ager prefix restore\n{pn} status — current mode"
+      en: "{pn} on — commands without prefix on\n{pn} off — restore previous prefix\n{pn} status — current mode"
     }
   },
 

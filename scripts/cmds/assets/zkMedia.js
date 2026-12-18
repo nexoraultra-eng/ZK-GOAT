@@ -30,6 +30,7 @@ const axios = require("axios");
 const fs = require("fs-extra");
 const path = require("path");
 const { zkBox, simpleBox } = require("./zkBox.js");
+const zkHeavy = require("../../../bot/handler/zkHeavy.js");
 
 const API_BASE = "https://apis.davidcyril.name.ng";
 
@@ -133,28 +134,28 @@ function isRetryableDownloadError(err) {
 
 function shortReason(err) {
   const status = errorStatus(err);
-  if (status === 403) return "server block koreche (403)";
-  if (status === 404) return "link pawa jayni (404)";
-  if (status === 410) return "link expire hoye geche (410)";
-  if (status === 429) return "beshi request, server thamiye diyeche (429)";
+  if (status === 403) return "server blocked the request (403)";
+  if (status === 404) return "link not found (404)";
+  if (status === 410) return "link has expired (410)";
+  if (status === 429) return "rate limited by the server (429)";
   if (status && status >= 500) return `server error (${status})`;
   const msg = String(err?.message || err || "unknown error");
-  if (/too large/i.test(msg)) return "file Messenger er jonno beshi boro";
+  if (/too large/i.test(msg)) return "file is too large for Messenger";
   if (/timed?\s*out|timeout|abort/i.test(msg)) return "network timeout";
-  if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return "network somosya";
-  if (/no suitable format|no format/i.test(msg)) return "upojukto format pawa jayni";
-  if (/did not return a download link/i.test(msg)) return "download link dey ni";
-  if (/sign in to confirm|not a bot|LOGIN_REQUIRED|SignInConfirmNotBot/i.test(msg)) return "YouTube bot bole block koreche";
-  if (/youtube\.login/i.test(msg)) return "YouTube login chaiche";
-  if (/auth\.jwt|auth\.turnstile|api key|api-key/i.test(msg)) return "server key chaiche";
-  if (/invalid media|not audio\/video/i.test(msg)) return "server thikmoto file dey ni";
-  if (/empty/i.test(msg)) return "file khali esheche";
-  if (/cannot get video info|cannot search/i.test(msg)) return "YouTube theke info ana jayni";
-  if (/playability|unplayable|video unavailable/i.test(msg)) return "YouTube video ta ekhon play korte dicche na";
+  if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return "network problem";
+  if (/no suitable format|no format/i.test(msg)) return "No suitable format found";
+  if (/did not return a download link/i.test(msg)) return "no download link returned";
+  if (/sign in to confirm|not a bot|LOGIN_REQUIRED|SignInConfirmNotBot/i.test(msg)) return "YouTube blocked it as a bot";
+  if (/youtube\.login/i.test(msg)) return "YouTube requires login";
+  if (/auth\.jwt|auth\.turnstile|api key|api-key/i.test(msg)) return "server requires an API key";
+  if (/invalid media|not audio\/video/i.test(msg)) return "server did not return a valid file";
+  if (/empty/i.test(msg)) return "Downloaded file was empty";
+  if (/cannot get video info|cannot search/i.test(msg)) return "Could not get info from YouTube";
+  if (/playability|unplayable|video unavailable/i.test(msg)) return "YouTube will not play this video right now";
   return msg.length > 80 ? msg.slice(0, 77) + "..." : msg;
 }
 
-// Every media failure reaches the user through one of these Banglish
+// Every media failure reaches the user through one of these English
 // boxes: which sources were tried and, in plain words, why each one
 // failed. Raw upstream strings ("An error occurred: HTTP 429") must
 // never be replied directly.
@@ -163,7 +164,7 @@ function sourceErrorBox(title, err, headline) {
     return simpleBox(title, [
       headline,
       ...err.failures.map((f) => `• ${f.label}: ${f.reason}`),
-      "Ektu pore abar try koro, ba onno gaan/video try koro."
+      "Try again in a bit, or try another song/video."
     ], "❌");
   }
   return simpleBox(title, [`${headline.replace(/:$/, "")}: ${shortReason(err)}`], "❌");
@@ -171,16 +172,16 @@ function sourceErrorBox(title, err, headline) {
 
 function downloadErrorBox(type, err) {
   const title = type === "audio" ? "Sing" : "Video";
-  return sourceErrorBox(title, err, "Download fail hoise. Sob source try korechi:");
+  return sourceErrorBox(title, err, "Download failed. Tried all sources:");
 }
 
 function searchErrorBox(type, err) {
   const title = type === "audio" ? "Sing" : "Video";
-  return sourceErrorBox(title, err, "Search fail hoise. Sob source try korechi:");
+  return sourceErrorBox(title, err, "Search failed. Tried all sources:");
 }
 
 function infoErrorBox(err) {
-  return sourceErrorBox("Video info", err, "Video info ana jayni. Sob source try korechi:");
+  return sourceErrorBox("Video info", err, "Could not get video info. Tried all sources:");
 }
 
 function aggregateSourceError(failures, prefix) {
@@ -567,6 +568,10 @@ function clearSearchCache() {
   searchCache.clear();
 }
 
+// v2.9.15 memory guard: watchdog drops this cache past
+// 420MB RSS (see bot/watchdog.js maybeTrimMemory).
+zkHeavy.registerCacheTrimmer("zkMedia-search", () => searchCache.clear());
+
 function searchCacheEnabled(deps) {
   if (deps.useSearchCache === true) return true;
   if (deps.useSearchCache === false) return false;
@@ -576,7 +581,7 @@ function searchCacheEnabled(deps) {
 // v2.9.9: Piped, Invidious and the youtube.com scrape race in
 // parallel — first non-empty result wins, so the list appears in
 // the time of the fastest source instead of the slowest chain.
-// Failures are collected in canonical order for the Banglish box.
+// Failures are collected in canonical order for the English box.
 async function searchYouTube(keyword, limit = 6, deps = {}) {
   const now = deps.now || Date.now;
   const cacheOn = searchCacheEnabled(deps);
@@ -611,7 +616,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
           settled++;
           if (settled === sources.length) {
             done = true;
-            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "Sob search source fail hoise"));
+            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "All search sources failed"));
           }
         })
         .catch((err) => {
@@ -620,7 +625,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
           settled++;
           if (settled === sources.length) {
             done = true;
-            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "Sob search source fail hoise"));
+            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "All search sources failed"));
           }
         });
     });
@@ -692,6 +697,12 @@ async function downloadCandidate(url, dest, maxSize, deps = {}, opts = {}) {
 // fallback). ffmpeg ships in the Docker image (Dockerfile).
 async function muxAudioVideo(videoPath, audioPath, dest, deps = {}) {
   if (deps.muxImpl) return deps.muxImpl(videoPath, audioPath, dest);
+  // v2.9.15 memory guard: ffmpeg muxes share the bot-wide
+  // heavy-job queue with collage renders (never concurrent).
+  return zkHeavy.runHeavy("ffmpeg-mux", () => muxAudioVideoInner(videoPath, audioPath, dest, deps));
+}
+
+async function muxAudioVideoInner(videoPath, audioPath, dest, deps = {}) {
   const { execFile } = require("child_process");
   const run = (args) =>
     new Promise((resolve, reject) => {
@@ -1256,7 +1267,7 @@ function cobaltPayload(videoId, type, quality = "720") {
 }
 
 // v2.9.9: Cobalt sometimes returns an empty tunnel for 720p
-// (live "file khali esheche"). Walk a quality ladder — 720 ->
+// (live "Downloaded file was empty"). Walk a quality ladder — 720 ->
 // 480 -> 360 — on empty/invalid/too-large failures before the
 // source gives up. Cobalt also needs real processing time for
 // video, so its resolve clock is far longer than the 6s race
@@ -1603,7 +1614,7 @@ async function scrapeVideoInfo(videoId) {
 // (instances race within each source too) with 6s clocks —
 // _ytb reply-choose used to wait for a sequential Piped walk
 // before the download could even start. First success wins;
-// failures keep canonical order for the Banglish box.
+// failures keep canonical order for the English box.
 async function getVideoInfo(videoId, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const timeoutMs = deps.infoTimeoutMs ?? SEARCH_TIMEOUT_MS;
@@ -1646,7 +1657,7 @@ async function getVideoInfo(videoId, deps = {}) {
           settled++;
           if (settled === sources.length) {
             done = true;
-            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "Sob info source fail hoise"));
+            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "All info sources failed"));
           }
         });
     });
@@ -1957,7 +1968,7 @@ async function downloadViaYtdl(videoId, type, dest, deps = {}) {
 // fallback run (full multi-instance/multi-candidate walks with
 // fresh-URL retries, then API, ytdl, MP4 backup). The user only
 // sees an error after every source failed, with each source's
-// Banglish reason, in the canonical order below.
+// English reason, in the canonical order below.
 
 const FAILURE_ORDER = ["piped", "invidious", "cobalt", "innertube", "api", "ytdl", "video-backup"];
 
@@ -1992,7 +2003,7 @@ function raceSources(racers) {
           failures.push({ source: racer.id, label: racer.label, reason: shortReason(err) });
           if (failures.length === racers.length) {
             done = true;
-            const raceErr = new Error("Sob race source fail hoise");
+            const raceErr = new Error("All race sources failed");
             raceErr.failures = failures;
             raceErr.timings = timings;
             reject(raceErr);
@@ -2092,7 +2103,7 @@ async function raceThirdParty(videoId, type, dest, deps) {
   const order = type === "video" ? RACE_ORDER_VIDEO : RACE_ORDER;
   const racers = order.map((id) => ({
     id,
-    label: id === "api" && type === "audio" ? "Gaaner server (MP3 API)" : RACER_IMPLS[id].label,
+    label: id === "api" && type === "audio" ? "Song server (MP3 API)" : RACER_IMPLS[id].label,
     run: (signal) => runRacer(id, videoId, type, dest, deps, signal)
   }));
   const { winner, result, failures, timings } = await raceSources(racers);
@@ -2153,7 +2164,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     thirdParty("piped", "Piped server", "pipedDownload", downloadViaPiped),
     {
       id: "api",
-      label: isAudio ? "Gaaner server (MP3 API)" : "Video server (MP4 API)",
+      label: isAudio ? "Song server (MP3 API)" : "Video server (MP4 API)",
       run: async () => {
         const r = await tryApiSource(videoUrl, type, dest, maxSize, deps);
         return { title: r.title, sendPath: dest, audioAsVideo: false };
@@ -2218,7 +2229,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     }
   }
 
-  throw aggregateSourceError(orderedFailures(failureMap), "Sob download source fail hoise");
+  throw aggregateSourceError(orderedFailures(failureMap), "All download sources failed");
 }
 
 // ---------- main flow ----------
@@ -2313,7 +2324,7 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
 
       const caption =
         mediaCaption(type, finalTitle, result.channel || channel) +
-        (audioAsVideo ? " (video hishebe pathalam)" : "");
+        (audioAsVideo ? " (sent as video)" : "");
 
       const form = {
         body: caption,
@@ -2355,7 +2366,7 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
   // Direct YouTube link
   if (isYouTubeUrl(query)) {
     const videoId = extractVideoId(query);
-    if (!videoId) return message.reply(simpleBox(isAudio ? "Sing" : "Video", ["Vul YouTube link. Sothik link dao."], "❌"));
+    if (!videoId) return message.reply(simpleBox(isAudio ? "Sing" : "Video", ["Invalid YouTube link. Please give a valid link."], "❌"));
     try {
       return await fetchAndSend({ type, videoId, title: null, message, event, api });
     } catch (err) {
@@ -2371,17 +2382,17 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
     return message.reply(searchErrorBox(type, err));
   }
   if (!results.length) {
-    return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`"${query}" diye kichu pawa gelo na. Onno naam diye try koro.`], "⭕"));
+    return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`"${query}" — nothing found. Try another name.`], "⭕"));
   }
 
   // User request: list shows ONLY numbered names — no URLs,
   // no time/channel lines.
   const body = zkBox({
-    title: `"${query}" er jonno ${results.length} ta result`,
+    title: `${results.length} results for "${query}"`,
     icon: "🔍",
     sections: [
       { lines: results.map((r, i) => `${i + 1}. ${r.title}`) },
-      { lines: ["👉 Number diye reply dao (1-6), cancel korte onno kichu likho."] }
+      { lines: ["👉 Reply with a number (1-6), or type anything else to cancel."] }
     ]
   });
 

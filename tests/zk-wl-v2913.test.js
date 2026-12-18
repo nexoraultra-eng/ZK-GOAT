@@ -126,7 +126,7 @@ test("wl: status shows OFF by default; non-admin cannot toggle", async () => {
   assert.match(message.replies[0], /Whitelist OFF/);
 
   await wl._test.run({ event: { senderID: "u0" }, args: ["on"], message, role: 0, globalData, prefix: "_" });
-  assert.match(message.replies[1], /Shudhu admin/);
+  assert.match(message.replies[1], /Only admins can turn WL on\/off/);
   assert.equal((await zkWhitelist.getState(globalData)).enabled, false);
 });
 
@@ -232,6 +232,93 @@ test("angry: second admin 😡 does not unsend twice (dedupe)", async () => {
   });
   assert.equal(again, true);
   assert.deepEqual(message.unsent, ["botmsg"]);
+});
+
+// ---------- angry unsend v2.9.15 (live nx shape) ----------
+
+test("angry: nx shape senderID=bot author, userID=thread-admin unsends with no registry/getMessage", async () => {
+  zkAngryUnsend._test.reset();
+  const lines = [];
+  const unsentCalls = [];
+  const api = {
+    getCurrentUserID: () => "bot1",
+    getMessage: async () => { throw new Error("getMessage unavailable"); },
+    __zkUnsendThreadAware: true,
+    unsendMessage: async (messageID, threadID) => { unsentCalls.push([messageID, threadID]); }
+  };
+  const message = fakeMessage();
+  const done = await zkAngryUnsend.handleAngryUnsend({
+    event: angryEvent({ senderID: "bot1", userID: "tadmin" }),
+    role: 1, api, message, botID: "bot1",
+    log: (line) => lines.push(line)
+  });
+  assert.equal(done, true);
+  assert.deepEqual(unsentCalls, [["botmsg", "t1"]]); // threadID passed (nx LS task needs it)
+  assert.match(lines.join("\n"), /\[ZK Angry\] userID=tadmin role=1 own=true via=event-sender action=unsent/);
+});
+
+test("angry: nx shape with non-admin reactor does nothing", async () => {
+  zkAngryUnsend._test.reset();
+  const lines = [];
+  const api = {
+    getCurrentUserID: () => "bot1",
+    unsendMessage: async () => { throw new Error("must not be called"); }
+  };
+  const message = fakeMessage();
+  const done = await zkAngryUnsend.handleAngryUnsend({
+    event: angryEvent({ senderID: "bot1", userID: "u0" }),
+    role: 0, api, message, botID: "bot1",
+    log: (line) => lines.push(line)
+  });
+  assert.equal(done, false);
+  assert.deepEqual(message.unsent, []);
+  assert.match(lines.join("\n"), /action=skip-role/);
+});
+
+test("angry: after restart (empty registry) getMessage author proof unsends", async () => {
+  zkAngryUnsend._test.reset();
+  const unsentCalls = [];
+  const api = {
+    getCurrentUserID: () => "bot1",
+    // fca-nx event-type messages expose author, regular ones senderID
+    getMessage: async (tid, mid) => ({ author: "bot1", messageID: mid }),
+    __zkUnsendThreadAware: true,
+    unsendMessage: async (messageID, threadID) => { unsentCalls.push([messageID, threadID]); }
+  };
+  const message = fakeMessage();
+  const done = await zkAngryUnsend.handleAngryUnsend({
+    event: angryEvent(), role: 1, api, message, botID: "bot1"
+  });
+  assert.equal(done, true);
+  assert.deepEqual(unsentCalls, [["botmsg", "t1"]]);
+});
+
+test("angry: failed unsend is not deduped; remove event does not poison retry", async () => {
+  zkAngryUnsend._test.reset();
+  let attempts = 0;
+  const api = {
+    getCurrentUserID: () => "bot1",
+    getMessage: async () => ({ senderID: "bot1" }),
+    unsendMessage: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("ls ack missing");
+    }
+  };
+  const message = fakeMessage();
+  const first = await zkAngryUnsend.handleAngryUnsend({
+    event: angryEvent({ senderID: "bot1" }), role: 1, api, message, botID: "bot1"
+  });
+  assert.equal(first, false);
+  // reaction-remove event (reaction undefined) in between
+  const removed = await zkAngryUnsend.handleAngryUnsend({
+    event: angryEvent({ senderID: "bot1", reaction: undefined }), role: 1, api, message, botID: "bot1"
+  });
+  assert.equal(removed, false);
+  const retry = await zkAngryUnsend.handleAngryUnsend({
+    event: angryEvent({ senderID: "bot1" }), role: 1, api, message, botID: "bot1"
+  });
+  assert.equal(retry, true);
+  assert.equal(attempts, 2);
 });
 
 test("angry: trackMessage registers bot sends (promise + callback styles)", async () => {
@@ -440,6 +527,29 @@ test("handler: admin 😡 reaction unsends bot message; non-admin 😡 does not"
   const h2 = await handler({
     type: "message_reaction", threadID: "t1", messageID: "botmsg",
     reaction: "😡", userID: "u0", senderID: "u0", isGroup: true
+  }, m2);
+  await h2.onReaction();
+  assert.deepEqual(m2.unsent, []);
+});
+
+test("handler: nx-shaped reaction (senderID=bot, userID=thread-admin) unsends; non-admin reactor does not", async () => {
+  const { handler } = setupHandler({
+    wlOn: false,
+    getMessage: async () => { throw new Error("getMessage unavailable"); }
+  });
+  const m1 = fakeMessage();
+  const h1 = await handler({
+    type: "message_reaction", threadID: "t1", messageID: "botmsg",
+    reaction: "😡", userID: "tadmin", senderID: "bot1", isGroup: true
+  }, m1);
+  await h1.onReaction();
+  assert.deepEqual(m1.unsent, ["botmsg"]);
+
+  zkAngryUnsend._test.reset();
+  const m2 = fakeMessage();
+  const h2 = await handler({
+    type: "message_reaction", threadID: "t1", messageID: "botmsg",
+    reaction: "😡", userID: "u0", senderID: "bot1", isGroup: true
   }, m2);
   await h2.onReaction();
   assert.deepEqual(m2.unsent, []);

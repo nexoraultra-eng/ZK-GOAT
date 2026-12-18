@@ -75,11 +75,11 @@ module.exports = {
       const data = await withTimeout(httpGetJson(url));
       const editions = data?.data;
       if (!Array.isArray(editions) || editions.length < 2)
-        return message.reply(simpleBox("Quran", ["Ayah pawa jayni. Abar try koro."], "❌"));
+        return message.reply(simpleBox("Quran", ["Ayah not found. Try again."], "❌"));
       const arabic = editions.find((e) => e.edition?.identifier === "quran-uthmani") || editions[0];
       const bangla = editions.find((e) => e.edition?.identifier === "bn.bengali") || editions[1];
       if (!arabic?.text || !bangla?.text)
-        return message.reply(simpleBox("Quran", ["Ayah pawa jayni. Abar try koro."], "❌"));
+        return message.reply(simpleBox("Quran", ["Ayah not found. Try again."], "❌"));
       const full = formatAyah(arabic, bangla);
       // v2.8.9: the longest ayahs (Arabic + Bangla) can exceed a
       // safe single-message length. Split into two messages
@@ -100,7 +100,7 @@ module.exports = {
         sections: [{ lines: [`🇧🇩 ${bangla.text}`] }]
       }));
     } catch (err) {
-      return message.reply(simpleBox("Quran", [`Quran ayah ante parlam na: ${err.message || err}`], "❌"));
+      return message.reply(simpleBox("Quran", [`Could not fetch the ayah: ${err.message || err}`], "❌"));
     }
   }
 };

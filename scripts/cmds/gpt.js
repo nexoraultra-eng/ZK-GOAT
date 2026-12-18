@@ -29,7 +29,7 @@ function withTimeout(promise, ms, label = "AI service") {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`${label} response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      const err = new Error(`${label} server took too long to respond (timeout ${Math.round(ms / 1000)}s)`);
       err.code = "ZK_TIMEOUT";
       reject(err);
     }, ms);
@@ -173,13 +173,13 @@ async function chatCompletion(messages, deps = {}) {
         getTimeoutMs, "Pollinations"
       );
       if (text && text.trim() && !/Free limit reached/i.test(text)) return text.trim();
-      throw new Error("AI rate limit, ektu pore try koro");
+      throw new Error("AI rate limit, try again in a bit");
     } catch (err) {
       lastErr = err;
       if (attempt < 2) await sleepMs(deps.retryDelayMs ?? 2500, deps);
     }
   }
-  throw lastErr || new Error("AI service busy, ektu pore try koro");
+  throw lastErr || new Error("AI service busy, try again in a bit");
 }
 
 function pollinationsGetUrl(prompt) {
@@ -201,7 +201,7 @@ async function generateImage(prompt, deps = {}) {
     } catch (_) {}
   }
   const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true`;
-  return await withTimeout(getBuffer(url, { timeoutMs: deps.bufferTimeoutMs ?? 60000 }), deps.bufferTimeoutMs ?? 60000, "Image banano");
+  return await withTimeout(getBuffer(url, { timeoutMs: deps.bufferTimeoutMs ?? 60000 }), deps.bufferTimeoutMs ?? 60000, "Image generation");
 }
 
 module.exports = {
@@ -228,15 +228,15 @@ module.exports = {
 
     if (sub === "clear") {
       history[senderID] = [];
-      return message.reply("🧹 GPT chat history clear kora hoyeche.");
+      return message.reply("🧹 GPT chat history cleared.");
     }
 
     if (sub === "draw") {
       const prompt = args.slice(1).join(" ").trim();
-      if (!prompt) return message.reply("🎨 Ki draw korbo bolo:\n/gpt draw <description>");
-      if (using[senderID]) return message.reply("⏳ Agertar kaj cholche, ektu wait koro.");
+      if (!prompt) return message.reply("🎨 What should I draw?\n/gpt draw <description>");
+      if (using[senderID]) return message.reply("⏳ Previous request is still running, please wait.");
       using[senderID] = true;
-      const waitMsg = await message.reply("🎨 Image banacchi, ektu wait koro...");
+      const waitMsg = await message.reply("🎨 Creating your image, please wait...");
       const tmpPath = path.join(__dirname, "tmp", `gpt_img_${Date.now()}.jpg`);
       try {
         const buffer = await generateImage(prompt);
@@ -247,7 +247,7 @@ module.exports = {
           attachment: fs.createReadStream(tmpPath)
         });
       } catch (err) {
-        await message.reply(`❌ Image banate parlam na: ${err.message || err}`);
+        await message.reply(`❌ Could not create the image: ${err.message || err}`);
       } finally {
         using[senderID] = false;
         await fs.remove(tmpPath).catch(() => {});
@@ -257,8 +257,8 @@ module.exports = {
     }
 
     const content = args.join(" ").trim();
-    if (!content) return message.reply("🤖 Kichu likho:\n/gpt <tomar question>\n/gpt draw <image description>");
-    if (using[senderID]) return message.reply("⏳ Agertar answer ashtese, ektu wait koro.");
+    if (!content) return message.reply("🤖 Type something:\n/gpt <your question>\n/gpt draw <image description>");
+    if (using[senderID]) return message.reply("⏳ Previous request is still running, please wait.");
 
     using[senderID] = true;
     try {
@@ -278,14 +278,14 @@ module.exports = {
       const MAX_ANSWER_CHARS = 3500;
       const text = String(answer || "");
       const capped = text.length > MAX_ANSWER_CHARS
-        ? `${text.slice(0, MAX_ANSWER_CHARS).replace(/\s+\S*$/, "")}\n…(answer lomba bole ekhane kata hoyeche)`
+        ? `${text.slice(0, MAX_ANSWER_CHARS).replace(/\s+\S*$/, "")}\n…(answer truncated)`
         : text;
       await message.reply(`🤖 ${capped}`);
     } catch (err) {
       history[senderID].pop();
       await message.reply(
-        "❌ Free AI service ekhon busy/down ache. Ektu pore abar try koro.\n"
-        + "💡 Reliable GPT chaile hosting e GEMINI_API_KEY (free: aistudio.google.com) ba OPENAI_API_KEY boshao — bot auto use korbe."
+        "❌ Free AI service is busy/down right now. Try again in a bit.\n"
+        + "💡 For reliable GPT, add GEMINI_API_KEY (free: aistudio.google.com) or OPENAI_API_KEY in hosting — the bot will use it automatically."
       );
     } finally {
       using[senderID] = false;

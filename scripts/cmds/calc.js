@@ -172,10 +172,10 @@ function createParser(tokens) {
 
 function calculate(expression) {
   const text = String(expression || "").trim();
-  if (!text) throw new Error("Expression dao");
-  if (text.length > 300) throw new Error("Expression ta onek lomba");
+  if (!text) throw new Error("Enter an expression");
+  if (text.length > 300) throw new Error("Expression is too long");
   const result = createParser(tokenize(text)).parse();
-  if (!Number.isFinite(result)) throw new Error("Result finite na (overflow ba invalid operation)");
+  if (!Number.isFinite(result)) throw new Error("Result is not finite (overflow or invalid operation)");
   return result;
 }
 
@@ -213,7 +213,7 @@ async function run(ctx) {
   try {
     return ctx.message.reply(formatCalc(expression, calculate(expression)));
   } catch (err) {
-    return ctx.message.reply(errorBox("Calculator", `Hisab korte parlam na: ${err.message || err}`));
+    return ctx.message.reply(errorBox("Calculator", `Could not calculate: ${err.message || err}`));
   }
 }
 

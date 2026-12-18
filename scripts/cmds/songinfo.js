@@ -84,12 +84,12 @@ module.exports = {
 
   onStart: async function ({ args, message }) {
     const query = args.join(" ").trim();
-    if (!query) return message.reply(simpleBox("Song Info", ["Gaan er naam dao:", "/songinfo Tumi Robe Nirobe"], "🎧"));
+    if (!query) return message.reply(simpleBox("Song Info", ["Enter a song name:", "/songinfo Tumi Robe Nirobe"], "🎧"));
 
     try {
       const data = await searchSong(query);
       const results = (data?.results || []).filter((r) => r.kind === "song" || r.wrapperType === "track");
-      if (!results.length) return message.reply(simpleBox("Song Info", [`"${query}" diye kono gaan khuje pawa jayni.`], "❌"));
+      if (!results.length) return message.reply(simpleBox("Song Info", [`No song found for "${query}".`], "❌"));
 
       const song = results[0];
       const infoLines = [{ label: "Artist", value: song.artistName }];
@@ -105,11 +105,11 @@ module.exports = {
       const sections = [{ lines: infoLines }];
       if (others.length) {
         sections.push({
-          heading: "Aro result",
+          heading: "More results",
           lines: others.map((r) => `• ${r.trackName} — ${r.artistName}`)
         });
       }
-      sections.push({ lines: [`Gaan shunte: /sing ${song.trackName}`] });
+      sections.push({ lines: [`Listen: /sing ${song.trackName}`] });
 
       const msg = zkBox({ title: song.trackName, icon: "🎵", sections });
 
@@ -133,7 +133,7 @@ module.exports = {
       }
       return message.reply(msg.trim());
     } catch (err) {
-      return message.reply(simpleBox("Song Info", [`Song info ante parlam na: ${err.message || err}`], "❌"));
+      return message.reply(simpleBox("Song Info", [`Could not get song info: ${err.message || err}`], "❌"));
     }
   }
 };

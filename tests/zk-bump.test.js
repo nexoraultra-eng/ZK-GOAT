@@ -84,7 +84,7 @@ test("no reply → usage box, nothing bumped or sent", async () => {
   await _test.run(ctx);
   assert.equal(sent.length, 0);
   assert.equal(bumpCalls.length, 0);
-  assert.match(String(replies[0]), /reply diye _bump/);
+  assert.match(String(replies[0]), /Reply to the message you want to bump with _bump/);
 });
 
 test("reply → wire bump called with original ids and optional text", async () => {
@@ -187,7 +187,7 @@ test("fallback send failure → classified friendly error box", async () => {
     }
   });
   await _test.run(ctx);
-  assert.match(String(replies[0]), /Bump kora jayni/);
+  assert.match(String(replies[0]), /Bump failed/);
   assert.match(String(replies[0]), /Network problem/);
 });
 

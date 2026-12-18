@@ -5,31 +5,31 @@
  */
 
 const QUESTIONS = [
-  { emoji: "🍎📱", answer: "iphone", hint: "Apple er phone" },
-  { emoji: "🌧️☔", answer: "rain", hint: "Akash theke pore" },
-  { emoji: "🐯👑", answer: "tiger", hint: "Jungle er raja (poshu)" },
-  { emoji: "⚽🏆", answer: "football", hint: "World cup er khela" },
+  { emoji: "🍎📱", answer: "iphone", hint: "Apple's phone" },
+  { emoji: "🌧️☔", answer: "rain", hint: "Falls from the sky" },
+  { emoji: "🐯👑", answer: "tiger", hint: "King of the jungle (animal)" },
+  { emoji: "⚽🏆", answer: "football", hint: "The World Cup game" },
   { emoji: "🍔🍟", answer: "burger", hint: "Fast food" },
-  { emoji: "🚀🌕", answer: "moon", hint: "Raat er akashe thake" },
-  { emoji: "🎸🎵", answer: "guitar", hint: "Bajna bajano hoy" },
-  { emoji: "🐘🌴", answer: "elephant", hint: "Boro poshu, shur ache" },
-  { emoji: "☕🌅", answer: "coffee", hint: "Shokal e khawa hoy" },
-  { emoji: "🏏🇧🇩", answer: "cricket", hint: "Bangladesh er priyo khela" },
-  { emoji: "🍕🇮🇹", answer: "pizza", hint: "Italy er khabar" },
-  { emoji: "🦁🌍", answer: "lion", hint: "Singho" },
-  { emoji: "✈️🌍", answer: "airplane", hint: "Akash diye ure" },
-  { emoji: "📚🎓", answer: "school", hint: "Porashona korar jayga" },
-  { emoji: "🍌🐒", answer: "banana", hint: "Banor er priyo khabar" },
-  { emoji: "❄️⛄", answer: "snow", hint: "Thanda deshe pore" },
-  { emoji: "🚗💨", answer: "car", hint: "Rasta diye chole" },
-  { emoji: "🎂🎉", answer: "birthday", hint: "Jonmodin" },
-  { emoji: "🐟🌊", answer: "fish", hint: "Pani te thake" },
-  { emoji: "🌻☀️", answer: "sunflower", hint: "Shurjomukhi ful" },
-  { emoji: "🍦🌞", answer: "icecream", hint: "Gormi te khawa hoy" },
-  { emoji: "⌚⏰", answer: "watch", hint: "Haat e pore, time dekha jay" },
-  { emoji: "🚂🛤️", answer: "train", hint: "Rail line diye chole" },
-  { emoji: "🦋🌸", answer: "butterfly", hint: "Projapoti" },
-  { emoji: "🍓🍰", answer: "strawberry", hint: "Laal fol" }
+  { emoji: "🚀🌕", answer: "moon", hint: "Stays in the night sky" },
+  { emoji: "🎸🎵", answer: "guitar", hint: "An instrument you strum" },
+  { emoji: "🐘🌴", answer: "elephant", hint: "A big animal with a trunk" },
+  { emoji: "☕🌅", answer: "coffee", hint: "Drunk in the morning" },
+  { emoji: "🏏🇧🇩", answer: "cricket", hint: "Bangladesh's favourite game" },
+  { emoji: "🍕🇮🇹", answer: "pizza", hint: "Food from Italy" },
+  { emoji: "🦁🌍", answer: "lion", hint: "A big cat with a mane" },
+  { emoji: "✈️🌍", answer: "airplane", hint: "Flies through the sky" },
+  { emoji: "📚🎓", answer: "school", hint: "A place to study" },
+  { emoji: "🍌🐒", answer: "banana", hint: "A monkey's favourite food" },
+  { emoji: "❄️⛄", answer: "snow", hint: "Falls in cold countries" },
+  { emoji: "🚗💨", answer: "car", hint: "Runs on the road" },
+  { emoji: "🎂🎉", answer: "birthday", hint: "The day you were born" },
+  { emoji: "🐟🌊", answer: "fish", hint: "Lives in water" },
+  { emoji: "🌻☀️", answer: "sunflower", hint: "A flower that faces the sun" },
+  { emoji: "🍦🌞", answer: "icecream", hint: "Eaten in hot weather" },
+  { emoji: "⌚⏰", answer: "watch", hint: "Worn on the wrist; shows the time" },
+  { emoji: "🚂🛤️", answer: "train", hint: "Runs on rail tracks" },
+  { emoji: "🦋🌸", answer: "butterfly", hint: "A colourful flying insect" },
+  { emoji: "🍓🍰", answer: "strawberry", hint: "A red fruit" }
 ];
 
 function maskAnswer(answer) {
@@ -67,7 +67,7 @@ module.exports = {
         + `Word: ${maskAnswer(q.answer)} (${q.answer.length} letters)\n`
         + `💡 Hint: ${q.hint}\n`
         + `🏆 Reward: ${reward}$\n\n`
-        + "Ei message e reply diye answer dao!"
+        + "Reply to this message with your answer!"
     }, (err, info) => {
       if (err || !info) return;
       global.GoatBot.onReply.set(info.messageID, {
@@ -83,7 +83,7 @@ module.exports = {
   onReply: async function ({ event, message, Reply, usersData }) {
     const { author, wordcomplete, reward } = Reply;
     if (event.senderID !== author) {
-      return message.reply("⚠️ Tumi ei question er player na. Nijer question start korte /dhbc dao.");
+      return message.reply("⚠️ You are not the player for this question. Use /dhbc to start your own question.");
     }
     const guess = (event.body || "").trim().toLowerCase().replace(/\s+/g, "");
     if (!guess) return;
@@ -95,8 +95,8 @@ module.exports = {
         await usersData.set(event.senderID, { money });
       } catch (_) {}
       global.GoatBot.onReply.delete(Reply.messageID);
-      return message.reply(`🎉 Congratulations! Sothik answer: "${wordcomplete}"\n🏆 Tumi ${reward || 1000}$ reward peyecho!`);
+      return message.reply(`🎉 Congratulations! Correct answer: "${wordcomplete}"\n🏆 You won a ${reward || 1000}$ reward!`);
     }
-    return message.reply("⚠️ Vul answer! Abar try koro.");
+    return message.reply("⚠️ Wrong answer! Try again.");
   }
 };

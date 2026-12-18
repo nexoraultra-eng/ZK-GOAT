@@ -20,7 +20,7 @@ function withTimeout(promise, ms = 30000) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`Avatar server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      const err = new Error(`Avatar server took too long to respond (timeout ${Math.round(ms / 1000)}s)`);
       err.code = "ZK_TIMEOUT";
       reject(err);
     }, ms);
@@ -142,10 +142,10 @@ module.exports = {
       // numeric style index support (old usage: character id)
       const idx = parseInt(style, 10);
       if (!isNaN(idx) && STYLES[idx]) style = STYLES[idx];
-      else return message.reply(`❌ "${style}" style nai.\nAvailable: ${STYLES.join(", ")}`);
+      else return message.reply(`❌ Style "${style}" not found.\nAvailable: ${STYLES.join(", ")}`);
     }
 
-    const waitMsg = await message.reply("🎨 Avatar banacchi, ektu wait koro...");
+    const waitMsg = await message.reply("🎨 Making your avatar, please wait...");
     let tmpPath = path.join(__dirname, "tmp", `avatar_${Date.now()}.jpg`);
     try {
       const avatar = await fetchAvatar(style, seed, bgColor);
@@ -157,11 +157,11 @@ module.exports = {
       await fs.ensureDir(path.dirname(tmpPath));
       await fs.writeFile(tmpPath, framed);
       await message.reply({
-        body: `✅ Tomar avatar ready!\n👤 Name: ${seed}\n🎨 Style: ${style}\n✍️ Signature: ${signature}`,
+        body: `✅ Your avatar is ready!\n👤 Name: ${seed}\n🎨 Style: ${style}\n✍️ Signature: ${signature}`,
         attachment: fs.createReadStream(tmpPath)
       });
     } catch (err) {
-      await message.reply(`❌ Avatar banate parlam na: ${err.message || err}`);
+      await message.reply(`❌ Could not create the avatar: ${err.message || err}`);
     } finally {
       await fs.remove(tmpPath).catch(() => {});
       if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});

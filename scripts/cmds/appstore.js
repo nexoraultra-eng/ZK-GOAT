@@ -46,7 +46,7 @@ async function run({ message, args, commandName, envCommands, getLang }, deps = 
 	catch (err) {
 		return message.reply(errorBox(
 			"App Store",
-			`App khujte parlam na — network/server problem (${safeErrorMessage(err, "App Store server response dey ni")}). Ektu pore abar try koro.`
+			`Could not search for apps — network/server problem (${safeErrorMessage(err, "App Store server did not respond")}). Try again in a bit.`
 		));
 	}
 

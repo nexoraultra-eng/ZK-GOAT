@@ -39,7 +39,7 @@ function formatCaption(text) {
       {
         lines: [
           { label: "Text", value: truncate(text, 180) },
-          "Scan korei text/link pawa jabe."
+          "Scan to get the text/link."
         ]
       }
     ]
@@ -53,7 +53,7 @@ async function run(ctx, deps = {}) {
     return message.reply(simpleBox("QR Code", ["Usage:", "_qr https://example.com", "_qr Hello ZK Bot"], "🔳"));
   }
   if (text.length > MAX_TEXT_LENGTH) {
-    return message.reply(simpleBox("QR Code", [`Text ta onek lomba. Max ${MAX_TEXT_LENGTH} character dao.`], "❌"));
+    return message.reply(simpleBox("QR Code", [`Text is too long. Max ${MAX_TEXT_LENGTH} characters.`], "❌"));
   }
 
   let filePath = null;
@@ -65,7 +65,7 @@ async function run(ctx, deps = {}) {
       fetchImpl: deps.fetchImpl
     });
     if (!String(result.contentType || "").toLowerCase().includes("image")) {
-      throw new Error("QR API image dey ni");
+      throw new Error("QR API did not return an image");
     }
     filePath = await writeBufferToTemp(result.buffer, { prefix: "qr", ext: ".png" });
     return await sendWithAttachments(message, formatCaption(text), filePath, {
@@ -73,7 +73,7 @@ async function run(ctx, deps = {}) {
     });
   } catch (err) {
     if (filePath) await cleanupFiles(filePath, 0);
-    return message.reply(errorBox("QR Code", safeErrorMessage(err, "QR code banate parlam na")));
+    return message.reply(errorBox("QR Code", safeErrorMessage(err, "Could not create QR code")));
   }
 }
 

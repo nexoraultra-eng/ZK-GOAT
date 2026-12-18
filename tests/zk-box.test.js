@@ -69,18 +69,18 @@ test("zkBox: long lines stay whole (no wrapping or padding)", () => {
 test("zkBox: multi-line entries and raw lines keep their text", () => {
   const out = zkBox({
     title: "T",
-    sections: [{ lines: ["one\ntwo", { text: "Reply diye number dao — approve hoye jabe", raw: true }, ""] }]
+    sections: [{ lines: ["one\ntwo", { text: "Reply with a number to approve", raw: true }, ""] }]
   });
   assert.match(out, /│ one\n│ two/);
-  assert.match(out, /│ Reply diye number dao — approve hoye jabe/);
+  assert.match(out, /│ Reply with a number to approve/);
   assert.match(out, /\n│\n/); // blank entry renders as a bare frame row
 });
 
 test("zkBox: status icons prefix the first line, decorative icons do not clutter the header", () => {
   const err = errorBox("Oops", "something broke");
   assert.match(err, /^┌───── Oops ⬤\n│ ❌ something broke/);
-  const warn = simpleBox("Pending", ["Shudhu admin parbe."], "⚠️");
-  assert.match(warn, /│ ⚠️ Shudhu admin parbe\./);
+  const warn = simpleBox("Pending", ["Only admins can do this."], "⚠️");
+  assert.match(warn, /│ ⚠️ Only admins can do this\./);
   const plain = simpleBox("Hi", ["one", "two"], "👋");
   assert.match(plain, /^┌───── Hi ⬤\n│ one\n│ two/);
 });
@@ -279,7 +279,7 @@ test("pending: list uses the tree box and keeps reply-approve hint", () => {
     "_"
   );
   assert.match(text, /^┌───── Pending message requests \(1\) ⬤/);
-  assert.match(text, /│ 1\. Family Group — 5 jon \[PENDING\]/);
-  assert.match(text, /│ 💬 Reply diye number dao — approve hoye jabe \(reject korte: reject <number>\)/);
+  assert.match(text, /│ 1\. Family Group — 5 members \[PENDING\]/);
+  assert.match(text, /│ 💬 Reply with a number to approve \(to reject: reject <number>\)/);
   assert.match(text, /└──────────⬤$/);
 });

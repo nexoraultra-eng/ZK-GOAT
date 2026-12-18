@@ -14,7 +14,7 @@ function withTimeout(promise, ms = 30000) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`Emojimix server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      const err = new Error(`Emojimix server took too long to respond (timeout ${Math.round(ms / 1000)}s)`);
       err.code = "ZK_TIMEOUT";
       reject(err);
     }, ms);
@@ -64,7 +64,7 @@ module.exports = {
       if (mix2 && (!mix1 || !mix2.equals(mix1))) buffers.push(mix2);
 
       if (!buffers.length) {
-        return message.reply(`❌ Sorry, ${emoji1} ar ${emoji2} mix kora jayna. Onno emoji diye try koro.`);
+        return message.reply(`❌ Sorry, ${emoji1} and ${emoji2} can't be mixed. Try other emojis.`);
       }
 
       const attachments = [];
@@ -77,11 +77,11 @@ module.exports = {
       }
 
       await message.reply({
-        body: `✨ ${emoji1} + ${emoji2} mix kore ${attachments.length} ta emoji banano hoyeche!`,
+        body: `✨ Mixed ${emoji1} + ${emoji2} into ${attachments.length} emoji(s)!`,
         attachment: attachments
       });
     } catch (err) {
-      return message.reply(`❌ Emojimix fail hoise: ${err.message || err}`);
+      return message.reply(`❌ Emojimix failed: ${err.message || err}`);
     } finally {
       for (const p of tmpFiles) await fs.remove(p).catch(() => {});
     }

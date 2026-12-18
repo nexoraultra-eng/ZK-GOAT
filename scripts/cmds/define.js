@@ -31,7 +31,7 @@ async function lookupWord(word, deps = {}) {
     label: "Dictionary API",
     fetchImpl: deps.fetchImpl
   });
-  if (!Array.isArray(data) || !data.length) throw new Error("Word er meaning pawa jayni");
+  if (!Array.isArray(data) || !data.length) throw new Error("No meaning found for that word");
   if (cacheOn) defineCache.set(key, { entry: data[0], expiresAt: now() + DEFINE_CACHE_TTL_MS });
   return data[0];
 }
@@ -78,10 +78,10 @@ async function run(ctx, deps = {}) {
   const { args = [], message } = ctx;
   const word = args.join(" ").trim().split(/\s+/)[0] || "";
   if (!word) {
-    return message.reply(simpleBox("Dictionary", ["Word dao:", "_define serendipity"], "📖"));
+    return message.reply(simpleBox("Dictionary", ["Enter a word:", "_define serendipity"], "📖"));
   }
   if (!/^[a-zA-Z][a-zA-Z'-]*$/.test(word)) {
-    return message.reply(simpleBox("Dictionary", ["Shudhu English word dao, jemon: _define brave"], "📖"));
+    return message.reply(simpleBox("Dictionary", ["Enter an English word, e.g.: _define brave"], "📖"));
   }
 
   try {
@@ -89,9 +89,9 @@ async function run(ctx, deps = {}) {
     return message.reply(formatDefinition(entry));
   } catch (err) {
     if (err.status === 404) {
-      return message.reply(simpleBox("Dictionary", [`"${word}" word ta dictionary te pawa jayni. Spelling check koro.`], "❌"));
+      return message.reply(simpleBox("Dictionary", [`"${word}" was not found in the dictionary. Check the spelling.`], "❌"));
     }
-    return message.reply(errorBox("Dictionary", safeErrorMessage(err, "Meaning ante parlam na")));
+    return message.reply(errorBox("Dictionary", safeErrorMessage(err, "Could not fetch the meaning")));
   }
 }
 

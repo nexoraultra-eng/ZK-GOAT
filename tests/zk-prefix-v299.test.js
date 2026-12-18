@@ -99,7 +99,7 @@ test("group set: reaction by the same author applies prefix + card", async () =>
   const message = fakeMessage();
   const threadsData = fakeThreadsData();
   await _test.onStart({ message, role: 0, args: ["#"], commandName: "prefix", event: EVENT, threadsData });
-  assert.match(message.replies[0], /react dao/);
+  assert.match(message.replies[0], /React to this message/);
   const reaction = [...global.GoatBot.onReaction.values()][0];
   assert.equal(reaction.newPrefix, "#");
   assert.equal(reaction.author, "u1");

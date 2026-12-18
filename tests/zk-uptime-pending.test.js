@@ -195,9 +195,9 @@ test("pending: list shows numbered threads with name + participant count", async
 	await pending.onStart({ event: EVENT, args: [], message, api });
 	const text = message.replies[0];
 	assert.match(text, /Pending message requests \(3\)/);
-	assert.match(text, /1\. Family Group — 3 jon \[PENDING\]/);
-	assert.match(text, /2\. Rahim, Karim — 2 jon \[OTHER\]/);
-	assert.match(text, /3\. Old Chat — 1 jon \[PENDING\]/);
+	assert.match(text, /1\. Family Group — 3 members \[PENDING\]/);
+	assert.match(text, /2\. Rahim, Karim — 2 members \[OTHER\]/);
+	assert.match(text, /3\. Old Chat — 1 members \[PENDING\]/);
 	assert.deepEqual(api.calls.getThreadList[0].tags, ["PENDING", "OTHER"]);
 });
 
@@ -224,9 +224,9 @@ test("pending: bad numbers and unknown subcommands reply plainly", async () => {
 	const message = fakeMessage();
 	const api = fakeApi();
 	await pending.onStart({ event: EVENT, args: ["approve", "abc"], message, api });
-	assert.match(message.replies[0], /Sothik number dao/);
+	assert.match(message.replies[0], /Enter a valid number/);
 	await pending.onStart({ event: EVENT, args: ["approve", "99"], message, api });
-	assert.match(message.replies[1], /99 number e kono thread nai/);
+	assert.match(message.replies[1], /No thread at number 99/);
 	await pending.onStart({ event: EVENT, args: ["bogus"], message, api });
 	assert.match(message.replies[2], /Usage:/);
 	assert.equal(api.calls.handleMessageRequest.length, 0);
@@ -236,7 +236,7 @@ test("pending: empty folder list is friendly", async () => {
 	const message = fakeMessage();
 	const api = fakeApi({ getThreadList: (l, t, tags, cb) => cb(null, []) });
 	await pending.onStart({ event: EVENT, args: [], message, api });
-	assert.match(message.replies[0], /Pending folder faka/);
+	assert.match(message.replies[0], /Pending folder is empty/);
 });
 
 test("pending: API errors are classified and never crash", async () => {
@@ -309,7 +309,7 @@ test("pending: list registers onReply with footer instruction", async (t) => {
 	const message = fakeMessage();
 	const api = statefulApi(fakeThreads());
 	await pending.onStart({ event: EVENT, args: [], message, api });
-	assert.match(message.replies[0], /Reply diye number dao — approve hoye jabe \(reject korte: reject <number>\)/);
+	assert.match(message.replies[0], /Reply with a number to approve \(to reject: reject <number>\)/);
 	assert.equal(global.GoatBot.onReply.size, 1);
 	const entry = global.GoatBot.onReply.get("m1");
 	assert.equal(entry.commandName, "pending");
@@ -371,7 +371,7 @@ test("pending: approving the last request says none remain and clears onReply", 
 	await pending.onReply({ event: { ...EVENT, body: "1" }, message, Reply, api });
 	assert.deepEqual(api.calls.handleMessageRequest, [{ threadID: "111", accept: true }]);
 	assert.match(message.replies[1], /Approved: "Family Group"/);
-	assert.match(message.replies[2], /Ar kono pending request nai/);
+	assert.match(message.replies[2], /No more pending requests/);
 	assert.equal(global.GoatBot.onReply.size, 0);
 });
 
@@ -382,7 +382,7 @@ test("pending: non-owner number reply is denied; non-owner chat stays silent", a
 	await pending.onStart({ event: EVENT, args: [], message, api });
 	const Reply = global.GoatBot.onReply.get("m1");
 	await pending.onReply({ event: { ...EVENT, senderID: "4242", body: "1" }, message, Reply, api });
-	assert.match(message.replies[1], /Shudhu admin approve korte parbe/);
+	assert.match(message.replies[1], /Only an admin can approve/);
 	assert.equal(api.calls.handleMessageRequest.length, 0);
 	const before = message.replies.length;
 	await pending.onReply({ event: { ...EVENT, senderID: "4242", body: "hello bhai" }, message, Reply, api });
@@ -397,7 +397,7 @@ test("pending: owner out-of-range number gets a hint and list stays active", asy
 	await pending.onStart({ event: EVENT, args: [], message, api });
 	const Reply = global.GoatBot.onReply.get("m1");
 	await pending.onReply({ event: { ...EVENT, body: "9" }, message, Reply, api });
-	assert.match(message.replies[1], /9 number e kono thread nai \(mot 3 ta\)/);
+	assert.match(message.replies[1], /No thread at number 9 \(total 3\)/);
 	assert.equal(api.calls.handleMessageRequest.length, 0);
 	assert.ok(global.GoatBot.onReply.has("m1")); // still active for a correct reply
 	// unrelated owner chat is silent too

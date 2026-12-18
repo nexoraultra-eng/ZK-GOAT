@@ -53,7 +53,7 @@ async function getRates(base, deps = {}) {
     fetchImpl: deps.fetchImpl
   });
   if (data?.result !== "success" || !data?.rates) {
-    throw new Error("Exchange rate pawa jayni");
+    throw new Error("Exchange rate not found");
   }
   rateCache.set(base, { at: now, data });
   return data;
@@ -103,7 +103,7 @@ async function run(ctx, deps = {}) {
     const data = await getRates(from, deps);
     const rate = Number(data.rates[to]);
     if (!Number.isFinite(rate)) {
-      return message.reply(simpleBox("Currency Converter", [`"${to}" currency code ta pawa jayni. Sothik 3-letter code dao (USD, BDT, EUR...).`], "❌"));
+      return message.reply(simpleBox("Currency Converter", [`"${to}" currency code not found. Enter a valid 3-letter code (USD, BDT, EUR...).`], "❌"));
     }
     return message.reply(formatConversion({
       amount,
@@ -113,7 +113,7 @@ async function run(ctx, deps = {}) {
       updated: data.time_last_update_utc || ""
     }));
   } catch (err) {
-    return message.reply(errorBox("Currency Converter", safeErrorMessage(err, "Exchange rate ante parlam na")));
+    return message.reply(errorBox("Currency Converter", safeErrorMessage(err, "Could not fetch the exchange rate")));
   }
 }
 

@@ -450,7 +450,7 @@ test("music command: -c list registers reply; number reply sends chosen track", 
     Reply: registration,
     api
   });
-  assert.match(String(captured[0]), /kono gan nai/);
+  assert.match(String(captured[0]), /no song #/);
 });
 
 test("music command: hung search times out into an error reply, never silence (v2.9.1)", async () => {
@@ -692,7 +692,7 @@ test("music command: sticker send rejection propagates to the error box (v2.9.2)
   };
   await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
   assert.equal(captured.length, 1);
-  assert.match(String(captured[0]), /Bot session e somosya/);
+  assert.match(String(captured[0]), /Bot session problem/);
   assert.deepEqual(reactions, ["⏳", "❌"]);
 });
 

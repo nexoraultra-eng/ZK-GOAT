@@ -167,7 +167,7 @@ async function saveChanges(message, event, threadID, senderID, threadsData, getL
 			data.leaveAttachment.push(infoFile.id);
 		}));
 	} catch (err) {
-		return message.reply("❌ File save korte parlam na: Google Drive configured nai.\n💡 Attachment feature chaile config.json > credentials.gmailAccount e Gmail OAuth (clientId, clientSecret, refreshToken) boshao. Text-only welcome/leave/rankup Drive charai kaj kore.");
+		return message.reply("❌ Could not save file: Google Drive is not configured.\n💡 To use attachments, add Gmail OAuth (clientId, clientSecret, refreshToken) in config.json > credentials.gmailAccount. Text-only welcome/leave/rankup works without Drive.");
 	}
 
 	await threadsData.set(threadID, {

@@ -60,7 +60,7 @@ async function run(ctx, deps = {}) {
     });
   } catch (err) {
     if (file?.path) await cleanupFiles(file.path, 0);
-    return message.reply(errorBox("Wallpaper", `${safeErrorMessage(err, "Wallpaper ante parlam na")}\nDirect link: ${wallpaperUrl(seed)}`));
+    return message.reply(errorBox("Wallpaper", `${safeErrorMessage(err, "Could not fetch a wallpaper")}\nDirect link: ${wallpaperUrl(seed)}`));
   }
 }
 
@@ -80,7 +80,7 @@ module.exports = {
       "Send a random 1920x1080 wallpaper from Lorem Picsum. Give a seed word to get the same wallpaper again.",
     category: "image",
     guide: {
-      en: "{pn} — random wallpaper\n{pn} <seed> — seed diye wallpaper"
+      en: "{pn} — random wallpaper\n{pn} <seed> — wallpaper from a seed"
     }
   },
 

@@ -1051,6 +1051,38 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		return promise;
 	};
 
+	// v2.9.15 unsend: normalize unsendMessage across engines.
+	// fca-nx unsendMessage(messageID, threadID, callback)
+	// needs threadID (LS label-33 thread_key) — without it
+	// the task is ignored and its promise never settles.
+	// ZK FCA unsendMessage(messageID, callback) takes no
+	// threadID. Callers (utils message.unsend, angry-react
+	// unsend) always pass (messageID, threadID, callback);
+	// this wrapper routes by the raw function's arity and
+	// marks the api thread-aware. Legacy engine bypasses
+	// adaptApi, so utils checks the flag before passing a
+	// threadID there.
+	const rawUnsendMessage = typeof api.unsendMessage === "function" ? api.unsendMessage : null;
+	if (rawUnsendMessage) {
+		const rawNeedsThread = rawUnsendMessage.length >= 3;
+		api.unsendMessage = function (messageID, threadID, callback) {
+			if (typeof threadID === "function") {
+				callback = threadID;
+				threadID = undefined;
+			}
+			const promise = (async () => {
+				// Raw functions invoke a callback themselves;
+				// call without one and invoke it once here.
+				if (rawNeedsThread) return rawUnsendMessage.call(api, messageID, threadID);
+				return rawUnsendMessage.call(api, messageID);
+			})();
+			if (typeof callback === "function")
+				promise.then((v) => callback(null, v), (e) => callback(e));
+			return promise;
+		};
+		api.__zkUnsendThreadAware = true;
+	}
+
 	// v2.9.12 bump: native Messenger bump wire. E2EE bump is
 	// a dedicated Armadillo content type (BumpExistingMessage
 	// carrying a MessageKey); non-E2EE Lightspeed has no

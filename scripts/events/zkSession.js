@@ -71,12 +71,12 @@ function createGuard(deps = {}) {
     const text =
       "⚠️ ZK Bot Session Alert\n"
       + (isCheckpoint
-        ? "Bot account e Facebook checkpoint/lock ashte pare.\n"
-        : "Facebook cookie session e problem hote pare (logout/checkpoint risk).\n")
+        ? "The bot account may have a Facebook checkpoint/lock.\n"
+        : "There may be a problem with the Facebook cookie session (logout/checkpoint risk).\n")
       + `Reason: ${session.reason} [${session.class || "auth"}]\n`
-      + "Bot account browser e login kore check koro. Dorkar hole notun cookie account.txt te boshao.\n"
-      + "Bot ekhon slow probe mode e ache (2 ghonta por por check) — bar bar login try korbe na.\n"
-      + "Status dekhte: /guard";
+      + "Log in to the bot account in a browser and check. If needed, put a fresh cookie in account.txt.\n"
+      + "The bot is now in slow probe mode (checks every 2 hours) — it will not retry login repeatedly.\n"
+      + "Status: /guard";
     let delivered = 0;
     for (const adminID of admins) {
       try {

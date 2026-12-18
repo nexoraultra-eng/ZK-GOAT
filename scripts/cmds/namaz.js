@@ -91,7 +91,7 @@ module.exports = {
         method: 1
       }));
       const timings = data?.data?.timings;
-      if (!timings) return message.reply(simpleBox("Namaz", [`"${city}" er namaz er somoy pawa jayni. City er naam thik kore try koro.`], "❌"));
+      if (!timings) return message.reply(simpleBox("Prayer Times", [`Prayer times not found for "${city}". Check the city name and try again.`], "❌"));
 
       const meta = data.data.meta || {};
       const hijri = data.data.date?.hijri;
@@ -130,12 +130,12 @@ module.exports = {
       if (nextName && nextInMin != null) {
         const h = Math.floor(nextInMin / 60);
         const m = nextInMin % 60;
-        footLines.push(`⏭️ Next: ${nextName} (${h ? `${h}h ` : ""}${m}m por)`);
+        footLines.push(`⏭️ Next: ${nextName} (in ${h ? `${h}h ` : ""}${m}m)`);
       }
       if (meta.method?.name) footLines.push(`📐 Method: ${meta.method.name}`);
 
       return message.reply(zkBox({
-        title: `Namaz er somoy — ${city}, ${country}`,
+        title: `Prayer Times — ${city}, ${country}`,
         icon: "🕌",
         sections: [
           ...(dateLines.length ? [{ lines: dateLines }] : []),
@@ -144,7 +144,7 @@ module.exports = {
         ]
       }));
     } catch (err) {
-      return message.reply(simpleBox("Namaz", [`Namaz er somoy ante parlam na: ${err.message || err}`], "❌"));
+      return message.reply(simpleBox("Prayer Times", [`Could not fetch prayer times: ${err.message || err}`], "❌"));
     }
   }
 };

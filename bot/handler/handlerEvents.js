@@ -52,8 +52,10 @@ function getRole(threadData, senderID) {
 	const adminBot = global.GoatBot.config.adminBot || [];
 	if (!senderID)
 		return 0;
+	const id = String(senderID);
 	const adminBox = threadData ? threadData.adminIDs || [] : [];
-	return adminBot.includes(senderID) ? 2 : adminBox.includes(senderID) ? 1 : 0;
+	const has = (list) => (Array.isArray(list) ? list : []).some((x) => String(x && typeof x === "object" ? x.id : x) === id);
+	return has(adminBot) ? 2 : has(adminBox) ? 1 : 0;
 }
 
 function getText(type, reason, time, targetID, lang) {
@@ -671,15 +673,34 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// Runs before the registered-reaction flow and is
 			// admin-only inside the helper, so it is safe under
 			// the whitelist too (admins pass the gate anyway).
+			// Reaction events carry the REACTOR in event.userID
+			// (event.senderID is the reacted message's author on
+			// the nx engine), so the role for everything in this
+			// flow is computed from userID — never senderID.
+			const reactorID = event.userID || senderID;
+			let reactorRole = getRole(threadData, reactorID);
+			if (reactorRole < 1 && threadsData && typeof threadsData.refreshInfo === "function") {
+				// threadData.adminIDs can be stale/empty right
+				// after a restart (fresh instance, thread row
+				// just created) — refresh once and recompute so
+				// a real thread admin is not read as role 0.
+				try {
+					const fresh = await threadsData.refreshInfo(threadID);
+					if (fresh) {
+						threadData = fresh;
+						reactorRole = getRole(threadData, reactorID);
+					}
+				} catch (_) { /* keep the role we have */ }
+			}
 			try {
 				const botID = api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : null;
-				const unsent = await zkAngryUnsend.handleAngryUnsend({ event, role, api, message, botID });
+				const unsent = await zkAngryUnsend.handleAngryUnsend({ event, role: reactorRole, api, message, botID, log });
 				if (unsent)
 					return;
 			} catch (_) { /* never break reaction dispatch */ }
 			// v2.9.13 whitelist: registered reaction flows
 			// (e.g. prefix react-to-confirm) are command use.
-			if (zkWhitelist.shouldBlock(role))
+			if (zkWhitelist.shouldBlock(reactorRole))
 				return;
 			const { onReaction } = GoatBot;
 			const Reaction = onReaction.get(messageID);
@@ -700,7 +721,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// —————————————— CHECK PERMISSION —————————————— //
 			const roleConfig = getRoleConfig(utils, command, isGroup, threadData, commandName);
 			const needRole = roleConfig.onReaction;
-			if (needRole > role) {
+			if (needRole > reactorRole) {
 				if (!hideNotiMessage.needRoleToUseCmdOnReaction) {
 					if (needRole == 1)
 						return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "onlyAdminToUseOnReaction", commandName));
@@ -724,6 +745,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					return;
 				await command.onReaction({
 					...parameters,
+					role: reactorRole,
 					Reaction,
 					args,
 					commandName,

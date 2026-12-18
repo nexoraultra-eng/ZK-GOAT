@@ -200,7 +200,7 @@ test("translate: Google success path joins segments", async () => {
   assert.equal(result.lang, "en");
 });
 
-test("translate: every failure path replies with a Banglish error box", async () => {
+test("translate: every failure path replies with an English error box", async () => {
   const message = fakeMessage();
   const fetchImpl = async () => makeResponse({ status: 429, text: "rate limited" });
   await translateCmd._test.translateAndSendMessage(
@@ -213,8 +213,8 @@ test("translate: every failure path replies with a Banglish error box", async ()
   assert.equal(message.replies.length, 1, "must reply, never hang or stay silent");
   const text = replyText(message);
   assert.ok(text.includes("┌"), "zkBox tree-box style");
-  assert.match(text, /Translate korte parlam na/);
-  assert.match(text, /abar try koro/);
+  assert.match(text, /Could not translate/);
+  assert.match(text, /[Tt]ry again/);
 });
 
 test("translate: hung sockets end in a timeout error box, not a hang", async () => {
@@ -262,8 +262,8 @@ test("appstore: hung fetch times out into the error box", async () => {
     timeoutMs: 50
   });
   const text = replyText(message);
-  assert.match(text, /App khujte parlam na/);
-  assert.match(text, /deri koreche/);
+  assert.match(text, /Could not search for apps/);
+  assert.match(text, /took too long to respond/);
   assert.doesNotMatch(text, /No result found/);
 });
 
@@ -364,7 +364,7 @@ test("emojimean: parses meaning from emojiall HTML", async () => {
   assert.equal(result.moreMeaning, "Also used for excitement");
 });
 
-test("emojimean: failure path replies with a Banglish error box (source)", () => {
+test("emojimean: failure path replies with an English error box (source)", () => {
   const src = fs.readFileSync(path.join(FORK, "scripts/cmds/emojimean.js"), "utf8");
   assert.ok(src.includes('errorBox("Emoji Meaning"'), "error replies use zkBox");
   assert.ok(src.includes("lookupLocalMeaning(emoji)"), "local fallback is consulted on scrape failure");
@@ -438,7 +438,7 @@ test("tiktok: search falls back to feed/search when the challenge path is blocke
   assert.equal(videos[0].id, "111");
 });
 
-test("tiktok: blocked search replies with a clear Banglish message and link", async () => {
+test("tiktok: blocked search replies with a clear English message and link", async () => {
   const message = fakeMessage();
   await tiktok._test.run(
     { event: EVENT, args: ["search", "cat"], message },
@@ -446,8 +446,8 @@ test("tiktok: blocked search replies with a clear Banglish message and link", as
   );
   const text = replyText(message);
   assert.ok(text.includes("┌"), "zkBox tree-box style");
-  assert.match(text, /search server ekhon bot request block\/limit koreche/);
-  assert.match(text, /Direct video link diye try koro/);
+  assert.match(text, /search server is blocking\/limiting bot requests/);
+  assert.match(text, /Try a direct video link/);
   assert.match(text, /tiktok\.com\/search\?q=cat/);
 });
 
@@ -460,7 +460,7 @@ test("tiktok: search results render through run()", async () => {
   await tiktok._test.run({ event: EVENT, args: ["search", "cat"], message, commandName: "tiktok" }, { fetchImpl, sleep: async () => {}, onReplyRegistry: new Map() });
   assert.match(replyText(message), /TikTok Search: cat/);
   assert.match(replyText(message), /Cat Lover/);
-  assert.match(replyText(message), /Number diye reply dao/);
+  assert.match(replyText(message), /Reply with a number/);
 });
 
 test("tiktok: download path still works (unchanged)", async () => {

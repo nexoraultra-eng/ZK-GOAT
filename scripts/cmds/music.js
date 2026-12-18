@@ -44,7 +44,7 @@ function createReplyGuard(message) {
     fired = true;
     replied = true;
     message.reply(simpleBox("Music Sticker", [
-      "Music pathate deri hochche — ektu pore abar try koro."
+      "Sending music is taking too long — try again in a bit."
     ], "❌")).catch(() => {});
   }, currentWatchdogMs());
   if (timer && typeof timer.unref === "function") timer.unref();
@@ -102,7 +102,7 @@ function listBox(tracks, query, source) {
       { heading: `"${query}"`, lines: tracks.map((t, i) => trackLine(t, i)) },
       {
         lines: [
-          { text: "💬 Reply diye number dao — oi ganer music sticker pathiye dibo", raw: true },
+          { text: "💬 Reply with a number — I'll send that song's music sticker", raw: true },
           `Source: ${source === "facebook" ? "Facebook Music" : "iTunes"}`
         ]
       }
@@ -113,10 +113,10 @@ function listBox(tracks, query, source) {
 function errorHint(err) {
   const classified = classifyError(err);
   const cls = (err && err.zkErrorClass) || classified.class;
-  if (cls === "rate-limit") return "Facebook ekhon rate limit dichche — ektu pore abar try koro.";
-  if (cls === "auth" || cls === "checkpoint") return "Bot session e somosya — admin ke janao.";
-  if (cls === "network") return "Network somosya — ektu pore abar try koro.";
-  return "Music khujte somosya holo — onno name diye try koro.";
+  if (cls === "rate-limit") return "Facebook is rate limiting right now — try again in a bit.";
+  if (cls === "auth" || cls === "checkpoint") return "Bot session problem — please tell the admin.";
+  if (cls === "network") return "Network problem — try again in a bit.";
+  return "Could not search music — try another name.";
 }
 
 async function searchTracks(api, query, limit) {
@@ -135,7 +135,7 @@ function trackCaption(track) {
   if (track.album) lines.push(`💿 ${track.album}`);
   const dur = formatDuration(track.durationMs);
   if (dur) lines.push(`⏱️ ${dur}`);
-  if (track.previewUrl) lines.push("▶️ preview (30s) — audio te tap kore shuno");
+  if (track.previewUrl) lines.push("▶️ preview (30s) — tap the audio to listen");
   return simpleBox(track.title, lines, "🎵");
 }
 
@@ -293,9 +293,9 @@ module.exports = {
     const { count, query } = parseArgs(args);
     if (!query) {
       return message.reply(simpleBox("Music Sticker", [
-        "Gan er name likho:",
+        "Enter a song name:",
         "_music Tumi Robe Nirobe",
-        "List dekhte: _music -c 5 <song name>"
+        "For a list: _music -c 5 <song name>"
       ], "🎵"));
     }
 
@@ -342,8 +342,8 @@ module.exports = {
         const { tracks, source } = found;
         if (!tracks.length) {
           await replyOnce(simpleBox("Music Sticker", [
-            `"${query}" name e kono gan paoa jayni.`,
-            "Onno spelling diye try koro."
+            `No song found named "${query}".`,
+            "Try a different spelling."
           ], "🔍"));
           return;
         }
@@ -367,7 +367,7 @@ module.exports = {
     }
     if (!guard.replied) {
       await withTimeout(message.reply(simpleBox("Music Sticker", [
-        "Music pathate somosya holo — ektu pore abar try koro."
+        "Could not send the music — try again in a bit."
       ], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send").catch(() => {});
     }
   },
@@ -378,7 +378,7 @@ module.exports = {
     if (!tracks.length) return;
     if (Date.now() - at > LIST_TTL_MS) {
       return message.reply(simpleBox("Music Sticker", [
-        "List ta expire hoye geche — abar _music -c diye search koro."
+        "This list has expired — search again with _music -c."
       ], "⏳"));
     }
     const text = String(event.body || "").trim();
@@ -386,8 +386,8 @@ module.exports = {
     if (!Number.isInteger(n) || n < 1 || n > tracks.length) {
       if (/^\d+$/.test(text)) {
         return message.reply(simpleBox("Music Sticker", [
-          `${text} number e kono gan nai (mot ${tracks.length} ta).`,
-          "List theke ekta number reply dao."
+          `There is no song #${text} (${tracks.length} total).`,
+          "Reply with a number from the list."
         ], "❌"));
       }
       return; // unrelated chat on the list message stays silent
@@ -415,7 +415,7 @@ module.exports = {
     }
     if (!guard.replied) {
       await withTimeout(message.reply(simpleBox("Music Sticker", [
-        "Music pathate somosya holo — ektu pore abar try koro."
+        "Could not send the music — try again in a bit."
       ], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send").catch(() => {});
     }
   },

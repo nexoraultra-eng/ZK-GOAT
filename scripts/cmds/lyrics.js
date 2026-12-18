@@ -115,27 +115,27 @@ module.exports = {
 
   onStart: async function ({ args, message }) {
     const input = args.join(" ").trim();
-    if (!input) return message.reply(simpleBox("Lyrics", ["Gaan er naam dao:", "/lyrics Imagine - John Lennon"], "🎵"));
+    if (!input) return message.reply(simpleBox("Lyrics", ["Enter a song name:", "/lyrics Imagine - John Lennon"], "🎵"));
 
     const { track, artist } = parseQuery(input);
 
     try {
       const results = await searchLyrics(input, track, artist);
       if (!Array.isArray(results) || !results.length)
-        return message.reply(simpleBox("Lyrics", [`"${input}" er lyrics khuje pawa jayni.`], "❌"));
+        return message.reply(simpleBox("Lyrics", [`Lyrics not found for "${input}".`], "❌"));
 
       const best = pickBest(results, track, artist);
-      if (!best) return message.reply(simpleBox("Lyrics", [`"${input}" er lyrics khuje pawa jayni.`], "❌"));
+      if (!best) return message.reply(simpleBox("Lyrics", [`Lyrics not found for "${input}".`], "❌"));
 
       const title = best.trackName || best.name || track;
       const singer = best.artistName || artist || "Unknown artist";
 
       if (best.instrumental && !best.plainLyrics) {
-        return message.reply(simpleBox(`${title} — ${singer}`, ["Ei gaan ta instrumental, lyrics nai."], "🎼"));
+        return message.reply(simpleBox(`${title} — ${singer}`, ["This song is instrumental, no lyrics."], "🎼"));
       }
 
       let lyrics = cleanLyrics(best.plainLyrics);
-      if (!lyrics) return message.reply(simpleBox("Lyrics", [`"${title}" er lyrics khuje pawa jayni.`], "❌"));
+      if (!lyrics) return message.reply(simpleBox("Lyrics", [`Lyrics not found for "${title}".`], "❌"));
 
       let truncated = false;
       if (lyrics.length > MAX_LYRICS_CHARS) {
@@ -144,7 +144,7 @@ module.exports = {
       }
 
       const lyricLines = lyrics.split("\n");
-      if (truncated) lyricLines.push("", "…(lyrics lomba bole ekhane kata hoyeche)");
+      if (truncated) lyricLines.push("", "…(lyrics trimmed here — too long)");
       lyricLines.push("", "— Lyrics: LRCLIB");
 
       return message.reply(zkBox({
@@ -156,7 +156,7 @@ module.exports = {
         ]
       }));
     } catch (err) {
-      return message.reply(simpleBox("Lyrics", [`Lyrics ante parlam na: ${err.message || err}`], "❌"));
+      return message.reply(simpleBox("Lyrics", [`Could not get lyrics: ${err.message || err}`], "❌"));
     }
   }
 };

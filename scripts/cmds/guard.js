@@ -45,16 +45,16 @@ module.exports = {
         icon: "🛡️",
         sections: [{
           lines: [
-            "1. Bot er jonno alada alt Facebook account use koro, main ID na",
-            "2. Cookie (account.txt) karo sathe share koiro na",
-            "3. Bot ke ek jaygay (ek server/IP) theke chalao — bar bar IP change hole checkpoint ashe",
-            "4. Group e spam command chalio na; ZK Bot e cooldown + typing delay ache",
-            "5. Account e profile pic, cover, kichu friend rakho — notun faka ID te risk beshi",
-            "6. Checkpoint ashle browser e login kore verify koro, tarpor notun cookie boshao",
-            "7. /guard backup diye majhe majhe session backup rakho",
-            "8. Facebook app theke bot account e \"Log out of all sessions\" dio na",
-            "9. Account e 2FA (two-factor) on rakho, ar majhe majhe account ta normal vabe use koro (post/react) — trust barle checkpoint kom ashe",
-            "10. Bar bar deploy/restart koiro na — prottek login Facebook er kase notun kore chokhe pore. Bot nijei ekhon aste aste retry kore (5m/15m/30m/60m), checkpoint pele password login 6 ghonta bondho rakhe"
+            "1. Use a separate alt Facebook account for the bot, not your main ID",
+            "2. Do not share the cookie (account.txt) with anyone",
+            "3. Run the bot from one place (one server/IP) — frequent IP changes trigger checkpoints",
+            "4. Do not spam commands in groups; ZK Bot has cooldown + typing delay",
+            "5. Add a profile pic, cover, and some friends to the account — new empty IDs carry higher risk",
+            "6. If a checkpoint appears, log in via browser to verify, then set a fresh cookie",
+            "7. Back up the session from time to time with /guard backup",
+            "8. Do not use \"Log out of all sessions\" on the bot account in the Facebook app",
+            "9. Keep 2FA (two-factor) on, and use the account normally from time to time (post/react) — more trust means fewer checkpoints",
+            "10. Do not deploy/restart repeatedly — every login looks new to Facebook. The bot now retries slowly on its own (5m/15m/30m/60m) and pauses password login for 6 hours after a checkpoint"
           ]
         }]
       }));
@@ -62,10 +62,10 @@ module.exports = {
 
     if (sub === "backup") {
       const file = await backupAppState(api);
-      if (!file) return message.reply(simpleBox("Session Backup", ["Backup nite parlam na. Bot ki thikmoto login ache?"], "❌"));
+      if (!file) return message.reply(simpleBox("Session Backup", ["Could not take a backup. Is the bot logged in correctly?"], "❌"));
       return message.reply(simpleBox("Session Backup", [
-        "✅ Session backup hoyeche (server er database/zk-session-backups folder e).",
-        "⚠️ Cookie chat e pathano hoy nai — nirapottar jonno. Server file theke dorkar hole nio."
+        "✅ Session backup saved (server database/zk-session-backups folder).",
+        "⚠️ Cookie not sent in chat — for security. Get it from the server file if needed."
       ], "🛡️"));
     }
 
@@ -78,19 +78,19 @@ module.exports = {
     // attempt / credential pause from the status tracker.
     const mqttRestartMs = global.GoatBot?.zkMqttRestartMs || config.restartListenMqtt?.timeRestart || 0;
     const mqttRestartText = mqttRestartMs >= 3600000
-      ? `proti ${Math.round(mqttRestartMs / 3600000)} ghonta`
-      : `proti ${Math.max(1, Math.round(mqttRestartMs / 60000))} minute`;
+      ? `every ${Math.round(mqttRestartMs / 3600000)}h`
+      : `every ${Math.max(1, Math.round(mqttRestartMs / 60000))} min`;
     const trackerStatus = global.zkSessionStatusTracker?.getStatus?.() || {};
     const statusLines = [
       { label: "Bot ID", value: String(botID) },
-      { label: "Cookie session", value: `${session.live ? "✅ Live (valid)" : session.conclusive === false ? "ℹ️ Check inconclusive (network) — session dead bola jay na" : "⚠️ Problem hote pare"} — ${session.reason}` },
+      { label: "Cookie session", value: `${session.live ? "✅ Live (valid)" : session.conclusive === false ? "ℹ️ Check inconclusive (network) — cannot confirm session is dead" : "⚠️ Possible problem"} — ${session.reason}` },
       { label: "Account status", value: String(accountStatus) }
     ];
     if (trackerStatus.retryInSeconds != null) {
-      statusLines.push({ label: "Next login try", value: `${Math.max(1, Math.round(trackerStatus.retryInSeconds / 60))} minute por` });
+      statusLines.push({ label: "Next login try", value: `in ${Math.max(1, Math.round(trackerStatus.retryInSeconds / 60))} min` });
     }
     if (trackerStatus.credentialPausedUntil) {
-      statusLines.push({ label: "Password login", value: `paused (checkpoint) — abar chalu hobe: ${trackerStatus.credentialPausedUntil}` });
+      statusLines.push({ label: "Password login", value: `paused (checkpoint) — resumes: ${trackerStatus.credentialPausedUntil}` });
     }
     statusLines.push({ label: "Bot uptime", value: uptime });
 
@@ -110,8 +110,8 @@ module.exports = {
         },
         {
           lines: [
-            "Backup nite: /guard backup",
-            "Tips dekhte: /guard tips"
+            "To back up: /guard backup",
+            "For tips: /guard tips"
           ]
         }
       ]

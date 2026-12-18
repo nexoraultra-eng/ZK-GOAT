@@ -24,7 +24,7 @@ async function fetchText(url, deps = {}) {
 			return await res.text();
 		} catch (err) {
 			if (err?.name === "AbortError") {
-				const timeoutErr = new Error(`Emoji server response dite deri koreche (timeout ${Math.round(timeoutMs / 1000)}s)`);
+				const timeoutErr = new Error(`Emoji server took too long to respond (timeout ${Math.round(timeoutMs / 1000)}s)`);
 				timeoutErr.code = "ZK_TIMEOUT";
 				throw timeoutErr;
 			}
@@ -57,31 +57,31 @@ function loadImageWithTimeout(Canvas, url, ms = 8000) {
 // Local fallback meanings for very common emoji (used only when
 // the emojiall scrape fails or times out).
 const LOCAL_MEANINGS = {
-	"😀": "Grinning face — khushi / hashi",
-	"😂": "Face with tears of joy — haste haste chokhe pani",
-	"🥰": "Smiling face with hearts — bhalobasha / ador",
-	"😍": "Smiling face with heart-eyes — mugdho / prem",
-	"😎": "Smiling face with sunglasses — cool / style",
-	"😢": "Crying face — dukkho / kanna",
-	"😭": "Loudly crying face — khub kanna / abeg",
-	"😡": "Enraged face — rag / khobh",
-	"🔥": "Fire — gorom / trending / darun",
-	"❤️": "Red heart — bhalobasha",
-	"❤": "Red heart — bhalobasha",
-	"💔": "Broken heart — mon bhanga",
-	"👍": "Thumbs up — bhalo / ok / sommati",
-	"👎": "Thumbs down — kharap / na",
-	"🙏": "Folded hands — dhonnobad / doa / onurodh",
-	"🎉": "Party popper — udjapon / celebration",
-	"🤔": "Thinking face — chinta / bhabna",
-	"😴": "Sleepy face — ghum / klanto",
-	"🥺": "Pleading face — onurodh / cute abdar",
-	"💀": "Skull — haste haste sesh / 'I'm dead' (slang)",
-	"👀": "Eyes — dekhtesi / nojor",
-	"✨": "Sparkles — notun / chamak / magic",
-	"🌙": "Crescent moon — rat / chand",
-	"☀️": "Sun — din / rod",
-	"☀": "Sun — din / rod"
+	"😀": "Grinning face — happy / smiling",
+	"😂": "Face with tears of joy — laughing so hard tears come out",
+	"🥰": "Smiling face with hearts — love / affection",
+	"😍": "Smiling face with heart-eyes — adoring / in love",
+	"😎": "Smiling face with sunglasses — cool / stylish",
+	"😢": "Crying face — sad / crying",
+	"😭": "Loudly crying face — crying hard / emotional",
+	"😡": "Enraged face — angry / furious",
+	"🔥": "Fire — hot / trending / awesome",
+	"❤️": "Red heart — love",
+	"❤": "Red heart — love",
+	"💔": "Broken heart — heartbroken",
+	"👍": "Thumbs up — good / ok / agreement",
+	"👎": "Thumbs down — bad / no",
+	"🙏": "Folded hands — thank you / prayer / please",
+	"🎉": "Party popper — celebration",
+	"🤔": "Thinking face — thinking / wondering",
+	"😴": "Sleepy face — sleepy / tired",
+	"🥺": "Pleading face — please / cute request",
+	"💀": "Skull — dying of laughter / 'I'm dead' (slang)",
+	"👀": "Eyes — looking / watching",
+	"✨": "Sparkles — new / shiny / magic",
+	"🌙": "Crescent moon — night / moon",
+	"☀️": "Sun — day / sunshine",
+	"☀": "Sun — day / sunshine"
 };
 
 function lookupLocalMeaning(emoji) {
@@ -174,8 +174,8 @@ module.exports = {
 			const codePoints = [...emoji].map(ch => "U+" + ch.codePointAt(0).toString(16).toUpperCase()).join(" ");
 			const local = lookupLocalMeaning(emoji);
 			if (local)
-				return message.reply(errorBox("Emoji Meaning", `📌 ${emoji} — ${local}\nCodepoint: ${codePoints}\n\n(Online source ekhon busy, tai local meaning dilam.)`));
-			return message.reply(errorBox("Emoji Meaning", `📌 ${emoji}\nCodepoint: ${codePoints}\n\nEmoji meaning ekhon ante parlam na (source busy ba timeout). Ektu pore abar try koro.`));
+				return message.reply(errorBox("Emoji Meaning", `📌 ${emoji} — ${local}\nCodepoint: ${codePoints}\n\n(Online source is busy right now, so here is the local meaning.)`));
+			return message.reply(errorBox("Emoji Meaning", `📌 ${emoji}\nCodepoint: ${codePoints}\n\nCould not fetch the emoji meaning right now (source busy or timeout). Try again in a bit.`));
 		}
 		if (!getMeaning.images || !getMeaning.images.length) {
 			const { meaning, moreMeaning, shortcode, source } = getMeaning;

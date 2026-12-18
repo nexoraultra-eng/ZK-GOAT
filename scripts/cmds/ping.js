@@ -42,7 +42,7 @@ module.exports = {
     const sent = await message.reply(simpleBox("Ping", ["🏓 Pinging..."]));
     const elapsed = Date.now() - start;
 
-    const mood = elapsed < 500 ? "🚀 Super fast!" : elapsed < 1500 ? "✅ Valo ache" : "🐢 Ektu slow";
+    const mood = elapsed < 500 ? "🚀 Super fast!" : elapsed < 1500 ? "✅ Good" : "🐢 A bit slow";
 
     await message.reply(simpleBox("Pong!", [
       { label: "Response time", value: `${elapsed}ms` },

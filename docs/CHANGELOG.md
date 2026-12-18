@@ -1,5 +1,80 @@
 # ZK Bot Changelog
 
+## v2.9.15 — English-only replies, angry-react unsend fix, Pinterest speed/quality, memory guard (2026-12-18)
+
+- **English-only sweep:** every command reply text is now
+  English — no Banglish sentences in outputs. ~385 strings
+  replaced across media (zkMedia/zkWeb error reasons,
+  list instructions), Pinterest/TikTok/music/sticker/
+  songinfo/lyrics, wl/prefix/noprefix/bump/guard/pending,
+  fact/joke/quote/dhbc content, gpt/translate/define and
+  the utility commands, plus the zkSession admin alert.
+  Designs, boxes, emojis and placeholders unchanged.
+  Quran text/translations, prayer names and song-title
+  examples kept. `_wl` replies are now one line only:
+  "🔒 Whitelist ON" / "🔓 Whitelist OFF".
+- **Angry-react unsend fixed (live failure 19:36 +06).**
+  Three root causes: (1) ownership proof ignored the
+  reaction event's `senderID` (on nx that is the reacted
+  message's author — the bot), so after a restart the
+  empty registry + failing getMessage meant "not own";
+  now `senderID === botID` (with userID ≠ senderID) is
+  the primary proof, then registry, then getMessage
+  (senderID/author). (2) fca-nx `unsendMessage` needs
+  `(messageID, threadID)` (LS label-33 thread_key) —
+  callers passed only messageID, so the task was ignored
+  and its promise never settled; zkEngine now normalizes
+  unsendMessage across engines (`__zkUnsendThreadAware`),
+  utils `message.unsend` passes threadID, and the angry
+  path bounds the call at 10s with success-only dedupe
+  (remove-events and failures no longer poison retries).
+  (3) Reactor role is now computed explicitly from
+  `event.userID` with a one-shot thread-info refresh when
+  it reads < 1 (stale adminIDs after restart) and
+  string-normalized admin comparisons. Every angry event
+  logs `[ZK Angry] userID=.. role=.. own=.. via=..
+  action=..`. This also fixes `_unsend` on the nx engine.
+- **Pinterest video hang root cause + speed/quality.**
+  The 30-minute hang: Pinterest HLS playlists use
+  `#EXT-X-BYTERANGE` segments of ONE fragmented-MP4 file;
+  the old parser ignored ranges, downloaded the whole
+  file once per segment (74MB of duplicates), and no
+  fetch had a timeout — one stalled segment hung forever
+  (zkWeb also cleared its abort timer at response
+  headers, leaving body reads unbounded). Fixes:
+  BYTERANGE-aware parsing with a single-file fast path
+  (stream the .cmfv once), per-request timeouts +
+  retries, segment streaming to disk in ordered batches,
+  a 25s overall video deadline with an English timeout
+  error, ⏳→✅ reactions on reply downloads, MP4 ladder
+  (best rendition first, estimated >60MB skipped when a
+  smaller one exists), highest HLS variant, search-page
+  cache (5 min) + 6s search timeout, collage thumbs at
+  4s. Images now send the ORIGINAL upload (orig →
+  derived originals → 1200x/736x ladder); collage
+  previews stay 474x. Live-verified from the VM:
+  "spiderman" -v video 720x1280 h264+aac in 5.5s;
+  chosen image 1080x1920 original.
+- **Memory guard (Render OOM restart 19:02 +06).** New
+  shared heavy-job queue (`bot/handler/zkHeavy.js`):
+  collage renders, ffmpeg muxes and Pinterest video
+  downloads serialize (max 1 at a time) with
+  `[ZK Memory] heavy start/done rss=..MB` log lines.
+  Collage: cells 320→256px, thumbnail cap 3MB→800KB,
+  batched fetches (3), buffers released after encode,
+  JPEG 0.82→0.75. Watchdog: past 420MB RSS it drops
+  registered caches (zkMedia search, Pinterest search)
+  and Drive buffers, logging `[ZK Memory] trimmed`.
+  Node heap capped at 384MB in the start script too
+  (Dockerfile already had it). HLS segments stream to
+  disk instead of full in-memory buffers.
+- Tests: 543 → 552 (9 new in `tests/zk-v2915.test.js`:
+  queue serialization, trim trigger, body-stall timeout,
+  BYTERANGE parse + single-file fast path, deadline,
+  MP4 ladder, image candidates, search cache; 5 new
+  angry-unsend tests in `tests/zk-wl-v2913.test.js`;
+  collage geometry updated to 256px/1328x536).
+
 ## v2.9.14 — Bump wire capture logging (2026-12-18)
 
 - **Why:** the v2.9.12 native bump send was acked live

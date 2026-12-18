@@ -453,7 +453,7 @@ test("tiktok: plain text searches directly; list of 10, number downloads, next p
     { event: { ...EVENT, body: "99" }, message: badMessage, Reply: session, api: { unsendMessage: async () => {} } },
     { fetchImpl, cleanupDelayMs: 0, sleep: async () => {}, onReplyRegistry: registry }
   );
-  assert.match(replyText(badMessage), /1-10 er moddhe/);
+  assert.match(replyText(badMessage), /Reply with a number from 1-10/);
 });
 
 test("tiktok: search block falls back to search page link", async () => {
@@ -462,7 +462,7 @@ test("tiktok: search block falls back to search page link", async () => {
     { event: EVENT, args: ["cat"], message: blocked },
     { fetchImpl: async () => makeResponse({ status: 403, text: "Just a moment... Cloudflare" }), sleep: async () => {} }
   );
-  assert.match(replyText(blocked).replace(/║/g, " ").replace(/\s+/g, " "), /block\/limit koreche/);
+  assert.match(replyText(blocked).replace(/║/g, " ").replace(/\s+/g, " "), /blocking\/limiting/);
   assert.match(replyText(blocked), /tiktok\.com\/search\?q=cat/);
 });
 
@@ -570,14 +570,14 @@ test("fact/joke/quote: local lists meet size requirements and format boxes", asy
   const factMessage = fakeMessage();
   await fact._test.run({ event: EVENT, args: [], message: factMessage }, { random: () => 0 });
   assert.match(replyText(factMessage), /Did You Know/);
-  assert.match(replyText(factMessage), /Octopus/);
+  assert.match(replyText(factMessage), /octopus/i);
 
   const apiFallback = fakeMessage();
   await fact._test.run(
     { event: EVENT, args: ["api"], message: apiFallback },
     { random: () => 0, fetchImpl: async () => makeResponse({ status: 500, text: "down" }) }
   );
-  assert.match(replyText(apiFallback), /local fact dilam/);
+  assert.match(replyText(apiFallback), /local fact/);
 
   const jokeMessage = fakeMessage();
   await joke._test.run({ event: EVENT, args: [], message: jokeMessage }, { random: () => 0 });
@@ -615,7 +615,7 @@ test("define: formats meanings and handles 404", async () => {
     { event: EVENT, args: ["zzzz"], message: missing },
     { fetchImpl: async () => makeResponse({ status: 404, json: { title: "No Definitions Found" } }) }
   );
-  assert.match(replyText(missing).replace(/║/g, " ").replace(/\s+/g, " "), /pawa jayni/);
+  assert.match(replyText(missing).replace(/║/g, " ").replace(/\s+/g, " "), /was not found/);
 });
 
 test("currency: parses args, converts and caches rates", async () => {

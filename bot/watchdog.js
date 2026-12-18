@@ -34,6 +34,11 @@ const DRIVE_CACHE_MAX = 20;
 const RSS_WARN_MB = 420;
 const LAG_WARN_MS = 1000;
 
+let zkHeavy = { trimCaches: () => 0 };
+try {
+	zkHeavy = require("./handler/zkHeavy.js");
+} catch (_) { /* memory guard unavailable -> watchdog still logs */ }
+
 const firstSeen = {
 	onReply: new Map(),
 	onReaction: new Map()
@@ -114,6 +119,32 @@ function sweepCaches(now = Date.now()) {
 	return removed;
 }
 
+
+/**
+ * v2.9.15 memory guard: past RSS_WARN_MB, drop every
+ * registered cache (search results, thumbnails, Drive
+ * buffers) before Render's 512MB kill turns into a
+ * restart + session re-verify. Returns entries trimmed
+ * (0 when under the threshold).
+ */
+function maybeTrimMemory(rssBytes, log) {
+	if (mb(rssBytes) <= RSS_WARN_MB) return 0;
+	let trimmed = 0;
+	try {
+		trimmed = zkHeavy.trimCaches();
+		const drive = global.temp && global.temp.filesOfGoogleDrive;
+		if (drive) {
+			trimmed += capObjectCache(drive.arraybuffer, 0);
+			trimmed += capObjectCache(drive.stream, 0);
+			trimmed += capObjectCache(drive.fileNames, 0);
+		}
+	} catch (_) { /* trimming is best-effort */ }
+	try {
+		(log || console).warn("WATCHDOG", `[ZK Memory] trimmed rss=${mb(rssBytes)}MB caches=${trimmed} (host limit ~512MB)`);
+	} catch (_) { /* diagnostics only */ }
+	return trimmed;
+}
+
 function startWatchdog(options = {}) {
 	const log = options.log || { info() {}, warn() {}, err() {} };
 	const intervalMs = Number(options.intervalMs)
@@ -149,8 +180,7 @@ function startWatchdog(options = {}) {
 				uptimeSec: process.uptime()
 			}) + (swept ? ` swept=${swept}` : "");
 			log.info("WATCHDOG", line);
-			if (mb(mem.rss) > RSS_WARN_MB)
-				log.warn("WATCHDOG", `High memory: rss=${mb(mem.rss)}MB (host limit ~512MB) — GC pressure likely; check recent canvas/media commands`);
+			maybeTrimMemory(mem.rss, log);
 			if (Number.isFinite(lagMaxMs) && lagMaxMs > LAG_WARN_MS)
 				log.warn("WATCHDOG", `Event loop blocked for ${Math.round(lagMaxMs)}ms in the last interval — a synchronous render/encode is the usual culprit`);
 		} catch (_) {
@@ -179,6 +209,8 @@ module.exports = {
 	sweepMap,
 	capObjectCache,
 	sweepCaches,
+	maybeTrimMemory,
+	RSS_WARN_MB,
 	DEFAULT_INTERVAL_MS,
 	REPLY_TTL_MS,
 	REPLY_MAX_ENTRIES,

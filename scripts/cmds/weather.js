@@ -60,7 +60,7 @@ function withTimeout(promise, ms = 20000) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`Weather server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      const err = new Error(`Weather server took too long to respond (timeout ${Math.round(ms / 1000)}s)`);
       err.code = "ZK_TIMEOUT";
       reject(err);
     }, ms);
@@ -137,11 +137,11 @@ module.exports = {
 
   onStart: async function ({ args, message }) {
     const area = args.join(" ").trim();
-    if (!area) return message.reply("🌤️ Location er naam dao:\n/weather Dhaka");
+    if (!area) return message.reply("🌤️ Enter a location name:\n/weather Dhaka");
 
     try {
       const { place, forecast: fc } = await fetchWeather(area);
-      if (!place) return message.reply(`❌ "${area}" location khuje pawa jayni. Sothik naam diye try koro.`);
+      if (!place) return message.reply(`❌ Location "${area}" not found. Try the correct name.`);
 
       const cur = fc.current;
       const daily = fc.daily;
@@ -166,7 +166,7 @@ module.exports = {
 
       return message.reply(msg.trim());
     } catch (err) {
-      return message.reply(`❌ Weather ante parlam na: ${err.message || err}`);
+      return message.reply(`❌ Could not fetch the weather: ${err.message || err}`);
     }
   },
 

@@ -103,9 +103,9 @@ async function lovetikDownload(url, deps = {}) {
     label: "TikTok download (Lovetik)",
     fetchImpl: deps.fetchImpl
   });
-  if (data?.status !== "ok" || !data?.data) throw new Error("Lovetik video info pawa jayni");
+  if (data?.status !== "ok" || !data?.data) throw new Error("Lovetik video info not found");
   const parsed = parseLovetikHtml(data.data);
-  if (!parsed.videoUrl) throw new Error("Lovetik download link pawa jayni");
+  if (!parsed.videoUrl) throw new Error("Lovetik download link not found");
   const handle = (String(url).match(/@([A-Za-z0-9_.]+)/) || [])[1] || "";
   const id = (String(url).match(/video\/(\d+)/) || [])[1] || "";
   return {
@@ -132,7 +132,7 @@ async function fetchVideoInfo(url, deps = {}) {
     fetchImpl: deps.fetchImpl
   });
   if (data?.code !== 0 || !data?.data) {
-    throw new Error(data?.msg || "TikTok video info pawa jayni");
+    throw new Error(data?.msg || "TikTok video info not found");
   }
   return data.data;
 }
@@ -165,7 +165,7 @@ async function tikwmPost(pathName, params, deps = {}) {
     await sleepMs(1500, deps);
     data = await attempt();
   }
-  if (data?.code !== 0) throw new Error(data?.msg || "TikTok search result pawa jayni");
+  if (data?.code !== 0) throw new Error(data?.msg || "TikTok search results not found");
   return data;
 }
 
@@ -341,8 +341,8 @@ function formatSearchResults(keyword, videos, { page = 1, hasNext = false } = {}
     return `${index + 1}. ${truncate(video.title || "TikTok video", 80)} — ${author}`;
   });
   const footer = [
-    "👉 Number diye reply dao (1-10) — oi video ta download hobe.",
-    ...(hasNext ? ["⏭️ Porer 10 ta dekhte \"next\" reply dao."] : [])
+    "👉 Reply with a number (1-10) — that video will download.",
+    ...(hasNext ? ["⏭️ Reply \"next\" for the next 10."] : [])
   ];
   return zkBox({
     title: `TikTok Search: ${truncate(keyword, 40)} (page ${page})`,
@@ -411,12 +411,12 @@ async function runDownload(url, ctx, deps) {
     info = await fetchVideoInfo(url, deps);
     chosen = pickDownload(info);
   }
-  if (!chosen) throw new Error("Download link pawa jayni");
+  if (!chosen) throw new Error("Download link not found");
 
   const caption = formatVideoCaption(info, chosen);
   if (chosen.size && chosen.size > LIMITS.video) {
     return message.reply(formatVideoCaption(info, chosen, [
-      `⚠️ Video ta Messenger limit er cheye boro (${formatBytes(chosen.size)}).`,
+      `⚠️ Video is larger than Messenger's limit (${formatBytes(chosen.size)}).`,
       `Direct link: ${chosen.url}`
     ]));
   }
@@ -438,7 +438,7 @@ async function runDownload(url, ctx, deps) {
   } catch (err) {
     if (file?.path) await cleanupFiles(file.path, 0);
     return message.reply(formatVideoCaption(info, chosen, [
-      `⚠️ Attachment pathate parlam na (${safeErrorMessage(err)}).`,
+      `⚠️ Could not send the attachment (${safeErrorMessage(err)}).`,
       `Direct link: ${chosen.url}`
     ]));
   }
@@ -449,14 +449,14 @@ async function runSearch(ctx, keyword, deps) {
   try {
     const session = await searchSession(keyword, deps);
     if (!session.videos.length) {
-      return message.reply(simpleBox("TikTok Search", [`"${keyword}" diye kono video pawa jayni.`], "🔎"));
+      return message.reply(simpleBox("TikTok Search", [`No videos found for "${keyword}".`], "🔎"));
     }
     try {
       return await sendSearchList(ctx, { ...session, keyword, page: 1 }, deps);
     } catch (_) {
       // List flow fail hole prothom video ta direct download.
       const url = videoUrlFor(session.videos[0]);
-      if (!url) throw new Error("video link pawa jayni");
+      if (!url) throw new Error("video link not found");
       return runDownload(url, ctx, deps);
     }
   } catch (err) {
@@ -465,11 +465,11 @@ async function runSearch(ctx, keyword, deps) {
       err?.status === 403 ||
       /403|cloudflare|block|limit/i.test(String(err?.message || ""));
     const headline = blocked
-      ? "TikTok search server ekhon bot request block/limit koreche, tai search result ante parlam na."
-      : "TikTok search ekhon korte parlam na (server busy hote pare).";
+      ? "The TikTok search server is blocking/limiting bot requests right now, so I could not get search results."
+      : "Could not search TikTok right now (the server may be busy).";
     return message.reply(errorBox(
       "TikTok Search",
-      `${headline}\nDirect video link diye try koro: _tiktok <tiktok link>\nNije search korte: https://www.tiktok.com/search?q=${encodeURIComponent(keyword)}`
+      `${headline}\nTry a direct video link: _tiktok <tiktok link>\nSearch yourself: https://www.tiktok.com/search?q=${encodeURIComponent(keyword)}`
     ));
   }
 }
@@ -493,10 +493,10 @@ async function run(ctx, deps = {}) {
 
     // Plain text = search ("search" keyword thakleo chole).
     const keyword = input.replace(/^search\b/i, "").trim();
-    if (!keyword) return message.reply(simpleBox("TikTok Search", ["Search word dao: _tiktok cat"], "🔎"));
+    if (!keyword) return message.reply(simpleBox("TikTok Search", ["Enter a search word: _tiktok cat"], "🔎"));
     return runSearch(ctx, keyword, deps);
   } catch (err) {
-    return message.reply(errorBox("TikTok", safeErrorMessage(err, "TikTok video ante parlam na")));
+    return message.reply(errorBox("TikTok", safeErrorMessage(err, "Could not get the TikTok video")));
   }
 }
 
@@ -505,7 +505,7 @@ async function handleReply(ctx, deps = {}) {
   if (!Reply || String(event.senderID) !== String(Reply.author)) return;
 
   if (Reply.expiresAt && Date.now() > Reply.expiresAt) {
-    return message.reply(simpleBox("TikTok Search", ["Search session expire hoye geche — abar _tiktok <word> dao."], "⏳"));
+    return message.reply(simpleBox("TikTok Search", ["Search session expired — run _tiktok <word> again."], "⏳"));
   }
 
   const text = String(event.body || "").trim().toLowerCase();
@@ -536,27 +536,27 @@ async function handleReply(ctx, deps = {}) {
         session = { ...session, ...next, videos };
       }
       if (!videos.length) {
-        return message.reply(simpleBox("TikTok Search", ["Ar kono video nai — eitai shesh page chilo."], "🔎"));
+        return message.reply(simpleBox("TikTok Search", ["No more videos — that was the last page."], "🔎"));
       }
       return await sendSearchList(ctx, { ...session, videos, page: (Reply.page || 1) + 1 }, deps);
     } catch (err) {
-      return message.reply(errorBox("TikTok Search", safeErrorMessage(err, "Porer page ante parlam na")));
+      return message.reply(errorBox("TikTok Search", safeErrorMessage(err, "Could not load the next page")));
     }
   }
 
   const videos = Array.isArray(Reply.videos) ? Reply.videos : [];
   const choice = Number.parseInt(text, 10);
   if (!Number.isInteger(choice) || choice < 1 || choice > videos.length) {
-    return message.reply(simpleBox("TikTok Search", [`1-${videos.length} er moddhe ekta number dao, ba "next" likho.`], "🔎"));
+    return message.reply(simpleBox("TikTok Search", [`Reply with a number from 1-${videos.length}, or type "next".`], "🔎"));
   }
 
   const video = videos[choice - 1];
   const url = videoUrlFor(video);
   try {
-    if (!url) throw new Error("video link pawa jayni");
+    if (!url) throw new Error("video link not found");
     return await runDownload(url, ctx, deps);
   } catch (err) {
-    return message.reply(errorBox("TikTok", `${safeErrorMessage(err, "Video ta download korte parlam na")}${url ? `\nLink: ${url}` : ""}`));
+    return message.reply(errorBox("TikTok", `${safeErrorMessage(err, "Could not download this video")}${url ? `\nLink: ${url}` : ""}`));
   }
 }
 
@@ -576,7 +576,7 @@ module.exports = {
       "Download a TikTok video from its link using the free TikWM API (HD/no-watermark preferred, direct-link fallback for oversized files), or search TikTok videos by keyword.",
     category: "download",
     guide: {
-      en: "{pn} <tiktok link> — video download\n{pn} <word> — search list, number reply = download, \"next\" = porer page"
+      en: "{pn} <tiktok link> — video download\n{pn} <word> — search list, number reply = download, \"next\" = next page"
     }
   },
 

@@ -33,10 +33,7 @@ function parseToggle(value) {
 
 function statusBox(enabled) {
   return simpleBox("Whitelist", [
-    enabled ? "🔒 Whitelist ON" : "🔓 Whitelist OFF",
-    enabled
-      ? "Ekhon shudhu admin-ra bot use korte parbe."
-      : "Ekhon sobai bot use korte parbe."
+    enabled ? "🔒 Whitelist ON" : "🔓 Whitelist OFF"
   ]);
 }
 
@@ -53,7 +50,7 @@ async function run({ event, args = [], message, role, globalData, prefix } = {})
       return message.reply(errorBox("Whitelist", `Use: ${usagePrefix}wl on/off`));
 
     if (!(Number(role) >= 1))
-      return message.reply(errorBox("Whitelist", "Shudhu admin WL on/off korte parbe."));
+      return message.reply(errorBox("Whitelist", "Only admins can turn WL on/off."));
 
     if (choice === state.enabled)
       return message.reply(statusBox(state.enabled));
@@ -62,7 +59,7 @@ async function run({ event, args = [], message, role, globalData, prefix } = {})
     const next = await zkWhitelist.setEnabled(globalData, choice, senderID);
     return message.reply(statusBox(next.enabled));
   } catch (err) {
-    return message.reply(errorBox("Whitelist", `Setting save korte parlam na: ${err.message || err}`));
+    return message.reply(errorBox("Whitelist", `Could not save setting: ${err.message || err}`));
   }
 }
 
@@ -82,7 +79,7 @@ module.exports = {
       "Turn the bot-wide whitelist on or off. When ON, only bot admins and thread admins can use commands; non-admin attempts are silently ignored. When OFF (default), everyone can use the bot. Changing the mode requires an admin; anyone can view the status.",
     category: "config",
     guide: {
-      en: "{pn} on — shudhu admin-ra bot use korte parbe\n{pn} off — sobai bot use korte parbe\n{pn} status — current mode"
+      en: "{pn} on — admins only\n{pn} off — everyone can use the bot\n{pn} status — current mode"
     }
   },
 

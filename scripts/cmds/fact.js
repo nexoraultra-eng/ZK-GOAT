@@ -13,61 +13,61 @@ const { zkBox, simpleBox } = require("./assets/zkBox.js");
 const { fetchJson, pickRandom, cleanText, safeErrorMessage } = require("./assets/zkWeb.js");
 
 const FACTS = [
-  "Octopus er tin ta heart ache, ar duto heart gills e blood pathay.",
-  "Honey kokhono noshto hoy na bollei chole; hajar bochor purono honey o khawa geche.",
+  "An octopus has three hearts, and two of them pump blood to the gills.",
+  "Honey almost never spoils; honey thousands of years old has still been eaten.",
   "Bananas are berries in botanical terms, but strawberries are not.",
-  "Shark der haddi nai; tader skeleton cartilage diye toiri.",
-  "The Eiffel Tower gorom kale pray 15 cm porjonto lomba hote pare metal expansion er karone.",
-  "Sea otter ra ghumanor somoy eke oporer haat dhore rakhe jate vese na jay.",
+  "Sharks have no bones; their skeleton is made of cartilage.",
+  "The Eiffel Tower can grow about 15 cm taller in summer because the metal expands.",
+  "Sea otters hold hands while sleeping so they don't drift away.",
   "A day on Venus is longer than a year on Venus.",
-  "Manusher naak pray ek trillion alada gondho chinte pare bole gobeshonay bola hoy.",
-  "Wombat er poop cube shape er hoy.",
+  "Research suggests the human nose can distinguish about a trillion different smells.",
+  "Wombat poop is cube-shaped.",
   "The first oranges were not orange; Southeast Asian oranges were greenish.",
-  "Moon e footprint onek bochor thakte pare karon okhane batash ba brishti nai.",
+  "Footprints on the Moon can last for many years because there is no wind or rain there.",
   "A group of flamingos is called a flamboyance.",
   "Hot water can sometimes freeze faster than cold water; this is called the Mpemba effect.",
-  "Koala der fingerprint manush er motoi unique pattern er hote pare.",
+  "Koala fingerprints can have unique patterns very similar to human ones.",
   "The heart of a blue whale can weigh as much as a small car.",
-  "Bangladesh er Cox's Bazar bishwer onnotomo dirghotomo natural sea beach.",
+  "Cox's Bazar in Bangladesh is one of the longest natural sea beaches in the world.",
   "A single bolt of lightning is about five times hotter than the surface of the Sun.",
-  "Sea cucumber ra bhoye nijer bhitore r ongsho ber kore dite pare, pore abar gojiye ney.",
+  "Sea cucumbers can push out parts of their insides when scared, then grow them back.",
   "The unicorn is Scotland's national animal.",
-  "Manusher shorir er pray 60% pani.",
+  "About 60% of the human body is water.",
   "Cows have best friends and can become stressed when separated from them.",
-  "The Great Wall of China ekta matro deyal na; onek deyal ar durger network.",
+  "The Great Wall of China is not a single wall; it is a network of many walls and fortresses.",
   "A jiffy is an actual unit of time in physics and computing contexts.",
-  "Pineapple gach e ekta fol hote pray 18-24 mash lagte pare.",
+  "A single pineapple fruit can take about 18-24 months to grow on the plant.",
   "The fingerprints of a koala are so similar to humans that they can contaminate crime scenes.",
-  "Saturn er ghonotto panir cheye kom; boro bathtub thakle vashte parto.",
+  "Saturn is less dense than water; in a big enough bathtub, it would float.",
   "A bolt of lightning can heat air to about 30,000 kelvin.",
-  "Bangla bhasha bishwer onnotomo beshi manush er matribhasha.",
+  "Bangla is one of the most widely spoken native languages in the world.",
   "The inventor of the Pringles can is buried in one.",
-  "Mantis shrimp er punch eto shoktishali je pani te chhoto bubble toiri kore.",
-  "Scotland e 421 ta word ache snow bojhanor jonno bole oneke bole.",
+  "A mantis shrimp's punch is so powerful it creates tiny bubbles in the water.",
+  "Scotland is said to have 421 words for snow.",
   "A day on Mercury lasts about 59 Earth days.",
-  "Manusher haddi steel er cheye weight onujayi shoktishali hote pare.",
+  "Human bone can be stronger than steel for its weight.",
   "The tongue print of every person is different.",
-  "Kichu turtle tader pichon diye shash nite pare.",
+  "Some turtles can breathe through their rear ends.",
   "The first computer programmer was Ada Lovelace.",
   "A group of porcupines is called a prickle.",
-  "Jellyfish der brain, heart ba haddi nai, tobuo tara shomudre beche ache million bochor dhore.",
-  "The Sahara desert pray puro United States er soman boro.",
-  "Cheetah 0 theke 100 km/h uthte pare pray 3 second e.",
+  "Jellyfish have no brain, heart or bones, yet they have lived in the ocean for millions of years.",
+  "The Sahara desert is almost as big as the entire United States.",
+  "A cheetah can go from 0 to 100 km/h in about 3 seconds.",
   "A cloud can weigh more than a million pounds.",
-  "Manusher chokh pray 10 million color alada korte pare.",
+  "The human eye can distinguish about 10 million colors.",
   "The Great Barrier Reef is the largest living structure on Earth.",
-  "Panda ra diner beshirbhag somoy kheye katay, karon bamboo te calorie kom.",
+  "Pandas spend most of the day eating because bamboo is low in calories.",
   "A single strand of spaghetti is called a spaghetto.",
-  "Bishwer sobcheye chhoto desh Vatican City, matro pray 0.49 square kilometre.",
-  "Octopus ra tader bahu diye taste korte pare.",
+  "The world's smallest country is Vatican City, only about 0.49 square kilometres.",
+  "Octopuses can taste with their arms.",
   "The moon is drifting away from Earth about 3.8 cm per year.",
-  "Manusher mostishko ghumanor somoy o active thake.",
+  "The human brain stays active while you sleep.",
   "A group of owls is called a parliament.",
-  "Kichu gach onno gach ke chemical signal diye bipod somporke sotorko korte pare.",
+  "Some trees can warn other trees about danger using chemical signals.",
   "The first oranges from Southeast Asia were green, not orange.",
-  "Hummingbird pichoneo urte pare.",
+  "Hummingbirds can fly backwards.",
   "A neutron star is so dense that a teaspoon of it would weigh billions of tons.",
-  "Bangladesh er jatiyo fol kathal.",
+  "The national fruit of Bangladesh is the jackfruit.",
   "Sea turtles can navigate using Earth's magnetic field."
 ];
 
@@ -83,7 +83,7 @@ async function apiFact(deps = {}) {
     fetchImpl: deps.fetchImpl
   });
   const text = cleanText(data?.text);
-  if (!text) throw new Error("Fact API theke fact pawa jayni");
+  if (!text) throw new Error("No fact returned from the Fact API");
   return text;
 }
 
@@ -113,7 +113,7 @@ async function run(ctx, deps = {}) {
     return message.reply(formatFact(
       localFact(random),
       "ZK Bot fact list",
-      `ℹ️ API kaj koreni (${safeErrorMessage(err)}), tai local fact dilam.`
+      `ℹ️ API failed (${safeErrorMessage(err)}), so here is a local fact.`
     ));
   }
 }
@@ -134,7 +134,7 @@ module.exports = {
       "Get a random interesting fact from ZK Bot's local list, or try the free Useless Facts API with local fallback.",
     category: "fun",
     guide: {
-      en: "{pn} — random fact\n{pn} api — API theke fact (fallback local)"
+      en: "{pn} — random fact\n{pn} api — fact from API (local fallback)"
     }
   },
 

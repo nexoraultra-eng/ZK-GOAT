@@ -16,35 +16,56 @@
 
 const fs = require("fs-extra");
 const { fetchBuffer, writeBufferToTemp, cleanupFiles } = require("./zkWeb.js");
+const zkHeavy = require("../../../bot/handler/zkHeavy.js");
 
-const CELL_W = 320;
-const CELL_H = 320;
+// v2.9.15 memory guard (Render 512MB OOM 2026-12-18):
+// smaller cells, tighter thumbnail cap, batched fetches,
+// buffers released right after each cell is drawn, and
+// renders serialized through the shared heavy-job queue
+// so a collage never stacks on an ffmpeg mux.
+const CELL_W = 256;
+const CELL_H = 256;
 const GAP = 8;
 const PAD = 8;
-const BADGE_R = 28;
-const BADGE_INSET = 10;
-const PLAY_R = 24;
-const PLAY_INSET = 10;
+const BADGE_R = 24;
+const BADGE_INSET = 8;
+const PLAY_R = 20;
+const PLAY_INSET = 8;
 const BADGE_FILL = "#c1121f";
-const MAX_THUMB_BYTES = 3 * 1024 * 1024;
-const DEFAULT_THUMB_TIMEOUT_MS = 6000;
+const MAX_THUMB_BYTES = 800 * 1024;
+const THUMB_BATCH_SIZE = 3;
+const DEFAULT_THUMB_TIMEOUT_MS = 4000;
 
 const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
 
-// Serialize renders through a 1-deep queue (same approach as
-// the music cover card in zkFca.js) so parallel commands
-// cannot stack canvas surfaces on a small host.
-let renderQueue = Promise.resolve();
+// Serialize renders through the shared heavy-job queue
+// (zkHeavy) so parallel commands cannot stack canvas
+// surfaces — or a canvas surface on an ffmpeg mux — on a
+// small host.
 function enqueueRender(fn) {
-  const run = () => fn();
-  renderQueue = renderQueue.then(run, run);
-  return renderQueue;
+  return zkHeavy.runHeavy("collage", fn);
+}
+
+/** Fetch thumbnails in small batches (memory guard). */
+async function fetchThumbsBatched(items, deps = {}) {
+  const out = [];
+  for (let i = 0; i < items.length; i += THUMB_BATCH_SIZE) {
+    const batch = items.slice(i, i + THUMB_BATCH_SIZE);
+    const fetched = await Promise.all(batch.map(async (item, j) => ({
+      ...item,
+      number: item?.number ?? i + j + 1,
+      buffer: item?.buffer || (await fetchThumbBuffer(item?.url, deps))
+    })));
+    out.push(...fetched);
+    if (i + THUMB_BATCH_SIZE < items.length) await yieldToLoop();
+  }
+  return out;
 }
 
 /**
  * Pure grid layout: LANDSCAPE grid so Messenger's image
  * preview does not crop the collage. 10 items = 5 cols x
- * 2 rows (~1648x664 with 320px cells); 4+ items use
+ * 2 rows (~1328x536 with 256px cells); 4+ items use
  * ceil(n/2) cols x 2 rows; 1-3 items stay a single row.
  * Number badges sit fully inside each cell (inset from
  * the top-left corner) and play badges fully inside the
@@ -189,11 +210,7 @@ function drawPlayBadge(ctx, cell) {
 async function buildNumberedCollage(items, deps = {}) {
   const list = Array.isArray(items) ? items : [];
   const layout = layoutCollage(list.length, deps);
-  const withBuffers = await Promise.all(list.map(async (item, i) => ({
-    ...item,
-    number: item?.number ?? i + 1,
-    buffer: item?.buffer || (await fetchThumbBuffer(item?.url, deps))
-  })));
+  const withBuffers = await fetchThumbsBatched(list, deps);
   const fetched = withBuffers.filter((item) => item.buffer).length;
   const base = { ...layout, fetched, buffers: withBuffers.map((item) => item.buffer || null) };
 
@@ -233,13 +250,22 @@ async function buildNumberedCollage(items, deps = {}) {
         }
         if (item.video) drawPlayBadge(ctx, cell);
         drawNumberBadge(ctx, cell, item.number);
+        // Memory guard: release the thumbnail buffer as
+        // soon as its cell is drawn (kept only when the
+        // encode later fails, so the thumbs fallback in
+        // buildPreviewFiles still has them — see below).
+        item.drawnOk = ok;
         if (i % 4 === 3) await yieldToLoop();
       }
 
       await yieldToLoop();
       const buffer = await new Promise((resolve, reject) => {
-        canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.82 });
+        canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.75 });
       });
+      // Encode succeeded: thumbnail buffers are no longer
+      // needed — release them before returning.
+      for (const item of withBuffers) item.buffer = null;
+      base.buffers = withBuffers.map(() => null);
       return {
         ...base,
         buffer,
@@ -265,11 +291,7 @@ async function buildNumberedCollage(items, deps = {}) {
 async function buildPreviewFiles(items, deps = {}) {
   const list = Array.isArray(items) ? items : [];
   if (!list.length) return { files: [], kind: "none", fetched: 0, drawn: 0 };
-  const withBuffers = await Promise.all(list.map(async (item, i) => ({
-    ...item,
-    number: item?.number ?? i + 1,
-    buffer: item?.buffer || (await fetchThumbBuffer(item?.url, deps))
-  })));
+  const withBuffers = await fetchThumbsBatched(list, deps);
   const fetched = withBuffers.filter((item) => item.buffer).length;
   if (!fetched) return { files: [], kind: "none", fetched: 0, drawn: 0 };
 

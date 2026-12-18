@@ -48,13 +48,13 @@ const QUOTES = [
   { text: "Success is not final, failure is not fatal: it is the courage to continue that counts.", author: "Winston Churchill" },
   { text: "Simplicity is the ultimate sophistication.", author: "Leonardo da Vinci" },
   { text: "Small progress every day beats waiting for a perfect day.", author: "ZK Bot" },
-  { text: "Nijer upor bisshash rakho, poth nijei toiri hobe.", author: "ZK Bot" },
-  { text: "Kosto ashle theme jeo na, sekhan thekei shikha shuru hoy.", author: "ZK Bot" },
-  { text: "Ajker chhoto chesta kalke boro result ante pare.", author: "ZK Bot" },
-  { text: "Mon kharap holeo nijeke chhoto vebona; tumi chesta korcho, etai boro.", author: "ZK Bot" },
-  { text: "Sofolotar shortcut nai, kintu niyomito chesta ache.", author: "ZK Bot" },
-  { text: "Bhalo manush howa o ekta boro achievement.", author: "ZK Bot" },
-  { text: "Nijer somoy ke somman koro, somoy tomake somman dibe.", author: "ZK Bot" }
+  { text: "Believe in yourself, and the path will form itself.", author: "ZK Bot" },
+  { text: "Don't stop when hardship comes; that's where learning begins.", author: "ZK Bot" },
+  { text: "Today's small effort can bring a big result tomorrow.", author: "ZK Bot" },
+  { text: "Even when you feel low, don't think little of yourself; you are trying, and that matters.", author: "ZK Bot" },
+  { text: "There is no shortcut to success, but there is regular effort.", author: "ZK Bot" },
+  { text: "Being a good person is also a big achievement.", author: "ZK Bot" },
+  { text: "Respect your time, and time will respect you.", author: "ZK Bot" }
 ];
 
 function randomQuote(random = Math.random) {

@@ -35,7 +35,7 @@ async function fetchAnimeImage(category, deps = {}) {
     fetchImpl: deps.fetchImpl
   });
   const result = data?.results?.[0];
-  if (!result?.url) throw new Error("Anime image pawa jayni");
+  if (!result?.url) throw new Error("No anime image found");
   return result;
 }
 
@@ -62,7 +62,7 @@ async function run(ctx, deps = {}) {
   const category = parseCategory(args);
   if (!category) {
     return message.reply(simpleBox("Anime Wallpaper", [
-      "Category gulo:",
+      "Categories:",
       CATEGORIES.join(", "),
       "Example: _aniwallpaper neko"
     ], "🌸"));
@@ -86,12 +86,12 @@ async function run(ctx, deps = {}) {
     } catch (err) {
       if (file?.path) await cleanupFiles(file.path, 0);
       return message.reply(formatCaption(category, result, [
-        `⚠️ Image attachment pathate parlam na (${safeErrorMessage(err)}).`,
+        `⚠️ Could not send the image attachment (${safeErrorMessage(err)}).`,
         `Image link: ${result.url}`
       ]));
     }
   } catch (err) {
-    return message.reply(errorBox("Anime Wallpaper", safeErrorMessage(err, "Anime image ante parlam na")));
+    return message.reply(errorBox("Anime Wallpaper", safeErrorMessage(err, "Could not fetch an anime image")));
   }
 }
 

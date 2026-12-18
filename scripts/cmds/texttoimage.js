@@ -20,7 +20,7 @@ function withTimeout(promise, ms, label = "Image server") {
 	let timer;
 	const timeout = new Promise((_, reject) => {
 		timer = setTimeout(() => {
-			const err = new Error(`${label} response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+			const err = new Error(`${label} server took too long to respond (timeout ${Math.round(ms / 1000)}s)`);
 			err.code = "ZK_TIMEOUT";
 			reject(err);
 		}, ms);
@@ -49,7 +49,7 @@ async function generateImage(prompt, deps = {}) {
 	const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true`;
 	// Generation legitimately takes tens of seconds; 60s cap
 	// (was 90s) still leaves the free provider room to finish.
-	return await withTimeout(getBuffer(url, { timeoutMs: deps.bufferTimeoutMs ?? 60000 }), deps.bufferTimeoutMs ?? 60000, "Image banano");
+	return await withTimeout(getBuffer(url, { timeoutMs: deps.bufferTimeoutMs ?? 60000 }), deps.bufferTimeoutMs ?? 60000, "Image generation");
 }
 
 module.exports = {
@@ -91,7 +91,7 @@ module.exports = {
 		if (!prompt)
 			return message.reply(getLang("syntaxError"));
 
-		const waitMsg = await message.reply("🎨 Image banacchi, ektu wait koro...");
+		const waitMsg = await message.reply("🎨 Creating your image, please wait...");
 		const tmpPath = path.join(__dirname, "tmp", `texttoimage_${Date.now()}.jpg`);
 		try {
 			const buffer = await generateImage(prompt);

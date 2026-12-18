@@ -431,7 +431,7 @@ test("music command: native failure downloads BOTH cover and preview with previe
   }
 });
 
-test("music command: total failure ends in the Banglish error box", async () => {
+test("music command: total failure ends in the English error box", async () => {
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -446,7 +446,7 @@ test("music command: total failure ends in the Banglish error box", async () => 
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
   assert.ok(captured.length >= 1);
   assert.match(String(captured[0]), /Music Sticker/);
-  assert.match(String(captured[0]), /Network somosya/);
+  assert.match(String(captured[0]), /Network problem/);
   assert.deepEqual(reactions, ["⏳", "❌"]);
 });
 

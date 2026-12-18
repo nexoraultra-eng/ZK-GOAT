@@ -1,7 +1,7 @@
 {
   "name": "zk-goatbot",
-  "version": "2.9.14",
-  "description": "ZK Bot v2 — Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad: song/video download with music cover stickers, Messenger send effects (ZK FCA), session guard anti-suspend, refreshed APIs and ready hosting configs.",
+  "version": "2.9.15",
+  "description": "ZK Bot v2 \u2014 Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad: song/video download with music cover stickers, Messenger send effects (ZK FCA), session guard anti-suspend, refreshed APIs and ready hosting configs.",
   "main": "index.js",
   "engines": {
     "node": ">=18.0.0",
@@ -59,7 +59,7 @@
     "youtubei.js": "^18.3.0"
   },
   "scripts": {
-    "start": "set NODE_ENV=&& node index.js",
+    "start": "node --max-old-space-size=384 index.js",
     "dev": "set NODE_ENV=development&& node index.js",
     "prod": "set NODE_ENV=production&& node index.js"
   },

@@ -53,7 +53,7 @@ function withTimeout(promise, ms = 20000) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`Moon image server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      const err = new Error(`Moon image server took too long to respond (timeout ${Math.round(ms / 1000)}s)`);
       err.code = "ZK_TIMEOUT";
       reject(err);
     }, ms);
@@ -182,7 +182,7 @@ module.exports = {
 
   onStart: async function ({ args, message }) {
     const date = parseDate(args[0]);
-    if (!date) return message.reply("🌙 Sothik date dao DD/MM/YYYY format e.\nExample: /moon 17/12/2026");
+    if (!date) return message.reply("🌙 Enter a valid date in DD/MM/YYYY format.\nExample: /moon 17/12/2026");
 
     const { age, illumination, phaseIndex, name } = moonPhase(date);
     const dateText = date.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
@@ -194,7 +194,7 @@ module.exports = {
 
     let moonBuffer = await fetchPhaseImage(phaseIndex);
     if (!moonBuffer) moonBuffer = drawLocalMoon(age, illumination);
-    if (!moonBuffer) return message.reply(msg + "\n\n⚠️ Moon image ante parlam na, kintu phase info upore dilam.");
+    if (!moonBuffer) return message.reply(msg + "\n\n⚠️ Could not fetch the moon image, but the phase info is above.");
 
     const tmpPath = path.join(__dirname, "tmp", `moon_${Date.now()}.png`);
     try {
@@ -208,7 +208,7 @@ module.exports = {
       await fs.writeFile(tmpPath, finalBuffer);
       await message.reply({ body: msg, attachment: fs.createReadStream(tmpPath) });
     } catch (err) {
-      await message.reply(msg + `\n\n⚠️ Image pathate problem: ${err.message || err}`);
+      await message.reply(msg + `\n\n⚠️ Could not send the image: ${err.message || err}`);
     } finally {
       await fs.remove(tmpPath).catch(() => {});
     }

@@ -40,7 +40,7 @@ async function fetchMeme(deps = {}) {
   const safe = results.find((d) => isSafeMeme(d));
   if (safe) return safe;
   const anyUrl = results.some((d) => d?.url);
-  throw new Error(anyUrl ? "SFW meme pawa jayni, abar try koro" : "Meme pawa jayni");
+  throw new Error(anyUrl ? "No SFW meme found, try again" : "No meme found");
 }
 
 function formatCaption(meme, noteLines = []) {
@@ -77,12 +77,12 @@ async function run(ctx, deps = {}) {
     } catch (err) {
       if (file?.path) await cleanupFiles(file.path, 0);
       return message.reply(formatCaption(meme, [
-        `⚠️ Image attachment pathate parlam na (${safeErrorMessage(err)}).`,
+        `⚠️ Could not send the image attachment (${safeErrorMessage(err)}).`,
         `Image link: ${meme.url}`
       ]));
     }
   } catch (err) {
-    return message.reply(errorBox("Meme", safeErrorMessage(err, "Meme ante parlam na")));
+    return message.reply(errorBox("Meme", safeErrorMessage(err, "Could not fetch a meme")));
   }
 }
 

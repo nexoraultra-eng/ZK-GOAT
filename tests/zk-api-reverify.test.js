@@ -148,7 +148,7 @@ test("translate: long-prompt GET failure falls to a short-prompt GET", async () 
   assert.equal(result.text, "হ্যালো বন্ধু");
 });
 
-test("translate: every source failing still replies a Banglish error box", async () => {
+test("translate: every source failing still replies an English error box", async () => {
   const replies = [];
   const message = { reply: async (payload) => { replies.push(payload); return { messageID: "r1" }; } };
   const fetchImpl = async () => textRes(503, "down");
@@ -157,7 +157,7 @@ test("translate: every source failing still replies a Banglish error box", async
     { fetchImpl, sleep: noSleep }
   );
   assert.equal(replies.length, 1);
-  assert.match(String(replies[0]), /Translate korte parlam na/);
+  assert.match(String(replies[0]), /Could not translate/);
 });
 
 // ---------------- gpt ----------------
@@ -225,7 +225,7 @@ test("gpt: a hung provider call hits the deadline instead of hanging", async () 
         httpGetText: never
       }
     ),
-    /timeout|deri koreche/i
+    /timeout|took too long/i
   );
 });
 
@@ -335,7 +335,7 @@ test("sticker: sendStickerSafe passes the pack id + emoji fallback through", asy
   assert.equal(replies.length, 0);
 });
 
-test("sticker: a rethrown send error replies a Banglish error box (no silence)", async () => {
+test("sticker: a rethrown send error replies an English error box (no silence)", async () => {
   const replies = [];
   await sticker._test.sendStickerSafe(
     {
@@ -346,7 +346,7 @@ test("sticker: a rethrown send error replies a Banglish error box (no silence)",
     { sendSticker: async () => { throw new Error("checkpoint"); } }
   );
   assert.equal(replies.length, 1);
-  assert.match(String(replies[0]), /Sticker pathate parlam na/);
+  assert.match(String(replies[0]), /Could not send the sticker/);
 });
 
 test("sticker: fetchThumbBuffer returns bytes on 200, null on 404, passes a signal", async () => {

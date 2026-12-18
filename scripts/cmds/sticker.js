@@ -26,8 +26,8 @@ async function sendStickerSafe({ api, message, event, pack }, deps = {}) {
     return await send({ api, message, event, stickerId: pack.id, fallbackEmoji: pack.emoji });
   } catch (err) {
     return message.reply(simpleBox("Sticker", [
-      `Sticker pathate parlam na (${err?.message || err}).`,
-      `${pack.emoji} — session thik hole abar try koro.`
+      `Could not send the sticker (${err?.message || err}).`,
+      `${pack.emoji} — try again when the session is OK.`
     ], "❌"));
   }
 }
@@ -86,12 +86,12 @@ module.exports = {
 
     if (sub === "cover") {
       const keyword = args.slice(1).join(" ").trim();
-      if (!keyword) return message.reply(simpleBox("Music Cover", ["Song er naam dao:", "/sticker cover <song name>"], "💿"));
+      if (!keyword) return message.reply(simpleBox("Music Cover", ["Enter a song name:", "/sticker cover <song name>"], "💿"));
 
-      const waitMsg = await message.reply(simpleBox("Music Cover", [`💿 "${keyword}" er cover sticker banacchi...`]));
+      const waitMsg = await message.reply(simpleBox("Music Cover", [`💿 Making a cover sticker for "${keyword}"...`]));
       try {
         const results = await zkMedia.searchYouTube(keyword, 1);
-        if (!results.length) throw new Error("Song pawa jayni");
+        if (!results.length) throw new Error("Song not found");
         const song = results[0];
 
         let thumbBuffer = null;
@@ -117,7 +117,7 @@ module.exports = {
               body: simpleBox("Music Cover Sticker", [
                 `🎵 ${song.title}`,
                 ...(song.channel ? [`🎤 ${song.channel}`] : []),
-                `Gaan shunte: /sing ${song.title}`
+                `Listen: /sing ${song.title}`
               ], "💿"),
               attachment: fs.createReadStream(tmpPath)
             });
@@ -134,7 +134,7 @@ module.exports = {
             await message.reply({
               body: simpleBox(song.title, [
                 ...(song.channel ? [`🎤 ${song.channel}`] : []),
-                `Gaan shunte: /sing ${song.title}`
+                `Listen: /sing ${song.title}`
               ], "💿"),
               attachment: fs.createReadStream(tmpPath)
             });
@@ -148,7 +148,7 @@ module.exports = {
           ], "💿"));
         }
       } catch (err) {
-        await message.reply(simpleBox("Music Cover", [`Cover sticker banate parlam na: ${err.message || err}`], "❌"));
+        await message.reply(simpleBox("Music Cover", [`Could not make the cover sticker: ${err.message || err}`], "❌"));
       } finally {
         if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
       }
@@ -161,7 +161,7 @@ module.exports = {
       return;
     }
 
-    return message.reply(simpleBox("Stickers", ["Ei sticker ta nai. List dekhte: /sticker list"], "❌"));
+    return message.reply(simpleBox("Stickers", ["That sticker does not exist. See the list: /sticker list"], "❌"));
   },
 
   _test: { sendStickerSafe, fetchThumbBuffer, STICKER_PACKS }

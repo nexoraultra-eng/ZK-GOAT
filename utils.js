@@ -421,7 +421,9 @@ function message(api, event) {
 				}
 			}
 		},
-		unsend: async (messageID, callback) => await api.unsendMessage(messageID, callback),
+		unsend: async (messageID, callback) => api.__zkUnsendThreadAware
+			? await api.unsendMessage(messageID, event.threadID, callback)
+			: await api.unsendMessage(messageID, callback),
 		reaction: async (emoji, messageID, callback) => {
 			try {
 				zkMarkSessionOnline();

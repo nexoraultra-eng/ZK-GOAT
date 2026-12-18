@@ -77,14 +77,14 @@ async function onStart({ message, role, args = [], commandName, event, threadsDa
 
   if (setGlobal) {
     if (role < 2) {
-      return message.reply("❌ Global prefix sudhu bot admin change korte parbe.");
+      return message.reply("❌ Only a bot admin can change the global prefix.");
     }
     global.GoatBot.config.prefix = newPrefix;
     fs.writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
     return message.reply(prefixCard(event.threadID));
   }
 
-  const info = await message.reply("Ei message e react dao group prefix change confirm korte.");
+  const info = await message.reply("React to this message to confirm the group prefix change.");
   if (info?.messageID && global.GoatBot?.onReaction) {
     global.GoatBot.onReaction.set(info.messageID, {
       commandName,

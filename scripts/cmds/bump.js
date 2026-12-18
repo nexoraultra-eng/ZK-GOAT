@@ -48,15 +48,15 @@ function classifyError(err) {
 function errorHint(cls) {
   switch (cls) {
     case "checkpoint":
-      return "Facebook checkpoint diyecche — admin ke app e approve korte bolo.";
+      return "Facebook gave a checkpoint — ask an admin to approve it in the app.";
     case "auth":
-      return "Bot er session problem — ektu pore abar try koro.";
+      return "Bot session problem — try again in a bit.";
     case "rate-limit":
-      return "Facebook rate limit diyecche — kichukkhon pore try koro.";
+      return "Facebook rate limit — try again later.";
     case "network":
-      return "Network problem — ektu pore abar try koro.";
+      return "Network problem — try again in a bit.";
     default:
-      return "Ektu pore abar try koro.";
+      return "Try again in a bit.";
   }
 }
 
@@ -87,9 +87,9 @@ function usageBox() {
     sections: [
       {
         lines: [
-          "Je message ta bump korte chao, shetay reply diye _bump dao — message ta chat er niche chole ashbe.",
-          { label: "_bump", value: "reply kora message bump" },
-          { label: "_bump <text>", value: "bump er sathe nijer text" }
+          "Reply to the message you want to bump with _bump — it will move to the bottom of the chat.",
+          { label: "_bump", value: "bump the replied message" },
+          { label: "_bump <text>", value: "bump with your own text" }
         ]
       }
     ]
@@ -124,7 +124,7 @@ async function fallbackBump(ctx, bumpText, deps = {}) {
       if (list.length === 0) throw new Error("no attachment streams");
       form.attachment = list.length === 1 ? list[0] : list;
     } catch (_) {
-      if (!form.body) form.body = "(bump: attachment ta abar pathano jayni)";
+      if (!form.body) form.body = "(bump: attachment could not be resent)";
     }
   }
 
@@ -148,7 +148,7 @@ async function run(ctx, deps = {}) {
         zkBox({
           title: "Bump Cooldown",
           icon: "⏳",
-          sections: [{ lines: [`Aro ${Math.max(1, Math.ceil(waitMs / 1000))}s wait koro, tarpor abar bump korte parbe.`] }]
+          sections: [{ lines: [`Wait ${Math.max(1, Math.ceil(waitMs / 1000))}s more, then you can bump again.`] }]
         })
       );
     }
@@ -186,7 +186,7 @@ async function run(ctx, deps = {}) {
     }
 
     if (!bumped)
-      return message.reply(errorBox("Bump", `Bump kora jayni. ${errorHint("unknown")}`));
+      return message.reply(errorBox("Bump", `Bump failed. ${errorHint("unknown")}`));
 
     // Bump nijei niche dekha jay — extra confirmation message
     // na diye sudhu reaction.
@@ -195,7 +195,7 @@ async function run(ctx, deps = {}) {
     }
     return { bumped: true, via };
   } catch (err) {
-    return message.reply(errorBox("Bump", `Bump kora jayni. ${errorHint(classifyError(err))}`));
+    return message.reply(errorBox("Bump", `Bump failed. ${errorHint(classifyError(err))}`));
   }
 }
 
@@ -207,7 +207,7 @@ module.exports = {
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
-    shortDescription: "Reply kora message chat er niche bump kore",
+    shortDescription: "Bump a replied message to the bottom of the chat",
     longDescription:
       "Reply to any message with _bump to bring it back to the bottom of the chat (Messenger Bump). _bump <text> adds your own text. Uses the Lightspeed wire bump when available and falls back to a quote re-send that looks the same.",
     category: "box chat",

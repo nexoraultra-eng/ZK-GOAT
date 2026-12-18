@@ -176,7 +176,7 @@ test("downloadWithSources: audio falls back to MP4 backup after API + ytdl fail"
   assert.ok(result.sendPath.endsWith(".mp4"));
 });
 
-test("downloadWithSources: all sources fail -> aggregate error with per-source Banglish reasons", async () => {
+test("downloadWithSources: all sources fail -> aggregate error with per-source English reasons", async () => {
   const deps = {
     ...failingThirdParty(403),
     resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp3" }),
@@ -198,16 +198,16 @@ test("downloadWithSources: all sources fail -> aggregate error with per-source B
       assert.match(err.message, /Piped server/);
       assert.match(err.message, /Invidious server/);
       assert.match(err.message, /Cobalt server/);
-      assert.match(err.message, /Gaaner server/);
+      assert.match(err.message, /Song server/);
       assert.match(err.message, /YouTube direct/);
       assert.match(err.message, /Video backup/);
       const box = zkMedia.downloadErrorBox("audio", err);
-      assert.match(box, /Sob source try korechi/);
+      assert.match(box, /Tried all sources/);
       assert.match(box, /Piped server/);
       assert.match(box, /Invidious server/);
-      assert.match(box, /server block koreche \(403\)/);
-      assert.match(box, /network somosya/);
-      assert.match(box, /abar try koro/);
+      assert.match(box, /server blocked the request \(403\)/);
+      assert.match(box, /network problem/);
+      assert.match(box, /[Tt]ry again/);
       assert.doesNotMatch(box, /An error occurred/);
       return true;
     }
@@ -280,11 +280,11 @@ test("downloadToFile: 403 surfaces as err.status and leaves no partial file", as
 
 // ---------- shortReason ----------
 
-test("shortReason: maps statuses to plain Banglish", () => {
+test("shortReason: maps statuses to plain English", () => {
   assert.match(zkMedia.shortReason(httpErr(403)), /block/);
   assert.match(zkMedia.shortReason(httpErr(410)), /expire/);
   assert.match(zkMedia.shortReason(new Error("HTTP 503")), /server error/);
-  assert.match(zkMedia.shortReason(new Error("File too large (30MB)")), /boro/);
+  assert.match(zkMedia.shortReason(new Error("File too large (30MB)")), /too large/);
 });
 
 // ---------- Piped / Invidious / Cobalt parsing + download ----------
@@ -376,7 +376,7 @@ test("downloadViaInvidious: HTML bot-check page is rejected, next candidate wins
   }
 });
 
-test("downloadViaCobalt: tunnel URL downloads as MP3; login error maps to Banglish", async () => {
+test("downloadViaCobalt: tunnel URL downloads as MP3; login error maps to English", async () => {
   const dest = tmpDest();
   const deps = {
     cobaltInstances: ["https://cobalt.example"],
@@ -395,10 +395,10 @@ test("downloadViaCobalt: tunnel URL downloads as MP3; login error maps to Bangli
   } finally {
     fs.rmSync(dest, { force: true });
   }
-  assert.match(zkMedia.shortReason(new Error("error.api.youtube.login")), /login chaiche/);
+  assert.match(zkMedia.shortReason(new Error("error.api.youtube.login")), /requires login/);
   assert.match(
     zkMedia.shortReason(new Error("SignInConfirmNotBotException: Sign in to confirm that you're not a bot")),
-    /bot bole block/
+    /blocked it as a bot/
   );
 });
 
@@ -456,7 +456,7 @@ test("searchYouTube: YouTube scrape 429 never surfaces when Piped search works",
   assert.equal(results[0].time, "3:33");
 });
 
-test("searchYouTube: Piped fail falls to Invidious; all fail -> Banglish search box", async () => {
+test("searchYouTube: Piped fail falls to Invidious; all fail -> English search box", async () => {
   const deps = {
     pipedSearch: async () => { throw httpErr(500); },
     invidiousInstances: ["https://inv.example"],
@@ -478,10 +478,10 @@ test("searchYouTube: Piped fail falls to Invidious; all fail -> Banglish search 
     (err) => {
       assert.equal(err.failures.length, 3);
       const box = zkMedia.searchErrorBox("audio", err);
-      assert.match(box, /Search fail hoise/);
+      assert.match(box, /Search failed/);
       assert.match(box, /Piped server/);
       assert.match(box, /Invidious server/);
-      assert.match(box, /beshi request/);
+      assert.match(box, /rate limited/);
       assert.doesNotMatch(box, /An error occurred/);
       return true;
     }
@@ -519,7 +519,7 @@ test("getVideoInfo: Piped 500 falls to Invidious metadata", async () => {
 
 // ---------- ytb: same chain, same Banglish boxes ----------
 
-test("ytb: search 429 path and download all-fail both reply with Banglish boxes", async () => {
+test("ytb: search 429 path and download all-fail both reply with English boxes", async () => {
   global.utils = {
     getStreamFromURL: async () => null,
     downloadFile: async () => {},
@@ -546,21 +546,21 @@ test("ytb: search 429 path and download all-fail both reply with Banglish boxes"
   try {
     // Search: every source fails (scrape-style 429 included).
     zkMedia.searchYouTube = async () => {
-      const err = new Error("Sob search source fail hoise");
+      const err = new Error("All search sources failed");
       err.failures = [
         { label: "Piped server", reason: "server error (502)" },
-        { label: "Invidious server", reason: "server block koreche (403)" },
-        { label: "YouTube direct", reason: "beshi request, server thamiye diyeche (429)" }
+        { label: "Invidious server", reason: "server blocked the request (403)" },
+        { label: "YouTube direct", reason: "rate limited by the server (429)" }
       ];
       throw err;
     };
     await ytb.onStart({ args: ["-a", "gaan"], message, event: { senderID: "u1" }, commandName: "ytb", getLang });
-    assert.match(replies.at(-1), /Search fail hoise/);
+    assert.match(replies.at(-1), /Search failed/);
     assert.match(replies.at(-1), /Piped server/);
     assert.doesNotMatch(replies.at(-1), /An error occurred/);
 
     // Download: user picks result 1, info resolves, every download
-    // source fails -> Banglish box, never the raw upstream string.
+    // source fails -> English box, never the raw upstream string.
     zkMedia.getVideoInfo = async () => ({
       videoId: "abc12345678",
       title: "Gaan",
@@ -573,13 +573,13 @@ test("ytb: search 429 path and download all-fail both reply with Banglish boxes"
       channel: { id: "", name: "Ch", thumbnails: [], subscriberCount: 0 }
     });
     zkMedia.downloadWithSources = async () => {
-      const err = new Error("Sob download source fail hoise");
+      const err = new Error("All download sources failed");
       err.failures = [
-        { label: "Piped server", reason: "server block koreche (403)" },
-        { label: "Invidious server", reason: "network somosya" },
-        { label: "Cobalt server", reason: "YouTube login chaiche" },
-        { label: "Gaaner server (MP3 API)", reason: "download link dey ni" },
-        { label: "YouTube direct", reason: "beshi request, server thamiye diyeche (429)" }
+        { label: "Piped server", reason: "server blocked the request (403)" },
+        { label: "Invidious server", reason: "network problem" },
+        { label: "Cobalt server", reason: "YouTube requires login" },
+        { label: "Song server (MP3 API)", reason: "no download link returned" },
+        { label: "YouTube direct", reason: "rate limited by the server (429)" }
       ];
       throw err;
     };
@@ -591,7 +591,7 @@ test("ytb: search 429 path and download all-fail both reply with Banglish boxes"
       getLang
     });
     const box = replies.at(-1);
-    assert.match(box, /Download fail hoise/);
+    assert.match(box, /Download failed/);
     assert.match(box, /Piped server/);
     assert.match(box, /Invidious server/);
     assert.match(box, /Cobalt server/);
@@ -903,19 +903,19 @@ test("fetchAndSend audioAsVideo fallback: still one message, one-line caption", 
     deps
   );
   assert.equal(events.length, 1);
-  assert.equal(events[0].body, "🎵 Gaan (video hishebe pathalam)");
+  assert.equal(events[0].body, "🎵 Gaan (sent as video)");
   assert.ok(!events[0].body.includes("\n"), "caption is one line");
 });
 
-test("fetchAndSend: download failure sends nothing, reacts ❌, rethrows for the Banglish box", async () => {
+test("fetchAndSend: download failure sends nothing, reacts ❌, rethrows for the English box", async () => {
   const events = [];
   const reactions = [];
   const deps = {
     downloadWithSources: async () => {
-      const err = new Error("Sob download source fail hoise");
+      const err = new Error("All download sources failed");
       err.failures = [
-        { label: "Piped server", reason: "server block koreche (403)" },
-        { label: "Invidious server", reason: "network somosya" }
+        { label: "Piped server", reason: "server blocked the request (403)" },
+        { label: "Invidious server", reason: "network problem" }
       ];
       throw err;
     }
@@ -933,7 +933,7 @@ test("fetchAndSend: download failure sends nothing, reacts ❌, rethrows for the
   assert.equal(events.length, 0, "no progress/cover/media message on failure");
   assert.deepEqual(reactions, ["⏳", "❌"]);
   const box = zkMedia.downloadErrorBox("audio", caught);
-  assert.match(box, /Download fail hoise/);
+  assert.match(box, /Download failed/);
   assert.match(box, /Piped server/);
 });
 

@@ -63,13 +63,13 @@ function classifyError(err) {
 function errorLine(err) {
   const cls = classifyError(err);
   const hints = {
-    auth: "Facebook session problem hote pare — /guard diye check koro.",
-    checkpoint: "Facebook checkpoint ache — bot account e login kore verify koro.",
-    network: "Network problem — ektu pore abar try koro.",
-    "rate-limit": "Facebook rate limit diyeche — kichukkhon pore try koro.",
-    unknown: "Abar try koro; bar bar hole bot restart dao."
+    auth: "Possible Facebook session problem — check with /guard.",
+    checkpoint: "Facebook checkpoint — log in to the bot account and verify.",
+    network: "Network problem — try again in a bit.",
+    "rate-limit": "Facebook rate limit — try again later.",
+    unknown: "Try again; if it keeps happening, restart the bot."
   };
-  return simpleBox("Pending", [`Kaj ta holo na [${cls}]. ${hints[cls] || hints.unknown}`], "❌");
+  return simpleBox("Pending", [`Failed [${cls}]. ${hints[cls] || hints.unknown}`], "❌");
 }
 
 // Promisify a callback-or-promise FCA call without trusting it.
@@ -129,21 +129,21 @@ async function fetchPendingThreads(api) {
 
 function formatList(threads, prefix) {
   if (!threads.length) {
-    return simpleBox("Pending", ["Pending folder faka — kono message request nai. ✅"], "📥");
+    return simpleBox("Pending", ["Pending folder is empty — no message requests. ✅"], "📥");
   }
   return zkBox({
     title: `Pending message requests (${threads.length})`,
     icon: "📥",
     sections: [
       {
-        lines: threads.map((t, i) => `${i + 1}. ${t.name} — ${t.count} jon [${t.folder}]`)
+        lines: threads.map((t, i) => `${i + 1}. ${t.name} — ${t.count} members [${t.folder}]`)
       },
       {
         lines: [
-          { text: "💬 Reply diye number dao — approve hoye jabe (reject korte: reject <number>)", raw: true },
+          { text: "💬 Reply with a number to approve (to reject: reject <number>)", raw: true },
           { text: `✅ Direct: ${prefix}pending approve <number>`, raw: true },
           { text: `🚫 Direct: ${prefix}pending reject <number>`, raw: true },
-          "⏳ List ta 5 minute valid — erpor abar /pending dao."
+          "⏳ This list is valid for 5 minutes — run /pending again after that."
         ]
       }
     ]
@@ -218,13 +218,13 @@ async function performAction(api, thread, accept) {
 
 function confirmationLine(thread, accept) {
   return accept
-    ? simpleBox("Pending", [`Approved: "${thread.name}" ekhon inbox e ache. Bot ekhon oi thread e reply dite parbe.`], "✅")
-    : simpleBox("Pending", [`Rejected: "${thread.name}" pending theke soriye deya hoyeche.`], "🚫");
+    ? simpleBox("Pending", [`Approved: "${thread.name}" is now in the inbox. The bot can now reply in that thread.`], "✅")
+    : simpleBox("Pending", [`Rejected: "${thread.name}" has been removed from pending.`], "🚫");
 }
 
 async function resolveThread(api, senderID, indexArg) {
   const n = parseInt(indexArg, 10);
-  if (!Number.isInteger(n) || n < 1) return { error: simpleBox("Pending", ["Sothik number dao. Example: /pending approve 1"], "❌") };
+  if (!Number.isInteger(n) || n < 1) return { error: simpleBox("Pending", ["Enter a valid number. Example: /pending approve 1"], "❌") };
   let threads = getCachedList(senderID);
   if (!threads) {
     threads = await fetchPendingThreads(api);
@@ -232,7 +232,7 @@ async function resolveThread(api, senderID, indexArg) {
   }
   const thread = threads[n - 1];
   if (!thread) {
-    return { error: simpleBox("Pending", [{ text: `${n} number e kono thread nai (mot ${threads.length} ta). /pending diye list ta abar dekho.`, raw: true }], "❌") };
+    return { error: simpleBox("Pending", [{ text: `No thread at number ${n} (total ${threads.length}). Run /pending to see the list again.`, raw: true }], "❌") };
   }
   return { thread };
 }
@@ -255,9 +255,9 @@ module.exports = {
     guide: {
       en:
         "{pn} — pending thread list\n" +
-        "List e reply diye number dile approve (reject korte: reject <number>)\n" +
-        "{pn} approve <number> — thread ta inbox e nao\n" +
-        "{pn} reject <number> — thread ta reject koro"
+        "Reply to the list with a number to approve (to reject: reject <number>)\n" +
+        "{pn} approve <number> — move the thread to the inbox\n" +
+        "{pn} reject <number> — reject the thread"
     }
   },
 
@@ -271,7 +271,7 @@ module.exports = {
         const { thread, error } = await resolveThread(api, event.senderID, args[1]);
         if (error) return message.reply(error);
         if (typeof api.handleMessageRequest !== "function") {
-          return message.reply(simpleBox("Pending", ["Ei engine e message request handle korar API nai."], "❌"));
+          return message.reply(simpleBox("Pending", ["This engine has no API to handle message requests."], "❌"));
         }
         await performAction(api, thread, accept);
         listCache.delete(String(event.senderID));
@@ -281,7 +281,7 @@ module.exports = {
 
       if (sub && sub !== "list") {
         return message.reply(simpleBox("Usage:", [
-          `${prefix}pending — list dekho`,
+          `${prefix}pending — show the list`,
           `${prefix}pending approve <number>`,
           `${prefix}pending reject <number>`
         ], "❓"));
@@ -301,12 +301,12 @@ module.exports = {
 
     const owner = Reply.author;
     if (String(event.senderID) !== String(owner)) {
-      return message.reply(simpleBox("Pending", ["Shudhu admin approve korte parbe — jini list ta ber korechen, tini reply dilei hobe."], "⚠️"));
+      return message.reply(simpleBox("Pending", ["Only an admin can approve — the admin who opened the list must reply."], "⚠️"));
     }
 
     if (Reply.at && Date.now() - Reply.at > CACHE_TTL_MS) {
       clearListReply(event.threadID, owner, Reply.messageID);
-      return message.reply(simpleBox("Pending", [`List ta expire hoye geche. ${prefix}pending diye abar list dao.`], "⏳"));
+      return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
     }
 
     const threads = Array.isArray(Reply.threads) && Reply.threads.length
@@ -314,12 +314,12 @@ module.exports = {
       : getCachedList(owner);
     if (!threads || !threads.length) {
       clearListReply(event.threadID, owner, Reply.messageID);
-      return message.reply(simpleBox("Pending", [`List ta expire hoye geche. ${prefix}pending diye abar list dao.`], "⏳"));
+      return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
     }
 
     const thread = threads[parsed.n - 1];
     if (!thread) {
-      return message.reply(simpleBox("Pending", [{ text: `${parsed.n} number e kono thread nai (mot ${threads.length} ta). List er number diye reply dao.`, raw: true }], "❌"));
+      return message.reply(simpleBox("Pending", [{ text: `No thread at number ${parsed.n} (total ${threads.length}). Reply with a number from the list.`, raw: true }], "❌"));
     }
 
     const accept = parsed.action === "approve";
@@ -338,7 +338,7 @@ module.exports = {
       const remaining = await fetchPendingThreads(api);
       cacheList(owner, remaining);
       if (!remaining.length) {
-        return message.reply(simpleBox("Pending", ["Ar kono pending request nai. ✅"], "📥"));
+        return message.reply(simpleBox("Pending", ["No more pending requests. ✅"], "📥"));
       }
       const sent = await message.reply(formatList(remaining, prefix));
       registerListReply(sent, event, remaining);

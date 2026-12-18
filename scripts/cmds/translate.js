@@ -22,7 +22,7 @@ async function timedFetch(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, fetch
 		return await fetchFn(url, { ...options, signal: options.signal || controller?.signal });
 	} catch (err) {
 		if (err?.name === "AbortError") {
-			const timeoutErr = new Error(`Translate server response dite deri koreche (timeout ${Math.round(timeoutMs / 1000)}s)`);
+			const timeoutErr = new Error(`Translate server took too long to respond (timeout ${Math.round(timeoutMs / 1000)}s)`);
 			timeoutErr.code = "ZK_TIMEOUT";
 			throw timeoutErr;
 		}
@@ -138,7 +138,7 @@ module.exports = {
 		try {
 			await translateAndSendMessage(content, langCodeTrans, message, getLang);
 		} catch (_) {
-			return message.reply(errorBox("Translate", "Translate korte parlam na. Ektu pore abar try koro."));
+			return message.reply(errorBox("Translate", "Could not translate. Try again in a bit."));
 		}
 	},
 
@@ -303,8 +303,8 @@ async function translateAndSendMessage(content, langCodeTrans, message, getLang,
 		return message.reply(`${text}\n\n${getLang("translateTo", lang, langCodeTrans)}`);
 	} catch (err) {
 		const reason = err?.code === "ZK_TIMEOUT"
-			? "Translate server response dite deri koreche (timeout). Ektu pore abar try koro."
-			: `Translate korte parlam na (${err?.message || err}). Server busy/block koreche hote pare — ektu pore abar try koro.`;
+			? "Translate server took too long to respond (timeout). Try again in a bit."
+			: `Could not translate (${err?.message || err}). The server may be busy/blocking — try again in a bit.`;
 		return message.reply(errorBox("Translate", reason));
 	}
 }

@@ -11,7 +11,7 @@ async function downloadWithFallback(videoId, type, dest, maxSize) {
 	return zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
 }
 
-// Every ytb failure goes through the shared Banglish error boxes
+// Every ytb failure goes through the shared English error boxes
 // (source list + plain reasons). Raw upstream strings like
 // "An error occurred: HTTP 429" must never reach the user.
 function errorBoxFor(type, err) {
@@ -243,7 +243,7 @@ async function handle({ type, infoVideo, message, getLang }) {
 async function search(keyWord) {
 	// Shared resilient search: Piped -> Invidious -> youtube.com
 	// scrape. The aggregate error keeps every source's reason so the
-	// Banglish search box can list them (a bare scrape 429 used to
+	// English search box can list them (a bare scrape 429 used to
 	// reach the user raw).
 	const found = await zkMedia.searchYouTube(keyWord, 6);
 	return found.map(v => ({
