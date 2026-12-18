@@ -5,7 +5,7 @@
 
 const { simpleBox } = require("./assets/zkBox.js");
 
-// "-" alive check: exact "-" message -> one short reply
+// "-"/"_" alive check: exact "-" or "_" message -> one short reply
 const ONCE_GUARD_MS = 30 * 1000;
 const THREAD_COOLDOWN_MS = 10 * 1000;
 const seenDash = new Map(); // messageID -> timestamp
@@ -38,7 +38,9 @@ function threadCoolingDown(threadID, now = Date.now()) {
 }
 
 async function onChat({ event, message }) {
-  if (!event?.body || String(event.body).trim() !== "-") return;
+  if (!event?.body) return;
+  const body = String(event.body).trim();
+  if (body !== "-" && body !== "_") return;
   if (seenRecently(event.messageID)) return;
   if (threadCoolingDown(event.threadID)) return;
   return () => message.reply("✅ ZK Bot is online");
@@ -72,7 +74,7 @@ module.exports = {
     longDescription: "Measure how fast the bot replies and show how long it has been running.",
     category: "info",
     guide: {
-      en: "{pn} — check bot speed and uptime\nSend \"-\" alone — quick alive check"
+      en: "{pn} — check bot speed and uptime\nSend \"-\" or \"_\" alone — quick alive check"
     }
   },
 

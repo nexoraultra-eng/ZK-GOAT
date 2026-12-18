@@ -31,8 +31,18 @@ test("'-' with surrounding spaces still counts (trimmed)", async () => {
   assert.deepEqual(replies, ["✅ ZK Bot is online"]);
 });
 
+test("exact '_' gets the online reply", async () => {
+  const replies = await runChat({ body: "_", messageID: "u1", threadID: "tu1" });
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
+test("'_' with surrounding spaces still counts (trimmed)", async () => {
+  const replies = await runChat({ body: "  _  ", messageID: "u2", threadID: "tu2" });
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
 test("'- hello' and other text get no reply", async () => {
-  for (const [i, body] of ["- hello", "hello -", "--", "", "ping"].entries()) {
+  for (const [i, body] of ["- hello", "hello -", "--", "__", "_h", "_ hello", "", "ping"].entries()) {
     const replies = await runChat({ body, messageID: `mx${i}`, threadID: `tx${i}` });
     assert.deepEqual(replies, [], `body=${JSON.stringify(body)}`);
   }
@@ -75,4 +85,5 @@ test("_ping command config is unchanged", () => {
   assert.deepEqual(ping.config.aliases, ["speed"]);
   assert.equal(typeof ping.onStart, "function");
   assert.equal(typeof ping.onChat, "function");
+  assert.match(ping.config.guide.en, /"-" or "_"/);
 });

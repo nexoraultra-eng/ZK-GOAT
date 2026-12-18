@@ -1,5 +1,9 @@
 # ZK Bot Changelog
 
+## v2.9.19 — "_" alive check too (2026-12-18)
+
+- The alive-check trigger now also fires on "_" alone (the prefix by itself), not just "-": live logs showed ZK Zihad sends "_" to check the bot. Exact trimmed "-" or "_" → "✅ ZK Bot is online" with the same 30s per-message dedupe and 10s per-thread cooldown. "__", "_h" and other text do nothing.
+
 ## v2.9.18 — "-" alive check (2026-12-18)
 
 - Sending exactly "-" in any chat now gets a one-line reply "✅ ZK Bot is online" (onChat trigger in ping.js), so ZK Zihad can confirm the bot is alive at a glance. Exact match only ("- hello" does nothing), 30s per-message dedupe, and a 10s per-thread cooldown prevent spam loops. The whitelist gate covers onChat, so non-admins stay blocked while WL is on. `_ping` is unchanged.
