@@ -1,5 +1,32 @@
 # ZK Bot Changelog
 
+## v2.9.11 — Landscape preview collages (2026-12-18)
+
+- **Collage geometry fixed for Messenger cropping.** The
+  v2.9.10 collage was a tall 2×5 grid (824×2048); Messenger's
+  preview cropped it so numbers 1–2 were cut off (live
+  screenshots 18:48–18:49). `zkCollage.js` now builds a
+  **landscape** grid: 10 items = **5 cols × 2 rows, 320×320
+  cells, 1648×664 JPEG** (pad 8, gap 8). Fewer items adapt:
+  1–3 items stay a single row; 4+ items use ceil(n/2) cols ×
+  2 rows (4→2×2, 5→3×2, 9→5×2), so the collage is never
+  taller than 2 rows.
+- **Badges fully inside cells:** number badges are now
+  radius 28px, inset 10px from the cell's top-left corner
+  (digit font scaled to the radius), so the whole circle
+  sits inside its cell and inside the canvas — nothing is
+  clipped. Play badges moved to radius 24px, inset 10px
+  from the bottom-right corner, also fully inside the cell.
+  Placeholder ("No preview") text scales with the 320px cell.
+- Applies to both Pinterest (image + `-v` poster) and TikTok
+  cover collages via the shared helper; list text, reply-number
+  flow, "next" paging, and send fallbacks are unchanged.
+- Tests: `tests/zk-pinterest-collage-v2910.test.js` updated —
+  landscape dimensions (width > height), badge/play-badge
+  inside-cell + inside-canvas assertions for every cell,
+  badge 1 AND badge 2 red-pixel visibility on the rendered
+  JPEG, adaptive column counts for 1/3/4/5/9 items.
+
 ## v2.9.10 — Pinterest/TikTok preview collages (2026-12-18)
 
 - **Pinterest lists now show the pictures.** The numbered

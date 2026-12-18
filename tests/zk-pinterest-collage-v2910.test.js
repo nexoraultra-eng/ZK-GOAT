@@ -1,7 +1,10 @@
 "use strict";
 
 /**
- * ZK Bot v2.9.10 — Pinterest/TikTok preview collages.
+ * ZK Bot v2.9.10/v2.9.11 — Pinterest/TikTok preview collages.
+ * v2.9.11: landscape 5x2 geometry (1648x664, 320px cells,
+ * r28 badges inset 10px) so Messenger preview cropping no
+ * longer hides numbers 1-2.
  *
  * Covers: numbered collage builder (grid dimensions,
  * number badges, placeholders, video play badge), CDN
@@ -88,21 +91,52 @@ async function pixelAt(buffer, x, y) {
 
 // ---------- collage builder ----------
 
-test("collage: layout is a 2x5 grid for 10 items with badge geometry", () => {
+test("collage: layout is a LANDSCAPE 5x2 grid for 10 items with badges fully inside cells", () => {
   const layout = zkCollage.layoutCollage(10);
-  assert.equal(layout.cols, 2);
-  assert.equal(layout.rows, 5);
-  assert.equal(layout.width, 824); // 8*2 + 400*2 + 8
-  assert.equal(layout.height, 2048); // 8*2 + 400*5 + 8*4
+  assert.equal(layout.cols, 5);
+  assert.equal(layout.rows, 2);
+  assert.equal(layout.width, 1648); // 8*2 + 320*5 + 8*4
+  assert.equal(layout.height, 664); // 8*2 + 320*2 + 8
+  assert.ok(layout.width > layout.height, "landscape: width exceeds height so Messenger preview does not crop");
   assert.equal(layout.cells.length, 10);
   assert.equal(layout.cells[0].number, 1);
   assert.equal(layout.cells[9].number, 10);
   assert.ok(layout.cells[1].x > layout.cells[0].x, "second cell is in column 2");
-  assert.ok(layout.cells[2].y > layout.cells[0].y, "third cell starts row 2");
-  assert.equal(layout.cells[0].badge.r, 38);
+  assert.equal(layout.cells[4].y, layout.cells[0].y, "fifth cell is still row 1");
+  assert.ok(layout.cells[5].y > layout.cells[0].y, "sixth cell starts row 2");
+  assert.equal(layout.cells[5].x, layout.cells[0].x, "sixth cell wraps to column 1");
+  assert.equal(layout.cells[0].badge.r, 28);
+  assert.equal(layout.cells[0].badge.inset, 10);
+  assert.equal(layout.cellW, 320);
+  assert.equal(layout.cellH, 320);
+
+  // Every badge (esp. 1 and 2, previously cropped) lies
+  // fully inside its cell and fully inside the canvas.
+  for (const cell of layout.cells) {
+    const b = cell.badge;
+    assert.ok(b.x - b.r >= cell.x, `badge ${cell.number} left edge inside cell`);
+    assert.ok(b.y - b.r >= cell.y, `badge ${cell.number} top edge inside cell`);
+    assert.ok(b.x + b.r <= cell.x + cell.w, `badge ${cell.number} right edge inside cell`);
+    assert.ok(b.y + b.r <= cell.y + cell.h, `badge ${cell.number} bottom edge inside cell`);
+    assert.ok(b.x - b.r >= 0 && b.y - b.r >= 0, `badge ${cell.number} not clipped by canvas origin`);
+    assert.ok(b.x + b.r <= layout.width && b.y + b.r <= layout.height, `badge ${cell.number} not clipped by canvas edge`);
+    const p = cell.play;
+    assert.ok(p.x - p.r >= cell.x && p.y - p.r >= cell.y, `play badge ${cell.number} inside cell`);
+    assert.ok(p.x + p.r <= cell.x + cell.w && p.y + p.r <= cell.y + cell.h, `play badge ${cell.number} inside cell`);
+  }
+  assert.equal(layout.cells[0].badge.x - layout.cells[0].badge.r, layout.cells[0].x + 10, "badge 1 inset 10px from cell left");
+  assert.equal(layout.cells[1].badge.x - layout.cells[1].badge.r, layout.cells[1].x + 10, "badge 2 inset 10px from cell left");
 
   assert.equal(zkCollage.layoutCollage(1).cols, 1);
+  assert.equal(zkCollage.layoutCollage(1).rows, 1);
+  assert.equal(zkCollage.layoutCollage(3).cols, 3);
+  assert.equal(zkCollage.layoutCollage(3).rows, 1);
+  assert.equal(zkCollage.layoutCollage(4).cols, 2);
   assert.equal(zkCollage.layoutCollage(4).rows, 2);
+  assert.equal(zkCollage.layoutCollage(5).cols, 3);
+  assert.equal(zkCollage.layoutCollage(5).rows, 2);
+  assert.equal(zkCollage.layoutCollage(9).cols, 5);
+  assert.equal(zkCollage.layoutCollage(9).rows, 2);
   assert.equal(zkCollage.layoutCollage(0).cells.length, 0);
 });
 
@@ -115,18 +149,27 @@ test("collage: builds JPEG from fixture thumbnails with number badges drawn", as
   assert.equal(collage.reason, "ok");
   assert.equal(collage.drawn, 10);
   assert.equal(collage.placeholders, 0);
-  assert.equal(collage.width, 824);
-  assert.equal(collage.height, 2048);
+  assert.equal(collage.width, 1648);
+  assert.equal(collage.height, 664);
+  assert.ok(collage.width > collage.height, "rendered collage is landscape");
   assert.equal(collage.buffer[0], 0xff, "JPEG magic");
   assert.equal(collage.buffer[1], 0xd8, "JPEG magic");
 
   const cell = collage.cells[0];
   const imgInfo = await pixelAt(collage.buffer, cell.badge.x, cell.badge.y - cell.badge.r + 6);
-  assert.equal(imgInfo.width, 824);
-  assert.equal(imgInfo.height, 2048);
+  assert.equal(imgInfo.width, 1648);
+  assert.equal(imgInfo.height, 664);
   // Top inner part of the badge circle is the red badge fill
   // (the white digit does not reach there).
-  assert.ok(imgInfo.r > 130 && imgInfo.g < 90 && imgInfo.b < 90, `badge pixel red-ish, got ${JSON.stringify(imgInfo)}`);
+  assert.ok(imgInfo.r > 130 && imgInfo.g < 90 && imgInfo.b < 90, `badge 1 pixel red-ish, got ${JSON.stringify(imgInfo)}`);
+
+  // Badge 2 (previously cut off by Messenger cropping) is
+  // rendered and visible at its new landscape position.
+  const cellB2 = collage.cells[1];
+  const badge2 = await pixelAt(collage.buffer, cellB2.badge.x, cellB2.badge.y - cellB2.badge.r + 6);
+  assert.ok(badge2.r > 130 && badge2.g < 90 && badge2.b < 90, `badge 2 pixel red-ish, got ${JSON.stringify(badge2)}`);
+  assert.ok(cellB2.badge.x - cellB2.badge.r >= 0 && cellB2.badge.y - cellB2.badge.r >= 0, "badge 2 within canvas bounds");
+  assert.ok(cellB2.badge.x + cellB2.badge.r <= collage.width && cellB2.badge.y + cellB2.badge.r <= collage.height, "badge 2 not clipped");
 
   // Cell 2 center keeps its own thumbnail color (green).
   const cell2 = collage.cells[1];
@@ -159,9 +202,12 @@ test("collage: video cells get a play badge", async () => {
   ]);
   assert.equal(collage.drawn, 1);
   const cell = collage.cells[0];
+  assert.equal(cell.play.r, 24);
+  assert.equal(cell.play.x + cell.play.r, cell.x + cell.w - 10, "play badge inset 10px from cell right");
+  assert.equal(cell.play.y + cell.play.r, cell.y + cell.h - 10, "play badge inset 10px from cell bottom");
   // Top inner part of the play-badge circle (bottom-right):
   // translucent black over yellow reads much darker than yellow.
-  const px = await pixelAt(collage.buffer, cell.x + cell.w - 46, cell.y + cell.h - 46 - 22);
+  const px = await pixelAt(collage.buffer, cell.play.x, cell.play.y - cell.play.r + 6);
   assert.ok(px.r < 150, `play badge darkens the corner, got ${JSON.stringify(px)}`);
 });
 
