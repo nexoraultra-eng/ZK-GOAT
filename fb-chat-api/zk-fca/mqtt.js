@@ -33,7 +33,7 @@
 const crypto = require("crypto");
 const zkErrors = require("../src/zkErrors");
 const defaultEvents = require("./events");
-const { newGuid } = require("./session");
+const { newGuid, DEFAULT_USER_AGENT } = require("./session");
 
 // ZK v2.7.2: subscribe to the topic set the proven legacy listener
 // uses on this gateway (plus /t_sr for send acks). The v2.7.1 set
@@ -60,8 +60,25 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DEFAULT_ACK_TIMEOUT_MS = 12000;
 const RECENT_ACK_TTL_MS = 30000;
 const RECENT_ACK_CAP = 50;
-const FALLBACK_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+// ZK v2.8.6: the MQTT username payload advertises the web client
+// (ct "websocket", web aid), so the User-Agent on the WS upgrade
+// and in the username `a` field must be a desktop browser UA.
+// Live failure: the session UA was an Android mobile UA (bot
+// config), and edge-chat closed every ZK generation before
+// CONNACK while the nx engine (desktop-shaped) connected on the
+// same cookie. A mobile session UA therefore falls back to the
+// desktop default for MQTT only; HTTP keeps the session UA.
+const FALLBACK_USER_AGENT = DEFAULT_USER_AGENT;
+
+function isMobileUserAgent(ua) {
+  return /android|iphone|ipad|ipod|mobile/i.test(String(ua || ""));
+}
+
+function mqttUserAgent(session) {
+  const ua = session && session.options ? session.options.userAgent : "";
+  if (typeof ua === "string" && ua && !isMobileUserAgent(ua)) return ua;
+  return FALLBACK_USER_AGENT;
+}
 
 function str(value) {
   return value == null ? "" : String(value);
@@ -159,7 +176,7 @@ function buildUsername(session) {
     no_auto_fg: true,
     gas: null,
     pack: [],
-    a: opts.userAgent || FALLBACK_USER_AGENT,
+    a: mqttUserAgent(session),
     aids: null
   };
 }
@@ -187,18 +204,26 @@ function ensureSessionIdOf(session) {
 function buildEndpoint(session) {
   const sid = ensureSessionIdOf(session);
   const cid = ensureClientIdOf(session);
-  let endpoint = session && session.mqttEndpoint ? String(session.mqttEndpoint) : "";
-  if (!endpoint) {
+  const fallback = () => {
     const region = session && session.region ? String(session.region) : "prn";
     return `wss://edge-chat.facebook.com/chat?region=${encodeURIComponent(region.toLowerCase())}&sid=${encodeURIComponent(sid)}&cid=${encodeURIComponent(cid)}`;
+  };
+  const endpoint = session && session.mqttEndpoint ? String(session.mqttEndpoint) : "";
+  if (!endpoint) return fallback();
+  try {
+    // ZK v2.8.6: a page-extracted endpoint can carry Facebook's
+    // own sid/cid. The gateway cross-checks them against the
+    // CONNECT username (s / d), so always overwrite with ours —
+    // appending only when absent left a mismatched pair live.
+    const u = new URL(endpoint);
+    u.searchParams.set("sid", sid);
+    u.searchParams.set("cid", cid);
+    const region = u.searchParams.get("region");
+    if (region) u.searchParams.set("region", region.toLowerCase());
+    return u.toString();
+  } catch (_) {
+    return fallback();
   }
-  if (!/[?&]sid=/.test(endpoint)) {
-    endpoint += `${endpoint.includes("?") ? "&" : "?"}sid=${encodeURIComponent(sid)}`;
-  }
-  if (!/[?&]cid=/.test(endpoint)) {
-    endpoint += `&cid=${encodeURIComponent(cid)}`;
-  }
-  return endpoint;
 }
 
 /** /messenger_sync_create_queue payload. */
@@ -214,6 +239,68 @@ function buildSyncQueuePayload(session, seqId) {
     entity_fbid: userID,
     initial_titan_sequence_id: seqId,
     device_params: null
+  };
+}
+
+function cookieKeysOf(cookieHeader) {
+  if (!cookieHeader) return [];
+  return String(cookieHeader)
+    .split(";")
+    .map((p) => p.split("=")[0].trim())
+    .filter(Boolean);
+}
+
+/**
+ * MQTT CONNECT options for the edge-chat gateway.
+ *
+ * ZK v2.8.6 protocol fix: MQTT 3.1.1 ("MQTT", version 4). The
+ * previous 3.1 settings (MQIsdp / 3) make mqtt.js offer the
+ * WebSocket subprotocol "mqttv3.1" and encode a 3.1 CONNECT;
+ * edge-chat closed every such generation immediately with no
+ * CONNACK (live, same cookie the nx engine connected with).
+ * 3.1.1 offers subprotocol "mqtt", matching the web client.
+ *
+ * wsOptions reproduce a browser WS upgrade from facebook.com:
+ * Origin/Referer, desktop UA, Accept-Language, sec-fetch hints,
+ * and perMessageDeflate off (the gateway does not need it and
+ * some edge paths mishandle the extension offer).
+ */
+function buildConnectOptions(session, cookieHeader) {
+  const endpoint = buildEndpoint(session);
+  let host = "edge-chat.facebook.com";
+  try {
+    host = new URL(endpoint).hostname || host;
+  } catch (_) {
+    /* keep default host */
+  }
+  const ua = mqttUserAgent(session);
+  return {
+    clientId: "mqttwsclient",
+    username: JSON.stringify(buildUsername(session)),
+    password: "",
+    protocolId: "MQTT",
+    protocolVersion: 4,
+    clean: true,
+    reconnectPeriod: 0,
+    connectTimeout: 15000,
+    keepalive: 60,
+    reschedulePings: true,
+    wsOptions: {
+      headers: {
+        Cookie: cookieHeader || "",
+        Origin: "https://www.facebook.com",
+        "User-Agent": ua,
+        Referer: "https://www.facebook.com/",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "websocket",
+        "Sec-Fetch-Mode": "websocket",
+        "Sec-Fetch-Site": "same-site",
+        Host: host
+      },
+      origin: "https://www.facebook.com",
+      perMessageDeflate: false,
+      protocolVersion: 13
+    }
   };
 }
 
@@ -236,6 +323,11 @@ function createMqttListener(session, graphql, deps = {}) {
     seqId: null,
     syncToken: null,
     lastErrorClass: null,
+    // ZK v2.8.6: raw WebSocket diagnostics for the current
+    // generation (close code/reason, upgrade HTTP status,
+    // negotiated subprotocol) so a pre-CONNACK close explains
+    // itself in the log instead of "Network error".
+    wsDiag: { closeCode: null, closeReason: "", upgradeStatus: null, protocol: "", error: "" },
     stopPromise: null,
     tmsTimer: null,
     pendingAcks: new Map(),
@@ -287,23 +379,36 @@ function createMqttListener(session, graphql, deps = {}) {
     }
   }
 
-  async function cookieHeader() {
-    const url = "https://www.facebook.com/";
+  async function cookieHeader(endpoint) {
+    // ZK v2.8.6: compute the header for the edge-chat host (what a
+    // browser sends to that origin: domain cookies for
+    // facebook.com), falling back to the www header and then the
+    // full appstate pairs. The full exported cookie set rides
+    // along — the jar holds it since v2.8.4.
+    let host = "edge-chat.facebook.com";
     try {
-      if (session.jar && typeof session.jar.headerFor === "function") {
-        const value = await session.jar.headerFor(url);
-        if (value) return String(value);
-      }
+      host = new URL(endpoint || buildEndpointLocal()).hostname || host;
     } catch (_) {
-      /* try fallbacks */
+      /* keep default host */
     }
-    try {
-      if (session.jar && typeof session.jar.getCookieString === "function") {
-        const value = await session.jar.getCookieString(url);
-        if (value) return String(value);
+    const urls = [`https://${host}/`, "https://www.facebook.com/"];
+    for (const url of urls) {
+      try {
+        if (session.jar && typeof session.jar.headerFor === "function") {
+          const value = await session.jar.headerFor(url);
+          if (value) return String(value);
+        }
+      } catch (_) {
+        /* try next source */
       }
-    } catch (_) {
-      /* try fallbacks */
+      try {
+        if (session.jar && typeof session.jar.getCookieString === "function") {
+          const value = await session.jar.getCookieString(url);
+          if (value) return String(value);
+        }
+      } catch (_) {
+        /* try next source */
+      }
     }
     try {
       if (typeof session.getAppState === "function") {
@@ -319,53 +424,86 @@ function createMqttListener(session, graphql, deps = {}) {
     return "";
   }
 
-  async function buildConnectOptions() {
-    const opts = options();
-    const endpoint = buildEndpointLocal();
-    let host = "edge-chat.facebook.com";
-    try {
-      host = new URL(endpoint).hostname || host;
-    } catch (_) {
-      /* keep default host */
-    }
-    const cookie = await cookieHeader();
-    diag(
-      `mqtt step=connect-params ${endpointDiag(endpoint)} cookie=${cookie ? "yes" : "no"} ` +
-      `userAgent=${opts.userAgent ? "custom" : "default"}`
+  function wsDiagText() {
+    const d = state.wsDiag || {};
+    return (
+      `wsCloseCode=${d.closeCode != null ? d.closeCode : "none"} ` +
+      `wsReason=${d.closeReason || "none"} ` +
+      `upgradeStatus=${d.upgradeStatus != null ? d.upgradeStatus : "none"} ` +
+      `wsProtocol=${d.protocol || "none"}`
     );
-    return {
-      clientId: "mqttwsclient",
-      username: JSON.stringify(buildUsername(session)),
-      password: "",
-      protocolId: "MQIsdp",
-      protocolVersion: 3,
-      clean: true,
-      reconnectPeriod: 0,
-      connectTimeout: 15000,
-      keepalive: 60,
-      reschedulePings: true,
-      wsOptions: {
-        headers: {
-          Cookie: cookie,
-          Origin: "https://www.facebook.com",
-          "User-Agent": opts.userAgent || FALLBACK_USER_AGENT,
-          Referer: "https://www.facebook.com/",
-          Host: host
-        },
-        origin: "https://www.facebook.com",
-        protocolVersion: 13,
-        binaryType: "arraybuffer"
-      }
-    };
   }
 
-  function mqttConnectFn() {
+  function attachWsDiag(socket, gen) {
+    socket.on("open", () => {
+      state.wsDiag.protocol = socket.protocol || "";
+      diag(`mqtt step=ws-open gen=${gen} wsProtocol=${state.wsDiag.protocol || "none"}`);
+    });
+    socket.on("close", (code, reason) => {
+      state.wsDiag.closeCode = code != null ? code : null;
+      state.wsDiag.closeReason = scrubShort(reason ? reason.toString() : "");
+      diag(`mqtt step=ws-close gen=${gen} ${wsDiagText()}`);
+    });
+    socket.on("unexpected-response", (req, res) => {
+      state.wsDiag.upgradeStatus = res && res.statusCode ? res.statusCode : null;
+      const headerNames = res && res.headers ? Object.keys(res.headers).slice(0, 20).join(",") : "none";
+      diag(`mqtt step=ws-upgrade-rejected gen=${gen} upgradeStatus=${state.wsDiag.upgradeStatus != null ? state.wsDiag.upgradeStatus : "none"} headerNames=${headerNames}`);
+      try {
+        if (req) req.destroy();
+      } catch (_) {
+        /* socket teardown continues via close */
+      }
+      try {
+        socket.terminate();
+      } catch (_) {
+        /* ignore */
+      }
+    });
+    socket.on("error", (err) => {
+      const message = scrubShort((err && (err.message || err.error)) || err);
+      state.wsDiag.error = message;
+      const m = /unexpected server response:\s*(\d{3})/i.exec(message);
+      if (m) state.wsDiag.upgradeStatus = Number(m[1]);
+      diag(`mqtt step=ws-error gen=${gen} msg=${message} ${wsDiagText()}`);
+    });
+  }
+
+  function defaultConnect(endpoint, connectOptions, gen) {
+    const mqtt = require("mqtt");
+    // Custom stream builder so the raw ws socket's close code /
+    // upgrade status reach the diagnostics. Falls back to
+    // mqtt.connect (same options) if the pieces are unavailable.
+    try {
+      const WS = require("ws");
+      if (typeof mqtt.MqttClient === "function" && typeof WS.createWebSocketStream === "function") {
+        const streamBuilder = () => {
+          const socket = new WS(endpoint, ["mqtt"], connectOptions.wsOptions);
+          attachWsDiag(socket, gen);
+          const stream = WS.createWebSocketStream(socket);
+          socket.on("close", () => {
+            try {
+              stream.destroy();
+            } catch (_) {
+              /* stream already gone */
+            }
+          });
+          return stream;
+        };
+        return new mqtt.MqttClient(streamBuilder, connectOptions);
+      }
+    } catch (_) {
+      /* fall through to mqtt.connect */
+    }
+    return mqtt.connect(endpoint, connectOptions);
+  }
+
+  function mqttConnectFn(gen) {
     if (deps && typeof deps.mqttConnect === "function") return deps.mqttConnect;
     if (deps && deps.mqtt && typeof deps.mqtt.connect === "function") {
       return deps.mqtt.connect.bind(deps.mqtt);
     }
     // Lazy require so tests can inject a fake without the mqtt package.
-    return require("mqtt").connect;
+    return (endpoint, connectOptions) => defaultConnect(endpoint, connectOptions, gen);
   }
 
   function seqIdFromResult(result) {
@@ -671,7 +809,7 @@ function createMqttListener(session, graphql, deps = {}) {
     const d = (err && err.zkDiag) || {};
     diag(
       `mqtt step=fatal gen=${gen} class=${classified.class} code=${classified.code != null ? classified.code : "none"} ` +
-      `httpStatus=${d.httpStatus != null ? d.httpStatus : (err && err.statusCode) || 0} healthy=${state.healthy ? "yes" : "no"} msg=${scrubShort(classified.message)}`
+      `httpStatus=${d.httpStatus != null ? d.httpStatus : (err && err.statusCode) || 0} healthy=${state.healthy ? "yes" : "no"} ${wsDiagText()} msg=${scrubShort(classified.message)}`
     );
     state.lastErrorClass = classified.class;
     state.failed = true;
@@ -837,10 +975,18 @@ function createMqttListener(session, graphql, deps = {}) {
 
       let client;
       try {
-        const connect = mqttConnectFn();
-        const connectOptions = await buildConnectOptions();
-        if (gen !== state.generation || state.stopped) return;
+        state.wsDiag = { closeCode: null, closeReason: "", upgradeStatus: null, protocol: "", error: "" };
         const endpoint = buildEndpointLocal();
+        const cookie = await cookieHeader(endpoint);
+        const connectOptions = buildConnectOptions(session, cookie);
+        const keys = cookieKeysOf(cookie);
+        diag(
+          `mqtt step=connect-params ${endpointDiag(endpoint)} cookie=${cookie ? "yes" : "no"} ` +
+          `cookieKeys=${keys.length ? keys.join(",") : "none"} ` +
+          `ua=${isMobileUserAgent(options().userAgent) ? "desktop-fallback" : "session"} subprotocol=mqtt protocol=mqtt311`
+        );
+        if (gen !== state.generation || state.stopped) return;
+        const connect = mqttConnectFn(gen);
         diag(`mqtt step=connect gen=${gen} ${endpointDiag(endpoint)}`);
         client = connect(endpoint, connectOptions);
       } catch (err) {
@@ -858,13 +1004,16 @@ function createMqttListener(session, graphql, deps = {}) {
       client.on("message", (topic, payload) => handleMessage(gen, topic, payload));
       client.on("error", (err) => {
         const c = classifyMqttError(err);
-        diag(`mqtt step=error gen=${gen} class=${c.class} code=${c.code != null ? c.code : "none"} msg=${scrubShort((err && (err.message || err.error)) || err)}`);
+        const message = scrubShort((err && (err.message || err.error)) || err);
+        const m = /unexpected server response:\s*(\d{3})/i.exec(message);
+        if (m) state.wsDiag.upgradeStatus = Number(m[1]);
+        diag(`mqtt step=error gen=${gen} class=${c.class} code=${c.code != null ? c.code : "none"} msg=${message} ${wsDiagText()}`);
         handleFatal(gen, err);
       });
       client.on("close", () => {
         if (gen !== state.generation || state.stopped) return;
         state.connected = false;
-        diag(`mqtt step=close gen=${gen} healthy=${state.healthy ? "yes" : "no"}`);
+        diag(`mqtt step=close gen=${gen} healthy=${state.healthy ? "yes" : "no"} ${wsDiagText()}`);
         handleFatal(
           gen,
           new Error(
@@ -984,5 +1133,9 @@ module.exports = {
   buildUsername,
   buildEndpoint,
   buildSyncQueuePayload,
+  buildConnectOptions,
+  mqttUserAgent,
+  isMobileUserAgent,
+  cookieKeysOf,
   classifyMqttError
 };
