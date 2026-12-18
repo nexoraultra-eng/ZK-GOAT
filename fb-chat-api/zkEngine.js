@@ -620,16 +620,46 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			const err = nxAttachmentError("Attachment exceeds the Messenger size limit", "validation");
 			throw err;
 		}
-		const buffer = Buffer.from(await res.arrayBuffer());
-		if (buffer.length > NX_ATTACHMENT_MAX_BYTES)
-			throw nxAttachmentError("Attachment exceeds the Messenger size limit", "validation");
-		if (!buffer.length) throw nxAttachmentError("Attachment download was empty");
 		const contentType = res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "";
 		const filePath = path.join(
 			os.tmpdir(),
 			`zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${nxAttachmentExt(contentType, url)}`
 		);
-		await fs.promises.writeFile(filePath, buffer);
+		// v2.9.22: stream to disk with a byte counter instead of
+		// buffering the whole body (Buffer.from(arrayBuffer())
+		// held up to 26MB in memory and stalled the event loop
+		// on the 0.5-CPU host during media sends).
+		try {
+			const { pipeline } = require("stream/promises");
+			const { Transform, Readable } = require("stream");
+			let downloaded = 0;
+			const counter = new Transform({
+				transform(chunk, enc, cb) {
+					downloaded += chunk.length;
+					if (downloaded > NX_ATTACHMENT_MAX_BYTES) {
+						return cb(nxAttachmentError("Attachment exceeds the Messenger size limit", "validation"));
+					}
+					cb(null, chunk);
+				}
+			});
+			const bodyStream = res.body && typeof res.body.getReader === "function"
+				? Readable.fromWeb(res.body)
+				: res.body && typeof res.body.pipe === "function"
+					? res.body
+					: typeof res.arrayBuffer === "function"
+						// Non-streaming fetch impls (test fakes) only
+						// expose arrayBuffer; real fetch always streams.
+						? Readable.from(Buffer.from(await res.arrayBuffer()))
+						: null;
+			if (!bodyStream) throw nxAttachmentError("Attachment download was empty");
+			await pipeline(bodyStream, counter, fs.createWriteStream(filePath));
+			if (!downloaded) throw nxAttachmentError("Attachment download was empty");
+		} catch (err) {
+			await fs.promises.unlink(filePath).catch(() => {});
+			if (err && err.zkErrorClass) throw err;
+			const classified = zkErrors.classifyError(err);
+			throw nxAttachmentError(classified.message || "Attachment download failed", classified.class);
+		}
 		return filePath;
 	}
 

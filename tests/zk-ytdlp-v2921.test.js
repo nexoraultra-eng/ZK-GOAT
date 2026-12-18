@@ -49,7 +49,7 @@ function fakeSpawn({ code = 0, stdout = "", stderr = "", writeOutput = true, eno
 
 // ---------- buildYtDlpArgs ----------
 
-test("buildYtDlpArgs: video prefers avc1+mp4a ≤720p, merges mp4, carries client + js runtime", () => {
+test("buildYtDlpArgs: video prefers avc1+mp4a ≤480p (v2.9.22 speed cap), -N 16, merges mp4, carries client + js runtime", () => {
   const args = zkMedia.buildYtDlpArgs({
     videoId: "abc12345678",
     type: "video",
@@ -59,7 +59,9 @@ test("buildYtDlpArgs: video prefers avc1+mp4a ≤720p, merges mp4, carries clien
   });
   const fmt = args[args.indexOf("-f") + 1];
   assert.match(fmt, /vcodec\^=avc1/);
-  assert.match(fmt, /height<=720/);
+  assert.match(fmt, /height<=480/);
+  assert.equal(args[args.indexOf("-N") + 1], "16");
+  assert.equal(args[args.indexOf("--concurrent-fragments") + 1], "16");
   assert.ok(args.includes("--merge-output-format"));
   assert.ok(args.includes("mp4"));
   assert.ok(args.some((a) => a.startsWith("node:")), "js runtime points at the bot's node");
