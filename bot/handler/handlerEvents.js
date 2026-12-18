@@ -181,6 +181,21 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			hideNotiMessage = threadData.settings.hideNotiMessage;
 
 		const prefix = getPrefix(threadID);
+		const isNoPrefix = prefix === "";
+		const noPrefixFallback = threadData.data?.prefixBeforeNoPrefix || config.prefix || "";
+		const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const stripCommandPrefix = (bodyText, commandNameText, primaryPrefix) => {
+			const candidates = [primaryPrefix];
+			if (primaryPrefix === "" && noPrefixFallback) candidates.push(noPrefixFallback);
+			const names = (Array.isArray(commandNameText) ? commandNameText : [commandNameText]).filter(Boolean);
+			for (const candidate of candidates) {
+				for (const name of names) {
+					const regex = new RegExp(`^${escapeRegExp(candidate)}(\\s+|)${escapeRegExp(name)}`, "i");
+					if (regex.test(bodyText)) return bodyText.replace(regex, "").trim();
+				}
+			}
+			return bodyText.replace(new RegExp(`^${escapeRegExp(primaryPrefix)}(\\s+|)${escapeRegExp(names[0] || "")}`, "i"), "").trim();
+		};
 		const role = getRole(threadData, senderID);
 		const parameters = {
 			api, usersData, threadsData, message, event,
@@ -194,7 +209,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					if (typeof arguments[i] != "string")
 						throw new Error(`The parameter "${i + 1}" must be a string, but got "${getType(arguments[i])}"`);
 
-				return body_.replace(new RegExp(`^${prefix_}(\\s+|)${commandName_}`, "i"), "").trim();
+				return stripCommandPrefix(body_, commandName_, prefix_);
 			}
 		};
 		const langCode = threadData.data.lang || config.language || "en";
@@ -213,12 +228,25 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		let isUserCallCommand = false;
 		async function onStart() {
 			// —————————————— CHECK USE BOT —————————————— //
-			if (!body || !body.startsWith(prefix))
+			if (!body)
+				return;
+			let usedPrefix = prefix;
+			if (isNoPrefix) {
+				// No-prefix threads still accept the old/global prefix
+				// (e.g. "_help") as a convenience, but plain command
+				// words are the normal path.
+				if (noPrefixFallback && body.startsWith(noPrefixFallback))
+					usedPrefix = noPrefixFallback;
+			}
+			else if (!body.startsWith(prefix))
 				return;
 			const dateNow = Date.now();
-			const args = body.slice(prefix.length).trim().split(/ +/);
+			const args = body.slice(usedPrefix.length).trim().split(/ +/).filter(Boolean);
+			if (!args.length)
+				return;
 			// ————————————  CHECK HAS COMMAND ——————————— //
 			let commandName = args.shift().toLowerCase();
+			const typedCommandName = commandName;
 			let command = GoatBot.commands.get(commandName) || GoatBot.commands.get(GoatBot.aliases.get(commandName));
 			// ———————— CHECK ALIASES SET BY GROUP ———————— //
 			const aliasesData = threadData.data.aliases || {};
@@ -241,16 +269,21 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					if (typeof commandName_ != "string")
 						throw new Error(`The third argument (commandName) must be a string, but got "${getType(commandName_)}"`);
 
-					return body_.replace(new RegExp(`^${prefix_}(\\s+|)${commandName_}`, "i"), "").trim();
+					return stripCommandPrefix(body_, commandName_, prefix_);
 				}
 				else {
-					return body.replace(new RegExp(`^${prefix}(\\s+|)${commandName}`, "i"), "").trim();
+					return stripCommandPrefix(body, [typedCommandName, commandName], usedPrefix);
 				}
 			}
 			// —————  CHECK BANNED OR ONLY ADMIN BOX  ————— //
-			if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
-				return;
-			if (!command)
+			if (!command) {
+				// In a no-prefix thread most messages are ordinary
+				// chat, not failed commands — stay silent unless the
+				// first word actually resolves to a command.
+				if (isNoPrefix && usedPrefix === "")
+					return;
+				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
+					return;
 				if (!hideNotiMessage.commandNotFound)
 					return await message.reply(
 						commandName ?
@@ -259,6 +292,9 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					);
 				else
 					return true;
+			}
+			if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
+				return;
 			// ————————————— CHECK PERMISSION ———————————— //
 			const roleConfig = getRoleConfig(utils, command, isGroup, threadData, commandName);
 			const needRole = roleConfig.onStart;
@@ -386,7 +422,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		async function onAnyEvent() {
 			const allOnAnyEvent = GoatBot.onAnyEvent || [];
 			let args = [];
-			if (typeof event.body == "string" && event.body.startsWith(prefix))
+			if (typeof event.body == "string" && (isNoPrefix ? (noPrefixFallback && event.body.startsWith(noPrefixFallback)) : event.body.startsWith(prefix)))
 				args = event.body.split(/ +/);
 
 			for (const key of allOnAnyEvent) {

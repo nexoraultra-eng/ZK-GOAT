@@ -164,7 +164,7 @@ function formatFullList(commands, prefix, userRole) {
   const sections = [
     {
       lines: [
-        { label: "Prefix", value: prefix },
+        { label: "Prefix", value: prefix === "" ? "(no prefix)" : prefix },
         { label: "Total commands", value: String(commands.length) }
       ]
     }
@@ -264,12 +264,14 @@ async function getPrefix(event, threadsData) {
   try {
     if (typeof global.utils?.getPrefix === "function") {
       const prefix = global.utils.getPrefix(event.threadID);
-      if (prefix) return prefix;
+      if (typeof prefix === "string") return prefix;
     }
   } catch (_) {}
   try {
+    const noPrefix = await threadsData.get(event.threadID, "data.noPrefix");
+    if (noPrefix === true) return "";
     const prefix = await threadsData.get(event.threadID, "data.prefix");
-    if (prefix) return prefix;
+    if (typeof prefix === "string") return prefix;
   } catch (_) {}
   return global.GoatBot?.config?.prefix || global.config?.prefix || "/";
 }

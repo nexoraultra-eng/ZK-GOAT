@@ -283,8 +283,13 @@ function getPrefix(threadID) {
 	threadID = String(threadID);
 	let prefix = global.GoatBot.config.prefix;
 	const threadData = global.db.allThreadData.find(t => t.threadID == threadID);
-	if (threadData)
+	if (threadData) {
+		// ZK Bot v2.7.0: an explicit no-prefix thread keeps the
+		// empty string instead of falling back to the default.
+		if (threadData.data?.noPrefix === true || threadData.data?.prefix === "")
+			return "";
 		prefix = threadData.data.prefix || prefix;
+	}
 	return prefix;
 }
 

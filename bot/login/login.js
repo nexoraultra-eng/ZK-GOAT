@@ -1538,7 +1538,14 @@ async function startBot(loginWithEmail) {
 				if ((event.senderID && dataGban[event.senderID] || event.userID && dataGban[event.userID])) {
 					if (event.body && event.threadID) {
 						const prefix = getPrefix(event.threadID);
-						if (event.body.startsWith(prefix))
+						// ZK Bot v2.7.0: in no-prefix threads only warn on
+						// an actual command word, not on every chat line.
+						let isCommandAttempt = prefix ? event.body.startsWith(prefix) : false;
+						if (prefix === "") {
+							const firstWord = event.body.trim().split(/ +/)[0]?.toLowerCase().replace(/^[^a-z0-9]+/, "");
+							isCommandAttempt = Boolean(firstWord && (global.GoatBot?.commands?.has(firstWord) || global.GoatBot?.aliases?.has(firstWord)));
+						}
+						if (isCommandAttempt)
 							return api.sendMessage(getText('login', 'userBanned'), event.threadID);
 						return;
 					}

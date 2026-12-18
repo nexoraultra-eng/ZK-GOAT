@@ -55,6 +55,9 @@ module.exports = {
 
 		if (args[0] == 'reset') {
 			await threadsData.set(event.threadID, null, "data.prefix");
+			// ZK Bot v2.7.0: reset also turns no-prefix mode off.
+			await threadsData.set(event.threadID, false, "data.noPrefix");
+			await threadsData.set(event.threadID, null, "data.prefixBeforeNoPrefix");
 			return message.reply(getLang("reset", global.GoatBot.config.prefix));
 		}
 
@@ -90,6 +93,9 @@ module.exports = {
 		}
 		else {
 			await threadsData.set(event.threadID, newPrefix, "data.prefix");
+			// ZK Bot v2.7.0: choosing a prefix turns no-prefix off.
+			await threadsData.set(event.threadID, false, "data.noPrefix");
+			await threadsData.set(event.threadID, null, "data.prefixBeforeNoPrefix");
 			return message.reply(getLang("successThisThread", newPrefix));
 		}
 	},
@@ -97,7 +103,8 @@ module.exports = {
 	onChat: async function ({ event, message, getLang }) {
 		if (event.body && event.body.toLowerCase() === "prefix")
 			return () => {
-				return message.reply(getLang("myPrefix", global.GoatBot.config.prefix, utils.getPrefix(event.threadID)));
+				const threadPrefix = utils.getPrefix(event.threadID);
+				return message.reply(getLang("myPrefix", global.GoatBot.config.prefix, threadPrefix === "" ? "(no prefix)" : threadPrefix));
 			};
 	}
 };
