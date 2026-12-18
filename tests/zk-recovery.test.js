@@ -215,8 +215,11 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	r = recovery.reportSessionDead("auth");
 	assert.deepEqual([r.delayMs, r.attempt], [900000, 2]);
 	await fireLast();
+	// v2.8.2: a checkpoint no longer rides the auth ladder — it
+	// enters quiet mode (default 12h). Auth counting continues
+	// underneath, so the next auth refusal is ladder step 4.
 	r = recovery.reportSessionDead("checkpoint");
-	assert.deepEqual([r.delayMs, r.attempt], [1800000, 3]);
+	assert.deepEqual([r.delayMs, r.attempt], [12 * 3600000, 3], "checkpoint -> quiet mode, not 30m");
 	await fireLast();
 	r = recovery.reportSessionDead("auth");
 	assert.deepEqual([r.delayMs, r.attempt], [3600000, 4]);

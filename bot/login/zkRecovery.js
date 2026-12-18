@@ -12,9 +12,15 @@
  * deploys/logins in one evening — login churn itself is a flag
  * trigger, so recovery is now deliberately gentle):
  *
- *   - auth/checkpoint refusals back off 5m -> 15m -> 30m -> 60m
- *     (cap). Hammering a checkpointed account with 1-minute
- *     retries deepens the block; waiting does not.
+ *   - auth refusals back off 5m -> 15m -> 30m -> 60m (cap).
+ *   - v2.8.2: a checkpoint refusal is NOT retried on that
+ *     ladder at all. Live 2026-12-18: the same Render IP logged
+ *     in fine at 06:54, and the checkpoint returned only after
+ *     a morning of repeated test logins — churn, not the IP
+ *     alone, trips it. A checkpoint now enters quiet mode: no
+ *     login attempt for ZK_CHECKPOINT_QUIET_HOURS (default 12h,
+ *     see zkCheckpointQuiet.js). Retrying a checkpointed
+ *     account every hour only deepens the block.
  *   - network-class failures keep the faster 1m -> 3m -> 10m
  *     ladder — a transport hiccup is not an account problem.
  *   - at most 4 re-login attempts per rolling hour across all
@@ -37,6 +43,9 @@
 
 const AUTH_DELAYS_MS = Object.freeze([5, 15, 30, 60].map(m => m * 60 * 1000));
 const NETWORK_DELAYS_MS = Object.freeze([1, 3, 10].map(m => m * 60 * 1000));
+// v2.8.2: checkpoint = quiet mode, not a retry ladder.
+const { quietMsFromEnv } = require("./zkCheckpointQuiet.js");
+const CHECKPOINT_QUIET_MS = quietMsFromEnv();
 const MAX_ATTEMPTS_PER_HOUR = 4;
 const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
 
@@ -53,6 +62,9 @@ function createSessionRecovery(options = {}) {
 	const networkDelaysMs = Array.isArray(options.networkDelaysMs) && options.networkDelaysMs.length
 		? options.networkDelaysMs
 		: NETWORK_DELAYS_MS;
+	const checkpointQuietMs = Number.isFinite(options.checkpointQuietMs) && options.checkpointQuietMs > 0
+		? options.checkpointQuietMs
+		: CHECKPOINT_QUIET_MS;
 	const maxAttemptsPerHour = Number.isFinite(options.maxAttemptsPerHour) && options.maxAttemptsPerHour > 0
 		? Math.floor(options.maxAttemptsPerHour)
 		: MAX_ATTEMPTS_PER_HOUR;
@@ -119,6 +131,7 @@ function createSessionRecovery(options = {}) {
 		lastErrorClass = errorClass || lastErrorClass || "auth";
 		episode = true;
 		const network = isNetworkClass(lastErrorClass);
+		const checkpoint = lastErrorClass === "checkpoint";
 		const ladder = network ? networkDelaysMs : authDelaysMs;
 		const ladderIndex = network ? networkAttempt : authAttempt;
 		if (network) networkAttempt += 1;
@@ -127,7 +140,10 @@ function createSessionRecovery(options = {}) {
 		const attemptNumber = network ? networkAttempt : authAttempt;
 
 		const t = now();
-		let delayMs = ladder[Math.min(ladderIndex, ladder.length - 1)];
+		// v2.8.2: checkpoint -> quiet mode (one long wait), never
+		// the hourly ladder. The hourly cap deferral below can
+		// only lengthen it further, never shorten it.
+		let delayMs = checkpoint ? checkpointQuietMs : ladder[Math.min(ladderIndex, ladder.length - 1)];
 		const extraWait = capWaitMs(t, delayMs);
 		if (extraWait > 0) {
 			log(`[ZK Recovery] Login-attempt cap reached (${maxAttemptsPerHour}/hour) — deferring re-login by ${Math.round(extraWait / 1000)}s to avoid login churn against a flagged session`);
@@ -136,9 +152,11 @@ function createSessionRecovery(options = {}) {
 		lastDelayMs = delayMs;
 		nextRetryAtMs = t + delayMs;
 
-		const ladderLabel = network ? "1m/3m/10m" : "5m/15m/30m/60m";
+		const ladderLabel = checkpoint ? `checkpoint quiet mode ${Math.round(checkpointQuietMs / 3600000)}h` : network ? "1m/3m/10m" : "5m/15m/30m/60m";
 		log(`[ZK Recovery] Session not accepted by Facebook [${lastErrorClass}] — re-login attempt ${attemptNumber} in ${Math.round(delayMs / 1000)}s (backoff ${ladderLabel}, max ${maxAttemptsPerHour} logins/hour)`);
-		if (lastErrorClass === "auth" || lastErrorClass === "checkpoint")
+		if (checkpoint)
+			log("[ZK Recovery] Checkpoint quiet mode: no login attempts until the quiet period ends. Clear the checkpoint in the Facebook app / approve the login alert ('This was me'), export a fresh cookie, then redeploy — a fresh cookie ends quiet mode immediately. Repeated logins will not clear a checkpoint.");
+		else if (lastErrorClass === "auth")
 			log("[ZK Recovery] If this persists: open the Facebook app on the bot account, approve the login alert ('This was me') / clear any checkpoint for this host IP, then redeploy/restart. Repeated logins will not clear a checkpoint.");
 
 		timer = setTimeoutFn(async () => {
@@ -194,7 +212,8 @@ function createSessionRecovery(options = {}) {
 			attemptsInWindow: attemptTimestamps.length,
 			maxAttemptsPerHour,
 			delaysMs: [...authDelaysMs],
-			networkDelaysMs: [...networkDelaysMs]
+			networkDelaysMs: [...networkDelaysMs],
+			checkpointQuietMs
 		};
 	}
 
@@ -205,6 +224,7 @@ module.exports = {
 	createSessionRecovery,
 	RECOVERY_DELAYS_MS: AUTH_DELAYS_MS,
 	NETWORK_RECOVERY_DELAYS_MS: NETWORK_DELAYS_MS,
+	CHECKPOINT_QUIET_MS,
 	MAX_ATTEMPTS_PER_HOUR,
 	ATTEMPT_WINDOW_MS
 };

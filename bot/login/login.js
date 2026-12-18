@@ -52,6 +52,7 @@ const { createCredentialFallback, hasCredentials } = require("./zkCredentialFall
 const { createSessionStatusTracker } = require("./zkSessionStatus.js");
 const zkSessionStore = require("./zkSessionStore.js");
 const { effectiveMqttRestartMs } = require("./zkAntiSuspend.js");
+const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
@@ -67,10 +68,33 @@ const IS_INTERACTIVE = Boolean(process.stdin.isTTY);
 // cookie/checkpoint failures (10m -> 30m -> 60m cap) so a
 // rejected session is not hammered; reset on successful login.
 // v2.4.0: gentler steps — login churn is a checkpoint trigger.
+// v2.8.2: a checkpoint failure leaves the ladder entirely and
+// enters quiet mode (default 12h, ZK_CHECKPOINT_QUIET_HOURS):
+// no login attempts at all until it ends, a fresh cookie is
+// supplied, or the operator redeploys after clearing it. Live
+// 2026-12-18: the same Render IP logged in fine at 06:54; the
+// checkpoint returned after a morning of repeated test logins.
 const LOGIN_RETRY_STEPS_MS = [10, 30, 60].map(m => m * 60 * 1000);
+const CHECKPOINT_QUIET_MS = zkCheckpointQuiet.quietMsFromEnv();
 let loginRetryAttempt = 0;
 let loginRetryTimer = null;
 let statusServer = null;
+// Fingerprint (hash only) of the appState currently being
+// attempted, so quiet mode can recognise the checkpointed
+// cookie across restarts. Values are never stored or logged.
+let currentAppStateFingerprint = null;
+
+function enterCheckpointQuiet() {
+	if (!currentAppStateFingerprint)
+		return null;
+	const untilMs = Date.now() + CHECKPOINT_QUIET_MS;
+	zkCheckpointQuiet.writeQuietState({
+		untilMs,
+		fingerprint: currentAppStateFingerprint,
+		setAtMs: Date.now()
+	});
+	return untilMs;
+}
 
 function isCheckpointError(err) {
 	const text = (() => {
@@ -80,8 +104,11 @@ function isCheckpointError(err) {
 }
 
 function nextLoginRetryMs(err) {
+	// v2.8.2: checkpoint -> quiet mode, not the retry ladder.
+	if (isCheckpointError(err))
+		return CHECKPOINT_QUIET_MS;
 	const reason = String((err && (err.message || err.error)) || "");
-	const escalate = isCheckpointError(err) || /cookie|invalid|expired|logged out|not logged in/i.test(reason);
+	const escalate = /cookie|invalid|expired|logged out|not logged in/i.test(reason);
 	if (!escalate)
 		return LOGIN_RETRY_STEPS_MS[0];
 	const ms = LOGIN_RETRY_STEPS_MS[Math.min(loginRetryAttempt, LOGIN_RETRY_STEPS_MS.length - 1)];
@@ -931,6 +958,15 @@ function getCredentialFallback() {
  * the existing recovery/waiting behaviour.
  */
 async function tryCredentialFallback(errorClass) {
+	// v2.8.2: on a checkpoint, a credential login is just more
+	// login churn against a flagged account (live 2026-12-18 it
+	// hit m/mbasic/www surfaces and deepened nothing but the
+	// block). Quiet mode handles checkpoints; the credential
+	// fallback stays for plain auth refusals only.
+	if (errorClass === "checkpoint") {
+		log.warn("LOGIN FACEBOOK", "Checkpoint: skipping credential-login fallback — quiet mode instead of more login attempts. (ZK Bot)");
+		return false;
+	}
 	if (!hasCredentials(facebookAccount))
 		return false;
 	const result = await getCredentialFallback().maybeFallback(errorClass);
@@ -955,15 +991,22 @@ async function handleLoginUnavailable(err) {
 	log.err("LOGIN FACEBOOK", "Fix: set a fresh FB_COOKIE in your hosting Variables (Railway/Render) or update account.txt, then restart/redeploy. (ZK Bot)");
 	if (!hasCredentials(facebookAccount))
 		log.err("LOGIN FACEBOOK", "Tip: set FB_EMAIL + FB_PASSWORD in your hosting Variables to enable the credential-login fallback (host Variables only, never commit them). (ZK Bot)");
-	if (isCheckpointError(err))
+	if (isCheckpointError(err)) {
 		log.err("LOGIN FACEBOOK", "Facebook checkpoint detected. Open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
+		// v2.8.2: persist quiet mode so restarts with this same
+		// cookie do not attempt login again.
+		enterCheckpointQuiet();
+		log.warn("LOGIN FACEBOOK", `Checkpoint quiet mode: no login attempts for ${Math.round(CHECKPOINT_QUIET_MS / 3600000)}h with this cookie. Exporting a fresh cookie + redeploy ends quiet mode immediately. (ZK Bot)`);
+	}
 	const reason = err && (err.message || err.error);
 	if (reason)
 		log.err("LOGIN FACEBOOK", `Reason: ${reason}`);
 	await ensureDashboardOrStatusServer(null);
 	if (!loginRetryTimer) {
 		const retryMs = nextLoginRetryMs(err);
-		log.info("LOGIN FACEBOOK", `Will retry login in ${retryMs / 60000} minutes.`);
+		log.info("LOGIN FACEBOOK", retryMs >= 3600000
+			? `Will retry login in ${Math.round(retryMs / 3600000)} hours.`
+			: `Will retry login in ${retryMs / 60000} minutes.`);
 		loginRetryTimer = setTimeout(() => {
 			loginRetryTimer = null;
 			// ZK Bot v2.3.2: waiting-mode retry starts a fresh cycle
@@ -1024,6 +1067,45 @@ async function startBot(loginWithEmail) {
 	}
 	appState = filterKeysAppState(appState);
 	persistFbstate(appState);
+	// v2.8.2 checkpoint quiet mode: if this exact cookie was
+	// checkpointed and the quiet period is still running, do
+	// not attempt login again — restarts/deploys with the same
+	// cookie are login churn. A fresh (different) cookie clears
+	// quiet mode and gets its one intentional attempt.
+	currentAppStateFingerprint = zkCheckpointQuiet.appStateFingerprint(appState);
+	if (!IS_INTERACTIVE) {
+		const quietDecision = zkCheckpointQuiet.evaluateQuietState(
+			zkCheckpointQuiet.readQuietState(),
+			currentAppStateFingerprint
+		);
+		if (quietDecision.action === "quiet") {
+			log.warn("LOGIN FACEBOOK", `Checkpoint quiet mode active for this cookie — skipping login attempt; next attempt in ${Math.round(quietDecision.remainingMs / 3600000)}h. Clear the checkpoint, export a fresh cookie, then redeploy to end quiet mode now. (ZK Bot)`);
+			global.responseUptimeCurrent = responseUptimeError;
+			zkSessionStatus.setCheckpoint({
+				nextRetryAtMs: Date.now() + quietDecision.remainingMs,
+				credentialPausedUntilMs: getCredentialFallback().getState().pausedUntil
+			});
+			await ensureDashboardOrStatusServer(null);
+			if (!loginRetryTimer) {
+				loginRetryTimer = setTimeout(() => {
+					loginRetryTimer = null;
+					zkCheckpointQuiet.clearQuietState();
+					getCredentialFallback().resetCycle();
+					zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
+					startBot();
+				}, quietDecision.remainingMs);
+				if (typeof loginRetryTimer.unref === "function")
+					loginRetryTimer.unref();
+			}
+			return;
+		}
+		if (quietDecision.action === "clear") {
+			zkCheckpointQuiet.clearQuietState();
+			log.info("LOGIN FACEBOOK", quietDecision.reason === "fresh-cookie"
+				? "Checkpoint quiet mode cleared — fresh cookie detected, attempting login. (ZK Bot)"
+				: "Checkpoint quiet mode expired — attempting login. (ZK Bot)");
+		}
+	}
 	// ——————————————————— LOGIN ———————————————————— //
 	(function loginBot(appState) {
 		global.GoatBot.commands = new Map();
@@ -1147,6 +1229,8 @@ async function startBot(loginWithEmail) {
 				try {
 					await api.zkVerifyMessagingSession();
 					log.info("LOGIN FACEBOOK", "Session verified for messaging (probe OK). (ZK Bot)");
+					// v2.8.2: a verified session ends any quiet mode.
+					zkCheckpointQuiet.clearQuietState();
 					getCredentialFallback().reportHealthy();
 					setSessionOnline();
 				}
@@ -1154,6 +1238,10 @@ async function startBot(loginWithEmail) {
 					const verifyClass = (verifyErr && verifyErr.zkErrorClass) || zkErrors.classifyError(verifyErr).class;
 					if (verifyClass === "auth" || verifyClass === "checkpoint") {
 						log.err("LOGIN FACEBOOK", `Session not accepted by Facebook for messaging [${verifyClass}] — login succeeded but messaging is refused, likely a login alert/checkpoint for this host IP. Open the Facebook app on the bot account, approve 'This was me' / clear the checkpoint, then redeploy/restart. (ZK Bot)`);
+						// v2.8.2: checkpoint at the verify gate also
+						// enters quiet mode (recovery waits it out).
+						if (verifyClass === "checkpoint")
+							enterCheckpointQuiet();
 						zkSessionStatus.setSessionDead(verifyClass, { nextRetryAtMs: null });
 						global.responseUptimeCurrent = responseUptimeError;
 						await ensureDashboardOrStatusServer(api);

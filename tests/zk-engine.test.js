@@ -239,7 +239,7 @@ test("account_inactive maps to session-dead and drives zkRecovery", async () => 
 	assert.equal(received[0].err.zkSessionDead, true);
 	assert.equal(received[0].err.zkErrorClass, "checkpoint");
 	assert.equal(timers.length, 1);
-	assert.equal(timers[0].ms, 300000, "recovery backoff starts at 5m (v2.4.0 gentle policy)");
+	assert.equal(timers[0].ms, 12 * 3600000, "checkpoint recovery enters quiet mode (v2.8.2), not the 5m ladder");
 	assert.equal(zkErrors.getSessionState().state, "dead");
 });
 
