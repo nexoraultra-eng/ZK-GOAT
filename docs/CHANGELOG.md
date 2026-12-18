@@ -1,5 +1,14 @@
 # ZK Bot Changelog
 
+## v2.9.21 — Video download hardening round 2 + no progress message (2026-12-18)
+
+- **No "Downloading..." progress message** in `_ytb`: reply-number now downloads silently and sends the finished media directly; the ⏳ → ✅/❌ reaction is the only progress signal (same as `_sing`/`_video`). Error boxes unchanged.
+- **New yt-dlp source** (standalone binary in the Docker image, `--js-runtimes node`): leads both races and the sequential fallback. Client rotation: default → visionos → android_vr → mweb → tv → ios → web_embedded; avc1+mp4a-preferred ≤720p formats (Messenger-safe h264/aac), `-N 4`, per-attempt timeouts, abort-aware. Live probe ("Saiyaara" BSJa1UytM8w): default 21.8s end-to-end, avc 136+140 in 33s.
+- **Innertube client rotation**: VISIONOS first (live: ANDROID_VR now 403s at first byte, VISIONOS serves 206; pair download 20.8s). A failed download re-resolves with the next client (fresh signed URLs) instead of failing the source; the racer allows one client switch.
+- **Instance refresh** (live re-probe): Invidious darkness first (verified download 19.7s), chocolatemoo second (nginx 403 from the probe VM; health parking re-ranks per host). Piped: only cmf.sh answers streams now (private.coffee/ducks.party 500 SignInConfirmNotBot; kept for SG diversity). Cobalt: liubquanti remains the only keyless instance (all others JWT-gated); tunnel verified.
+- **Speed**: pipedproxy Range chunks raised to 4MB; race/fallback clocks unchanged.
+- Verification (VM): yt-dlp default 21.8s / avc 33s, Innertube VISIONOS pair 20.8s, Invidious darkness 19.7s, Piped cmf.sh pair+mux 39.3s, Cobalt 63.5s — all produced valid MP4s for the same video that failed live on SG.
+
 ## v2.9.20 — Alive check follows the current prefix (2026-12-18)
 
 - The alive check now fires on "-" or the thread's **current prefix** alone (handler-provided prefix, utils.getPrefix/global fallback): after ZK Zihad set a group prefix to "!", sending "!" gets "✅ ZK Bot is online"; default "_" threads keep working as before. On no-prefix threads only "-" replies. "!h", "!!", "__" and other text stay silent; dedupe/cooldown unchanged.

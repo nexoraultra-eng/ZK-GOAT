@@ -22,7 +22,7 @@ function errorBoxFor(type, err) {
 module.exports = {
 	config: {
 		name: "ytb",
-		version: "1.16",
+		version: "1.17",
 		author: "NTKhang",
 		countDown: 5,
 		role: 0,
@@ -76,7 +76,7 @@ module.exports = {
 		}
 	},
 
-	onStart: async function ({ args, message, event, commandName, getLang }) {
+	onStart: async function ({ args, message, event, commandName, getLang, api }) {
 		let type;
 		switch (args[0]) {
 			case "-v":
@@ -108,11 +108,11 @@ module.exports = {
 				// still fetches full video info first.
 				if (type === "info") {
 					const infoVideo = await getVideoInfo(args[1]);
-					await handle({ type, infoVideo, message, downloadFile, getLang });
+					await handle({ type, infoVideo, message, downloadFile, getLang, event, api });
 				}
 				else {
 					const videoId = zkMedia.extractVideoId(args[1]);
-					await handle({ type, infoVideo: { videoId, title: null }, message, downloadFile, getLang });
+					await handle({ type, infoVideo: { videoId, title: null }, message, downloadFile, getLang, event, api });
 				}
 			} catch (err) {
 				return message.reply(errorBoxFor(type, err));
@@ -176,10 +176,10 @@ module.exports = {
 				// Only the info view needs that fetch.
 				if (type === "info") {
 					const infoVideo = await getVideoInfo(infoChoice.id);
-					await handle({ type, infoVideo, message, getLang });
+					await handle({ type, infoVideo, message, getLang, event, api });
 				}
 				else {
-					await handle({ type, infoVideo: { videoId: infoChoice.id, title: infoChoice.title }, message, getLang });
+					await handle({ type, infoVideo: { videoId: infoChoice.id, title: infoChoice.title }, message, getLang, event, api });
 				}
 			} catch (err) {
 				return message.reply(errorBoxFor(type, err));
@@ -190,33 +190,40 @@ module.exports = {
 	}
 };
 
-async function handle({ type, infoVideo, message, getLang }) {
+async function handle({ type, infoVideo, message, getLang, event, api }) {
 	const { title, videoId } = infoVideo;
 
 	if (type == "video" || type == "audio") {
 		const isVideo = type == "video";
 		const MAX_SIZE = isVideo ? 83 * 1024 * 1024 : 26 * 1024 * 1024; // Messenger limits
-		// v2.9.9: fire the "downloading" note without awaiting it
-		// in front of the download — the race starts now, the
-		// note lands in parallel.
-		const msgSendPromise = Promise.resolve(message.reply(getLang("downloading", getLang(isVideo ? "video" : "audio"), title || ""))).catch(() => null);
+		// v2.9.21 (user request): NO "Downloading..." progress
+		// message — the ⏳ → ✅/❌ reaction on the user's
+		// message is the only progress signal, same as
+		// _sing/_video. The finished media (or the error box)
+		// is the next thing the user sees.
+		let withReactionFeedback;
+		try {
+			withReactionFeedback = require("./assets/zkFca.js").withReactionFeedback;
+		} catch (_) {
+			withReactionFeedback = async (_ctx, fn) => fn();
+		}
 		const savePath = __dirname + `/tmp/${videoId}_${Date.now()}.${isVideo ? "mp4" : "mp3"}`;
 		try {
-			await fs.ensureDir(__dirname + "/tmp");
-			const dlResult = await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
-			const stat = await fs.stat(savePath).catch(() => null);
-			if (!stat || stat.size == 0)
-				return message.reply(zkMedia.downloadErrorBox(type, new Error("Downloaded file is empty")));
-			await message.reply({
-				body: dlResult?.title || title || "YouTube",
-				attachment: fs.createReadStream(savePath)
+			await withReactionFeedback({ message, api, event }, async () => {
+				await fs.ensureDir(__dirname + "/tmp");
+				const dlResult = await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
+				const stat = await fs.stat(savePath).catch(() => null);
+				if (!stat || stat.size == 0)
+					throw new Error("Downloaded file is empty");
+				await message.reply({
+					body: dlResult?.title || title || "YouTube",
+					attachment: fs.createReadStream(savePath)
+				});
 			});
 		} catch (err) {
 			return message.reply(zkMedia.downloadErrorBox(type, err));
 		} finally {
 			await fs.remove(savePath).catch(() => {});
-			const msgSend = await msgSendPromise;
-			if (msgSend?.messageID) message.unsend(msgSend.messageID).catch(() => {});
 		}
 	}
 	else if (type == "info") {

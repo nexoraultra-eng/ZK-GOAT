@@ -74,8 +74,12 @@ const PIPED_INSTANCES = envInstances("ZK_PIPED_INSTANCES", [
   "https://pipedapi.ducks.party"
 ]);
 const INVIDIOUS_INSTANCES = envInstances("ZK_INVIDIOUS_INSTANCES", [
-  "https://yt.chocolatemoo53.com",
-  "https://invidious.darkness.services"
+  "https://invidious.darkness.services",
+  "https://yt.chocolatemoo53.com"
+  // v2.9.21 re-probe (2026-12-18): darkness verified (muxed itag 18 +
+  // 26 adaptive, 11.6MB download in 19.7s); chocolatemoo answered
+  // nginx 403 from the probe VM, so it drops to second — health
+  // parking re-ranks per-host at runtime if SG sees it healthy.
   // invidious.f5.si removed 2026-12-18: /videos returned 200 with zero
   // formats after 22s in live probes — useless for downloads.
 ]);
@@ -143,7 +147,8 @@ function shortReason(err) {
   if (/too large/i.test(msg)) return "file is too large for Messenger";
   if (/timed?\s*out|timeout|abort/i.test(msg)) return "network timeout";
   if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return "network problem";
-  if (/no suitable format|no format/i.test(msg)) return "No suitable format found";
+  if (/no suitable format|no format|requested format is not available/i.test(msg)) return "No suitable format found";
+  if (/yt-dlp not available|downloader not available/i.test(msg)) return "downloader not available on this host";
   if (/did not return a download link/i.test(msg)) return "no download link returned";
   if (/sign in to confirm|not a bot|LOGIN_REQUIRED|SignInConfirmNotBot/i.test(msg)) return "YouTube blocked it as a bot";
   if (/youtube\.login/i.test(msg)) return "YouTube requires login";
@@ -771,7 +776,9 @@ async function downloadRangeChunks(url, dest, maxSize, deps = {}, opts = {}) {
   // 1MB chunks: googlevideo intermittently 403s larger/parallel
   // Range requests from datacenter IPs (live-verified 2026-12-18);
   // small sequential chunks with retries ride through it.
-  const chunkSize = deps.chunkSize ?? 1024 * 1024;
+  // pipedproxy is the exception: it serves big ranges happily, so
+  // 4MB chunks cut its round-trips (v2.9.21 speed).
+  const chunkSize = deps.chunkSize ?? (/pipedproxy/i.test(url) ? 4 * 1024 * 1024 : 1024 * 1024);
   const totalTimeoutMs = opts.totalTimeoutMs ?? 180000;
   const startedAt = Date.now();
   const headers = browserHeaders(url);
@@ -1118,13 +1125,20 @@ async function racePiped(videoId, type, dest, deps = {}) {
       });
       const candidates = pickPipedStreams(data, type);
       if (candidates.length) {
-        await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(type, deps));
-        recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
-        return { title: data.title || null, format: candidates[0].format, instance: base };
+        try {
+          await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(type, deps));
+          recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
+          return { title: data.title || null, format: candidates[0].format, instance: base };
+        } catch (err) {
+          lastErr = err;
+          if (deps.signal?.aborted) throw err;
+          // v2.9.21: a dead muxed URL falls through to the
+          // pair+mux path instead of condemning the instance.
+        }
       }
       // v2.9.9: muxed gone — race the video+audio pair + ffmpeg.
       const pair = type === "video" ? pickPipedVideoPair(data) : null;
-      if (!pair) throw new Error("No suitable format found");
+      if (!pair) throw lastErr || new Error("No suitable format found");
       await downloadPairAndMux(pair, dest, deps, raceOpts(type, deps));
       recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
       return { title: data.title || null, format: pair.format, instance: base };
@@ -1240,12 +1254,19 @@ async function raceInvidious(videoId, type, dest, deps = {}) {
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       if (candidates.length) {
-        await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(type, deps));
-        recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
-        return { title: data.title || null, format: candidates[0].format, instance: base };
+        try {
+          await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(type, deps));
+          recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
+          return { title: data.title || null, format: candidates[0].format, instance: base };
+        } catch (err) {
+          lastErr = err;
+          if (deps.signal?.aborted) throw err;
+          // v2.9.21: muxed itag-18 URLs 400/403 often enough
+          // (live race) that the pair path must get its turn.
+        }
       }
       const pair = type === "video" ? pickInvidiousVideoPair(data) : null;
-      if (!pair) throw new Error("No suitable format found");
+      if (!pair) throw lastErr || new Error("No suitable format found");
       await downloadPairAndMux(pair, dest, deps, raceOpts(type, deps));
       recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
       return { title: data.title || null, format: pair.format, instance: base };
@@ -1382,18 +1403,26 @@ async function raceCobalt(videoId, type, dest, deps = {}) {
 // URLs are deciphered with the session player and downloaded
 // in Range chunks (googlevideo 403s plain GETs). The client is
 // a lazy singleton so the player fetch (~4s) is paid once.
+// v2.9.21 re-probe (2026-12-18, "Saiyaara" BSJa1UytM8w):
+// ANDROID_VR now 403s at first byte while VISIONOS serves 206
+// (pair download OK in 20.8s); TVHTML5_SIMPLY_EMBEDDED_PLAYER
+// 403, ANDROID_TESTSUITE/IOS 404, TV/WEB_EMBEDDED 400 on the
+// player call. Client order is therefore VISIONOS first, and
+// a failed download re-resolves with the NEXT client (fresh
+// signed URLs) instead of giving up on the source.
+const INNERTUBE_CLIENTS = ["VISIONOS", "ANDROID_VR", "MWEB", "ANDROID"];
 let innertubeClientPromise = null;
 
-async function getInnertubeClient(clientType = "ANDROID_VR", deps = {}) {
+async function getInnertubeClient(clientType = "VISIONOS", deps = {}) {
   if (deps.innertubeClient) return deps.innertubeClient;
-  if (clientType !== "ANDROID_VR") {
+  if (clientType !== "VISIONOS") {
     const { Innertube } = require("youtubei.js");
     return Innertube.create({ client_type: clientType, retrieve_player: true });
   }
   if (!innertubeClientPromise) {
     innertubeClientPromise = (async () => {
       const { Innertube } = require("youtubei.js");
-      return Innertube.create({ client_type: "ANDROID_VR", retrieve_player: true });
+      return Innertube.create({ client_type: "VISIONOS", retrieve_player: true });
     })().catch((err) => {
       innertubeClientPromise = null;
       throw err;
@@ -1434,13 +1463,17 @@ async function innertubeResolveWithClient(client, videoId, type) {
   return { title: info.basic_info?.title || null, candidates };
 }
 
+async function innertubeResolveClient(clientType, videoId, type, deps = {}) {
+  const client = await getInnertubeClient(clientType, deps);
+  return innertubeResolveWithClient(client, videoId, type);
+}
+
 async function defaultInnertubeResolve(videoId, type, deps = {}) {
-  const clients = deps.innertubeClients || ["ANDROID_VR", "ANDROID"];
+  const clients = deps.innertubeClients || INNERTUBE_CLIENTS;
   let lastErr;
   for (const clientType of clients) {
     try {
-      const client = await getInnertubeClient(clientType, deps);
-      return await innertubeResolveWithClient(client, videoId, type);
+      return await innertubeResolveClient(clientType, videoId, type, deps);
     } catch (err) {
       lastErr = err;
     }
@@ -1448,14 +1481,14 @@ async function defaultInnertubeResolve(videoId, type, deps = {}) {
   throw lastErr || new Error("Innertube resolve failed");
 }
 
-async function downloadViaInnertube(videoId, type, dest, deps = {}) {
-  const resolve = deps.innertubeResolve || ((id, t) => defaultInnertubeResolve(id, t, deps));
-  const { title, candidates } = await resolve(videoId, type);
+// Try one resolved candidate list; returns true on success.
+async function tryInnertubeCandidates(candidates, dest, deps, opts, maxCandidates = Infinity) {
   let lastErr;
-  for (const candidate of candidates) {
+  for (const candidate of candidates.slice(0, maxCandidates)) {
+    if (deps.signal?.aborted) break;
     try {
-      await downloadInnertubeCandidate(candidate, dest, deps, fallbackOpts(type, deps));
-      return { title, format: candidate.format || null, instance: null };
+      await downloadInnertubeCandidate(candidate, dest, deps, opts);
+      return { candidate };
     } catch (err) {
       lastErr = err;
       if (/timeout|abort/i.test(String(err?.message || err))) break;
@@ -1464,27 +1497,234 @@ async function downloadViaInnertube(videoId, type, dest, deps = {}) {
   throw lastErr || new Error("No suitable format found");
 }
 
-// Innertube racer: resolve is bounded (player fetch + info),
-// downloads run under race clocks with chunked Ranges.
-async function raceInnertube(videoId, type, dest, deps = {}) {
-  const resolve = deps.innertubeResolve || ((id, t) => defaultInnertubeResolve(id, t, deps));
-  const resolveTimeoutMs = deps.innertubeResolveTimeoutMs ?? 25000;
-  const { title, candidates } = await Promise.race([
-    resolve(videoId, type),
-    new Promise((_, reject) => setTimeout(() => reject(new Error("Innertube resolve timeout")), resolveTimeoutMs))
-  ]);
+async function downloadViaInnertube(videoId, type, dest, deps = {}) {
+  // Test seam: an injected resolver replaces the client walk.
+  if (deps.innertubeResolve) {
+    const { title, candidates } = await deps.innertubeResolve(videoId, type);
+    const { candidate } = await tryInnertubeCandidates(candidates, dest, deps, fallbackOpts(type, deps));
+    return { title, format: candidate.format || null, instance: null };
+  }
+  // v2.9.21: walk clients — a 403 from one client's signed URLs
+  // re-resolves with the next client instead of failing the
+  // whole source (live: ANDROID_VR 403s, VISIONOS serves 206).
+  const clients = deps.innertubeClients || INNERTUBE_CLIENTS;
   let lastErr;
-  for (const candidate of candidates.slice(0, 2)) {
+  for (const clientType of clients) {
     if (deps.signal?.aborted) break;
     try {
-      await downloadInnertubeCandidate(candidate, dest, deps, raceOpts(type, deps));
+      const { title, candidates } = await innertubeResolveClient(clientType, videoId, type, deps);
+      const { candidate } = await tryInnertubeCandidates(candidates, dest, deps, fallbackOpts(type, deps));
       return { title, format: candidate.format || null, instance: null };
     } catch (err) {
       lastErr = err;
-      if (/timeout|abort/i.test(String(err?.message || err))) break;
+      if (/timeout|abort/i.test(String(err?.message || err)) && deps.signal?.aborted) break;
     }
   }
   throw lastErr || new Error("No suitable format found");
+}
+
+// Innertube racer: resolve is bounded (player fetch + info),
+// downloads run under race clocks with chunked Ranges. One
+// client switch is allowed inside the race (fresh URLs after
+// a 403) — the race clock still bounds the whole attempt.
+async function raceInnertube(videoId, type, dest, deps = {}) {
+  const resolveTimeoutMs = deps.innertubeResolveTimeoutMs ?? 25000;
+  const bounded = (p) =>
+    Promise.race([
+      p,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Innertube resolve timeout")), resolveTimeoutMs))
+    ]);
+  if (deps.innertubeResolve) {
+    const { title, candidates } = await bounded(deps.innertubeResolve(videoId, type));
+    const { candidate } = await tryInnertubeCandidates(candidates, dest, deps, raceOpts(type, deps), 2);
+    return { title, format: candidate.format || null, instance: null };
+  }
+  const clients = (deps.innertubeClients || INNERTUBE_CLIENTS).slice(0, 2);
+  let lastErr;
+  for (const clientType of clients) {
+    if (deps.signal?.aborted) break;
+    try {
+      const { title, candidates } = await bounded(innertubeResolveClient(clientType, videoId, type, deps));
+      const { candidate } = await tryInnertubeCandidates(candidates, dest, deps, raceOpts(type, deps), 2);
+      return { title, format: candidate.format || null, instance: null };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("No suitable format found");
+}
+
+// ---------- yt-dlp source ----------
+// v2.9.21: yt-dlp (standalone binary in the Docker image) is
+// the strongest direct source — it tracks YouTube's player
+// changes (decipher, PO-token flows, client surfaces) far
+// faster than any hand-rolled client. Live probe 2026-12-18
+// ("Saiyaara" BSJa1UytM8w, datacenter VM): default clients
+// 21.8s end-to-end (visionos surface), avc-preferred format
+// 136+140 in 33s / 28.6MB h264+aac; android_vr resolved but
+// 403'd on data, tv/ios/web_embedded hit the bot check from
+// that IP — hence the rotation below (default first, then
+// the surfaces that still answer without cookies). The
+// binary is resolved from ZK_YTDLP_BIN or PATH ("yt-dlp");
+// hosts without it fail this source instantly (ENOENT) and
+// the other sources carry on.
+const YTDLP_CLIENT_ROTATION = [null, "visionos", "android_vr", "mweb", "tv", "ios", "web_embedded"];
+const YTDLP_TIMEOUT_MS = { audio: 60000, video: 120000 };
+
+function ytDlpFormat(type) {
+  // avc1+mp4a first: Messenger plays h264/aac everywhere,
+  // while AV1-in-MP4 renders black on some clients.
+  return type === "audio"
+    ? "ba[acodec^=mp4a]/ba/b"
+    : "bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=720]+ba/b[height<=720]";
+}
+
+function buildYtDlpArgs({ videoId, type, outTemplate, client = null, maxSize }) {
+  const args = [
+    "--no-playlist",
+    "--no-warnings",
+    "--no-progress",
+    "--no-simulate",
+    "--print", "ZK_TITLE:%(title)s",
+    "--js-runtimes", `node:${process.execPath}`,
+    "-N", "4",
+    "--socket-timeout", "20",
+    "--retries", "3",
+    "--fragment-retries", "3",
+    "-f", ytDlpFormat(type),
+    "-o", outTemplate
+  ];
+  if (type === "video") args.push("--merge-output-format", "mp4");
+  if (maxSize) args.push("--max-filesize", String(maxSize));
+  if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
+  args.push(`https://www.youtube.com/watch?v=${videoId}`);
+  return args;
+}
+
+function ytDlpError(stderr, code) {
+  const text = String(stderr || "");
+  if (/sign in to confirm/i.test(text)) return new Error("Sign in to confirm you're not a bot");
+  if (/HTTP Error 403/i.test(text)) return httpError(403, "Download failed");
+  if (/HTTP Error 429/i.test(text)) return httpError(429, "Download failed");
+  if (/requested format is not available/i.test(text)) return new Error("No suitable format found");
+  if (/video unavailable|private video/i.test(text)) return new Error("YouTube will not play this video right now");
+  const line = text.split("\n").map((s) => s.trim()).filter(Boolean).pop();
+  return new Error(line ? line.slice(0, 160) : `yt-dlp exited with code ${code}`);
+}
+
+function runYtDlpOnce(args, { timeoutMs, signal, deps = {} }) {
+  const spawnImpl = deps.ytDlpSpawn || require("child_process").spawn;
+  const bin = deps.ytDlpBin || process.env.ZK_YTDLP_BIN || "yt-dlp";
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawnImpl(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      return reject(err?.code === "ENOENT" ? new Error("yt-dlp not available") : err);
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(value);
+    };
+    const kill = () => {
+      try { child.kill("SIGKILL"); } catch (_) {}
+    };
+    const onAbort = () => {
+      kill();
+      finish(reject, new Error("Download aborted"));
+    };
+    const timer = setTimeout(() => {
+      kill();
+      finish(reject, new Error("Download timeout"));
+    }, timeoutMs);
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    child.stdout?.on("data", (d) => { stdout += d; });
+    child.stderr?.on("data", (d) => { stderr += d; });
+    child.on("error", (err) => {
+      finish(reject, err?.code === "ENOENT" ? new Error("yt-dlp not available") : err);
+    });
+    child.on("close", (code) => {
+      if (code === 0) finish(resolve, { stdout, stderr });
+      else finish(reject, ytDlpError(stderr, code));
+    });
+  });
+}
+
+async function ytDlpAttempt(videoId, type, dest, deps, { client, timeoutMs }) {
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const outTemplate = `${dest}.ytdlp.%(ext)s`;
+  const args = buildYtDlpArgs({ videoId, type, outTemplate, client, maxSize });
+  const { stdout } = await runYtDlpOnce(args, { timeoutMs, signal: deps.signal, deps });
+  // yt-dlp writes <dest>.ytdlp.<ext> (plus .part files while
+  // downloading); pick the largest finished output.
+  const dir = path.dirname(dest);
+  const prefix = `${path.basename(dest)}.ytdlp.`;
+  const names = await fs.readdir(dir).catch(() => []);
+  const outputs = [];
+  for (const name of names) {
+    if (!name.startsWith(prefix) || name.endsWith(".part")) continue;
+    const full = path.join(dir, name);
+    const stat = await fs.stat(full).catch(() => null);
+    if (stat && stat.size > 0) outputs.push({ full, size: stat.size });
+  }
+  outputs.sort((a, b) => b.size - a.size);
+  const cleanup = async () => {
+    for (const name of names) {
+      if (name.startsWith(prefix)) await fs.remove(path.join(dir, name)).catch(() => {});
+    }
+  };
+  if (!outputs.length) {
+    await cleanup();
+    throw new Error("Downloaded file is empty");
+  }
+  const picked = outputs[0];
+  if (picked.size > maxSize) {
+    await cleanup();
+    throw new Error(`File too large (${(picked.size / 1048576).toFixed(1)}MB)`);
+  }
+  try {
+    await (deps.validateFile || validateMediaFile)(picked.full);
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+  await fs.move(picked.full, dest, { overwrite: true });
+  await cleanup();
+  const titleMatch = String(stdout || "").match(/^ZK_TITLE:(.*)$/m);
+  return { title: titleMatch ? titleMatch[1].trim() : null, format: type === "audio" ? "audio/mp4" : "video/mp4", instance: null };
+}
+
+async function downloadViaYtDlp(videoId, type, dest, deps = {}) {
+  const rotation = deps.ytDlpClients || YTDLP_CLIENT_ROTATION;
+  const timeoutMs = deps.ytDlpTimeoutMs ?? YTDLP_TIMEOUT_MS[type] ?? YTDLP_TIMEOUT_MS.video;
+  let lastErr;
+  for (const client of rotation) {
+    if (deps.signal?.aborted) break;
+    try {
+      return await ytDlpAttempt(videoId, type, dest, deps, { client, timeoutMs });
+    } catch (err) {
+      lastErr = err;
+      // Missing binary never recovers inside the rotation.
+      if (/yt-dlp not available/i.test(String(err?.message || err))) break;
+    }
+  }
+  throw lastErr || new Error("yt-dlp download failed");
+}
+
+// yt-dlp racer: default clients only, bounded by the race
+// clock. The sequential fallback walks the full rotation.
+async function raceYtDlp(videoId, type, dest, deps = {}) {
+  const timeoutMs = deps.ytDlpTimeoutMs ?? deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio;
+  return ytDlpAttempt(videoId, type, dest, deps, { client: null, timeoutMs });
 }
 
 // ---------- video info (used by ytb -i and ytb downloads) ----------
@@ -1970,7 +2210,7 @@ async function downloadViaYtdl(videoId, type, dest, deps = {}) {
 // sees an error after every source failed, with each source's
 // English reason, in the canonical order below.
 
-const FAILURE_ORDER = ["piped", "invidious", "cobalt", "innertube", "api", "ytdl", "video-backup"];
+const FAILURE_ORDER = ["piped", "invidious", "cobalt", "innertube", "ytdlp", "api", "ytdl", "video-backup"];
 
 function orderedFailures(failureMap) {
   return FAILURE_ORDER.filter((id) => failureMap.has(id)).map((id) => failureMap.get(id));
@@ -2060,6 +2300,7 @@ async function raceApi(videoId, type, dest, deps = {}) {
 }
 
 const RACER_IMPLS = {
+  ytdlp: { label: "YouTube (yt-dlp)", depKey: "ytdlpDownload", impl: raceYtDlp },
   innertube: { label: "YouTube server", depKey: "innertubeDownload", impl: raceInnertube },
   invidious: { label: "Invidious server", depKey: "invidiousDownload", impl: raceInvidious },
   cobalt: { label: "Cobalt server", depKey: "cobaltDownload", impl: raceCobalt },
@@ -2067,12 +2308,11 @@ const RACER_IMPLS = {
   ytdl: { label: "YouTube direct", depKey: "ytdlDownload", impl: raceYtdl },
   api: { label: "Video server (MP4 API)", depKey: "apiDownload", impl: raceApi }
 };
-// Audio keeps the proven three-source race (Cobalt MP3 verified
-// live; the MP3 API 404s and ytdl audio adds little). Video —
-// the path that failed live — races ALL sources: the three
-// resilient sources plus ytdl (client rotation) and the MP4 API.
-const RACE_ORDER = ["innertube", "invidious", "cobalt", "piped"];
-const RACE_ORDER_VIDEO = ["innertube", "piped", "cobalt", "invidious", "ytdl", "api"];
+// v2.9.21: yt-dlp leads both races (strongest direct source in
+// live probes); video races every source, audio races the
+// resilient set plus yt-dlp.
+const RACE_ORDER = ["ytdlp", "innertube", "invidious", "cobalt", "piped"];
+const RACE_ORDER_VIDEO = ["ytdlp", "innertube", "piped", "cobalt", "invidious", "ytdl", "api"];
 
 // One racer: download into its own temp file (losers can never
 // corrupt the winner's file), then move it onto dest only if this
@@ -2154,10 +2394,12 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     }
   });
 
-  // Cobalt leads the fallback: its tunnel downloads proved the most
-  // reliable from datacenter IPs, while Invidious/Piped hand out
+  // yt-dlp leads the fallback (full client rotation); Cobalt
+  // next: its tunnel downloads proved the most reliable from
+  // datacenter IPs, while Invidious/Piped hand out
   // googlevideo URLs that can stall for a full timeout each.
   const sources = [
+    thirdParty("ytdlp", "YouTube (yt-dlp)", "ytdlpDownload", downloadViaYtDlp),
     thirdParty("innertube", "YouTube server", "innertubeDownload", downloadViaInnertube),
     thirdParty("cobalt", "Cobalt server", "cobaltDownload", downloadViaCobalt),
     thirdParty("invidious", "Invidious server", "invidiousDownload", downloadViaInvidious),
@@ -2194,6 +2436,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
           return { title: raced.title, sendPath: mp4Dest, audioAsVideo: true };
         } catch (_) {}
         const backupRuns = [
+          () => (deps.ytdlpDownload || downloadViaYtDlp)(videoId, "video", mp4Dest, deps),
           () => (deps.innertubeDownload || downloadViaInnertube)(videoId, "video", mp4Dest, deps),
           () => (deps.cobaltDownload || downloadViaCobalt)(videoId, "video", mp4Dest, deps),
           () => (deps.invidiousDownload || downloadViaInvidious)(videoId, "video", mp4Dest, deps),
@@ -2474,6 +2717,12 @@ module.exports = {
   downloadViaInvidious,
   downloadViaCobalt,
   downloadViaInnertube,
+  downloadViaYtDlp,
+  raceYtDlp,
+  buildYtDlpArgs,
+  ytDlpFormat,
+  YTDLP_CLIENT_ROTATION,
+  INNERTUBE_CLIENTS,
   raceInnertube,
   racePiped,
   raceInvidious,

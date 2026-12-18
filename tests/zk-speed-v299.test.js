@@ -117,6 +117,7 @@ test("video race: ytdl and API join the race; ytdl win skips fallback", async ()
     invidiousDownload: async () => { throw httpErr(500); },
     cobaltDownload: async () => { throw httpErr(500); },
     innertubeDownload: async () => { throw httpErr(500); },
+    ytdlpDownload: async () => { throw httpErr(500); },
     resolveApi: async () => { calls.api++; return { downloadUrl: "https://cdn.example/v.mp4" }; },
     downloadFile: async () => { throw httpErr(403); },
     ytdlDownload: async (videoId, type, dest) => {
@@ -138,9 +139,9 @@ test("video race: ytdl and API join the race; ytdl win skips fallback", async ()
   }
 });
 
-test("video race: API racer can win; audio race stays three-source", async () => {
-  assert.deepEqual(zkMedia.RACE_ORDER, ["innertube", "invidious", "cobalt", "piped"]);
-  assert.deepEqual(zkMedia.RACE_ORDER_VIDEO, ["innertube", "piped", "cobalt", "invidious", "ytdl", "api"]);
+test("video race: API racer can win; yt-dlp leads both races", async () => {
+  assert.deepEqual(zkMedia.RACE_ORDER, ["ytdlp", "innertube", "invidious", "cobalt", "piped"]);
+  assert.deepEqual(zkMedia.RACE_ORDER_VIDEO, ["ytdlp", "innertube", "piped", "cobalt", "invidious", "ytdl", "api"]);
 
   const dest = tmpDest("mp4");
   const deps = {
@@ -148,6 +149,7 @@ test("video race: API racer can win; audio race stays three-source", async () =>
     invidiousDownload: async () => { throw httpErr(500); },
     cobaltDownload: async () => { throw httpErr(500); },
     innertubeDownload: async () => { throw httpErr(500); },
+    ytdlpDownload: async () => { throw httpErr(500); },
     resolveApi: async () => ({ downloadUrl: "https://cdn.example/v.mp4", title: "Via API Race" }),
     downloadFile: async (url, d) => fs.writeFileSync(d, FTYP),
     ytdlDownload: async () => { throw httpErr(429); }
@@ -172,6 +174,7 @@ test("video race clocks: video total 60s, audio total 30s", async () => {
     invidiousDownload: async () => { throw httpErr(500); },
     cobaltDownload: async () => { throw httpErr(500); },
     innertubeDownload: async () => { throw httpErr(500); },
+    ytdlpDownload: async () => { throw httpErr(500); },
     resolveApi: async () => { throw httpErr(500); },
     ytdlDownload: async () => { throw httpErr(500); }
   };

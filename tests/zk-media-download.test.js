@@ -25,7 +25,8 @@ function failingThirdParty(status = 403) {
     pipedDownload: async () => { throw httpErr(status); },
     invidiousDownload: async () => { throw httpErr(status); },
     cobaltDownload: async () => { throw httpErr(status); },
-    innertubeDownload: async () => { throw httpErr(status); }
+    innertubeDownload: async () => { throw httpErr(status); },
+    ytdlpDownload: async () => { throw httpErr(status); }
   };
 }
 
@@ -118,8 +119,8 @@ test("downloadWithSources: API 403 falls through to ytdl success", async () => {
   );
   assert.equal(result.source, "ytdl");
   assert.equal(result.title, "Via YTDL");
-  // Piped, Invidious, Cobalt, Innertube, then the MP3 API all failed first.
-  assert.equal(result.failures.length, 5);
+  // Piped, Invidious, Cobalt, Innertube, yt-dlp, then the MP3 API all failed first.
+  assert.equal(result.failures.length, 6);
   assert.match(result.failures[3].reason, /403/);
 });
 
@@ -132,6 +133,8 @@ test("downloadWithSources: Invidious wins the race, losers never reach the fallb
       return { title: "Via Invidious", format: "audio/mp4" };
     },
     cobaltDownload: async () => { calls.cobalt++; throw httpErr(403); },
+    innertubeDownload: async () => { throw httpErr(403); },
+    ytdlpDownload: async () => { throw httpErr(403); },
     resolveApi: async () => { calls.api++; return { downloadUrl: "https://cdn.example/a.mp3" }; },
     downloadFile: async () => { throw httpErr(403); },
     ytdlDownload: async () => { calls.ytdl++; throw httpErr(429); }
@@ -190,10 +193,10 @@ test("downloadWithSources: all sources fail -> aggregate error with per-source E
   await assert.rejects(
     zkMedia.downloadWithSources({ videoId: "abc12345678", type: "audio", dest: tmpDest() }, deps),
     (err) => {
-      assert.equal(err.failures.length, 7);
+      assert.equal(err.failures.length, 8);
       assert.deepEqual(
         err.failures.map((f) => f.source),
-        ["piped", "invidious", "cobalt", "innertube", "api", "ytdl", "video-backup"]
+        ["piped", "invidious", "cobalt", "innertube", "ytdlp", "api", "ytdl", "video-backup"]
       );
       assert.match(err.message, /Piped server/);
       assert.match(err.message, /Invidious server/);
@@ -220,6 +223,7 @@ test("downloadWithSources: video has no MP4 backup source", async () => {
     invidiousDownload: async () => { throw httpErr(410); },
     cobaltDownload: async () => { throw httpErr(410); },
     innertubeDownload: async () => { throw httpErr(410); },
+    ytdlpDownload: async () => { throw httpErr(410); },
     resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp4" }),
     downloadFile: async () => {
       throw httpErr(410);
@@ -231,10 +235,10 @@ test("downloadWithSources: video has no MP4 backup source", async () => {
   await assert.rejects(
     zkMedia.downloadWithSources({ videoId: "abc12345678", type: "video", dest: tmpDest("mp4") }, deps),
     (err) => {
-      assert.equal(err.failures.length, 6);
+      assert.equal(err.failures.length, 7);
       assert.ok(!err.failures.some((f) => f.source === "video-backup"));
-      assert.match(err.failures[4].reason, /expire/);
-      assert.match(err.failures[5].reason, /429/);
+      assert.match(err.failures[5].reason, /expire/);
+      assert.match(err.failures[6].reason, /429/);
       return true;
     }
   );
@@ -628,6 +632,7 @@ test("race: winner aborts losers and losers' files are cleaned up", async () => 
     },
     cobaltDownload: slowLoser("cobalt"),
     innertubeDownload: slowLoser("innertube"),
+    ytdlpDownload: slowLoser("ytdlp"),
     pipedDownload: slowLoser("piped")
   };
   const dest = tmpDest();
@@ -663,6 +668,7 @@ test("race: all racers fail -> sequential fallback retries with full walks", asy
     },
     cobaltDownload: async () => { throw httpErr(500); },
     innertubeDownload: async () => { throw httpErr(500); },
+    ytdlpDownload: async () => { throw httpErr(500); },
     pipedDownload: async () => { throw httpErr(403); },
     resolveApi: async () => { throw new Error("API should not be reached"); },
     ytdlDownload: async () => { throw new Error("ytdl should not be reached"); }
@@ -695,6 +701,7 @@ test("race: racers receive tight clocks (6s resolve / 6s first byte / 30s audio 
     },
     cobaltDownload: async () => { throw httpErr(500); },
     innertubeDownload: async () => { throw httpErr(500); },
+    ytdlpDownload: async () => { throw httpErr(500); },
     pipedDownload: async () => { throw httpErr(500); }
   };
   const dest = tmpDest();

@@ -12,6 +12,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 
+# yt-dlp: v2.9.21 video/audio downloads use yt-dlp as the lead
+# direct source (client rotation + decipher tracking). The
+# standalone binary needs no Python; --js-runtimes node in
+# zkMedia points it at the bot's own Node for EJS solving.
+RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
+      -o /usr/local/bin/yt-dlp \
+    && chmod +x /usr/local/bin/yt-dlp \
+    && yt-dlp --version
+
 WORKDIR /app
 
 # Install dependencies first (better layer caching).
