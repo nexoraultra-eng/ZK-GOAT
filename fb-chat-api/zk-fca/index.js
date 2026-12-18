@@ -19,6 +19,11 @@
  *   - typing, reactions, unsend, read/delivery receipts, message
  *     requests, thread/user info, group actions, avatar/photo URL
  *     helpers, fb_dtsg refresh and authenticated HTTP helpers
+ *   - session-token refresh (v2.8.3): while listening healthily,
+ *     periodically re-fetch fb_dtsg and persist the appstate when
+ *     the cookie set changed (config.antiSuspend.tokenRefreshMs,
+ *     default 30 min, 0 disables; skipped in checkpoint-quiet
+ *     mode; auth/checkpoint failures hand over to recovery)
  *
  * The engine is consumed through fb-chat-api/zkEngine.js
  * (ZK_FCA_ENGINE=zk), which adds the shared lifecycle queue,
@@ -39,6 +44,7 @@ const { createMqttListener } = require("./mqtt");
 const { createSender } = require("./send");
 const { createActions } = require("./actions");
 const { createMusic } = require("./music");
+const { createTokenRefresher, resolveTokenRefreshMs } = require("./tokenRefresh");
 
 function dual(promise, callback) {
 	if (typeof callback === "function")
@@ -75,6 +81,73 @@ function buildApi(session, deps = {}) {
 	const sender = createSender(session, http, graphql, () => mqtt, deps);
 	const actions = createActions(session, http, graphql, sender);
 	const music = createMusic(session, http, graphql, sender, deps);
+
+	// ZK v2.8.3: session-token refresh. While the listener is
+	// healthy, periodically re-fetch fb_dtsg and persist the
+	// appstate when the cookie set changed, so an established
+	// session stays alive instead of expiring into a re-login.
+	// Lifecycle: start on the MQTT "ready" signal, stop on
+	// stop_listen / account_inactive / explicit stopListening.
+	// auth/checkpoint refresh failures hand over to the existing
+	// recovery path by delivering account_inactive through the
+	// active listen callback (zkEngine maps it to session-dead).
+	const tokenRefreshOverrides = (deps && deps.tokenRefresh) || {};
+	let activeListenDeliver = null;
+	let sessionDeadDelivered = false;
+	const tokenRefresher = createTokenRefresher({
+		intervalMs: tokenRefreshOverrides.intervalMs != null
+			? tokenRefreshOverrides.intervalMs
+			: resolveTokenRefreshMs(
+				deps.config
+				|| (typeof global !== "undefined" && global.GoatBot && global.GoatBot.config)
+				|| {}
+			),
+		refreshDtsg: tokenRefreshOverrides.refreshDtsg
+			|| (() => refreshFbDtsg(session, http, deps)),
+		getAppState: () => session.getAppState(),
+		isListenerHealthy: tokenRefreshOverrides.isListenerHealthy || (() => {
+			const s = mqtt.getState();
+			return Boolean(s.healthy && !s.stopped && !s.failed);
+		}),
+		isQuietActive: tokenRefreshOverrides.isQuietActive,
+		persistAppState: tokenRefreshOverrides.persistAppState,
+		onSessionDead: tokenRefreshOverrides.onSessionDead || ((deadErr) => {
+			zkErrors.setSessionState("dead", deadErr.zkErrorClass);
+			const deliver = activeListenDeliver;
+			Promise.resolve(mqtt.stopListeningAsync()).catch(() => {});
+			if (deliver && !sessionDeadDelivered) {
+				sessionDeadDelivered = true;
+				try {
+					deliver({
+						type: "account_inactive",
+						reason: deadErr.zkErrorClass === "checkpoint" ? "login_blocked" : "not_logged_in",
+						error: deadErr.message
+					}, null);
+				} catch (_) {
+					/* recovery handover must never throw */
+				}
+			}
+		}),
+		log: deps.log,
+		setTimeoutFn: tokenRefreshOverrides.setTimeoutFn,
+		clearTimeoutFn: tokenRefreshOverrides.clearTimeoutFn,
+		randomFn: tokenRefreshOverrides.randomFn
+	});
+
+	// Observe raw MQTT lifecycle signals for the refresher. The
+	// listener delivers control signals as the first callback
+	// argument ({type:"ready"|"account_inactive"|"stop_listen"}).
+	function observeListenSignal(err) {
+		if (!err || typeof err !== "object") return;
+		if (err.type === "ready") {
+			sessionDeadDelivered = false;
+			tokenRefresher.start();
+		} else if (err.type === "account_inactive") {
+			tokenRefresher.stop("account_inactive");
+		} else if (err.type === "stop_listen") {
+			tokenRefresher.stop("stop_listen");
+		}
+	}
 
 	// GoatBot commands (all/ban) read event.participantIDs, but
 	// Messenger message deltas do not always carry the roster.
@@ -161,6 +234,7 @@ function buildApi(session, deps = {}) {
 
 		listenMqtt(callback) {
 			const deliver = async (err, event) => {
+				observeListenSignal(err);
 				if (!err && event) event = await enrichEvent(event);
 				if (!err && event && (event.type === "message" || event.type === "message_reply")) {
 					// Fire-and-forget receipts; never block delivery.
@@ -172,11 +246,18 @@ function buildApi(session, deps = {}) {
 				if (typeof callback === "function") callback(err, event);
 				return event;
 			};
+			activeListenDeliver = deliver;
 			if (typeof callback === "function") return mqtt.listen(deliver);
 			const emitter = new EventEmitter();
-			emitter.stopListening = (cb) => mqtt.stopListening(cb);
-			emitter.stopListeningAsync = () => mqtt.stopListeningAsync();
+			emitter.stopListening = (cb) => api.stopListening(cb);
+			emitter.stopListeningAsync = () => api.stopListeningAsync();
+			activeListenDeliver = (err, event) => {
+				observeListenSignal(err);
+				if (err) emitter.emit("error", err);
+				else emitter.emit("message", event);
+			};
 			mqtt.listen(async (err, event) => {
+				observeListenSignal(err);
 				const enriched = err ? null : await enrichEvent(event);
 				if (err) emitter.emit("error", err);
 				else emitter.emit("message", enriched);
@@ -184,13 +265,22 @@ function buildApi(session, deps = {}) {
 			return emitter;
 		},
 		stopListening(callback) {
+			tokenRefresher.stop("stopListening");
 			return mqtt.stopListening(callback);
 		},
 		stopListeningAsync() {
+			tokenRefresher.stop("stopListening");
 			return mqtt.stopListeningAsync();
 		},
 		stopListenMqtt(callback) {
+			tokenRefresher.stop("stopListening");
 			return mqtt.stopListening(callback);
+		},
+		zkTokenRefresh: {
+			start: () => tokenRefresher.start(),
+			stop: () => tokenRefresher.stop("manual"),
+			refreshNow: () => tokenRefresher.refreshNow("manual"),
+			getState: () => tokenRefresher.getState()
 		},
 		isMqttConnected() {
 			return mqtt.isConnected();
@@ -309,6 +399,7 @@ function buildApi(session, deps = {}) {
 			// Local logout only: stop listening. Invalidating the
 			// Facebook session server-side is deliberately not done
 			// (the saved appstate stays usable for the next start).
+			tokenRefresher.stop("logout");
 			return dual(mqtt.stopListeningAsync().then(() => true), callback);
 		},
 
@@ -375,3 +466,5 @@ module.exports.login = login;
 module.exports.createZkLogin = createZkLogin;
 module.exports.buildApi = buildApi;
 module.exports.createSession = createSession;
+module.exports.createTokenRefresher = createTokenRefresher;
+module.exports.resolveTokenRefreshMs = resolveTokenRefreshMs;
