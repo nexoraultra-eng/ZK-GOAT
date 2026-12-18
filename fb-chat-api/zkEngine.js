@@ -62,15 +62,41 @@
  */
 
 const { EventEmitter } = require("events");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const zkErrors = require("./src/zkErrors");
 const zkForensics = require("./src/zkForensics");
 const { getTextEffectId, resolveEffectInfo, getEffectInfo } = require("./src/zkTextEffects");
 const { scrubString } = require("../logger/zkSanitize.js");
 
+// v2.9.2 avatar-effect fix: fca-nx maps AVATAR_LOVE/ANGER/
+// LAUGH/CRY to text_effect_id 1000-1003, which its own source
+// flags "unverified" (src/api/socket/sendMessage.js) — live
+// evidence (2026-12-18 uptime reply, effect=AVATAR_CRY via
+// MQTT) shows those ids produce NO animation in Messenger,
+// and no public source (fca-nx docs, Nexus-FCA, FCA-META,
+// mautrix-meta) documents verified avatar wire ids. fca-nx's
+// HTTP path cannot carry effects at all (OldMessage deletes
+// effect keys). So avatar effects now degrade to the closest
+// VERIFIED nx text effect (LOVE=1, GIFT_WRAP=2, CELEBRATION=3,
+// FIRE=4 — the ids Nexus-FCA live-verified and text effects
+// animate with today), exactly like seasonal names already
+// degrade. avatar_cry's catalog fallback is magic/sparkles,
+// which has no nx equivalent, so it degrades to CELEBRATION
+// (nearest animating burst) instead of sending plain. Every
+// send logs the requested effect, the wire name and the exact
+// numeric wire id so the next live test is diagnosable.
 const NX_EFFECT_NAMES = new Set([
-	"LOVE", "GIFT_WRAP", "CELEBRATION", "FIRE",
-	"AVATAR_LOVE", "AVATAR_ANGER", "AVATAR_LAUGH", "AVATAR_CRY"
+	"LOVE", "GIFT_WRAP", "CELEBRATION", "FIRE"
 ]);
+
+const NX_WIRE_IDS = {
+	LOVE: 1,
+	GIFT_WRAP: 2,
+	CELEBRATION: 3,
+	FIRE: 4
+};
 
 // Legacy ZK effect ids (zkTextEffects): 1 love, 2 gift, 3 fire,
 // 4 confetti, 5 sparkles/magic. fca-nx ids differ (FIRE=4,
@@ -98,12 +124,13 @@ const NX_EFFECT_BY_NAME = {
 	party: "CELEBRATION",
 	celebrate: "CELEBRATION",
 	celebration: "CELEBRATION",
-	// v2.8.0: avatar effects pass through to fca-nx natively;
-	// seasonal names degrade to the closest nx effect.
-	avatar_love: "AVATAR_LOVE",
-	avatar_anger: "AVATAR_ANGER",
-	avatar_laugh: "AVATAR_LAUGH",
-	avatar_cry: "AVATAR_CRY",
+	// v2.9.2: avatar effects degrade to the closest verified
+	// nx text effect (see NX_EFFECT_NAMES note) — fca-nx's
+	// AVATAR_* ids 1000-1003 are unverified and do not animate.
+	avatar_love: "LOVE",
+	avatar_anger: "FIRE",
+	avatar_laugh: "CELEBRATION",
+	avatar_cry: "CELEBRATION",
 	halloween: "FIRE",
 	nom_nom_dash: "CELEBRATION",
 	new_years: "CELEBRATION",
@@ -463,17 +490,21 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			return {
 				out,
 				effectName: effectInfo ? effectInfo.name : effectId ? `zk-effect-${effectId}` : null,
-				effectId
+				effectId,
+				requestedEffect: effectInfo ? effectInfo.name : null,
+				wireId: effectId || null
 			};
 		}
 		const resolvedEffect = resolveNxEffect(source);
+		const requestedInfo = getEffectInfo(source);
+		const requestedEffect = requestedInfo ? requestedInfo.name : null;
 		const out = { ...source };
 		for (const key of LEGACY_EFFECT_KEYS) delete out[key];
 		let effectName = resolvedEffect;
-		if (effectName && effectName.startsWith("AVATAR_") && out.attachment && isAutoAvatarAttachment(out.attachment)) {
-			// Native avatar effect: the picture attachment would
-			// make this a non-plain send and nx would drop the
-			// effect — remove it so the effect animates.
+		if (requestedInfo && requestedInfo.kind === "avatar" && out.attachment && isAutoAvatarAttachment(out.attachment)) {
+			// Avatar effect: the auto-attached picture would make
+			// this a non-plain send and nx would drop the effect
+			// — remove it so the (verified) effect animates.
 			delete out.attachment;
 		}
 		if (effectName && !isPlainTextSend(out)) {
@@ -482,7 +513,12 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		}
 		if (effectName) out.effect = effectName;
 		else delete out.effect;
-		return { out, effectName };
+		return {
+			out,
+			effectName,
+			requestedEffect,
+			wireId: effectName ? (NX_WIRE_IDS[effectName] ?? null) : null
+		};
 	}
 
 	// v2.3.7 send reliability: fca-nx's MQTT send waits 18s for an
@@ -523,14 +559,169 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		});
 	}
 
-	function logSendResult(via, startedAt, effectName, cls) {
-		log.info("sendMessage", `[ZK Send] via=${via} ms=${Date.now() - startedAt} effect=${effectName || "none"}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
+	function logSendResult(via, startedAt, effectName, cls, effectMeta) {
+		// v2.9.2: always log the requested effect and the exact
+		// numeric wire id sent, so a non-animating effect is
+		// diagnosable from logs alone (avatar ids 1000-1003 were
+		// invisible in logs when they silently failed live).
+		const requested = effectMeta && effectMeta.requestedEffect ? effectMeta.requestedEffect : null;
+		const wireId = effectMeta && effectMeta.wireId != null ? effectMeta.wireId : null;
+		const degraded = requested && effectName && requested.toLowerCase() !== String(effectName).toLowerCase();
+		log.info("sendMessage", `[ZK Send] via=${via} ms=${Date.now() - startedAt} effect=${effectName || "none"}${wireId != null ? ` wireId=${wireId}` : ""}${degraded ? ` requested=${requested}` : ""}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
 	}
 
 	function finishResult(result, threadID) {
 		if (result && typeof result === "object" && !result.threadID && threadID != null)
 			result.threadID = String(threadID);
 		return result;
+	}
+
+	// v2.9.2 (_music silence root cause): fca-nx's MQTT send
+	// (src/api/socket/sendMessage.js sendViaMqtt) only uploads
+	// attachment items that are readable streams or [name, id]
+	// pre-uploaded pairs. A plain http(s) URL string matches
+	// NEITHER branch and is silently skipped: send_type stays 3,
+	// attachment_fbids is deleted when empty, the ack still
+	// succeeds — the send "works" but nothing visible lands and
+	// no error ever reaches the caller's fallback. (OldMessage
+	// at least rejects non-streams, but MQTT is primary and it
+	// never errors.) Working commands (sing/sticker/songinfo)
+	// all pass fs.createReadStream; _music's fallback passed
+	// cover/preview URL strings. Fix at the adapter so every
+	// caller is protected: on nx, URL-string (and Buffer / local
+	// path) attachments are downloaded/written to temp files and
+	// sent as fresh read streams per attempt; anything that
+	// cannot become a stream raises a classified error instead
+	// of being silently dropped. ZK FCA's own sender downloads
+	// URLs itself, so the zk engine path is untouched.
+	const NX_ATTACHMENT_TIMEOUT_MS = 8000;
+	const NX_ATTACHMENT_MAX_BYTES = 26 * 1024 * 1024;
+
+	function isHttpUrlString(value) {
+		return typeof value === "string" && /^https?:\/\//i.test(value);
+	}
+
+	function isStreamLike(value) {
+		return Boolean(value && typeof value === "object" && typeof value.pipe === "function");
+	}
+
+	function nxAttachmentError(message, cls) {
+		const err = new Error(message);
+		err.zkErrorClass = cls || "network";
+		return err;
+	}
+
+	function nxAttachmentExt(contentType, url) {
+		const ct = String(contentType || "").toLowerCase();
+		if (ct.includes("image/png")) return ".png";
+		if (ct.includes("image/jpeg") || ct.includes("image/jpg")) return ".jpg";
+		if (ct.includes("image/gif")) return ".gif";
+		if (ct.includes("image/webp")) return ".webp";
+		if (ct.includes("video/mp4")) return ".mp4";
+		if (ct.includes("audio/mpeg")) return ".mp3";
+		if (ct.includes("audio/mp4")) return ".m4a";
+		try {
+			const ext = path.extname(new URL(url).pathname).toLowerCase();
+			if (/^\.[a-z0-9]{2,5}$/.test(ext)) return ext;
+		} catch (_) { /* fall through */ }
+		return ".bin";
+	}
+
+	async function downloadNxAttachment(url) {
+		const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+		if (!fetchFn) throw nxAttachmentError("fetch is unavailable for attachment download");
+		const controller = typeof AbortController === "function" ? new AbortController() : null;
+		const timer = controller ? setTimeout(() => controller.abort(), NX_ATTACHMENT_TIMEOUT_MS) : null;
+		if (timer && typeof timer.unref === "function") timer.unref();
+		let res;
+		try {
+			res = await fetchFn(url, {
+				headers: { "User-Agent": "ZKBot/2.9" },
+				redirect: "follow",
+				signal: controller ? controller.signal : undefined
+			});
+		} catch (err) {
+			if (controller && controller.signal.aborted)
+				throw nxAttachmentError(`Attachment download timed out after ${NX_ATTACHMENT_TIMEOUT_MS}ms`);
+			const classified = zkErrors.classifyError(err);
+			throw nxAttachmentError(classified.message || "Attachment download failed", classified.class);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+		if (!res || !res.ok)
+			throw nxAttachmentError(`Attachment download failed (HTTP ${res ? res.status : "no response"})`);
+		const declared = Number(res.headers && typeof res.headers.get === "function" ? res.headers.get("content-length") : 0);
+		if (declared && declared > NX_ATTACHMENT_MAX_BYTES) {
+			const err = nxAttachmentError("Attachment exceeds the Messenger size limit", "validation");
+			throw err;
+		}
+		const buffer = Buffer.from(await res.arrayBuffer());
+		if (buffer.length > NX_ATTACHMENT_MAX_BYTES)
+			throw nxAttachmentError("Attachment exceeds the Messenger size limit", "validation");
+		if (!buffer.length) throw nxAttachmentError("Attachment download was empty");
+		const contentType = res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "";
+		const filePath = path.join(
+			os.tmpdir(),
+			`zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${nxAttachmentExt(contentType, url)}`
+		);
+		await fs.promises.writeFile(filePath, buffer);
+		return filePath;
+	}
+
+	// Resolve an nx attachment field into { passthrough, files }:
+	// streams and [name, id] pairs pass through untouched; URL
+	// strings, Buffers and local paths become temp files (a fresh
+	// read stream is minted per send attempt, so HTTP fallbacks
+	// never re-upload a consumed stream). Partial download
+	// failure sends what succeeded; total failure throws the
+	// first classified error so the caller's fallback fires.
+	async function resolveNxAttachments(attachment) {
+		const list = Array.isArray(attachment) ? attachment : [attachment];
+		const passthrough = [];
+		const files = [];
+		// Only adapter-created temp files are cleaned up — a
+		// caller-supplied local path must never be deleted.
+		const tempFiles = [];
+		let firstError = null;
+		for (const item of list) {
+			if (item == null || item === "") continue;
+			if (isStreamLike(item) || (Array.isArray(item) && typeof item[0] === "string")) {
+				passthrough.push(item);
+				continue;
+			}
+			try {
+				if (Buffer.isBuffer(item)) {
+					const filePath = path.join(os.tmpdir(), `zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bin`);
+					await fs.promises.writeFile(filePath, item);
+					files.push(filePath);
+					tempFiles.push(filePath);
+				} else if (isHttpUrlString(item)) {
+					const filePath = await downloadNxAttachment(item);
+					files.push(filePath);
+					tempFiles.push(filePath);
+				} else if (typeof item === "string") {
+					if (!fs.existsSync(item))
+						throw nxAttachmentError("Attachment file not found", "validation");
+					files.push(item);
+				} else {
+					throw nxAttachmentError("Attachment must be a readable stream, URL, Buffer or file path", "validation");
+				}
+			} catch (err) {
+				if (!firstError) firstError = err;
+			}
+		}
+		if (!passthrough.length && !files.length && firstError) throw firstError;
+		if (firstError)
+			log.warn("sendMessage", `One attachment could not be prepared [${firstError.zkErrorClass || "unknown"}] — sending the rest (ZK Bot)`);
+		return { passthrough, files, tempFiles };
+	}
+
+	function cleanupNxTempFiles(files) {
+		if (!files || !files.length) return;
+		const timer = setTimeout(() => {
+			for (const file of files) fs.promises.unlink(file).catch(() => {});
+		}, 5000);
+		if (timer && typeof timer.unref === "function") timer.unref();
 	}
 
 	async function doSend(msg, threadID, replyToMessage, isSingleUser) {
@@ -540,7 +731,8 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			err.zkErrorClass = "unknown";
 			throw err;
 		}
-		const { out, effectName } = normalizeOutgoing(msg);
+		const { out, effectName, requestedEffect, wireId } = normalizeOutgoing(msg);
+		const effectMeta = { requestedEffect, wireId };
 		if (out.attachment) {
 			const validation = zkErrors.validateAttachments(out.attachment);
 			if (!validation.ok) {
@@ -549,24 +741,49 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				throw err;
 			}
 		}
+		// v2.9.2: on nx, URL/Buffer/path attachments become temp
+		// files up front (see resolveNxAttachments) and every
+		// attempt mints fresh read streams — fca-nx would
+		// otherwise silently drop URL strings and report success.
+		let nxTempFiles = [];
+		let attemptOut = () => out;
+		if (engineName === "nx" && out.attachment) {
+			const resolved = await resolveNxAttachments(out.attachment);
+			nxTempFiles = resolved.tempFiles;
+			attemptOut = () => {
+				const items = [...resolved.passthrough, ...nxTempFiles.map((f) => fs.createReadStream(f))];
+				const fresh = { ...out };
+				if (items.length) fresh.attachment = items.length === 1 ? items[0] : items;
+				else delete fresh.attachment;
+				return fresh;
+			};
+		}
+		try {
+			return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta);
+		} finally {
+			cleanupNxTempFiles(nxTempFiles);
+		}
+	}
+
+	async function doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta) {
 		// MQTT known-disconnected: the publish could only queue and
 		// time out — go straight to HTTP (effects are MQTT-only,
 		// so the HTTP send is plain; the user still gets a reply).
 		if (mqttKnownDisconnected() && httpAvailable()) {
-			const plain = stripEffectFields(out);
+			const plain = stripEffectFields(attemptOut());
 			try {
 				const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
-				logSendResult("http", startedAt, effectName, "mqtt-disconnected");
+				logSendResult("http", startedAt, effectName, "mqtt-disconnected", effectMeta);
 				return finishResult(result, threadID);
 			} catch (httpErr) {
 				const classified = zkErrors.classifyError(httpErr);
-				logSendResult("failed", startedAt, effectName, classified.class);
+				logSendResult("failed", startedAt, effectName, classified.class, effectMeta);
 				throw httpErr;
 			}
 		}
 		try {
-			const result = await rawSend.call(api, out, threadID, null, replyToMessage, isSingleUser);
-			logSendResult("mqtt", startedAt, effectName, null);
+			const result = await rawSend.call(api, attemptOut(), threadID, null, replyToMessage, isSingleUser);
+			logSendResult("mqtt", startedAt, effectName, null, effectMeta);
 			return finishResult(result, threadID);
 		} catch (err) {
 			const classified = zkErrors.classifyError(err);
@@ -579,47 +796,47 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			// failure — never a second trip through the MQTT chain.
 			if ((isAckTimeout(err) || classified.class === "network") && fallbackHelps(classified) && httpAvailable()) {
 				log.warn("sendMessage", `MQTT send failed [${classified.class}] — one HTTP fallback attempt (ZK Bot)`);
-				const plain = stripEffectFields(out);
+				const plain = stripEffectFields(attemptOut());
 				try {
 					const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
-					logSendResult("http", startedAt, effectName, classified.class);
+					logSendResult("http", startedAt, effectName, classified.class, effectMeta);
 					return finishResult(result, threadID);
 				} catch (httpErr) {
 					const httpClassified = zkErrors.classifyError(httpErr);
-					logSendResult("failed", startedAt, effectName, httpClassified.class);
+					logSendResult("failed", startedAt, effectName, httpClassified.class, effectMeta);
 					throw httpErr;
 				}
 			}
 			if (effectName && fallbackHelps(classified)) {
 				log.warn("sendMessage", `Effect send failed [${classified.class}] — falling back to plain send (ZK Bot)`);
-				const plain = stripEffectFields(out);
+				const plain = stripEffectFields(attemptOut());
 				try {
 					const result = httpAvailable()
 						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
 						: await rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
-					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class);
+					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class, effectMeta);
 					return finishResult(result, threadID);
 				} catch (plainErr) {
-					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class);
+					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class, effectMeta);
 					throw plainErr;
 				}
 			}
 			if (out.sticker && out.body && fallbackHelps(classified)) {
 				log.warn("sendMessage", `Sticker send failed [${classified.class}] — falling back to plain body (ZK Bot)`);
-				const plain = stripEffectFields(out);
+				const plain = stripEffectFields(attemptOut());
 				delete plain.sticker;
 				try {
 					const result = httpAvailable()
 						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
 						: await rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
-					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class);
+					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class, effectMeta);
 					return finishResult(result, threadID);
 				} catch (plainErr) {
-					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class);
+					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class, effectMeta);
 					throw plainErr;
 				}
 			}
-			logSendResult("failed", startedAt, effectName, classified.class);
+			logSendResult("failed", startedAt, effectName, classified.class, effectMeta);
 			throw err;
 		}
 	}
@@ -629,7 +846,8 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	// fallback — so they don't re-enter the 18s+25s MQTT ack chain.
 	api.zkSendHttp = async function (msg, threadID, replyToMessage, isSingleUser) {
 		const startedAt = Date.now();
-		const { out, effectName } = normalizeOutgoing(msg);
+		const { out, effectName, requestedEffect, wireId } = normalizeOutgoing(msg);
+		const effectMeta = { requestedEffect, wireId };
 		if (out.attachment) {
 			const validation = zkErrors.validateAttachments(out.attachment);
 			if (!validation.ok) {
@@ -643,14 +861,29 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			err.zkErrorClass = "unknown";
 			throw err;
 		}
-		const plain = stripEffectFields(out);
+		// v2.9.2: OldMessage rejects non-stream attachments
+		// outright, so URL strings get the same temp-stream
+		// treatment as the MQTT path on nx.
+		let nxTempFiles = [];
+		let sendOut = out;
+		if (engineName === "nx" && out.attachment) {
+			const resolved = await resolveNxAttachments(out.attachment);
+			nxTempFiles = resolved.tempFiles;
+			const items = [...resolved.passthrough, ...nxTempFiles.map((f) => fs.createReadStream(f))];
+			sendOut = { ...out };
+			if (items.length) sendOut.attachment = items.length === 1 ? items[0] : items;
+			else delete sendOut.attachment;
+		}
+		const plain = stripEffectFields(sendOut);
 		try {
 			const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
-			logSendResult("http", startedAt, effectName, null);
+			logSendResult("http", startedAt, effectName, null, effectMeta);
 			return finishResult(result, threadID);
 		} catch (err) {
-			logSendResult("failed", startedAt, effectName, zkErrors.classifyError(err).class);
+			logSendResult("failed", startedAt, effectName, zkErrors.classifyError(err).class, effectMeta);
 			throw err;
+		} finally {
+			cleanupNxTempFiles(nxTempFiles);
 		}
 	};
 
@@ -1247,6 +1480,7 @@ module.exports = {
 	mapNxOptions,
 	mapZkOptions,
 	resolveNxEffect,
+	NX_WIRE_IDS,
 	resolveZkEffectId,
 	stripEffectFields,
 	mapListenSignal,

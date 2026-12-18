@@ -235,9 +235,18 @@ function makeFakeNxApi() {
 async function makeNxApi() {
   const nxApi = makeFakeNxApi();
   const log = fakeLog();
+  // v2.9.2: the nx adapter downloads URL attachments to temp
+  // streams before sending (fca-nx silently drops URL
+  // strings), so the harness stubs fetch for attachment tests.
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "image/jpeg" : null) },
+    arrayBuffer: async () => Buffer.from("fake-jpeg")
+  });
   const engineLogin = zkEngine.createEngineLogin(
     (creds, opts, cb) => cb(null, { legacy: true }),
-    { loadNxLogin: () => (creds, opts, cb) => cb(null, nxApi), env: {}, log, verifyTimeoutMs: 500, listenWatchdogMs: 80 }
+    { loadNxLogin: () => (creds, opts, cb) => cb(null, nxApi), env: {}, log, fetchImpl, verifyTimeoutMs: 500, listenWatchdogMs: 80 }
   );
   const api = await new Promise((resolve, reject) => {
     engineLogin({ appState: [{ key: "c_user", value: "100000000000001", domain: "facebook.com", path: "/" }] }, {}, (err, a) => (err ? reject(err) : resolve(a)));
@@ -245,25 +254,48 @@ async function makeNxApi() {
   return { api, nxApi, log };
 }
 
-test("adapter: body+avatar effect maps to AVATAR_* with no attachment", async () => {
-  const { api, nxApi } = await makeNxApi();
+test("adapter: body+avatar effect maps to verified text effect with no attachment (v2.9.2)", async () => {
+  const { api, nxApi, log } = await makeNxApi();
   await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "123");
-  assert.equal(nxApi._sent[0].msg.effect, "AVATAR_LAUGH");
+  // fca-nx's AVATAR_* wire ids 1000-1003 are unverified and did
+  // not animate live; avatar_laugh degrades to CELEBRATION (3).
+  assert.equal(nxApi._sent[0].msg.effect, "CELEBRATION");
   assert.equal(nxApi._sent[0].msg.attachment, undefined);
+  assert.ok(
+    log.lines.some((l) => l.includes("effect=CELEBRATION") && l.includes("wireId=3") && l.includes("requested=avatar_laugh")),
+    "send log records requested effect + exact wire id"
+  );
 });
 
-test("adapter: auto avatar picture attachment dropped so AVATAR effect animates", async () => {
+test("adapter: avatar mapping covers all four avatar effects (v2.9.2)", async () => {
+  const { api, nxApi, log } = await makeNxApi();
+  const cases = [
+    ["avatar_love", "LOVE", 1],
+    ["avatar_anger", "FIRE", 4],
+    ["avatar_laugh", "CELEBRATION", 3],
+    ["avatar_cry", "CELEBRATION", 3]
+  ];
+  for (const [requested, wireName, wireId] of cases) {
+    nxApi._sent.length = 0;
+    log.lines.length = 0;
+    await api.sendMessage({ body: "hi", effect: requested }, "123");
+    assert.equal(nxApi._sent[0].msg.effect, wireName, `${requested} -> ${wireName}`);
+    assert.ok(log.lines.some((l) => l.includes(`wireId=${wireId}`) && l.includes(`requested=${requested}`)));
+  }
+});
+
+test("adapter: auto avatar picture attachment dropped so the effect animates", async () => {
   const { api, nxApi } = await makeNxApi();
   await api.sendMessage({
     body: "😢",
     effect: "avatar_cry",
     attachment: "https://graph.facebook.com/4242/picture?type=large&width=720&height=720"
   }, "123");
-  assert.equal(nxApi._sent[0].msg.effect, "AVATAR_CRY");
+  assert.equal(nxApi._sent[0].msg.effect, "CELEBRATION");
   assert.equal(nxApi._sent[0].msg.attachment, undefined, "auto avatar attachment removed");
 });
 
-test("adapter: real attachment + effect strips effect with one info log, no warn spam", async () => {
+test("adapter: real attachment + effect strips effect, URL attachment becomes a stream (v2.9.2)", async () => {
   const { api, nxApi, log } = await makeNxApi();
   await api.sendMessage({
     body: "caption",
@@ -271,7 +303,9 @@ test("adapter: real attachment + effect strips effect with one info log, no warn
     attachment: "https://example.com/cover.jpg"
   }, "123");
   assert.equal(nxApi._sent[0].msg.effect, undefined);
-  assert.equal(nxApi._sent[0].msg.attachment, "https://example.com/cover.jpg");
+  const att = nxApi._sent[0].msg.attachment;
+  assert.ok(att && typeof att.pipe === "function", "URL attachment downloaded to a read stream for fca-nx");
+  att.resume();
   const skipped = log.lines.filter((l) => l.includes("effect skipped (non-plain send) effect=LOVE"));
   assert.equal(skipped.length, 1, "exactly one info line");
   assert.ok(!log.lines.some((l) => l.includes("effect ignored")), "nx warn path never reached");
@@ -288,4 +322,22 @@ test("adapter: plain text effect still passes through (regression)", async () =>
   const { api, nxApi } = await makeNxApi();
   await api.sendMessage({ body: "hi", effect: "love" }, "123");
   assert.equal(nxApi._sent[0].msg.effect, "LOVE");
+});
+
+test("adapter: text effects unchanged by the avatar remap (v2.9.2)", async () => {
+  const { api, nxApi, log } = await makeNxApi();
+  const cases = [
+    ["love", "LOVE", 1],
+    ["gift_wrap", "GIFT_WRAP", 2],
+    ["celebration", "CELEBRATION", 3],
+    ["fire", "FIRE", 4],
+    ["magic", undefined, null]
+  ];
+  for (const [requested, wireName, wireId] of cases) {
+    nxApi._sent.length = 0;
+    log.lines.length = 0;
+    await api.sendMessage({ body: "hi", effect: requested }, "123");
+    assert.equal(nxApi._sent[0].msg.effect, wireName, `${requested} -> ${wireName}`);
+    if (wireId != null) assert.ok(log.lines.some((l) => l.includes(`wireId=${wireId}`)));
+  }
 });

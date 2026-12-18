@@ -11,7 +11,7 @@
 
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
 const { withReactionFeedback, classifyError } = require("./assets/zkFca.js");
-const { fetchImageToTemp, sendWithAttachments, cleanupFiles } = require("./assets/zkWeb.js");
+const { fetchImageToTemp, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
 
 const LIST_TTL_MS = 5 * 60 * 1000;
 const MAX_LIST = 10;
@@ -20,6 +20,40 @@ const MAX_LIST = 10;
 const SEARCH_TIMEOUT_MS = 10000;
 const SEND_TIMEOUT_MS = 25000;
 const THUMB_TIMEOUT_MS = 8000;
+// v2.9.2: visible-reply watchdog. v2.9.1's per-step caps still
+// allowed ~60s of stacked waits (search 10s + send 25s +
+// caption 25s + an unbounded error-box send), and the nx
+// URL-attachment silent drop (fixed in zkEngine) meant no
+// error ever fired at all. Now: if no visible reply has landed
+// within WATCHDOG_MS of the command starting, the error box
+// goes out immediately and every later send path checks the
+// guard so the original work cannot double-send.
+const WATCHDOG_MS = 15000;
+const ERROR_SEND_TIMEOUT_MS = 10000;
+let watchdogMsOverride = null;
+function currentWatchdogMs() {
+  return watchdogMsOverride != null ? watchdogMsOverride : WATCHDOG_MS;
+}
+
+function createReplyGuard(message) {
+  let replied = false;
+  let fired = false;
+  const timer = setTimeout(() => {
+    if (replied) return;
+    fired = true;
+    replied = true;
+    message.reply(simpleBox("Music Sticker", [
+      "Music pathate deri hochche — ektu pore abar try koro."
+    ], "❌")).catch(() => {});
+  }, currentWatchdogMs());
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return {
+    markReplied() { replied = true; },
+    get replied() { return replied; },
+    get fired() { return fired; },
+    stop() { clearTimeout(timer); }
+  };
+}
 
 function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
@@ -95,10 +129,19 @@ async function searchTracks(api, query, limit) {
   return { tracks, source: (result && result.source) || "itunes", rateLimited: Boolean(result && result.rateLimited) };
 }
 
-async function sendTrack({ api, message, event, track }) {
+async function sendTrack({ api, message, event, track, guard }) {
   const lines = [`🎤 ${track.artist}`];
   if (track.album) lines.push(`💿 ${track.album}`);
   const caption = simpleBox(track.title, lines, "🎵");
+  // v2.9.2: the watchdog already put a visible reply out —
+  // starting (or continuing) a send now would double-reply.
+  const watchdogSent = () => Boolean(guard && guard.fired);
+  if (watchdogSent()) {
+    const err = new Error("Music watchdog already replied");
+    err.zkErrorClass = "network";
+    err.code = "ZK_WATCHDOG";
+    throw err;
+  }
 
   if (api && typeof api.sendMusicSticker === "function") {
     try {
@@ -109,6 +152,7 @@ async function sendTrack({ api, message, event, track }) {
       );
     } catch (err) {
       if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+      if (watchdogSent()) throw err;
       // v2.9.1: sticker/fallback send failed — a plain caption
       // reply still beats silence. Only if that also fails do
       // we surface the original error for the error box.
@@ -120,14 +164,57 @@ async function sendTrack({ api, message, event, track }) {
     }
   }
   // Engine without the music surface: cover + preview send.
-  const attachment = [track.coverUrl, track.previewUrl].filter(Boolean);
-  const form = { body: caption };
-  if (attachment.length) form.attachment = attachment;
+  // v2.9.2: download to temp files and send read streams —
+  // fca-nx silently drops URL-string attachments (the send
+  // "succeeds" with nothing visible), which is exactly how
+  // _music went silent on the nx engine.
+  const files = [];
   try {
-    return await withTimeout(message.reply(form), SEND_TIMEOUT_MS, "Music send");
+    const downloads = [];
+    if (track.coverUrl) {
+      downloads.push(withTimeout(
+        fetchImageToTemp(track.coverUrl, { label: "Music cover", prefix: "zkmusic", timeoutMs: THUMB_TIMEOUT_MS }),
+        THUMB_TIMEOUT_MS + 2000,
+        "Music cover download"
+      ));
+    }
+    if (track.previewUrl) {
+      downloads.push(withTimeout(
+        downloadToTemp(track.previewUrl, {
+          label: "Music preview",
+          prefix: "zkmusic",
+          timeoutMs: THUMB_TIMEOUT_MS,
+          maxBytes: LIMITS.audio
+        }),
+        THUMB_TIMEOUT_MS + 2000,
+        "Music preview download"
+      ));
+    }
+    const settled = await Promise.allSettled(downloads);
+    for (const item of settled) {
+      if (item.status === "fulfilled") files.push(item.value.path || item.value);
+    }
+    if (watchdogSent()) {
+      const err = new Error("Music watchdog already replied");
+      err.zkErrorClass = "network";
+      err.code = "ZK_WATCHDOG";
+      throw err;
+    }
+    if (files.length) {
+      return await withTimeout(
+        sendWithAttachments(message, caption, files, { cleanupDelayMs: 4000 }),
+        SEND_TIMEOUT_MS,
+        "Music send"
+      );
+    }
+    return await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
   } catch (err) {
-    if (!attachment.length) throw err;
+    if (err && err.code === "ZK_WATCHDOG") throw err;
+    if (watchdogSent()) throw err;
+    if (!files.length) throw err;
     return withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
+  } finally {
+    if (files.length) await cleanupFiles(files, 5000).catch(() => {});
   }
 }
 
@@ -207,13 +294,19 @@ module.exports = {
     // v2.9.1: _music must ALWAYS reply. Every path below ends
     // in a send; if even the error box fails to send, one last
     // plain-text attempt goes out before giving up.
-    let replied = false;
+    // v2.9.2: the reply guard's watchdog bounds the wait for a
+    // VISIBLE reply to WATCHDOG_MS no matter which step hangs,
+    // and every send path below checks it before sending so a
+    // late completion cannot double-reply after the watchdog.
+    const guard = createReplyGuard(message);
     const replyOnce = async (form) => {
-      const sent = await message.reply(form);
-      replied = true;
+      if (guard.fired) return null;
+      const sent = await withTimeout(message.reply(form), ERROR_SEND_TIMEOUT_MS, "Music reply send");
+      guard.markReplied();
       return sent;
     };
     const replyError = async (err) => {
+      if (guard.fired) return;
       try {
         await replyOnce(simpleBox("Music Sticker", [errorHint(err)], "❌"));
       } catch (_) {
@@ -230,6 +323,14 @@ module.exports = {
           await replyError(err);
           throw err;
         }
+        if (guard.fired) {
+          // Watchdog already replied visibly — stop here (the
+          // throw marks the ❌ reaction; no second reply goes
+          // out because every send path checks the guard).
+          const watchdogErr = new Error("Music watchdog already replied");
+          watchdogErr.code = "ZK_WATCHDOG";
+          throw watchdogErr;
+        }
         const { tracks, source } = found;
         if (!tracks.length) {
           await replyOnce(simpleBox("Music Sticker", [
@@ -240,12 +341,12 @@ module.exports = {
         }
         if (count > 0) {
           await sendList({ api, message, event, tracks, query, source });
-          replied = true;
+          guard.markReplied();
           return;
         }
         try {
-          await sendTrack({ api, message, event, track: tracks[0] });
-          replied = true;
+          await sendTrack({ api, message, event, track: tracks[0], guard });
+          guard.markReplied();
         } catch (err) {
           await replyError(err);
           throw err;
@@ -253,11 +354,13 @@ module.exports = {
       });
     } catch (_) {
       /* reaction feedback already marked ❌ */
+    } finally {
+      guard.stop();
     }
-    if (!replied) {
-      await message.reply(simpleBox("Music Sticker", [
+    if (!guard.replied) {
+      await withTimeout(message.reply(simpleBox("Music Sticker", [
         "Music pathate somosya holo — ektu pore abar try koro."
-      ], "❌")).catch(() => {});
+      ], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send").catch(() => {});
     }
   },
 
@@ -281,28 +384,38 @@ module.exports = {
       }
       return; // unrelated chat on the list message stays silent
     }
-    let replied = false;
-    await withReactionFeedback({ message, api, event }, async () => {
-      try {
-        await sendTrack({ api, message, event, track: tracks[n - 1] });
-        replied = true;
-      } catch (err) {
-        await message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌"))
-          .then(() => { replied = true; })
-          .catch(() => {});
-        throw err;
-      }
-    }).catch(() => {});
-    if (!replied) {
-      await message.reply(simpleBox("Music Sticker", [
+    // v2.9.2: same visible-reply watchdog as onStart.
+    const guard = createReplyGuard(message);
+    try {
+      await withReactionFeedback({ message, api, event }, async () => {
+        try {
+          await sendTrack({ api, message, event, track: tracks[n - 1], guard });
+          guard.markReplied();
+        } catch (err) {
+          if (!guard.fired) {
+            await withTimeout(message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send")
+              .then(() => { guard.markReplied(); })
+              .catch(() => {});
+          }
+          throw err;
+        }
+      });
+    } catch (_) {
+      /* reaction feedback already marked ❌ */
+    } finally {
+      guard.stop();
+    }
+    if (!guard.replied) {
+      await withTimeout(message.reply(simpleBox("Music Sticker", [
         "Music pathate somosya holo — ektu pore abar try koro."
-      ], "❌")).catch(() => {});
+      ], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send").catch(() => {});
     }
   },
 
   // Exported for tests
   _test: {
     parseArgs, formatDuration, trackLine, listBox, errorHint, searchTracks, sendTrack, registerListReply,
-    withTimeout, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS
+    withTimeout, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, createReplyGuard,
+    setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }
   }
 };

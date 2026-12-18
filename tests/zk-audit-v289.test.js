@@ -260,6 +260,6 @@ test("zkVerifyMessagingSession treats a connected MQTT socket as verified on net
 	const src = fs.readFileSync(path.join(FORK, "fb-chat-api/zkEngine.js"), "utf8");
 	assert.ok(src.includes('verifiedVia: "mqtt-connected"'), "connected-socket verification path exists");
 	assert.ok(src.includes("isMqttConnected"), "probe consults socket state");
-	const timeoutBlock = src.slice(src.indexOf("const timer = setTimeout"));
+	const timeoutBlock = src.slice(src.lastIndexOf("const timer = setTimeout", src.lastIndexOf("verifyTimeoutMs")));
 	assert.ok(timeoutBlock.slice(0, 900).includes("mqtt-connected"), "timeout path also honors a connected socket");
 });

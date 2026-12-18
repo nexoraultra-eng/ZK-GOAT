@@ -1,11 +1,19 @@
 // ============================================
 //  zkMedia.js — shared YouTube song/video helper
-//  Used by: sing.js, video.js
+//  Used by: sing.js, video.js, ytb.js
 //  Author : ZK Zihad
 //
-//  Download flow:
-//    1) David Cyril API (ytmp3 / ytmp4)
-//    2) Fallback: @distube/ytdl-core (local)
+//  Download flow (YouTube blocks datacenter IPs, so the resilient
+//  third-party sources run BEFORE anything that talks to YouTube
+//  directly from this host):
+//    1) Piped API instances
+//    2) Invidious instances
+//    3) Cobalt public instance (keyless)
+//    4) David Cyril API (ytmp3 / ytmp4)
+//    5) @distube/ytdl-core (multi player-client)
+//    6) MP4 backup (audio only)
+//  Search and video-info use the same resilient sources first and
+//  only scrape youtube.com as the last resort.
 // ============================================
 
 const axios = require("axios");
@@ -14,6 +22,39 @@ const path = require("path");
 const { zkBox, simpleBox } = require("./zkBox.js");
 
 const API_BASE = "https://apis.davidcyril.name.ng";
+
+// Resilient source instances, live-verified from a datacenter VM on
+// 2026-12-18 (real video ID, Range download of the audio/video bytes):
+// - Piped: /search 200 with results and /streams 200 with a working
+//   muxed itag-18 proxy download (206 video/mp4). audioStreams were
+//   empty and some videos returned 500 SignInConfirmNotBot, so Piped
+//   audio falls through to Invidious when it has no audio stream.
+// - Invidious: /api/v1/videos + /api/v1/search 200, adaptive audio
+//   downloads 206 audio/mp4 (ftypdash bytes verified).
+// - Cobalt: keyless POST / returned tunnel URLs whose bytes verified
+//   as real MP3 (ID3 header) and MP4 (ftypisom).
+// Instances that failed live checks (403/410/502/auth-required) are
+// intentionally not listed. Each list can be overridden with a
+// comma-separated env var when instances rotate.
+function envInstances(name, fallback) {
+  const raw = String(process.env[name] || "").trim();
+  if (!raw) return fallback;
+  const list = raw.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+  return list.length ? list : fallback;
+}
+
+const PIPED_INSTANCES = envInstances("ZK_PIPED_INSTANCES", [
+  "https://api.piped.private.coffee",
+  "https://pipedapi.ducks.party"
+]);
+const INVIDIOUS_INSTANCES = envInstances("ZK_INVIDIOUS_INSTANCES", [
+  "https://yt.chocolatemoo53.com",
+  "https://invidious.darkness.services",
+  "https://invidious.f5.si"
+]);
+const COBALT_INSTANCES = envInstances("ZK_COBALT_INSTANCES", [
+  "https://api.cobalt.liubquanti.click"
+]);
 const MAX_AUDIO_SIZE = 26 * 1024 * 1024; // 26MB — Messenger audio limit
 const MAX_VIDEO_SIZE = 83 * 1024 * 1024; // 83MB — Messenger video limit
 const TMP_DIR = path.join(__dirname, "..", "tmp");
@@ -74,22 +115,53 @@ function shortReason(err) {
   const msg = String(err?.message || err || "unknown error");
   if (/too large/i.test(msg)) return "file Messenger er jonno beshi boro";
   if (/timed?\s*out|timeout|abort/i.test(msg)) return "network timeout";
-  if (/fetch failed|network|ECONN|ENOTFOUND|socket/i.test(msg)) return "network somosya";
+  if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return "network somosya";
   if (/no suitable format|no format/i.test(msg)) return "upojukto format pawa jayni";
   if (/did not return a download link/i.test(msg)) return "download link dey ni";
+  if (/sign in to confirm|not a bot|LOGIN_REQUIRED|SignInConfirmNotBot/i.test(msg)) return "YouTube bot bole block koreche";
+  if (/youtube\.login/i.test(msg)) return "YouTube login chaiche";
+  if (/auth\.jwt|auth\.turnstile|api key|api-key/i.test(msg)) return "server key chaiche";
+  if (/invalid media|not audio\/video/i.test(msg)) return "server thikmoto file dey ni";
+  if (/empty/i.test(msg)) return "file khali esheche";
+  if (/cannot get video info|cannot search/i.test(msg)) return "YouTube theke info ana jayni";
   return msg.length > 80 ? msg.slice(0, 77) + "..." : msg;
 }
 
-function downloadErrorBox(type, err) {
-  const title = type === "audio" ? "Sing" : "Video";
+// Every media failure reaches the user through one of these Banglish
+// boxes: which sources were tried and, in plain words, why each one
+// failed. Raw upstream strings ("An error occurred: HTTP 429") must
+// never be replied directly.
+function sourceErrorBox(title, err, headline) {
   if (Array.isArray(err?.failures) && err.failures.length) {
     return simpleBox(title, [
-      "Download fail hoise. Sob source try korechi:",
+      headline,
       ...err.failures.map((f) => `• ${f.label}: ${f.reason}`),
       "Ektu pore abar try koro, ba onno gaan/video try koro."
     ], "❌");
   }
-  return simpleBox(title, [`Download fail hoise: ${shortReason(err)}`], "❌");
+  return simpleBox(title, [`${headline.replace(/:$/, "")}: ${shortReason(err)}`], "❌");
+}
+
+function downloadErrorBox(type, err) {
+  const title = type === "audio" ? "Sing" : "Video";
+  return sourceErrorBox(title, err, "Download fail hoise. Sob source try korechi:");
+}
+
+function searchErrorBox(type, err) {
+  const title = type === "audio" ? "Sing" : "Video";
+  return sourceErrorBox(title, err, "Search fail hoise. Sob source try korechi:");
+}
+
+function infoErrorBox(err) {
+  return sourceErrorBox("Video info", err, "Video info ana jayni. Sob source try korechi:");
+}
+
+function aggregateSourceError(failures, prefix) {
+  const err = new Error(
+    `${prefix}: ` + failures.map((f) => `${f.label} — ${f.reason}`).join("; ")
+  );
+  err.failures = failures;
+  return err;
 }
 
 // ---------- utils ----------
@@ -186,9 +258,138 @@ async function httpGetJson(url) {
   return res.data;
 }
 
-// ---------- search ----------
+// JSON fetch with a hard timeout and status-preserving errors, for the
+// Piped/Invidious/Cobalt sources. A dead instance must fail fast so the
+// chain can move to the next instance instead of hanging the reply.
+async function fetchJson(url, { method = "GET", body, headers = {}, timeoutMs = 15000 } = {}) {
+  if (typeof fetch !== "function") {
+    const res = await axios({
+      url,
+      method,
+      data: body,
+      timeout: timeoutMs,
+      headers: { "User-Agent": UA, Accept: "application/json", ...headers },
+      validateStatus: () => true
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const err = httpError(res.status, res.data?.error?.code || res.data?.error || res.data?.message || "Request failed");
+      throw err;
+    }
+    return res.data;
+  }
+  const res = await fetch(url, {
+    method,
+    headers: { "User-Agent": UA, Accept: "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {}
+  if (!res.ok) {
+    const detail =
+      data?.error?.code ||
+      (typeof data?.error === "string" ? data.error : null) ||
+      data?.message ||
+      `HTTP ${res.status}`;
+    throw httpError(res.status, detail);
+  }
+  if (data === null) throw new Error(`Invalid API response (HTTP ${res.status})`);
+  return data;
+}
 
-async function searchYouTube(keyword, limit = 6) {
+// ---------- search ----------
+// Search order: Piped -> Invidious -> youtube.com scrape. The scrape
+// is last because YouTube rate-limits datacenter IPs (HTTP 429),
+// which is exactly what broke _ytb search/download before.
+
+function parsePipedSearchItems(data, limit = 6) {
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const results = [];
+  for (const item of items) {
+    if (results.length >= limit) break;
+    if (item?.type && item.type !== "stream") continue;
+    const id = extractVideoId(item?.url || "") || String(item?.url || "").match(/[?&]v=([\w-]{11})/)?.[1];
+    if (!id) continue;
+    results.push({
+      id,
+      title: item.title || "Unknown title",
+      time: formatDuration(item.duration || 0),
+      channel: item.uploaderName || "Unknown channel",
+      thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+    });
+  }
+  return results;
+}
+
+function absoluteUrl(url, base) {
+  if (!url) return "";
+  try {
+    return new URL(url, base).toString();
+  } catch (_) {
+    return url;
+  }
+}
+
+function parseInvidiousSearchItems(data, limit = 6, base = "") {
+  const items = Array.isArray(data) ? data : [];
+  const results = [];
+  for (const item of items) {
+    if (results.length >= limit) break;
+    if (item?.type && item.type !== "video") continue;
+    if (!item?.videoId) continue;
+    const thumbs = Array.isArray(item.videoThumbnails) ? item.videoThumbnails : [];
+    const thumb = thumbs.find((t) => t.quality === "medium") || thumbs[thumbs.length - 1];
+    results.push({
+      id: item.videoId,
+      title: item.title || "Unknown title",
+      time: formatDuration(item.lengthSeconds || 0),
+      channel: item.author || "Unknown channel",
+      thumbnail: absoluteUrl(thumb?.url, base) || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`
+    });
+  }
+  return results;
+}
+
+async function searchViaPiped(keyword, limit, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = deps.pipedInstances || PIPED_INSTANCES;
+  let lastErr;
+  for (const base of instances) {
+    try {
+      const data = await getJson(`${base}/search?q=${encodeURIComponent(keyword)}&filter=videos`);
+      const results = parsePipedSearchItems(data, limit);
+      if (!results.length) throw new Error("No suitable format found");
+      return results;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Piped search failed");
+}
+
+async function searchViaInvidious(keyword, limit, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = deps.invidiousInstances || INVIDIOUS_INSTANCES;
+  let lastErr;
+  for (const base of instances) {
+    try {
+      const data = await getJson(
+        `${base}/api/v1/search?q=${encodeURIComponent(keyword)}&type=video&fields=type,title,videoId,lengthSeconds,author,videoThumbnails`
+      );
+      const results = parseInvidiousSearchItems(data, limit, base);
+      if (!results.length) throw new Error("No suitable format found");
+      return results;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Invidious search failed");
+}
+
+async function searchYouTubeScrape(keyword, limit = 6) {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(keyword)}`;
   const html = await httpGetText(url);
   const marker = "ytInitialData = ";
@@ -222,6 +423,372 @@ async function searchYouTube(keyword, limit = 6) {
 
   walk(data);
   return results;
+}
+
+async function searchYouTube(keyword, limit = 6, deps = {}) {
+  const sources = [
+    { label: "Piped server", run: () => (deps.pipedSearch || searchViaPiped)(keyword, limit, deps) },
+    { label: "Invidious server", run: () => (deps.invidiousSearch || searchViaInvidious)(keyword, limit, deps) },
+    { label: "YouTube direct", run: () => (deps.scrapeSearch || searchYouTubeScrape)(keyword, limit) }
+  ];
+  const failures = [];
+  for (const source of sources) {
+    try {
+      const results = await source.run();
+      if (results?.length) return results;
+      failures.push({ label: source.label, reason: shortReason(new Error("No suitable format found")) });
+    } catch (err) {
+      failures.push({ label: source.label, reason: shortReason(err) });
+    }
+  }
+  throw aggregateSourceError(failures, "Sob search source fail hoise");
+}
+
+// ---------- download: resilient third-party sources ----------
+// Some instances answer HTTP 200 with an HTML bot-check page instead
+// of media. Sniff the first bytes after every third-party download so
+// an HTML/JSON error page can never be saved and sent as a song.
+async function validateMediaFile(dest) {
+  const stat = await fs.stat(dest).catch(() => null);
+  if (!stat || stat.size === 0) throw new Error("Downloaded file is empty");
+  const handle = await require("fs").promises.open(dest, "r");
+  try {
+    const buf = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(buf, 0, 16, 0);
+    const head = buf.subarray(0, bytesRead);
+    const ascii = head.toString("latin1");
+    const isFtyp = bytesRead >= 8 && ascii.slice(4, 8) === "ftyp"; // mp4/m4a/dash
+    const isMp3 = ascii.startsWith("ID3") || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0);
+    const isOgg = ascii.startsWith("OggS");
+    const isWebm = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+    const isRiff = ascii.startsWith("RIFF");
+    if (!(isFtyp || isMp3 || isOgg || isWebm || isRiff)) {
+      throw new Error("Server returned invalid media (not audio/video)");
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+  return dest;
+}
+
+// Download one candidate URL and verify the bytes are really media.
+// Format note: the destination keeps its .mp3/.mp4 name even when a
+// source serves m4a/opus bytes — the same behaviour the ytdl source
+// already had with opus itag 251, and Messenger/FCA sniff the actual
+// content. The real format is returned for logging/reporting.
+async function downloadCandidate(url, dest, maxSize, deps = {}) {
+  const downloadFile = deps.downloadFile || downloadToFile;
+  const validate = deps.validateFile || validateMediaFile;
+  try {
+    await downloadFile(url, dest, maxSize);
+    await validate(dest);
+  } catch (err) {
+    await fs.remove(dest).catch(() => {});
+    throw err;
+  }
+}
+
+// Ordered Piped candidates. Audio: m4a/mp4a first (Messenger-friendly),
+// then opus/webm by bitrate. Video: muxed streams only (a video-only
+// stream would arrive silent), itag 22/18 first, HLS excluded because
+// a playlist is not a downloadable file.
+function pickPipedStreams(data, type) {
+  const byBitrate = (a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+  if (type === "audio") {
+    const streams = (Array.isArray(data?.audioStreams) ? data.audioStreams : []).filter((s) => s?.url);
+    const m4a = streams.filter((s) => /mp4a|audio\/mp4/i.test(`${s.mimeType || ""} ${s.codec || ""}`)).sort(byBitrate);
+    const rest = streams.filter((s) => !m4a.includes(s)).sort(byBitrate);
+    return [...m4a, ...rest].slice(0, 3).map((s) => ({ url: s.url, format: s.mimeType || s.codec || "audio" }));
+  }
+  const streams = (Array.isArray(data?.videoStreams) ? data.videoStreams : [])
+    .filter((s) => s?.url && !s.videoOnly && !/mpegurl|hls/i.test(s.mimeType || ""));
+  const rank = (s) => {
+    if (Number(s.itag) === 22) return 0;
+    if (Number(s.itag) === 18) return 1;
+    if (/mp4/i.test(s.mimeType || "")) return 2;
+    return 3;
+  };
+  return streams.sort((a, b) => rank(a) - rank(b)).slice(0, 3)
+    .map((s) => ({ url: s.url, format: s.mimeType || "video" }));
+}
+
+async function downloadViaPiped(videoId, type, dest, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = deps.pipedInstances || PIPED_INSTANCES;
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  let lastErr;
+  for (const base of instances) {
+    try {
+      const data = await getJson(`${base}/streams/${videoId}`);
+      const candidates = pickPipedStreams(data, type);
+      if (!candidates.length) throw new Error("No suitable format found");
+      for (const candidate of candidates) {
+        try {
+          await downloadCandidate(candidate.url, dest, maxSize, deps);
+          return { title: data.title || null, format: candidate.format, instance: base };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Piped download failed");
+}
+
+// Ordered Invidious candidates. Audio: adaptiveFormats audio/mp4
+// (itag 140/139) first, then opus/webm by bitrate. Video: muxed
+// formatStreams. /latest_version is appended as a per-instance last
+// resort (it redirects to googlevideo; validateMediaFile rejects the
+// HTML pages some instances serve there instead).
+function pickInvidiousFormats(data, type, videoId, base = "") {
+  const candidates = [];
+  if (type === "audio") {
+    const audio = (Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [])
+      .filter((f) => f?.url && String(f.type || "").startsWith("audio"));
+    const mp4 = audio.filter((f) => /audio\/mp4/i.test(f.type))
+      .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+    const rest = audio.filter((f) => !mp4.includes(f))
+      .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+    [...mp4, ...rest].slice(0, 3).forEach((f) => candidates.push({ url: f.url, format: f.type }));
+  } else {
+    const muxed = (Array.isArray(data?.formatStreams) ? data.formatStreams : []).filter((f) => f?.url);
+    muxed
+      .sort((a, b) => (parseInt(b.resolution) || 0) - (parseInt(a.resolution) || 0))
+      .slice(0, 2)
+      .forEach((f) => candidates.push({ url: f.url, format: f.type || "video/mp4" }));
+  }
+  if (base && videoId) {
+    const itag = type === "audio" ? 140 : 18;
+    candidates.push({ url: `${base}/latest_version?id=${videoId}&itag=${itag}`, format: type === "audio" ? "audio/mp4" : "video/mp4" });
+  }
+  return candidates;
+}
+
+async function downloadViaInvidious(videoId, type, dest, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = deps.invidiousInstances || INVIDIOUS_INSTANCES;
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  let lastErr;
+  for (const base of instances) {
+    try {
+      const data = await getJson(
+        `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`
+      );
+      const candidates = pickInvidiousFormats(data, type, videoId, base);
+      if (!candidates.length) throw new Error("No suitable format found");
+      for (const candidate of candidates) {
+        try {
+          await downloadCandidate(candidate.url, dest, maxSize, deps);
+          return { title: data.title || null, format: candidate.format, instance: base };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Invidious download failed");
+}
+
+// Cobalt: keyless instances only. POST / returns a short-lived tunnel
+// URL; if the tunnel download fails, re-POST once for a fresh tunnel
+// (same fresh-URL retry idea as tryApiSource).
+async function downloadViaCobalt(videoId, type, dest, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = deps.cobaltInstances || COBALT_INSTANCES;
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const payload = type === "audio"
+    ? { url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "audio", audioFormat: "mp3" }
+    : { url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "auto", videoQuality: "720" };
+  let lastErr;
+  for (const base of instances) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const data = await getJson(`${base}/`, {
+          method: "POST",
+          body: payload,
+          headers: { "Content-Type": "application/json" },
+          timeoutMs: 30000
+        });
+        let url = data?.url || null;
+        if (!url && Array.isArray(data?.picker)) {
+          url = data.picker.find((p) => p?.url)?.url || null;
+        }
+        if (!url) throw new Error(data?.error?.code || "API did not return a download link");
+        await downloadCandidate(url, dest, maxSize, deps);
+        const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
+        return { title, format: type === "audio" ? "audio/mpeg" : "video/mp4", instance: base };
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2 && isRetryableDownloadError(err)) continue;
+        break;
+      }
+    }
+  }
+  throw lastErr || new Error("Cobalt download failed");
+}
+
+// ---------- video info (used by ytb -i and ytb downloads) ----------
+
+function parseAbbreviatedNumber(string) {
+  const match = String(string || "")
+    .replace(",", ".")
+    .replace(" ", "")
+    .match(/([\d,.]+)([MK]?)/);
+  if (!match) return null;
+  const num = parseFloat(match[1]);
+  return Math.round(match[2] === "M" ? num * 1000000 : match[2] === "K" ? num * 1000 : num);
+}
+
+function normalizePipedInfo(data, videoId) {
+  const channelId = String(data.uploaderUrl || "").match(/\/channel\/([\w-]+)/)?.[1] || "";
+  const chapters = (Array.isArray(data.chapters) ? data.chapters : []).map((c, i, arr) => {
+    const start = Number(c.start) || 0;
+    const end = Number(arr[i + 1]?.start) || Number(data.duration) || start;
+    return { title: c.title || "", start_time_ms: start * 1000, start_time: start, end_time_ms: end * 1000, end_time: end };
+  });
+  return {
+    videoId,
+    title: data.title || "Unknown title",
+    video_url: `https://youtu.be/${videoId}`,
+    lengthSeconds: Number(data.duration) || 0,
+    viewCount: Number(data.views) || 0,
+    uploadDate: data.uploadDate || "",
+    likes: Number(data.likes) || 0,
+    chapters,
+    thumbnails: [{ url: data.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` }],
+    author: data.uploader || "Unknown channel",
+    channel: {
+      id: channelId,
+      username: "",
+      name: data.uploader || "Unknown channel",
+      thumbnails: data.uploaderAvatar ? [{ url: data.uploaderAvatar }] : [],
+      subscriberCount: Number(data.uploaderSubscriberCount) || 0
+    }
+  };
+}
+
+function normalizeInvidiousInfo(data, videoId, base = "") {
+  const thumbs = (Array.isArray(data.videoThumbnails) ? data.videoThumbnails : [])
+    .map((t) => ({ url: absoluteUrl(t.url, base) }));
+  return {
+    videoId,
+    title: data.title || "Unknown title",
+    video_url: `https://youtu.be/${videoId}`,
+    lengthSeconds: Number(data.lengthSeconds) || 0,
+    viewCount: Number(data.viewCount) || 0,
+    uploadDate: data.publishedText || (data.published ? new Date(data.published * 1000).toISOString().slice(0, 10) : ""),
+    likes: Number(data.likeCount) || 0,
+    chapters: [],
+    thumbnails: thumbs.length ? thumbs : [{ url: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` }],
+    author: data.author || "Unknown channel",
+    channel: {
+      id: data.authorId || "",
+      username: "",
+      name: data.author || "Unknown channel",
+      thumbnails: (Array.isArray(data.authorThumbnails) ? data.authorThumbnails : []).map((t) => ({ url: absoluteUrl(t.url, base) })),
+      subscriberCount: parseAbbreviatedNumber(data.subCountText || "") || 0
+    }
+  };
+}
+
+async function scrapeVideoInfo(videoId) {
+  const html = await httpGetText(`https://www.youtube.com/watch?v=${videoId}&hl=en`);
+  const playerMatch = html.match(/var ytInitialPlayerResponse = (.*?});/);
+  const dataMatch = html.match(/var ytInitialData = (.*?});/);
+  if (!playerMatch) throw new Error("Cannot get video info");
+  const json = JSON.parse(playerMatch[1]);
+  const json2 = dataMatch ? JSON.parse(dataMatch[1]) : {};
+  const details = json.videoDetails || {};
+  const { title, lengthSeconds, viewCount, thumbnail, author } = details;
+  if (!details.videoId) throw new Error("Cannot get video info");
+
+  let chapters = [];
+  try {
+    chapters = json2.playerOverlays.playerOverlayRenderer.decoratedPlayerBarRenderer.decoratedPlayerBarRenderer.playerBar.multiMarkersPlayerBarRenderer.markersMap.find((x) => x.key == "DESCRIPTION_CHAPTERS" && x.value.chapters).value.chapters;
+  } catch (_) {}
+
+  let owner = null;
+  try {
+    owner = json2.contents.twoColumnWatchNextResults.results.results.contents.find((x) => x.videoSecondaryInfoRenderer).videoSecondaryInfoRenderer.owner.videoOwnerRenderer;
+  } catch (_) {}
+
+  let likes = 0;
+  try {
+    likes = json2.contents.twoColumnWatchNextResults.results.results.contents.find((x) => x.videoPrimaryInfoRenderer).videoPrimaryInfoRenderer.videoActions.menuRenderer.topLevelButtons.find((x) => x.segmentedLikeDislikeButtonViewModel).segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.accessibilityText.replace(/\.|,/g, "").match(/\d+/)?.[0] || 0;
+  } catch (_) {}
+
+  const lengthNum = Number(String(lengthSeconds || "0").match(/\d+/)?.[0] || 0);
+  return {
+    videoId: details.videoId,
+    title: title || "Unknown title",
+    video_url: `https://youtu.be/${details.videoId}`,
+    lengthSeconds: lengthNum,
+    viewCount: Number(String(viewCount || "0").match(/\d+/)?.[0] || 0),
+    uploadDate: json.microformat?.playerMicroformatRenderer?.uploadDate || "",
+    likes,
+    chapters: chapters.map((x, i) => {
+      const start_time = x.chapterRenderer.timeRangeStartMillis;
+      const end_time = chapters[i + 1]?.chapterRenderer?.timeRangeStartMillis || lengthNum * 1000;
+      return {
+        title: x.chapterRenderer.title.simpleText,
+        start_time_ms: start_time,
+        start_time: start_time / 1000,
+        end_time_ms: end_time,
+        end_time: end_time / 1000
+      };
+    }),
+    thumbnails: thumbnail?.thumbnails?.length ? thumbnail.thumbnails : [{ url: `https://i.ytimg.com/vi/${details.videoId}/hqdefault.jpg` }],
+    author: author || owner?.title?.runs?.[0]?.text || "Unknown channel",
+    channel: {
+      id: owner?.navigationEndpoint?.browseEndpoint?.browseId || "",
+      username: owner?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || "",
+      name: owner?.title?.runs?.[0]?.text || author || "Unknown channel",
+      thumbnails: owner?.thumbnail?.thumbnails || [],
+      subscriberCount: owner?.subscriberCountText?.simpleText ? parseAbbreviatedNumber(owner.subscriberCountText.simpleText) : 0
+    }
+  };
+}
+
+// Video info through the same resilient order as downloads: Piped ->
+// Invidious -> youtube.com scrape. This is what used to 429 raw in
+// _ytb when a user picked a search result.
+async function getVideoInfo(videoId, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const failures = [];
+
+  let pipedErr;
+  for (const base of deps.pipedInstances || PIPED_INSTANCES) {
+    try {
+      const data = await getJson(`${base}/streams/${videoId}`);
+      if (data?.title) return normalizePipedInfo(data, videoId);
+      throw new Error("Cannot get video info");
+    } catch (err) {
+      pipedErr = err;
+    }
+  }
+  failures.push({ label: "Piped server", reason: shortReason(pipedErr) });
+
+  let invidiousErr;
+  for (const base of deps.invidiousInstances || INVIDIOUS_INSTANCES) {
+    try {
+      const data = await getJson(`${base}/api/v1/videos/${videoId}`);
+      if (data?.title) return normalizeInvidiousInfo(data, videoId, base);
+      throw new Error("Cannot get video info");
+    } catch (err) {
+      invidiousErr = err;
+    }
+  }
+  failures.push({ label: "Invidious server", reason: shortReason(invidiousErr) });
+  try {
+    return await (deps.scrapeInfo || scrapeVideoInfo)(videoId);
+  } catch (err) {
+    failures.push({ label: "YouTube direct", reason: shortReason(err) });
+  }
+  throw aggregateSourceError(failures, "Sob info source fail hoise");
 }
 
 // ---------- download: API first ----------
@@ -352,14 +919,50 @@ function pickYtdlFormats(formats, type) {
   return picked.slice(0, 3);
 }
 
+// YouTube rate-limits (429) and bot-blocks datacenter IPs per client
+// surface, so a failed getInfo walks alternative player clients
+// before the ytdl source gives up: the combined set first, then each
+// client on its own (a single-client response sometimes carries
+// formats when the combined call was throttled).
+const YTDL_CLIENT_SETS = [
+  ["WEB_EMBEDDED", "IOS", "ANDROID", "TV"],
+  ["ANDROID"],
+  ["IOS"],
+  ["WEB_EMBEDDED"],
+  ["TV"],
+  ["WEB"]
+];
+
+async function fetchYtdlInfo(ytdl, videoId, deps = {}) {
+  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const clientSets = deps.ytdlClientSets || YTDL_CLIENT_SETS;
+  const sleep = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  let lastErr;
+  for (let i = 0; i < clientSets.length; i++) {
+    try {
+      return await ytdl.getInfo(videoId, {
+        playerClients: clientSets[i],
+        requestOptions: { headers: browserHeaders(videoUrl) }
+      });
+    } catch (err) {
+      lastErr = err;
+      const status = errorStatus(err);
+      const retryable =
+        isRetryableDownloadError(err) ||
+        /playable formats|html5player|sign in to confirm|not a bot/i.test(String(err?.message || err));
+      if (!retryable || i === clientSets.length - 1) throw err;
+      await sleep(status === 429 ? 2000 : 800);
+    }
+  }
+  throw lastErr;
+}
+
 async function downloadViaYtdl(videoId, type, dest, deps = {}) {
   const ytdl = deps.ytdlImpl || require("@distube/ytdl-core");
   const downloadFile = deps.downloadFile || downloadToFile;
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
-  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-  const fetchInfo = () =>
-    ytdl.getInfo(videoId, { requestOptions: { headers: browserHeaders(videoUrl) } });
+  const fetchInfo = () => fetchYtdlInfo(ytdl, videoId, deps);
 
   async function tryCandidates(info) {
     const candidates = pickYtdlFormats(info.formats, type);
@@ -415,9 +1018,13 @@ async function downloadViaYtdl(videoId, type, dest, deps = {}) {
 }
 
 // ---------- source chain ----------
-// API -> YouTube direct (ytdl) -> (audio only) MP4 backup. A failure
-// in one source ALWAYS falls through to the next; the user only sees
-// an error after every source failed, with each source's reason.
+// Piped -> Invidious -> Cobalt -> David Cyril API -> YouTube direct
+// (ytdl) -> (audio only) MP4 backup. The third-party sources run
+// first because YouTube blocks/429s datacenter IPs (Render evidence:
+// David Cyril "Unable to retrieve download link", ytdl HTTP 429, MP4
+// backup 403). A failure in one source ALWAYS falls through to the
+// next; the user only sees an error after every source failed, with
+// each source's Banglish reason.
 
 async function downloadWithSources({ videoId, type, dest, allowVideoBackup = true }, deps = {}) {
   const isAudio = type === "audio";
@@ -425,7 +1032,19 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const failures = [];
 
+  const thirdParty = (id, label, depKey, impl) => ({
+    id,
+    label,
+    run: async () => {
+      const r = await (deps[depKey] || impl)(videoId, type, dest, deps);
+      return { title: r.title, sendPath: dest, audioAsVideo: false, format: r.format || null };
+    }
+  });
+
   const sources = [
+    thirdParty("piped", "Piped server", "pipedDownload", downloadViaPiped),
+    thirdParty("invidious", "Invidious server", "invidiousDownload", downloadViaInvidious),
+    thirdParty("cobalt", "Cobalt server", "cobaltDownload", downloadViaCobalt),
     {
       id: "api",
       label: isAudio ? "Gaaner server (MP3 API)" : "Video server (MP4 API)",
@@ -450,9 +1069,25 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
       id: "video-backup",
       label: "Video backup (MP4)",
       run: async () => {
+        // The old backup was David Cyril ytmp4 alone, which 403'd
+        // live. Try the resilient muxed-video sources first.
         const mp4Dest = dest.replace(/\.[^.]+$/, ".mp4");
-        const r = await tryApiSource(videoUrl, "video", mp4Dest, MAX_VIDEO_SIZE, deps);
-        return { title: r.title, sendPath: mp4Dest, audioAsVideo: true };
+        const backupRuns = [
+          () => (deps.pipedDownload || downloadViaPiped)(videoId, "video", mp4Dest, deps),
+          () => (deps.invidiousDownload || downloadViaInvidious)(videoId, "video", mp4Dest, deps),
+          () => (deps.cobaltDownload || downloadViaCobalt)(videoId, "video", mp4Dest, deps),
+          () => tryApiSource(videoUrl, "video", mp4Dest, MAX_VIDEO_SIZE, deps)
+        ];
+        const reasons = [];
+        for (const runBackup of backupRuns) {
+          try {
+            const r = await runBackup();
+            return { title: r.title, sendPath: mp4Dest, audioAsVideo: true };
+          } catch (err) {
+            reasons.push(shortReason(err));
+          }
+        }
+        throw new Error(reasons.join(" / "));
       }
     });
   }
@@ -466,12 +1101,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     }
   }
 
-  const err = new Error(
-    "Sob download source fail hoise: " +
-      failures.map((f) => `${f.label} — ${f.reason}`).join("; ")
-  );
-  err.failures = failures;
-  throw err;
+  throw aggregateSourceError(failures, "Sob download source fail hoise");
 }
 
 // ---------- main flow ----------
@@ -493,9 +1123,10 @@ async function fetchAndSend({ type, videoId, title, message }) {
   let sendPath = dest;
   let audioAsVideo = false;
   try {
-    // Source chain: API (fresh-URL retry) -> YouTube direct (multi-format
-    // ytdl) -> MP4 backup for audio. Ekta source fail hole porer ta
-    // automatically try hobe; error shudhu shob fail holei user dekhbe.
+    // Source chain: Piped -> Invidious -> Cobalt -> API (fresh-URL
+    // retry) -> YouTube direct (multi-client ytdl) -> MP4 backup for
+    // audio. Ekta source fail hole porer ta automatically try hobe;
+    // error shudhu shob fail holei user dekhbe.
     const result = await downloadWithSources({ videoId, type, dest });
     if (result.title) finalTitle = result.title;
     sendPath = result.sendPath;
@@ -592,7 +1223,7 @@ async function handleRequest({ type, args, message, event, commandName }) {
   try {
     results = await searchYouTube(query, 6);
   } catch (err) {
-    return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`Search fail hoise: ${err.message}`], "❌"));
+    return message.reply(searchErrorBox(type, err));
   }
   if (!results.length) {
     return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`"${query}" diye kichu pawa gelo na. Onno naam diye try koro.`], "⭕"));
@@ -661,6 +1292,13 @@ async function handleReply({ type, event, message, Reply, api }) {
 
 module.exports = {
   searchYouTube,
+  searchYouTubeScrape,
+  searchViaPiped,
+  searchViaInvidious,
+  parsePipedSearchItems,
+  parseInvidiousSearchItems,
+  getVideoInfo,
+  scrapeVideoInfo,
   extractVideoId,
   isYouTubeUrl,
   formatDuration,
@@ -671,9 +1309,22 @@ module.exports = {
   downloadToFile,
   downloadWithSources,
   downloadViaYtdl,
+  downloadViaPiped,
+  downloadViaInvidious,
+  downloadViaCobalt,
+  fetchYtdlInfo,
+  pickPipedStreams,
+  pickInvidiousFormats,
+  validateMediaFile,
   tryApiSource,
   pickYtdlFormats,
   browserHeaders,
   shortReason,
-  downloadErrorBox
+  downloadErrorBox,
+  searchErrorBox,
+  infoErrorBox,
+  PIPED_INSTANCES,
+  INVIDIOUS_INSTANCES,
+  COBALT_INSTANCES,
+  YTDL_CLIENT_SETS
 };

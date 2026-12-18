@@ -70,6 +70,11 @@ module.exports = {
 			});
 		}
 		catch (e) { }
+	},
+
+	_test: {
+		resolveRankInfo: (...args) => resolveRankInfo(...args),
+		makeRankCard: (...args) => makeRankCard(...args)
 	}
 };
 
@@ -84,23 +89,45 @@ const defaultDesignCard = {
 	text_color: "#000000"
 };
 
+// ZK Bot v2.9.3 (audit fix): resolve rank/name defensively. The
+// sender may be absent from usersData.getAll() (fresh DB edge);
+// the old code crashed on allUser[rank - 1].name in that case.
+function resolveRankInfo(allUser, userID, fallbackName) {
+	const list = Array.isArray(allUser) ? allUser : [];
+	const index = list.findIndex(user => user && user.userID == userID);
+	if (index >= 0) {
+		return {
+			rank: index + 1,
+			total: list.length,
+			name: list[index].name || fallbackName || "Unknown"
+		};
+	}
+	const rank = list.length + 1;
+	return {
+		rank,
+		total: rank,
+		name: fallbackName || "Unknown"
+	};
+}
+
 async function makeRankCard(userID, usersData, threadsData, threadID, deltaNext, api = global.GoatBot.fcaApi) {
-	const { exp } = await usersData.get(userID);
+	const userData = await usersData.get(userID);
+	const exp = Number(userData?.exp) || 0;
 	const levelUser = expToLevel(exp, deltaNext);
 
 	const expNextLevel = levelToExp(levelUser + 1, deltaNext) - levelToExp(levelUser, deltaNext);
 	const currentExp = expNextLevel - (levelToExp(levelUser + 1, deltaNext) - exp);
 
 	const allUser = await usersData.getAll();
-	allUser.sort((a, b) => b.exp - a.exp);
-	const rank = allUser.findIndex(user => user.userID == userID) + 1;
+	allUser.sort((a, b) => (Number(b?.exp) || 0) - (Number(a?.exp) || 0));
+	const rankInfo = resolveRankInfo(allUser, userID, userData?.name);
 
 	const customRankCard = await threadsData.get(threadID, "data.customRankCard") || {};
 	const dataLevel = {
 		exp: currentExp,
 		expNextLevel,
-		name: allUser[rank - 1].name,
-		rank: `#${rank}/${allUser.length}`,
+		name: rankInfo.name,
+		rank: `#${rankInfo.rank}/${rankInfo.total}`,
 		level: levelUser,
 		avatar: await usersData.getAvatarUrl(userID)
 	};

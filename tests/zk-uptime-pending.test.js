@@ -4,8 +4,9 @@
  * ZK Bot v2.3.8/v2.3.9 — uptime + pending command mock tests.
  *
  * No real Facebook connection: commands run against a fake
- * message/api harness. Covers: uptime report format + latency
- * handling, pending list/approve/reject flows, cache TTL,
+ * message/api harness. Covers: uptime report format (runtime
+ * breakdown, system, bot totals + 0-count fallbacks), pending
+ * list/approve/reject flows, cache TTL,
  * number resolution errors, API error classification, the
  * zkEngine getThreadList/handleMessageRequest wrappers, and
  * (v2.3.9) reply-with-number approve: onReply registration,
@@ -72,49 +73,111 @@ test("uptime: config matches spec", () => {
 	assert.equal(uptime.config.role, 0);
 });
 
-test("uptime: formatDuration covers d/h/m/s", () => {
+test("uptime: formatDuration always shows the full d/h/m/s breakdown", () => {
 	const f = uptime._test.formatDuration;
-	assert.equal(f(5), "5s");
-	assert.equal(f(65), "1m 5s");
-	assert.equal(f(3661), "1h 1m 1s");
+	assert.equal(f(5), "0d 0h 0m 5s");
+	assert.equal(f(65), "0d 0h 1m 5s");
+	assert.equal(f(613), "0d 0h 10m 13s");
+	assert.equal(f(3661), "0d 1h 1m 1s");
 	assert.equal(f(90061), "1d 1h 1m 1s");
-	assert.equal(f(-10), "0s");
+	assert.equal(f(-10), "0d 0h 0m 0s");
+	assert.deepEqual(uptime._test.durationParts(90061), { d: 1, h: 1, m: 1, s: 1 });
+	assert.deepEqual(uptime._test.durationParts(613), { d: 0, h: 0, m: 10, s: 13 });
 });
 
-test("uptime: compact report has runtime, Dhaka start, latency, cores, RAM, commands", async () => {
+test("uptime: report matches the reference design exactly (mock data)", () => {
+	const GB = 1024 ** 3;
+	const report = uptime._test.buildUptimeReport(EVENT, Date.now(), {
+		uptimeSec: 613,
+		cpuModel: "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+		cpuCores: 2,
+		usedMem: 1.3 * GB,
+		totalMem: 4.0 * GB,
+		platform: "linux",
+		arch: "x64",
+		nodeVersion: "v20.20.2",
+		botName: "ZK Bot💀",
+		commands: 96,
+		users: 1234,
+		threads: 567
+	});
+	assert.equal(report, [
+		"┌───── ⏱️ UPTIME ⬤",
+		"│ 0d 0h 10m 13s",
+		"│ Days: 0 | Hours: 0",
+		"│ Minutes: 10 | Seconds: 13",
+		"├───── 💻 SYSTEM ⬡",
+		"│ CPU: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (2 cores)",
+		"│ RAM: 1.3 GB / 4.0 GB (32.5%)",
+		"│ Platform: linux x64",
+		"│ Node: v20.20.2",
+		"│ 🤖 Bot: ZK Bot💀",
+		"│ 🧩 Commands: 96",
+		"│ 👥 Users: 1234",
+		"│ 💬 Threads: 567",
+		"└──────────⬤"
+	].join("\n"));
+});
+
+test("uptime: live report has runtime, system and bot sections (regex for dynamic values)", async (t) => {
+	global.GoatBot = { commands: new Map([["ping", {}], ["uptime", {}], ["help", {}]]) };
+	t.after(() => { delete global.GoatBot; });
 	const message = fakeMessage();
-	await uptime.onStart({ event: EVENT, message });
+	await uptime.onStart({
+		event: EVENT,
+		message,
+		usersData: { getAll: async () => [{}, {}, {}] },
+		threadsData: { getAll: async () => [{}, {}] }
+	});
 	// v2.8.0: the report goes out as an effect form ({ body, effect })
 	const reply = message.replies[0];
 	const text = typeof reply === "string" ? reply : reply.body;
 	assert.match(String(reply.effect || ""), /^avatar_/);
-	assert.match(text, /ZK Bot Uptime/);
-	assert.match(text, /Running for: /);
-	assert.match(text, /Asia\/Dhaka/);
-	assert.match(text, /Latency: \d+ms/);
-	assert.match(text, /CPU cores: \d+/);
-	assert.match(text, /RAM: [\d.]+ GB \/ [\d.]+ GB/);
+	assert.match(text, /^┌───── ⏱️ UPTIME ⬤/);
+	assert.match(text, /│ \d+d \d+h \d+m \d+s/);
+	assert.match(text, /│ Days: \d+ \| Hours: \d+/);
+	assert.match(text, /│ Minutes: \d+ \| Seconds: \d+/);
+	assert.match(text, /├───── 💻 SYSTEM ⬡/);
+	assert.match(text, /│ CPU: .+ \(\d+ cores\)/);
+	assert.match(text, /│ RAM: \d+\.\d GB \/ \d+\.\d GB \(\d+\.\d%\)/);
+	assert.match(text, /│ Platform: \S+ \S+/);
+	assert.match(text, /│ Node: v\d+\.\d+\.\d+/);
+	assert.match(text, /│ 🤖 Bot: ZK Bot💀/);
+	assert.match(text, /│ 🧩 Commands: 3/);
+	assert.match(text, /│ 👥 Users: 3/);
+	assert.match(text, /│ 💬 Threads: 2/);
+	assert.match(text, /└──────────⬤$/);
+	// old compact-card lines and footer are gone
+	assert.doesNotMatch(text, /Running for:/);
+	assert.doesNotMatch(text, /Latency:/);
+	assert.doesNotMatch(text, /Asia\/Dhaka/);
+	assert.doesNotMatch(text, /CPU cores:/);
+	assert.doesNotMatch(text, /ZK Bot • by ZK Zihad/);
 });
 
-test("uptime: compact report drops the system dump (v2.9.1)", () => {
-	const report = uptime._test.buildUptimeReport(EVENT, Date.now(), { commands: 96 });
-	assert.match(report, /Commands: 96/);
-	assert.doesNotMatch(report, /Node: v\d+/);
-	assert.doesNotMatch(report, /RSS/);
-	assert.doesNotMatch(report, /CPU threads/);
-	assert.doesNotMatch(report, /Load avg/);
-	assert.doesNotMatch(report, /Platform/);
-	assert.doesNotMatch(report, /Users:/);
-	assert.doesNotMatch(report, /Threads:/);
-});
-
-test("uptime: missing/stale timestamp shows n/a latency, never crashes", async () => {
+test("uptime: missing data sources fall back to 0 counts, never crash", async () => {
+	// No usersData/threadsData, no global.GoatBot registry.
 	const message = fakeMessage();
 	await uptime.onStart({ event: { senderID: "1" }, message });
 	const reply = message.replies[0];
-	assert.match(typeof reply === "string" ? reply : reply.body, /Latency: n\/a/);
-	const report = uptime._test.buildUptimeReport({ timestamp: "not-a-number" });
-	assert.match(report, /Latency: n\/a/);
+	const text = typeof reply === "string" ? reply : reply.body;
+	assert.match(text, /│ 🧩 Commands: 0/);
+	assert.match(text, /│ 👥 Users: 0/);
+	assert.match(text, /│ 💬 Threads: 0/);
+
+	// getAll failures are swallowed per-source.
+	const stats = await uptime._test.collectStats(
+		{ getAll: async () => { throw new Error("db down"); } },
+		{ getAll: async () => [{}] }
+	);
+	assert.equal(stats.users, 0);
+	assert.equal(stats.threads, 1);
+
+	// Bare formatter call still renders every line.
+	const report = uptime._test.buildUptimeReport();
+	assert.match(report, /^┌───── ⏱️ UPTIME ⬤/);
+	assert.match(report, /│ RAM: \d+\.\d GB \/ \d+\.\d GB \(\d+\.\d%\)/);
+	assert.match(report, /└──────────⬤$/);
 });
 
 // ---------- pending ----------

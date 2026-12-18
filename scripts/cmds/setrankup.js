@@ -83,6 +83,8 @@ module.exports = {
 				});
 				return message.reply(getLang("changedAttachment"));
 			}
+			default:
+				return message.SyntaxError();
 		}
 	}
 };

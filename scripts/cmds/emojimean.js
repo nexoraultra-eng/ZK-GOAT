@@ -1,19 +1,78 @@
 const cheerio = require("cheerio");
 const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const { errorBox } = require("./assets/zkBox.js");
 
-async function fetchText(url) {
-	if (typeof fetch === "function") {
-		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
-		if (!res.ok) {
-			const err = new Error(`HTTP ${res.status}`);
-			err.response = { status: res.status };
+// ZK Bot v2.9.3 (audit fix): the emojiall scrape is time-boxed
+// (10s) so a slow/hung page cannot hang the command, and a small
+// local dataset covers common emoji when the scrape fails.
+const FETCH_TIMEOUT_MS = 10000;
+
+async function fetchText(url, deps = {}) {
+	const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+	if (fetchFn) {
+		const controller = typeof AbortController === "function" ? new AbortController() : null;
+		const timeoutMs = deps.timeoutMs ?? FETCH_TIMEOUT_MS;
+		const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+		if (timer && typeof timer.unref === "function") timer.unref();
+		try {
+			const res = await fetchFn(url, { headers: { "User-Agent": ZK_UA }, signal: controller?.signal });
+			if (!res.ok) {
+				const err = new Error(`HTTP ${res.status}`);
+				err.response = { status: res.status };
+				throw err;
+			}
+			return await res.text();
+		} catch (err) {
+			if (err?.name === "AbortError") {
+				const timeoutErr = new Error(`Emoji server response dite deri koreche (timeout ${Math.round(timeoutMs / 1000)}s)`);
+				timeoutErr.code = "ZK_TIMEOUT";
+				throw timeoutErr;
+			}
 			throw err;
+		} finally {
+			if (timer) clearTimeout(timer);
 		}
-		return await res.text();
 	}
 	const axios = require("axios");
-	const res = await axios.get(url, { timeout: 20000, headers: { "User-Agent": ZK_UA } });
+	const res = await axios.get(url, { timeout: deps.timeoutMs ?? FETCH_TIMEOUT_MS, headers: { "User-Agent": ZK_UA } });
 	return String(res.data);
+}
+
+// Local fallback meanings for very common emoji (used only when
+// the emojiall scrape fails or times out).
+const LOCAL_MEANINGS = {
+	"😀": "Grinning face — khushi / hashi",
+	"😂": "Face with tears of joy — haste haste chokhe pani",
+	"🥰": "Smiling face with hearts — bhalobasha / ador",
+	"😍": "Smiling face with heart-eyes — mugdho / prem",
+	"😎": "Smiling face with sunglasses — cool / style",
+	"😢": "Crying face — dukkho / kanna",
+	"😭": "Loudly crying face — khub kanna / abeg",
+	"😡": "Enraged face — rag / khobh",
+	"🔥": "Fire — gorom / trending / darun",
+	"❤️": "Red heart — bhalobasha",
+	"❤": "Red heart — bhalobasha",
+	"💔": "Broken heart — mon bhanga",
+	"👍": "Thumbs up — bhalo / ok / sommati",
+	"👎": "Thumbs down — kharap / na",
+	"🙏": "Folded hands — dhonnobad / doa / onurodh",
+	"🎉": "Party popper — udjapon / celebration",
+	"🤔": "Thinking face — chinta / bhabna",
+	"😴": "Sleepy face — ghum / klanto",
+	"🥺": "Pleading face — onurodh / cute abdar",
+	"💀": "Skull — haste haste sesh / 'I'm dead' (slang)",
+	"👀": "Eyes — dekhtesi / nojor",
+	"✨": "Sparkles — notun / chamak / magic",
+	"🌙": "Crescent moon — rat / chand",
+	"☀️": "Sun — din / rod",
+	"☀": "Sun — din / rod"
+};
+
+function lookupLocalMeaning(emoji) {
+	const key = String(emoji || "").trim();
+	if (LOCAL_MEANINGS[key]) return LOCAL_MEANINGS[key];
+	const stripped = key.replace(/️/g, "");
+	return LOCAL_MEANINGS[stripped] || null;
 }
 const Canvas = require("canvas");
 const fs = require("fs-extra");
@@ -94,9 +153,13 @@ module.exports = {
 		}
 		// ZK Bot v2.2: upstream crashed here when the scrape failed for any
 		// non-429 reason (getMeaning stayed undefined). Reply gracefully.
+		// v2.9.3: try the local dataset first, else a Banglish error box.
 		if (!getMeaning || !getMeaning.meaning) {
 			const codePoints = [...emoji].map(ch => "U+" + ch.codePointAt(0).toString(16).toUpperCase()).join(" ");
-			return message.reply(`📌 ${emoji}\nCodepoint: ${codePoints}\n\n⚠️ Emoji meaning ekhon ante parlam na (source busy). Ektu pore abar try koro.`);
+			const local = lookupLocalMeaning(emoji);
+			if (local)
+				return message.reply(errorBox("Emoji Meaning", `📌 ${emoji} — ${local}\nCodepoint: ${codePoints}\n\n(Online source ekhon busy, tai local meaning dilam.)`));
+			return message.reply(errorBox("Emoji Meaning", `📌 ${emoji}\nCodepoint: ${codePoints}\n\nEmoji meaning ekhon ante parlam na (source busy ba timeout). Ektu pore abar try koro.`));
 		}
 		if (!getMeaning.images || !getMeaning.images.length) {
 			const { meaning, moreMeaning, shortcode, source } = getMeaning;
@@ -225,15 +288,23 @@ module.exports = {
 		if (Reaction.author != event.userID)
 			return;
 		return message.reply(getLang("meanOfWikipedia", Reaction.emoji, Reaction.meaningOfWikipedia));
+	},
+
+	_test: {
+		fetchText: (...args) => fetchText(...args),
+		getEmojiMeaning: (...args) => getEmojiMeaning(...args),
+		lookupLocalMeaning,
+		LOCAL_MEANINGS,
+		FETCH_TIMEOUT_MS
 	}
 };
 
-async function getEmojiMeaning(emoji, lang) {
+async function getEmojiMeaning(emoji, lang, deps = {}) {
 	const url = `https://www.emojiall.com/${lang}/emoji/${encodeURI(emoji)}`;
 	const urlImages = `https://www.emojiall.com/${lang}/image/${encodeURI(emoji)}`;
 
-	const data = await fetchText(url);
-	const dataImages = await fetchText(urlImages);
+	const data = await fetchText(url, deps);
+	const dataImages = await fetchText(urlImages, deps);
 
 	const $ = cheerio.load(data);
 

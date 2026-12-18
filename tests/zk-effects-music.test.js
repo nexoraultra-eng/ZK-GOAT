@@ -216,16 +216,21 @@ test("zkEngine zk: avatar effect keeps name + numeric fallback id", async () => 
   assert.equal(captured[0].text_effect_id, "3");
 });
 
-test("zkEngine nx: avatar passes through, seasonal degrades to closest nx effect", async () => {
+test("zkEngine nx: avatar degrades to verified text effect, seasonal degrades too (v2.9.2)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   zkEngine.adaptApi(api, {}, "nx");
+  // fca-nx's AVATAR_* wire ids 1000-1003 are unverified and did
+  // not animate live — avatar effects map to verified ids.
   await api.sendMessage({ body: "hi", effect: "avatar_love" }, "t1");
-  assert.equal(captured[0].effect, "AVATAR_LOVE");
+  assert.equal(captured[0].effect, "LOVE");
+  await api.sendMessage({ body: "hi", effect: "avatar_cry" }, "t1");
+  assert.equal(captured[1].effect, "CELEBRATION");
   await api.sendMessage({ body: "hi", effect: "halloween" }, "t1");
-  assert.equal(captured[1].effect, "FIRE");
+  assert.equal(captured[2].effect, "FIRE");
   await api.sendMessage({ body: "hi", effect: "magic" }, "t1");
-  assert.equal(captured[2].effect, undefined);
+  assert.equal(captured[3].effect, undefined);
+  assert.deepEqual(zkEngine.NX_WIRE_IDS, { LOVE: 1, GIFT_WRAP: 2, CELEBRATION: 3, FIRE: 4 });
 });
 
 // ---------- music engine ----------
@@ -357,7 +362,9 @@ test("uptime replies with a random avatar effect + reaction feedback", async () 
   });
   assert.equal(captured.length, 1);
   assert.match(String(captured[0].effect), /^avatar_/);
-  assert.match(String(captured[0].body), /ZK Bot Uptime/);
+  assert.match(String(captured[0].body), /^┌───── ⏱️ UPTIME ⬤/);
+  assert.match(String(captured[0].body), /│ 👥 Users: 2/);
+  assert.match(String(captured[0].body), /│ 💬 Threads: 1/);
   assert.deepEqual(reactions, ["⏳", "✅"]);
 });
 
@@ -523,4 +530,183 @@ test("music parseArgs handles -c forms", () => {
   assert.deepEqual(musicCmd._test.parseArgs(["-c", "5", "a", "b"]), { count: 5, query: "a b" });
   assert.deepEqual(musicCmd._test.parseArgs(["a", "b"]), { count: 0, query: "a b" });
   assert.deepEqual(musicCmd._test.parseArgs(["-c", "99", "x"]), { count: 10, query: "x" });
+});
+
+// ---------- v2.9.2: nx URL-attachment silent-drop fix ----------
+
+function drainStream(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on("data", (c) => chunks.push(c));
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    stream.on("error", reject);
+  });
+}
+
+function fakeFetchOk(bodyText, contentType) {
+  return async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? contentType : null) },
+    arrayBuffer: async () => Buffer.from(bodyText)
+  });
+}
+
+test("nx adapter: URL-string attachment is downloaded and sent as a stream (v2.9.2)", async () => {
+  const captured = [];
+  const api = fakeRawApi(captured);
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("fake-jpeg-bytes", "image/jpeg") }, "nx");
+  await api.sendMessage({ body: "caption", attachment: ["https://img.example/cover.jpg"] }, "t1");
+  assert.equal(captured.length, 1);
+  const att = captured[0].attachment;
+  assert.ok(att && typeof att.pipe === "function", "attachment reaches fca-nx as a readable stream, not a URL string");
+  const bytes = await drainStream(att);
+  assert.equal(bytes.toString(), "fake-jpeg-bytes");
+});
+
+test("nx adapter: URL attachment download failure rejects instead of silently succeeding (v2.9.2)", async () => {
+  const captured = [];
+  const api = fakeRawApi(captured);
+  const fetchImpl = async () => ({ ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) });
+  zkEngine.adaptApi(api, { fetchImpl }, "nx");
+  await assert.rejects(
+    api.sendMessage({ body: "caption", attachment: ["https://img.example/missing.jpg"] }, "t1"),
+    (err) => err.zkErrorClass === "network"
+  );
+  assert.equal(captured.length, 0, "nothing was handed to fca-nx to silently drop");
+});
+
+test("nx adapter: partial attachment failure sends what downloaded (v2.9.2)", async () => {
+  const captured = [];
+  const api = fakeRawApi(captured);
+  const fetchImpl = async (url) => {
+    if (String(url).includes("preview")) return { ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) };
+    return { ok: true, status: 200, headers: { get: () => "image/jpeg" }, arrayBuffer: async () => Buffer.from("cover-bytes") };
+  };
+  zkEngine.adaptApi(api, { fetchImpl }, "nx");
+  await api.sendMessage(
+    { body: "caption", attachment: ["https://img.example/cover.jpg", "https://audio.example/preview.m4a"] },
+    "t1"
+  );
+  const att = captured[0].attachment;
+  assert.ok(att && typeof att.pipe === "function", "the surviving cover is sent as a stream");
+  assert.equal((await drainStream(att)).toString(), "cover-bytes");
+});
+
+test("nx adapter: sendMusicSticker fallback sends cover+preview as streams (v2.9.2)", async () => {
+  const captured = [];
+  const api = fakeRawApi(captured);
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "image/jpeg") }, "nx");
+  const result = await api.sendMusicSticker(
+    { title: "It's You", artist: "Ali Gatie", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
+    "t1",
+    { replyToMessage: "e1" }
+  );
+  assert.equal(result.via, "fallback");
+  const atts = Array.isArray(captured[0].attachment) ? captured[0].attachment : [captured[0].attachment];
+  assert.equal(atts.length, 2);
+  for (const att of atts) {
+    assert.ok(att && typeof att.pipe === "function", "every fallback attachment is a stream");
+    await drainStream(att);
+  }
+  assert.match(String(captured[0].body), /It's You/);
+});
+
+// ---------- v2.9.2: music visible-reply watchdog ----------
+
+test("music command: watchdog sends error box within budget and blocks late double-send (v2.9.2)", async () => {
+  musicCmd._test.setWatchdogMs(80);
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    let stickerCalls = 0;
+    const api = {
+      searchMusic: () => new Promise((resolve) => setTimeout(() => resolve({
+        tracks: [{ id: "1", title: "Slow Song", artist: "Singer", coverUrl: "", previewUrl: "" }],
+        source: "itunes"
+      }), 250)),
+      sendMusicSticker: async () => { stickerCalls += 1; return { messageID: "late" }; }
+    };
+    const started = Date.now();
+    await musicCmd.onStart({ args: ["slow"], message, event: baseEvent(), api });
+    assert.ok(Date.now() - started < 5000, "onStart returned promptly");
+    assert.equal(captured.length, 1, "exactly one visible reply (the watchdog error box)");
+    assert.match(String(captured[0]), /Music Sticker/);
+    assert.equal(stickerCalls, 0, "late search completion did not trigger a second send");
+  } finally {
+    musicCmd._test.setWatchdogMs(null);
+  }
+});
+
+test("music command: late search rejection after watchdog does not double-send (v2.9.2)", async () => {
+  musicCmd._test.setWatchdogMs(80);
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    const api = {
+      searchMusic: () => new Promise((_, reject) => setTimeout(() => {
+        const err = new Error("boom");
+        err.zkErrorClass = "network";
+        reject(err);
+      }, 250)),
+      sendMusicSticker: async () => ({ messageID: "x" })
+    };
+    await musicCmd.onStart({ args: ["slow"], message, event: baseEvent(), api });
+    assert.equal(captured.length, 1, "only the watchdog error box was sent");
+    assert.match(String(captured[0]), /Music Sticker/);
+  } finally {
+    musicCmd._test.setWatchdogMs(null);
+  }
+});
+
+test("music command: sticker send rejection propagates to the error box (v2.9.2)", async () => {
+  const captured = [];
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
+  const api = {
+    searchMusic: async () => ({
+      tracks: [{ id: "1", title: "Song", artist: "Singer", coverUrl: "", previewUrl: "" }],
+      source: "itunes"
+    }),
+    sendMusicSticker: async () => {
+      const err = new Error("session dead");
+      err.zkErrorClass = "auth";
+      throw err;
+    }
+  };
+  await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
+  assert.equal(captured.length, 1);
+  assert.match(String(captured[0]), /Bot session e somosya/);
+  assert.deepEqual(reactions, ["⏳", "❌"]);
+});
+
+test("music command: engine without sendMusicSticker downloads cover to a stream (v2.9.2)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "image/jpeg" : null) },
+    arrayBuffer: async () => Buffer.from("cover-jpeg")
+  });
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    const api = {
+      searchMusic: async () => ({
+        tracks: [{ id: "1", title: "Song", artist: "Singer", coverUrl: "https://img.example/c.jpg", previewUrl: "" }],
+        source: "itunes"
+      })
+      // no sendMusicSticker on this engine
+    };
+    await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
+    assert.equal(captured.length, 1);
+    const att = captured[0].attachment;
+    assert.ok(att && typeof att.pipe === "function", "cover is sent as a read stream, not a URL string");
+    assert.equal((await drainStream(att)).toString(), "cover-jpeg");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

@@ -18,6 +18,19 @@ function httpErr(status) {
   return err;
 }
 
+// Third-party sources stubbed to fail, for chain tests that focus on
+// the older API/ytdl behaviour.
+function failingThirdParty(status = 403) {
+  return {
+    pipedDownload: async () => { throw httpErr(status); },
+    invidiousDownload: async () => { throw httpErr(status); },
+    cobaltDownload: async () => { throw httpErr(status); }
+  };
+}
+
+const FTYP = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypdash"), Buffer.alloc(64)]);
+const MP3 = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]);
+
 // ---------- pickYtdlFormats ----------
 
 test("pickYtdlFormats: audio prefers 251 then 140 then 139", () => {
@@ -91,6 +104,7 @@ test("tryApiSource: non-retryable failure does not re-resolve", async () => {
 
 test("downloadWithSources: API 403 falls through to ytdl success", async () => {
   const deps = {
+    ...failingThirdParty(403),
     resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp3" }),
     downloadFile: async () => {
       throw httpErr(403);
@@ -103,12 +117,34 @@ test("downloadWithSources: API 403 falls through to ytdl success", async () => {
   );
   assert.equal(result.source, "ytdl");
   assert.equal(result.title, "Via YTDL");
+  // Piped, Invidious, Cobalt, then the MP3 API all failed first.
+  assert.equal(result.failures.length, 4);
+  assert.match(result.failures[3].reason, /403/);
+});
+
+test("downloadWithSources: Piped 403 falls through to Invidious success", async () => {
+  const deps = {
+    pipedDownload: async () => { throw httpErr(403); },
+    invidiousDownload: async () => ({ title: "Via Invidious", format: "audio/mp4" }),
+    cobaltDownload: async () => { throw httpErr(403); },
+    resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp3" }),
+    downloadFile: async () => { throw httpErr(403); },
+    ytdlDownload: async () => { throw httpErr(429); }
+  };
+  const result = await zkMedia.downloadWithSources(
+    { videoId: "abc12345678", type: "audio", dest: tmpDest() },
+    deps
+  );
+  assert.equal(result.source, "invidious");
+  assert.equal(result.title, "Via Invidious");
   assert.equal(result.failures.length, 1);
+  assert.equal(result.failures[0].source, "piped");
   assert.match(result.failures[0].reason, /403/);
 });
 
 test("downloadWithSources: audio falls back to MP4 backup after API + ytdl fail", async () => {
   const deps = {
+    ...failingThirdParty(403),
     resolveApi: async (url, type) => ({ downloadUrl: `https://cdn.example/a.${type === "audio" ? "mp3" : "mp4"}` }),
     downloadFile: async (url) => {
       if (url.endsWith(".mp3")) throw httpErr(403);
@@ -129,6 +165,7 @@ test("downloadWithSources: audio falls back to MP4 backup after API + ytdl fail"
 
 test("downloadWithSources: all sources fail -> aggregate error with per-source Banglish reasons", async () => {
   const deps = {
+    ...failingThirdParty(403),
     resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp3" }),
     downloadFile: async () => {
       throw httpErr(403);
@@ -140,15 +177,25 @@ test("downloadWithSources: all sources fail -> aggregate error with per-source B
   await assert.rejects(
     zkMedia.downloadWithSources({ videoId: "abc12345678", type: "audio", dest: tmpDest() }, deps),
     (err) => {
-      assert.equal(err.failures.length, 3);
+      assert.equal(err.failures.length, 6);
+      assert.deepEqual(
+        err.failures.map((f) => f.source),
+        ["piped", "invidious", "cobalt", "api", "ytdl", "video-backup"]
+      );
+      assert.match(err.message, /Piped server/);
+      assert.match(err.message, /Invidious server/);
+      assert.match(err.message, /Cobalt server/);
       assert.match(err.message, /Gaaner server/);
       assert.match(err.message, /YouTube direct/);
       assert.match(err.message, /Video backup/);
       const box = zkMedia.downloadErrorBox("audio", err);
       assert.match(box, /Sob source try korechi/);
+      assert.match(box, /Piped server/);
+      assert.match(box, /Invidious server/);
       assert.match(box, /server block koreche \(403\)/);
       assert.match(box, /network somosya/);
       assert.match(box, /abar try koro/);
+      assert.doesNotMatch(box, /An error occurred/);
       return true;
     }
   );
@@ -156,6 +203,9 @@ test("downloadWithSources: all sources fail -> aggregate error with per-source B
 
 test("downloadWithSources: video has no MP4 backup source", async () => {
   const deps = {
+    pipedDownload: async () => { throw httpErr(410); },
+    invidiousDownload: async () => { throw httpErr(410); },
+    cobaltDownload: async () => { throw httpErr(410); },
     resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp4" }),
     downloadFile: async () => {
       throw httpErr(410);
@@ -167,9 +217,10 @@ test("downloadWithSources: video has no MP4 backup source", async () => {
   await assert.rejects(
     zkMedia.downloadWithSources({ videoId: "abc12345678", type: "video", dest: tmpDest("mp4") }, deps),
     (err) => {
-      assert.equal(err.failures.length, 2);
-      assert.match(err.failures[0].reason, /expire/);
-      assert.match(err.failures[1].reason, /429/);
+      assert.equal(err.failures.length, 5);
+      assert.ok(!err.failures.some((f) => f.source === "video-backup"));
+      assert.match(err.failures[3].reason, /expire/);
+      assert.match(err.failures[4].reason, /429/);
       return true;
     }
   );
@@ -220,4 +271,318 @@ test("shortReason: maps statuses to plain Banglish", () => {
   assert.match(zkMedia.shortReason(httpErr(410)), /expire/);
   assert.match(zkMedia.shortReason(new Error("HTTP 503")), /server error/);
   assert.match(zkMedia.shortReason(new Error("File too large (30MB)")), /boro/);
+});
+
+// ---------- Piped / Invidious / Cobalt parsing + download ----------
+
+test("pickPipedStreams: audio prefers m4a, then opus by bitrate; video is muxed-only, no HLS", () => {
+  const data = {
+    audioStreams: [
+      { itag: 251, url: "opus160", mimeType: "audio/webm", codec: "opus", bitrate: 160000 },
+      { itag: 140, url: "m4a128", mimeType: "audio/mp4", codec: "mp4a.40.2", bitrate: 128000 },
+      { itag: 139, url: "m4a48", mimeType: "audio/mp4", codec: "mp4a.40.5", bitrate: 48000 }
+    ],
+    videoStreams: [
+      { itag: 137, url: "v137", mimeType: "video/mp4", quality: "1080p", videoOnly: true },
+      { itag: -1, url: "hls", mimeType: "application/x-mpegurl", quality: "HLS", videoOnly: false },
+      { itag: 18, url: "v18", mimeType: "video/mp4", quality: "360p", videoOnly: false },
+      { itag: 22, url: "v22", mimeType: "video/mp4", quality: "720p", videoOnly: false }
+    ]
+  };
+  assert.deepEqual(zkMedia.pickPipedStreams(data, "audio").map((c) => c.url), ["m4a128", "m4a48", "opus160"]);
+  assert.deepEqual(zkMedia.pickPipedStreams(data, "video").map((c) => c.url), ["v22", "v18"]);
+});
+
+test("pickInvidiousFormats: audio prefers audio/mp4 by bitrate, appends latest_version", () => {
+  const data = {
+    adaptiveFormats: [
+      { itag: "251", url: "opus", type: 'audio/webm; codecs="opus"', bitrate: "160000" },
+      { itag: "139", url: "m4a48", type: 'audio/mp4; codecs="mp4a.40.5"', bitrate: "50000" },
+      { itag: "140", url: "m4a128", type: 'audio/mp4; codecs="mp4a.40.2"', bitrate: "130000" },
+      { itag: "137", url: "vid", type: 'video/mp4; codecs="avc1"', bitrate: "4000000" }
+    ],
+    formatStreams: [{ itag: "18", url: "muxed18", type: "video/mp4", resolution: "360p" }]
+  };
+  const audio = zkMedia.pickInvidiousFormats(data, "audio", "vid12345678", "https://inv.example");
+  assert.deepEqual(audio.map((c) => c.url), [
+    "m4a128",
+    "m4a48",
+    "opus",
+    "https://inv.example/latest_version?id=vid12345678&itag=140"
+  ]);
+  const video = zkMedia.pickInvidiousFormats(data, "video", "vid12345678", "https://inv.example");
+  assert.equal(video[0].url, "muxed18");
+  assert.match(video[1].url, /latest_version.*itag=18/);
+});
+
+test("downloadViaPiped: first instance 403 falls to second instance and downloads", async () => {
+  const dest = tmpDest();
+  const deps = {
+    pipedInstances: ["https://piped-a.example", "https://piped-b.example"],
+    fetchJson: async (url) => {
+      if (url.startsWith("https://piped-a.example")) throw httpErr(403);
+      return {
+        title: "Piped Song",
+        audioStreams: [{ itag: 140, url: "https://cdn.example/piped.m4a", mimeType: "audio/mp4", codec: "mp4a.40.2", bitrate: 128000 }],
+        videoStreams: []
+      };
+    },
+    downloadFile: async (url, d) => fs.writeFileSync(d, FTYP)
+  };
+  try {
+    const result = await zkMedia.downloadViaPiped("abc12345678", "audio", dest, deps);
+    assert.equal(result.title, "Piped Song");
+    assert.equal(result.instance, "https://piped-b.example");
+    assert.ok(fs.readFileSync(dest).subarray(4, 8).toString() === "ftyp");
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("downloadViaInvidious: HTML bot-check page is rejected, next candidate wins", async () => {
+  const dest = tmpDest();
+  const deps = {
+    invidiousInstances: ["https://inv.example"],
+    fetchJson: async () => ({
+      title: "Inv Song",
+      adaptiveFormats: [
+        { itag: "140", url: "https://cdn.example/html-page", type: 'audio/mp4; codecs="mp4a.40.2"', bitrate: "130000" },
+        { itag: "139", url: "https://cdn.example/real.m4a", type: 'audio/mp4; codecs="mp4a.40.5"', bitrate: "50000" }
+      ],
+      formatStreams: []
+    }),
+    downloadFile: async (url, d) => fs.writeFileSync(d, url.includes("html") ? "<html>bot check</html>" : FTYP)
+  };
+  try {
+    const result = await zkMedia.downloadViaInvidious("abc12345678", "audio", dest, deps);
+    assert.equal(result.title, "Inv Song");
+    assert.ok(fs.readFileSync(dest).subarray(4, 8).toString() === "ftyp");
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("downloadViaCobalt: tunnel URL downloads as MP3; login error maps to Banglish", async () => {
+  const dest = tmpDest();
+  const deps = {
+    cobaltInstances: ["https://cobalt.example"],
+    fetchJson: async (url, opts) => {
+      assert.equal(opts.method, "POST");
+      assert.equal(opts.body.downloadMode, "audio");
+      assert.equal(opts.body.audioFormat, "mp3");
+      return { status: "tunnel", url: "https://cobalt.example/tunnel?id=x", filename: "My Song - Artist.mp3" };
+    },
+    downloadFile: async (url, d) => fs.writeFileSync(d, MP3)
+  };
+  try {
+    const result = await zkMedia.downloadViaCobalt("abc12345678", "audio", dest, deps);
+    assert.equal(result.title, "My Song - Artist");
+    assert.equal(fs.readFileSync(dest, "latin1").slice(0, 3), "ID3");
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+  assert.match(zkMedia.shortReason(new Error("error.api.youtube.login")), /login chaiche/);
+  assert.match(
+    zkMedia.shortReason(new Error("SignInConfirmNotBotException: Sign in to confirm that you're not a bot")),
+    /bot bole block/
+  );
+});
+
+test("validateMediaFile: accepts ftyp/ID3, rejects HTML and empty", async () => {
+  const dest = tmpDest();
+  try {
+    fs.writeFileSync(dest, FTYP);
+    await zkMedia.validateMediaFile(dest);
+    fs.writeFileSync(dest, MP3);
+    await zkMedia.validateMediaFile(dest);
+    fs.writeFileSync(dest, "<!doctype html><html>check</html>");
+    await assert.rejects(zkMedia.validateMediaFile(dest), /invalid media/);
+    fs.writeFileSync(dest, "");
+    await assert.rejects(zkMedia.validateMediaFile(dest), /empty/);
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+// ---------- ytdl player-client fallback ----------
+
+test("fetchYtdlInfo: 429 on combined clients falls to single-client sets", async () => {
+  const tried = [];
+  const ytdl = {
+    getInfo: async (id, opts) => {
+      tried.push(opts.playerClients.join("+"));
+      if (opts.playerClients.length > 1) throw httpErr(429);
+      if (opts.playerClients[0] === "ANDROID") throw httpErr(429);
+      return { formats: [], videoDetails: { title: "OK" } };
+    }
+  };
+  const info = await zkMedia.fetchYtdlInfo(ytdl, "abc12345678", { sleep: async () => {} });
+  assert.equal(info.videoDetails.title, "OK");
+  assert.deepEqual(tried, ["WEB_EMBEDDED+IOS+ANDROID+TV", "ANDROID", "IOS"]);
+});
+
+// ---------- resilient search + info ----------
+
+test("searchYouTube: YouTube scrape 429 never surfaces when Piped search works", async () => {
+  const deps = {
+    pipedInstances: ["https://piped.example"],
+    fetchJson: async () => ({
+      items: [
+        { url: "/watch?v=abc12345678", type: "stream", title: "Gaan", thumbnail: "https://i.ytimg.com/vi/abc12345678/hq.jpg", uploaderName: "Channel", duration: 213 }
+      ]
+    }),
+    scrapeSearch: async () => { throw httpErr(429); }
+  };
+  const results = await zkMedia.searchYouTube("gaan", 6, deps);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].id, "abc12345678");
+  assert.equal(results[0].time, "3:33");
+});
+
+test("searchYouTube: Piped fail falls to Invidious; all fail -> Banglish search box", async () => {
+  const deps = {
+    pipedSearch: async () => { throw httpErr(500); },
+    invidiousInstances: ["https://inv.example"],
+    fetchJson: async () => [
+      { type: "video", title: "Inv Gaan", videoId: "xyz12345678", author: "Ch", lengthSeconds: 65, videoThumbnails: [{ quality: "medium", url: "/vi/xyz12345678/mq.jpg" }] }
+    ],
+    scrapeSearch: async () => { throw httpErr(429); }
+  };
+  const results = await zkMedia.searchYouTube("gaan", 6, deps);
+  assert.equal(results[0].id, "xyz12345678");
+  assert.equal(results[0].thumbnail, "https://inv.example/vi/xyz12345678/mq.jpg");
+
+  await assert.rejects(
+    zkMedia.searchYouTube("gaan", 6, {
+      pipedSearch: async () => { throw httpErr(502); },
+      invidiousSearch: async () => { throw httpErr(403); },
+      scrapeSearch: async () => { throw httpErr(429); }
+    }),
+    (err) => {
+      assert.equal(err.failures.length, 3);
+      const box = zkMedia.searchErrorBox("audio", err);
+      assert.match(box, /Search fail hoise/);
+      assert.match(box, /Piped server/);
+      assert.match(box, /Invidious server/);
+      assert.match(box, /beshi request/);
+      assert.doesNotMatch(box, /An error occurred/);
+      return true;
+    }
+  );
+});
+
+test("getVideoInfo: Piped 500 falls to Invidious metadata", async () => {
+  const deps = {
+    pipedInstances: ["https://piped.example"],
+    invidiousInstances: ["https://inv.example"],
+    fetchJson: async (url) => {
+      if (url.includes("piped.example")) throw httpErr(500);
+      return {
+        title: "Inv Title",
+        lengthSeconds: 213,
+        viewCount: 1000,
+        likeCount: 42,
+        publishedText: "1 year ago",
+        author: "Artist",
+        authorId: "UC123",
+        subCountText: "1.2M",
+        videoThumbnails: [{ url: "/vi/abc12345678/hq.jpg" }],
+        authorThumbnails: []
+      };
+    },
+    scrapeInfo: async () => { throw httpErr(429); }
+  };
+  const info = await zkMedia.getVideoInfo("abc12345678", deps);
+  assert.equal(info.title, "Inv Title");
+  assert.equal(info.lengthSeconds, 213);
+  assert.equal(info.channel.name, "Artist");
+  assert.equal(info.channel.subscriberCount, 1200000);
+  assert.equal(info.thumbnails[0].url, "https://inv.example/vi/abc12345678/hq.jpg");
+});
+
+// ---------- ytb: same chain, same Banglish boxes ----------
+
+test("ytb: search 429 path and download all-fail both reply with Banglish boxes", async () => {
+  global.utils = {
+    getStreamFromURL: async () => null,
+    downloadFile: async () => {},
+    formatNumber: (n) => String(n)
+  };
+  global.GoatBot = { onReply: new Map() };
+  delete require.cache[require.resolve("../scripts/cmds/ytb.js")];
+  const ytb = require("../scripts/cmds/ytb.js");
+
+  const originalSearch = zkMedia.searchYouTube;
+  const originalInfo = zkMedia.getVideoInfo;
+  const originalDownload = zkMedia.downloadWithSources;
+  const replies = [];
+  const message = {
+    reply: async (body, cb) => {
+      replies.push(typeof body === "string" ? body : body.body);
+      if (cb) cb(null, { messageID: "m1" });
+      return { messageID: "m1" };
+    },
+    unsend: async () => {},
+    SyntaxError: async () => {}
+  };
+  const getLang = (key, ...a) => `${key}:${a.join(",")}`;
+  try {
+    // Search: every source fails (scrape-style 429 included).
+    zkMedia.searchYouTube = async () => {
+      const err = new Error("Sob search source fail hoise");
+      err.failures = [
+        { label: "Piped server", reason: "server error (502)" },
+        { label: "Invidious server", reason: "server block koreche (403)" },
+        { label: "YouTube direct", reason: "beshi request, server thamiye diyeche (429)" }
+      ];
+      throw err;
+    };
+    await ytb.onStart({ args: ["-a", "gaan"], message, event: { senderID: "u1" }, commandName: "ytb", getLang });
+    assert.match(replies.at(-1), /Search fail hoise/);
+    assert.match(replies.at(-1), /Piped server/);
+    assert.doesNotMatch(replies.at(-1), /An error occurred/);
+
+    // Download: user picks result 1, info resolves, every download
+    // source fails -> Banglish box, never the raw upstream string.
+    zkMedia.getVideoInfo = async () => ({
+      videoId: "abc12345678",
+      title: "Gaan",
+      lengthSeconds: 213,
+      viewCount: 1,
+      likes: 0,
+      uploadDate: "",
+      chapters: [],
+      thumbnails: [{ url: "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg" }],
+      channel: { id: "", name: "Ch", thumbnails: [], subscriberCount: 0 }
+    });
+    zkMedia.downloadWithSources = async () => {
+      const err = new Error("Sob download source fail hoise");
+      err.failures = [
+        { label: "Piped server", reason: "server block koreche (403)" },
+        { label: "Invidious server", reason: "network somosya" },
+        { label: "Cobalt server", reason: "YouTube login chaiche" },
+        { label: "Gaaner server (MP3 API)", reason: "download link dey ni" },
+        { label: "YouTube direct", reason: "beshi request, server thamiye diyeche (429)" }
+      ];
+      throw err;
+    };
+    await ytb.onReply({
+      event: { senderID: "u1", body: "1" },
+      api: { unsendMessage: () => {} },
+      Reply: { messageID: "m0", result: [{ id: "abc12345678", title: "Gaan" }], type: "audio" },
+      message,
+      getLang
+    });
+    const box = replies.at(-1);
+    assert.match(box, /Download fail hoise/);
+    assert.match(box, /Piped server/);
+    assert.match(box, /Invidious server/);
+    assert.match(box, /Cobalt server/);
+    assert.doesNotMatch(box, /An error occurred/);
+    assert.doesNotMatch(box, /HTTP 429/);
+  } finally {
+    zkMedia.searchYouTube = originalSearch;
+    zkMedia.getVideoInfo = originalInfo;
+    zkMedia.downloadWithSources = originalDownload;
+  }
 });

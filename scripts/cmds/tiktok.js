@@ -7,7 +7,8 @@
  *
  * Source: TikWM free API (no key)
  *   POST https://www.tikwm.com/api/        (download info)
- *   POST https://www.tikwm.com/api/feed/search (search)
+ *   POST https://www.tikwm.com/api/challenge/search + /challenge/posts (search;
+ *        /feed/search is Cloudflare-403 from datacenter IPs, kept as fallback)
  *
  * Usage:
  *   _tiktok <tiktok url>
@@ -70,17 +71,97 @@ async function fetchVideoInfo(url, deps = {}) {
   return data.data;
 }
 
-async function searchVideos(keyword, deps = {}) {
-  const data = await fetchJson(`${API_BASE}/feed/search`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
-    body: formBody({ keywords: keyword, count: "10", cursor: "0", web: "1", hd: "1" }),
-    timeoutMs: 45000,
-    label: "TikTok search",
-    fetchImpl: deps.fetchImpl
-  });
+function sleepMs(ms, deps = {}) {
+  if (typeof deps.sleep === "function") return deps.sleep(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRateLimitMsg(msg) {
+  return /free api limit|1 request\/second|rate limit/i.test(String(msg || ""));
+}
+
+async function tikwmPost(pathName, params, deps = {}) {
+  const attempt = async () => {
+    const data = await fetchJson(`${API_BASE}${pathName}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+      body: formBody(params),
+      timeoutMs: deps.timeoutMs ?? 30000,
+      label: "TikTok search",
+      fetchImpl: deps.fetchImpl
+    });
+    return data;
+  };
+  let data = await attempt();
+  // TikWM free tier allows ~1 request/second per IP; one patient
+  // retry clears most transient limit replies.
+  if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
+    await sleepMs(1500, deps);
+    data = await attempt();
+  }
   if (data?.code !== 0) throw new Error(data?.msg || "TikTok search result pawa jayni");
-  return data.data?.videos || [];
+  return data;
+}
+
+function normalizeSearchVideo(video) {
+  if (!video || typeof video !== "object") return video;
+  return { ...video, id: video.id || video.video_id || "" };
+}
+
+// ZK Bot v2.9.3 (audit fix, live-tested 2026-12-18): TikWM
+// /feed/search returns Cloudflare 403 from datacenter IPs, but
+// /challenge/search + /challenge/posts answer HTTP 200 with real
+// videos. Search therefore goes keyword -> best hashtag ->
+// hashtag videos first, with the old feed/search as fallback.
+async function searchViaChallenge(keyword, deps = {}) {
+  const searchData = await tikwmPost("/challenge/search", {
+    keywords: keyword,
+    count: "10",
+    cursor: "0"
+  }, deps);
+  const challenges = searchData.data?.challenge_list || [];
+  if (!challenges.length) return [];
+  const wanted = String(keyword || "").toLowerCase().replace(/[#\s]+/g, "");
+  const best =
+    challenges.find((c) => String(c.cha_name || "").toLowerCase() === wanted) || challenges[0];
+  if (!best?.id) return [];
+  // Respect the free 1 req/s limit between the two calls.
+  await sleepMs(1100, deps);
+  const postsData = await tikwmPost("/challenge/posts", {
+    challenge_id: String(best.id),
+    count: "10",
+    cursor: "0"
+  }, deps);
+  return (postsData.data?.videos || []).map(normalizeSearchVideo);
+}
+
+async function searchViaFeed(keyword, deps = {}) {
+  const data = await tikwmPost("/feed/search", {
+    keywords: keyword,
+    count: "10",
+    cursor: "0",
+    web: "1",
+    hd: "1"
+  }, deps);
+  return (data.data?.videos || []).map(normalizeSearchVideo);
+}
+
+async function searchVideos(keyword, deps = {}) {
+  let lastErr = null;
+  try {
+    const videos = await searchViaChallenge(keyword, deps);
+    if (videos.length) return videos;
+  } catch (err) {
+    lastErr = err;
+  }
+  try {
+    const videos = await searchViaFeed(keyword, deps);
+    if (videos.length) return videos;
+    if (lastErr) throw lastErr;
+    return videos;
+  } catch (err) {
+    throw lastErr && err?.code === "ZK_CLOUDFLARE" ? lastErr : err;
+  }
 }
 
 function pickDownload(info) {
@@ -195,9 +276,16 @@ async function run(ctx, deps = {}) {
         }
         return message.reply(formatSearchResults(keyword, videos));
       } catch (err) {
+        const blocked =
+          err?.code === "ZK_CLOUDFLARE" ||
+          err?.status === 403 ||
+          /403|cloudflare|block/i.test(String(err?.message || ""));
+        const headline = blocked
+          ? "TikTok search server ekhon bot request block koreche, tai search result ante parlam na."
+          : "TikTok search ekhon korte parlam na (server busy hote pare).";
         return message.reply(errorBox(
           "TikTok Search",
-          `${safeErrorMessage(err, "TikTok search korte parlam na")}\nTikTok search page: https://www.tiktok.com/search?q=${encodeURIComponent(keyword)}`
+          `${headline}\nDirect video link diye try koro: _tiktok <tiktok link>\nNije search korte: https://www.tiktok.com/search?q=${encodeURIComponent(keyword)}`
         ));
       }
     }
@@ -244,6 +332,10 @@ module.exports = {
     isTikTokUrl,
     fetchVideoInfo,
     searchVideos,
+    searchViaChallenge,
+    searchViaFeed,
+    normalizeSearchVideo,
+    isRateLimitMsg,
     pickDownload,
     videoUrlFor,
     formatVideoCaption,

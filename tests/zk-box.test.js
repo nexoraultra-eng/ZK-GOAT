@@ -233,20 +233,43 @@ test("authors: upstream NTKhang files keep their credit", () => {
 
 // ---------- custom commands reply in the tree-box style ----------
 
-test("uptime: compact report uses the tree box and keeps key facts", () => {
+test("uptime: reference-design report uses the tree box (runtime, system, bot)", () => {
   const uptime = require(path.join(FORK, "scripts/cmds/uptime.js"));
+  const GB = 1024 ** 3;
   const text = uptime._test.buildUptimeReport({ timestamp: Date.now() - 120 }, Date.now(), {
-    commands: 85
+    uptimeSec: 613,
+    cpuModel: "AMD EPYC 9D25 126-Core Processor",
+    cpuCores: 4,
+    usedMem: 2.5 * GB,
+    totalMem: 8.0 * GB,
+    platform: "linux",
+    arch: "x64",
+    nodeVersion: "v20.20.2",
+    commands: 85,
+    users: 42,
+    threads: 17
   });
-  assert.match(text, /^┌───── ZK Bot Uptime ⬤/);
-  assert.match(text, /│ Running for: /);
-  assert.match(text, /│ Latency: /);
-  assert.match(text, /│ CPU cores: /);
-  assert.match(text, /│ RAM: /);
-  assert.match(text, /│ Commands: 85/);
-  assert.doesNotMatch(text, /Platform/);
-  assert.doesNotMatch(text, /Node: v/);
+  assert.match(text, /^┌───── ⏱️ UPTIME ⬤/);
+  assert.match(text, /│ 0d 0h 10m 13s/);
+  assert.match(text, /│ Days: 0 \| Hours: 0/);
+  assert.match(text, /│ Minutes: 10 \| Seconds: 13/);
+  assert.match(text, /├───── 💻 SYSTEM ⬡/);
+  assert.match(text, /│ CPU: AMD EPYC 9D25 126-Core Processor \(4 cores\)/);
+  assert.match(text, /│ RAM: 2\.5 GB \/ 8\.0 GB \(31\.3%\)/);
+  assert.match(text, /│ Platform: linux x64/);
+  assert.match(text, /│ Node: v20\.20\.2/);
+  assert.match(text, /│ 🤖 Bot: ZK Bot💀/);
+  assert.match(text, /│ 🧩 Commands: 85/);
+  assert.match(text, /│ 👥 Users: 42/);
+  assert.match(text, /│ 💬 Threads: 17/);
+  assert.doesNotMatch(text, /Running for:/);
+  assert.doesNotMatch(text, /Latency:/);
+  assert.doesNotMatch(text, /ZK Bot • by ZK Zihad/);
   assert.match(text, /└──────────⬤$/);
+  // every row belongs to the tree frame
+  for (const line of text.split("\n")) {
+    assert.ok(/^[┌├│└]/.test(line), `unframed row: ${line}`);
+  }
 });
 
 test("pending: list uses the tree box and keeps reply-approve hint", () => {

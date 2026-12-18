@@ -1,5 +1,32 @@
 const defaultEmojiTranslate = "🌐";
 const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const { errorBox } = require("./assets/zkBox.js");
+
+// ZK Bot v2.9.3 (audit fix): every network call is time-boxed so a
+// hung socket can never hang the command. Google/MyMemory often
+// 429 from datacenter IPs, so failures must fall through fast to
+// the Pollinations GET fallback, and every path must reply.
+const FETCH_TIMEOUT_MS = 9000;
+
+async function timedFetch(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, fetchImpl) {
+	const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
+	if (!fetchFn) throw new Error("fetch is not available in this Node version");
+	const controller = typeof AbortController === "function" ? new AbortController() : null;
+	const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+	if (timer && typeof timer.unref === "function") timer.unref();
+	try {
+		return await fetchFn(url, { ...options, signal: options.signal || controller?.signal });
+	} catch (err) {
+		if (err?.name === "AbortError") {
+			const timeoutErr = new Error(`Translate server response dite deri koreche (timeout ${Math.round(timeoutMs / 1000)}s)`);
+			timeoutErr.code = "ZK_TIMEOUT";
+			throw timeoutErr;
+		}
+		throw err;
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}
 
 module.exports = {
 	config: {
@@ -102,9 +129,13 @@ module.exports = {
 				langCodeTrans = langOfThread;
 		}
 
-		if (!content)
+		if (!content || !String(content).trim())
 			return message.SyntaxError();
-		await translateAndSendMessage(content, langCodeTrans, message, getLang);
+		try {
+			await translateAndSendMessage(content, langCodeTrans, message, getLang);
+		} catch (_) {
+			return message.reply(errorBox("Translate", "Translate korte parlam na. Ektu pore abar try koro."));
+		}
 	},
 
 	onChat: async ({ event, threadsData }) => {
@@ -142,59 +173,68 @@ module.exports = {
 	}
 };
 
-async function fetchJson(url) {
-	if (typeof fetch === "function") {
-		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
+async function fetchJson(url, deps = {}) {
+	const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+	if (fetchFn) {
+		const res = await timedFetch(url, { headers: { "User-Agent": ZK_UA } }, deps.timeoutMs ?? FETCH_TIMEOUT_MS, deps.fetchImpl);
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		return await res.json();
 	}
 	const axios = require('axios');
-	const res = await axios.get(url, { timeout: 20000, headers: { "User-Agent": ZK_UA } });
+	const res = await axios.get(url, { timeout: deps.timeoutMs ?? FETCH_TIMEOUT_MS, headers: { "User-Agent": ZK_UA } });
 	return res.data;
 }
 
-async function translate(text, langCode) {
+async function translate(text, langCode, deps = {}) {
 	// ZK Bot v2.2: Google gtx endpoint with browser UA + retry (it can
 	// rate-limit shared hosting IPs with HTTP 429), MyMemory as fallback.
-	// Both endpoints were live-tested in the v2.2 audit.
+	// v2.9.3 audit fix: all calls time-boxed (9s); Google gets one
+	// quick retry only, so a 429/quota wall falls through fast to
+	// the Pollinations GET fallback instead of stalling the command.
 	let lastErr;
-	for (let attempt = 1; attempt <= 3; attempt++) {
+	for (let attempt = 1; attempt <= 2; attempt++) {
 		try {
-			const data = await fetchJson(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(langCode)}&dt=t&q=${encodeURIComponent(text)}`);
+			const data = await fetchJson(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(langCode)}&dt=t&q=${encodeURIComponent(text)}`, deps);
 			const translated = data?.[0]?.map(item => item?.[0] || "").join('');
 			if (!translated) throw new Error("Empty translation");
 			return { text: translated, lang: data[2] || "auto" };
 		} catch (err) {
 			lastErr = err;
-			await new Promise(r => setTimeout(r, 2000 * attempt));
+			if (attempt < 2)
+				await new Promise(r => setTimeout(r, 800));
 		}
 	}
 	try {
-		const data = await fetchJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=autodetect|${encodeURIComponent(langCode)}`);
+		const data = await fetchJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=autodetect|${encodeURIComponent(langCode)}`, deps);
 		const translated = data?.responseData?.translatedText;
 		if (translated && !/MYMEMORY WARNING/i.test(translated))
 			return { text: translated, lang: "auto" };
-	} catch (_) {}
-	// Last resort: free AI translation via Pollinations GET.
-	const aiPrompt = `Translate the following text to language code "${langCode}". Reply with only the translation, nothing else:\n${text.slice(0, 800)}`;
-	let aiText = "";
-	if (typeof fetch === "function") {
-		const res = await fetch(`https://text.pollinations.ai/${encodeURIComponent(aiPrompt)}?model=openai`, { headers: { "User-Agent": ZK_UA } });
-		if (!res.ok) throw lastErr || new Error(`HTTP ${res.status}`);
-		aiText = (await res.text()).trim();
-	} else {
-		throw lastErr || new Error("Translate service busy");
+	} catch (err) {
+		lastErr = err;
 	}
+	// Last resort: free AI translation via Pollinations GET (time-boxed).
+	const aiPrompt = `Translate the following text to language code "${langCode}". Reply with only the translation, nothing else:\n${text.slice(0, 800)}`;
+	const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+	if (!fetchFn)
+		throw lastErr || new Error("Translate service busy");
+	const res = await timedFetch(`https://text.pollinations.ai/${encodeURIComponent(aiPrompt)}?model=openai`, { headers: { "User-Agent": ZK_UA } }, deps.timeoutMs ?? FETCH_TIMEOUT_MS, deps.fetchImpl);
+	if (!res.ok) throw lastErr || new Error(`HTTP ${res.status}`);
+	const aiText = (await res.text()).trim();
 	if (!aiText || /Free limit reached/i.test(aiText))
 		throw lastErr || new Error("Translate service busy");
 	return { text: aiText, lang: "auto" };
 }
 
-async function translateAndSendMessage(content, langCodeTrans, message, getLang) {
+async function translateAndSendMessage(content, langCodeTrans, message, getLang, deps = {}) {
 	try {
-		const { text, lang } = await translate(content.trim(), langCodeTrans.trim());
+		const { text, lang } = await translate(String(content || "").trim(), String(langCodeTrans || "en").trim(), deps);
 		return message.reply(`${text}\n\n${getLang("translateTo", lang, langCodeTrans)}`);
 	} catch (err) {
-		return message.reply(`❌ Translate korte parlam na (${err.message || err}). Ektu pore abar try koro.`);
+		const reason = err?.code === "ZK_TIMEOUT"
+			? "Translate server response dite deri koreche (timeout). Ektu pore abar try koro."
+			: `Translate korte parlam na (${err?.message || err}). Server busy/block koreche hote pare — ektu pore abar try koro.`;
+		return message.reply(errorBox("Translate", reason));
 	}
 }
+
+module.exports._test = { timedFetch, fetchJson, translate, translateAndSendMessage, FETCH_TIMEOUT_MS };

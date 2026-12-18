@@ -2,6 +2,64 @@
 
 All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
 
+## v2.9.3 — reference uptime design, resilient media sources, nx attachment + audit fixes (2026-12-18)
+
+- **_uptime redesigned to ZK Zihad's reference layout:** tree-box
+  title "⏱️ UPTIME", runtime lines `0d 0h 10m 13s` /
+  `Days: 0 | Hours: 0` / `Minutes: 10 | Seconds: 13`, a
+  "💻 SYSTEM" section (CPU model + cores, RAM used/total GB + %,
+  Platform, Node), then 🤖 Bot / 🧩 Commands / 👥 Users /
+  💬 Threads counts (users/threads from usersData/threadsData
+  with crash-safe fallbacks). Random avatar effect + ✅ reaction
+  unchanged.
+- **_sing/_video/_ytb download + search sources rebuilt** after
+  every old source failed from the Singapore datacenter IP
+  (David Cyril "Unable to retrieve download link", ytdl 429,
+  MP4 backup 403). New chain: **Piped → Invidious → Cobalt →
+  David Cyril API → ytdl → MP4 backup**, per-instance fallback,
+  fresh-URL retry, browser headers, and magic-byte media
+  sniffing so HTML bot-check pages can never be sent as songs.
+  Live-verified instances (real bytes downloaded): Piped
+  `api.piped.private.coffee`, `pipedapi.ducks.party` (search +
+  muxed video; audioStreams empty at probe time, falls through);
+  Invidious `yt.chocolatemoo53.com`, `invidious.darkness.services`,
+  `invidious.f5.si` (206 audio/mp4 verified); Cobalt
+  `api.cobalt.liubquanti.click` (keyless, ID3 MP3 + MP4 verified).
+  Instance lists are env-overridable (`ZK_PIPED_INSTANCES`,
+  `ZK_INVIDIOUS_INSTANCES`, `ZK_COBALT_INSTANCES`). ytdl now
+  walks player-client sets on 429 before giving up.
+- **_ytb search/info fixed:** search and getVideoInfo now go
+  Piped → Invidious → scrape (the scrape is what 429'd after
+  picking result 1). Every sing/video/ytb error path now replies
+  with a Banglish box listing each source and its plain reason —
+  no raw "An error occurred: HTTP 429" anywhere.
+- **_music nx silence root-caused and fixed:** fca-nx's MQTT
+  send silently drops URL-string attachments and reports
+  success, so the cover+preview fallback "sent" nothing and no
+  error ever reached the fallbacks. The nx adapter now resolves
+  URL/Buffer attachments to temp files and sends fresh read
+  streams per attempt (8s/26MB caps); total failure throws a
+  classified error so fallbacks fire. _music gained a 15s
+  visible-reply watchdog (error box, no double-send) and bounded
+  error sends. iTunes search verified live (200, 0.97s).
+- **Avatar effects animate on nx:** fca-nx's AVATAR_* wire ids
+  (1000–1003) are marked "unverified" in its own source and
+  produced no animation live; no verified avatar wire ids exist
+  in any public source found. Avatar effects now degrade to the
+  closest verified nx text effect (avatar_love→LOVE,
+  avatar_anger→FIRE, avatar_laugh/avatar_cry→CELEBRATION), and
+  every send log records the exact wire id + requested effect
+  for live diagnosis. Text effects unchanged.
+- **Command-audit fixes:** setrankup unknown subcommand now
+  replies SyntaxError instead of silence; translate has timeouts
+  on every call with Pollinations fallback + Banglish error box;
+  appstore distinguishes network errors from empty results;
+  rank guards the `allUser[rank-1]` name lookup; emojimean has
+  a scrape timeout + local fallback dataset; tiktok search
+  rewired to TikWM challenge search→posts (live-verified 200s;
+  feed/search 403s Cloudflare-blocked) with clearer blocked
+  message; hubble fetches time-boxed with local fallback kept.
+
 ## v2.9.2 — _sing/_video download 403 resilience (2026-12-18)
 
 - Live failure: `_sing mehabooba` → pick 1 → "Download failed

@@ -469,7 +469,26 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     if (typeof fetch !== "function") {
       throw validationError("Cannot fetch attachment URL without fetch support");
     }
-    const res = await fetch(url);
+    // v2.9.2: hard timeout — a hung cover/preview fetch must
+    // surface as a classified network error (callers fall back
+    // to a caption), never hang the send indefinitely.
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    if (timer && typeof timer.unref === "function") timer.unref();
+    let res;
+    try {
+      res = await fetch(url, { signal: controller ? controller.signal : undefined });
+    } catch (err) {
+      if (controller && controller.signal.aborted) {
+        const timeoutErr = new Error("Attachment URL fetch timed out after 10000ms");
+        timeoutErr.zkErrorClass = "network";
+        timeoutErr.code = "ZK_TIMEOUT";
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (!res.ok) {
       const err = new Error(`Attachment URL fetch failed (HTTP ${res.status})`);
       err.zkErrorClass = "network";

@@ -23,7 +23,10 @@
  *     the sender's avatar. ZK FCA emulates them by sending
  *     the bot avatar image with the closest verified text
  *     effect (see zkFca.sendWithEffect / zkEngine). On
- *     fca-nx the native AVATAR_* names are passed through.
+ *     fca-nx they degrade to the closest verified text
+ *     effect too (v2.9.2): fca-nx's AVATAR_* wire ids
+ *     1000-1003 are unverified in its own source and live
+ *     sends with them produced no animation.
  *
  * Usage: api.sendMessage({ body: "Hello", effect: "confetti" }, threadID)
  *        api.sendMessage({ body: "Hello", textEffect: 3 }, threadID)

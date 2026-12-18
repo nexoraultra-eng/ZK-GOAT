@@ -1,26 +1,20 @@
 const fs = require("fs-extra");
 const zkMedia = require("./assets/zkMedia.js");
 const { getStreamFromURL, downloadFile, formatNumber } = global.utils;
-const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
-
-// ZK Bot v2.2: fetch-first HTTP (axios can fail behind hosting proxies),
-// David Cyril API fallback when ytdl-core cannot read formats.
-async function fetchText(url) {
-	if (typeof fetch === "function") {
-		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
-		if (!res.ok) throw new Error(`HTTP ${res.status}`);
-		return await res.text();
-	}
-	const axios = require("axios");
-	const res = await axios.get(url, { timeout: 30000, headers: { "User-Agent": ZK_UA } });
-	return String(res.data);
-}
 
 async function downloadWithFallback(videoId, type, dest, maxSize) {
-	// ZK Bot v2.9.2: shared resilient chain (API fresh-URL retry ->
-	// multi-format ytdl). A 403 from one source falls through to the
-	// next; the aggregate error names every source that failed.
+	// Shared resilient chain: Piped -> Invidious -> Cobalt -> David
+	// Cyril API -> multi-client ytdl. A failure in one source falls
+	// through to the next; the aggregate error names every source.
 	await zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
+}
+
+// Every ytb failure goes through the shared Banglish error boxes
+// (source list + plain reasons). Raw upstream strings like
+// "An error occurred: HTTP 429" must never reach the user.
+function errorBoxFor(type, err) {
+	if (type === "info") return zkMedia.infoErrorBox(err);
+	return zkMedia.downloadErrorBox(type === "audio" ? "audio" : "video", err);
 }
 
 module.exports = {
@@ -55,7 +49,6 @@ module.exports = {
 
 	langs: {
 		vi: {
-			error: "❌ Đã xảy ra lỗi: %1",
 			noResult: "⭕ Không có kết quả tìm kiếm nào phù hợp với từ khóa %1",
 			choose: "%1Reply tin nhắn với số để chọn hoặc nội dung bất kì để gỡ",
 			video: "video",
@@ -68,7 +61,6 @@ module.exports = {
 			listChapter: "\n📖 Danh sách phân đoạn: %1\n"
 		},
 		en: {
-			error: "❌ An error occurred: %1",
 			noResult: "⭕ No search results match the keyword %1",
 			choose: "%1Reply to the message with a number to choose or any content to cancel",
 			video: "video",
@@ -111,7 +103,7 @@ module.exports = {
 				const infoVideo = await getVideoInfo(args[1]);
 				await handle({ type, infoVideo, message, downloadFile, getLang });
 			} catch (err) {
-				return message.reply(getLang("error", err.message || err));
+				return message.reply(errorBoxFor(type, err));
 			}
 			return;
 		}
@@ -125,7 +117,7 @@ module.exports = {
 			result = (await search(keyWord)).slice(0, maxResults);
 		}
 		catch (err) {
-			return message.reply(getLang("error", err.message));
+			return message.reply(zkMedia.searchErrorBox(type === "audio" ? "audio" : "video", err));
 		}
 		if (result.length == 0)
 			return message.reply(getLang("noResult", keyWord));
@@ -164,7 +156,7 @@ module.exports = {
 				api.unsendMessage(Reply.messageID);
 				await handle({ type, infoVideo, message, getLang });
 			} catch (err) {
-				return message.reply(getLang("error", err.message || err));
+				return message.reply(errorBoxFor(type, err));
 			}
 		}
 		else
@@ -185,13 +177,13 @@ async function handle({ type, infoVideo, message, getLang }) {
 			await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
 			const stat = await fs.stat(savePath).catch(() => null);
 			if (!stat || stat.size == 0)
-				return message.reply(getLang(isVideo ? "noVideo" : "noAudio"));
+				return message.reply(zkMedia.downloadErrorBox(type, new Error("Downloaded file is empty")));
 			await message.reply({
 				body: title,
 				attachment: fs.createReadStream(savePath)
 			});
 		} catch (err) {
-			return message.reply(getLang("error", err.message || err));
+			return message.reply(zkMedia.downloadErrorBox(type, err));
 		} finally {
 			await fs.remove(savePath).catch(() => {});
 			if (msgSend?.messageID) message.unsend(msgSend.messageID).catch(() => {});
@@ -219,23 +211,18 @@ async function handle({ type, infoVideo, message, getLang }) {
 }
 
 async function search(keyWord) {
-	// Reuse the shared ZK YouTube search (fetch-based, live-verified) and
-	// map it to the shape this command's onStart expects.
-	try {
-		const found = await zkMedia.searchYouTube(keyWord, 6);
-		return found.map(v => ({
-			id: v.id,
-			title: v.title,
-			thumbnail: v.thumbnail || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
-			time: v.time,
-			channel: { id: "", name: v.channel || "Unknown channel", thumbnail: "" }
-		}));
-	}
-	catch (e) {
-		const error = new Error("Cannot search video");
-		error.code = "SEARCH_VIDEO_ERROR";
-		throw error;
-	}
+	// Shared resilient search: Piped -> Invidious -> youtube.com
+	// scrape. The aggregate error keeps every source's reason so the
+	// Banglish search box can list them (a bare scrape 429 used to
+	// reach the user raw).
+	const found = await zkMedia.searchYouTube(keyWord, 6);
+	return found.map(v => ({
+		id: v.id,
+		title: v.title,
+		thumbnail: v.thumbnail || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+		time: v.time,
+		channel: { id: "", name: v.channel || "Unknown channel", thumbnail: "" }
+	}));
 }
 
 async function getVideoInfo(id) {
@@ -243,75 +230,8 @@ async function getVideoInfo(id) {
 	id = id.replace(/(>|<)/gi, '').split(/(vi\/|v=|\/v\/|youtu\.be\/|\/embed\/|\/shorts\/)/);
 	id = id[2] !== undefined ? id[2].split(/[^0-9a-z_\-]/i)[0] : id[0];
 
-	const html = await fetchText(`https://www.youtube.com/watch?v=${id}&hl=en`);
-	const playerMatch = html.match(/var ytInitialPlayerResponse = (.*?});/);
-	const dataMatch = html.match(/var ytInitialData = (.*?});/);
-	if (!playerMatch) throw new Error("Cannot get video info");
-	const json = JSON.parse(playerMatch[1]);
-	const json2 = dataMatch ? JSON.parse(dataMatch[1]) : {};
-	const details = json.videoDetails || {};
-	const { title, lengthSeconds, viewCount, videoId, thumbnail, author } = details;
-	if (!videoId) throw new Error("Cannot get video info");
-
-	let getChapters = [];
-	try {
-		getChapters = json2.playerOverlays.playerOverlayRenderer.decoratedPlayerBarRenderer.decoratedPlayerBarRenderer.playerBar.multiMarkersPlayerBarRenderer.markersMap.find(x => x.key == "DESCRIPTION_CHAPTERS" && x.value.chapters).value.chapters;
-	} catch (e) {}
-
-	let owner = null;
-	try {
-		owner = json2.contents.twoColumnWatchNextResults.results.results.contents.find(x => x.videoSecondaryInfoRenderer).videoSecondaryInfoRenderer.owner.videoOwnerRenderer;
-	} catch (e) {}
-
-	let likes = 0;
-	try {
-		likes = json2.contents.twoColumnWatchNextResults.results.results.contents.find(x => x.videoPrimaryInfoRenderer).videoPrimaryInfoRenderer.videoActions.menuRenderer.topLevelButtons.find(x => x.segmentedLikeDislikeButtonViewModel).segmentedLikeDislikeButtonViewModel.likeButtonViewModel.likeButtonViewModel.toggleButtonViewModel.toggleButtonViewModel.defaultButtonViewModel.buttonViewModel.accessibilityText.replace(/\.|,/g, '').match(/\d+/)?.[0] || 0;
-	} catch (e) {}
-
-	const lengthNum = Number(String(lengthSeconds || "0").match(/\d+/)?.[0] || 0);
-	const result = {
-		videoId,
-		title: title || "Unknown title",
-		video_url: `https://youtu.be/${videoId}`,
-		lengthSeconds: lengthNum,
-		viewCount: Number(String(viewCount || "0").match(/\d+/)?.[0] || 0),
-		uploadDate: json.microformat?.playerMicroformatRenderer?.uploadDate || "",
-		likes,
-		chapters: getChapters.map((x, i) => {
-			const start_time = x.chapterRenderer.timeRangeStartMillis;
-			const end_time = getChapters[i + 1]?.chapterRenderer?.timeRangeStartMillis || lengthNum * 1000;
-			return {
-				title: x.chapterRenderer.title.simpleText,
-				start_time_ms: start_time,
-				start_time: start_time / 1000,
-				end_time_ms: end_time,
-				end_time: end_time / 1000
-			};
-		}),
-		thumbnails: thumbnail?.thumbnails?.length ? thumbnail.thumbnails : [{ url: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` }],
-		author: author || owner?.title?.runs?.[0]?.text || "Unknown channel",
-		channel: {
-			id: owner?.navigationEndpoint?.browseEndpoint?.browseId || "",
-			username: owner?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || "",
-			name: owner?.title?.runs?.[0]?.text || author || "Unknown channel",
-			thumbnails: owner?.thumbnail?.thumbnails || [],
-			subscriberCount: owner?.subscriberCountText?.simpleText ? parseAbbreviatedNumber(owner.subscriberCountText.simpleText) : 0
-		}
-	};
-
-	return result;
-}
-
-function parseAbbreviatedNumber(string) {
-	const match = string
-		.replace(',', '.')
-		.replace(' ', '')
-		.match(/([\d,.]+)([MK]?)/);
-	if (match) {
-		let [, num, multi] = match;
-		num = parseFloat(num);
-		return Math.round(multi === 'M' ? num * 1000000 :
-			multi === 'K' ? num * 1000 : num);
-	}
-	return null;
+	// Resilient info: Piped -> Invidious -> youtube.com scrape. The
+	// old direct watch-page scrape is what 429'd when a user picked
+	// a search result.
+	return zkMedia.getVideoInfo(id);
 }
