@@ -1,5 +1,11 @@
+// ============================================
+//  STICKER.JS — Messenger stickers & music cover cards
+//  Author : ZK Zihad
+// ============================================
+
 const { sendSticker, buildMusicCoverCard } = require("./assets/zkFca.js");
 const zkMedia = require("./assets/zkMedia.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 // Well-known Facebook sticker IDs (Messenger sticker packs)
 const STICKER_PACKS = {
@@ -32,19 +38,25 @@ module.exports = {
     const sub = (args[0] || "").toLowerCase();
 
     if (!sub || sub === "list" || sub === "help") {
-      return message.reply(
-        "🎨 ZK Bot Stickers\n"
-        + "━━━━━━━━━━━━━━━━━━━━\n"
-        + "🎵 /sticker music — music sticker\n"
-        + "❤️ /sticker heart — heart sticker\n"
-        + "💿 /sticker cover <song name> — music cover sticker card\n\n"
-        + "Example: /sticker cover Tumi Robe Nirobe"
-      );
+      return message.reply(zkBox({
+        title: "ZK Bot Stickers",
+        icon: "🎨",
+        sections: [
+          {
+            lines: [
+              "🎵 /sticker music — music sticker",
+              "❤️ /sticker heart — heart sticker",
+              "💿 /sticker cover <song name> — music cover sticker card"
+            ]
+          },
+          { lines: ["Example: /sticker cover Tumi Robe Nirobe"] }
+        ]
+      }));
     }
 
     if (sub === "cover") {
       const keyword = args.slice(1).join(" ").trim();
-      if (!keyword) return message.reply("💿 Song er naam dao:\n/sticker cover <song name>");
+      if (!keyword) return message.reply(simpleBox("Music Cover", ["Song er naam dao:", "/sticker cover <song name>"], "💿"));
 
       const waitMsg = await message.reply(`💿 "${keyword}" er cover sticker banacchi...`);
       try {
@@ -74,7 +86,11 @@ module.exports = {
           await fs.writeFile(tmpPath, card);
           try {
             await message.reply({
-              body: `💿 Music Cover Sticker\n🎵 ${song.title}\n🎤 ${song.channel || ""}\n\nGaan shunte: /sing ${song.title}`,
+              body: simpleBox("Music Cover Sticker", [
+                `🎵 ${song.title}`,
+                ...(song.channel ? [`🎤 ${song.channel}`] : []),
+                `Gaan shunte: /sing ${song.title}`
+              ], "💿"),
               attachment: fs.createReadStream(tmpPath)
             });
           } finally {
@@ -88,17 +104,23 @@ module.exports = {
           await fs.writeFile(tmpPath, thumbBuffer);
           try {
             await message.reply({
-              body: `💿 ${song.title}\n🎤 ${song.channel || ""}\n\nGaan shunte: /sing ${song.title}`,
+              body: simpleBox(song.title, [
+                ...(song.channel ? [`🎤 ${song.channel}`] : []),
+                `Gaan shunte: /sing ${song.title}`
+              ], "💿"),
               attachment: fs.createReadStream(tmpPath)
             });
           } finally {
             await fs.remove(tmpPath).catch(() => {});
           }
         } else {
-          await message.reply(`💿 ${song.title}\n🎤 ${song.channel || ""}\n🔗 https://youtu.be/${song.id}`);
+          await message.reply(simpleBox(song.title, [
+            ...(song.channel ? [`🎤 ${song.channel}`] : []),
+            `🔗 https://youtu.be/${song.id}`
+          ], "💿"));
         }
       } catch (err) {
-        await message.reply(`❌ Cover sticker banate parlam na: ${err.message || err}`);
+        await message.reply(simpleBox("Music Cover", [`Cover sticker banate parlam na: ${err.message || err}`], "❌"));
       } finally {
         if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
       }
@@ -111,6 +133,6 @@ module.exports = {
       return;
     }
 
-    return message.reply("❌ Ei sticker ta nai. List dekhte: /sticker list");
+    return message.reply(simpleBox("Stickers", ["Ei sticker ta nai. List dekhte: /sticker list"], "❌"));
   }
 };

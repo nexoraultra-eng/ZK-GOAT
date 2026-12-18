@@ -11,6 +11,7 @@
 const axios = require("axios");
 const fs = require("fs-extra");
 const path = require("path");
+const { zkBox, simpleBox } = require("./zkBox.js");
 
 const API_BASE = "https://apis.davidcyril.name.ng";
 const MAX_AUDIO_SIZE = 26 * 1024 * 1024; // 26MB — Messenger audio limit
@@ -267,9 +268,11 @@ async function fetchAndSend({ type, videoId, title, message }) {
   const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.${ext}`);
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-  const waitMsg = await message.reply(
-    `${isAudio ? "🎵" : "🎬"} Downloading ${isAudio ? "song" : "video"}${title ? `: "${title}"` : ""}...\n⏳ Ektu wait koro.`
-  );
+  const waitMsg = await message.reply(simpleBox(
+    `Downloading ${isAudio ? "song" : "video"}`,
+    [...(title ? [`"${title}"`] : []), "⏳ Ektu wait koro."],
+    isAudio ? "🎵" : "🎬"
+  ));
 
   let finalTitle = title || "Unknown title";
   let sendPath = dest;
@@ -331,9 +334,10 @@ async function fetchAndSend({ type, videoId, title, message }) {
     attachments.push(fs.createReadStream(sendPath));
 
     const form = {
-      body:
-        `${isAudio ? "🎵" : "🎬"} ${finalTitle}\n🔗 ${videoUrl}` +
-        (audioAsVideo ? "\n⚠️ Audio download fail hoise, tai video hishebe pathalam." : ""),
+      body: simpleBox(finalTitle, [
+        `🔗 ${videoUrl}`,
+        ...(audioAsVideo ? ["⚠️ Audio download fail hoise, tai video hishebe pathalam."] : [])
+      ], isAudio ? "🎵" : "🎬"),
       attachment: attachments.length === 1 ? attachments[0] : attachments
     };
     // Messenger send effect: music = magic sparkles, video = confetti
@@ -364,19 +368,20 @@ async function handleRequest({ type, args, message, event, commandName }) {
   const cmdName = isAudio ? "sing" : "video";
 
   if (!query) {
-    return message.reply(
-      `💡 Usage:\n• /${cmdName} <${isAudio ? "song name" : "video name"}>\n• /${cmdName} <YouTube link>`
-    );
+    return message.reply(simpleBox("Usage", [
+      `/${cmdName} <${isAudio ? "song name" : "video name"}>`,
+      `/${cmdName} <YouTube link>`
+    ], "💡"));
   }
 
   // Direct YouTube link
   if (isYouTubeUrl(query)) {
     const videoId = extractVideoId(query);
-    if (!videoId) return message.reply("❌ Vul YouTube link. Sothik link dao.");
+    if (!videoId) return message.reply(simpleBox(isAudio ? "Sing" : "Video", ["Vul YouTube link. Sothik link dao."], "❌"));
     try {
       return await fetchAndSend({ type, videoId, title: null, message });
     } catch (err) {
-      return message.reply(`❌ Download fail hoise: ${err.message}`);
+      return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`Download fail hoise: ${err.message}`], "❌"));
     }
   }
 
@@ -385,17 +390,26 @@ async function handleRequest({ type, args, message, event, commandName }) {
   try {
     results = await searchYouTube(query, 6);
   } catch (err) {
-    return message.reply(`❌ Search fail hoise: ${err.message}`);
+    return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`Search fail hoise: ${err.message}`], "❌"));
   }
   if (!results.length) {
-    return message.reply(`⭕ "${query}" diye kichu pawa gelo na. Onno naam diye try koro.`);
+    return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`"${query}" diye kichu pawa gelo na. Onno naam diye try koro.`], "⭕"));
   }
 
-  let body = `🔍 "${query}" er jonno ${results.length} ta result:\n\n`;
-  results.forEach((r, i) => {
-    body += `${i + 1}. ${r.title}\n⏱️ ${r.time} | 📺 ${r.channel}\n\n`;
+  const body = zkBox({
+    title: `"${query}" er jonno ${results.length} ta result`,
+    icon: "🔍",
+    sections: [
+      {
+        lines: results.flatMap((r, i) => [
+          `${i + 1}. ${r.title}`,
+          `⏱️ ${r.time} | 📺 ${r.channel}`,
+          ""
+        ]).slice(0, -1)
+      },
+      { lines: ["👉 Number diye reply dao (1-6), cancel korte onno kichu likho."] }
+    ]
   });
-  body += "👉 Number diye reply dao (1-6), cancel korte onno kichu likho.";
 
   const attachments = [];
   if (typeof global.utils?.getStreamFromURL === "function") {
@@ -439,7 +453,7 @@ async function handleReply({ type, event, message, Reply, api }) {
   try {
     await fetchAndSend({ type, videoId: picked.id, title: picked.title, message });
   } catch (err) {
-    return message.reply(`❌ Download fail hoise: ${err.message}`);
+    return message.reply(simpleBox(type === "audio" ? "Sing" : "Video", [`Download fail hoise: ${err.message}`], "❌"));
   }
 }
 

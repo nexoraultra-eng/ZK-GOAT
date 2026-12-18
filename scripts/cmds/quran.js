@@ -12,6 +12,7 @@
  */
 
 const { httpGetJson } = require("./assets/zkFca.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 function withTimeout(promise, ms = 20000) {
   return Promise.race([
@@ -32,16 +33,19 @@ function parseRef(input) {
 function formatAyah(arabic, bangla) {
   const surah = arabic.surah || {};
   const ref = `${surah.number}:${arabic.numberInSurah}`;
-  let msg = `📖 Surah ${surah.englishName || ""} (${surah.name || ""}) — Ayah ${ref}\n`;
-  msg += "━━━━━━━━━━━━━━━━━━━━\n";
-  msg += `${arabic.text}\n\n`;
-  msg += `🇧🇩 ${bangla.text}\n`;
   const meta = [];
   if (surah.englishNameTranslation) meta.push(surah.englishNameTranslation);
   if (surah.revelationType) meta.push(surah.revelationType);
   if (arabic.juz) meta.push(`Juz ${arabic.juz}`);
-  if (meta.length) msg += `\nℹ️ ${meta.join(" • ")}`;
-  return msg.trim();
+  return zkBox({
+    title: `Surah ${surah.englishName || ""} (${surah.name || ""}) — Ayah ${ref}`,
+    icon: "📖",
+    sections: [
+      { lines: [arabic.text] },
+      { heading: "Bangla", lines: [`🇧🇩 ${bangla.text}`] },
+      ...(meta.length ? [{ lines: [`ℹ️ ${meta.join(" • ")}`] }] : [])
+    ]
+  });
 }
 
 module.exports = {
@@ -71,14 +75,14 @@ module.exports = {
       const data = await withTimeout(httpGetJson(url));
       const editions = data?.data;
       if (!Array.isArray(editions) || editions.length < 2)
-        return message.reply("❌ Ayah pawa jayni. Abar try koro.");
+        return message.reply(simpleBox("Quran", ["Ayah pawa jayni. Abar try koro."], "❌"));
       const arabic = editions.find((e) => e.edition?.identifier === "quran-uthmani") || editions[0];
       const bangla = editions.find((e) => e.edition?.identifier === "bn.bengali") || editions[1];
       if (!arabic?.text || !bangla?.text)
-        return message.reply("❌ Ayah pawa jayni. Abar try koro.");
+        return message.reply(simpleBox("Quran", ["Ayah pawa jayni. Abar try koro."], "❌"));
       return message.reply(formatAyah(arabic, bangla));
     } catch (err) {
-      return message.reply(`❌ Quran ayah ante parlam na: ${err.message || err}`);
+      return message.reply(simpleBox("Quran", [`Quran ayah ante parlam na: ${err.message || err}`], "❌"));
     }
   }
 };

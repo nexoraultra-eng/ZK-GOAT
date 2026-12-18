@@ -48,21 +48,23 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 
 **v2.5.0 — ZK FCA (nijer engine):** `fb-chat-api/zk-fca/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). Ekhon opt-in: `ZK_FCA_ENGINE=zk` dile cholbe; default ekhono nx, karon ZK engine er live Messenger test baki. Live test pass korle default zk hobe. Load fail hole fallback: zk → nx → legacy. Details: **CHANGELOG_v2.5.0.md**
 
+**v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **CHANGELOG_v2.6.0.md**
+
 ---
 
 ## 📋 Command list (custom)
 
 | Command | Kaj |
 |---|---|
-| `/help` | Category menu (number diye reply = category open) |
-| `/help <command>` / `/help search <word>` / `/help all` | Details / search / shob command |
+| `/help` | Shob command er list ekbare (category onujayi, simple box) |
+| `/help <command>` / `/help search <word>` | Command details / search |
 | `/sing <song name/link>` | MP3 + music cover sticker card |
 | `/video <video name/link>` | MP4 download |
 | `/effect <effect> <message>` | Send effect shoho message |
 | `/sticker cover <song>` | Music cover sticker card |
 | `/guard` | Session guard (admin) |
 | `/ping` | Bot speed + uptime |
-| `/uptime` | Bot koto khon cholche + start time, memory, CPU, latency |
+| `/uptime` | Bot koto khon cholche + CPU/RAM/platform/Node + commands/users/threads (simple box) |
 | `/pending` | Pending message request list (admin) — list e reply diye number dile approve, `reject <number>` dile reject; direct `approve/reject <number>` o chole |
 | `/botinfo` | Bot info card |
 | `/namaz [city]` | Namaz er somoy + next prayer (Aladhan) |
@@ -72,7 +74,7 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 
 Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`, `/prayer`, `/ayah`, `/lyric`, `/musicinfo`, `/upt`, `/runtime`, `/pend`
 
-Upstream er shob default command o ache — `/help all` dile shob dekhte paba.
+Upstream er shob default command o ache — `/help` dilei shob dekhte paba.
 
 **Ready-made settings:**
 - Bot name: `ZK Bot`
@@ -140,7 +142,8 @@ Dashboard: http://localhost:3001
 ## 📁 Custom file list
 
 ```
-scripts/cmds/help.js            — custom help menu
+scripts/cmds/help.js            — simple help: shob command ek list e (v2.6.0)
+scripts/cmds/assets/zkBox.js    — simple framed-box reply formatter (v2.6.0)
 scripts/cmds/sing.js            — song download (MP3 + cover sticker)
 scripts/cmds/video.js           — video download (MP4)
 scripts/cmds/effect.js          — Messenger send effects

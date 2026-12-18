@@ -10,6 +10,7 @@
  */
 
 const { httpGetJson } = require("./assets/zkFca.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 const MAX_LYRICS_CHARS = 3500;
 
@@ -80,7 +81,7 @@ module.exports = {
 
   onStart: async function ({ args, message }) {
     const input = args.join(" ").trim();
-    if (!input) return message.reply("🎵 Gaan er naam dao:\n/lyrics Imagine - John Lennon");
+    if (!input) return message.reply(simpleBox("Lyrics", ["Gaan er naam dao:", "/lyrics Imagine - John Lennon"], "🎵"));
 
     const { track, artist } = parseQuery(input);
 
@@ -93,20 +94,20 @@ module.exports = {
         results = await withTimeout(httpGetJson("https://lrclib.net/api/search", { q: input }));
       }
       if (!Array.isArray(results) || !results.length)
-        return message.reply(`❌ "${input}" er lyrics khuje pawa jayni.`);
+        return message.reply(simpleBox("Lyrics", [`"${input}" er lyrics khuje pawa jayni.`], "❌"));
 
       const best = pickBest(results, track, artist);
-      if (!best) return message.reply(`❌ "${input}" er lyrics khuje pawa jayni.`);
+      if (!best) return message.reply(simpleBox("Lyrics", [`"${input}" er lyrics khuje pawa jayni.`], "❌"));
 
       const title = best.trackName || best.name || track;
       const singer = best.artistName || artist || "Unknown artist";
 
       if (best.instrumental && !best.plainLyrics) {
-        return message.reply(`🎼 ${title} — ${singer}\n\nEi gaan ta instrumental, lyrics nai.`);
+        return message.reply(simpleBox(`${title} — ${singer}`, ["Ei gaan ta instrumental, lyrics nai."], "🎼"));
       }
 
       let lyrics = cleanLyrics(best.plainLyrics);
-      if (!lyrics) return message.reply(`❌ "${title}" er lyrics khuje pawa jayni.`);
+      if (!lyrics) return message.reply(simpleBox("Lyrics", [`"${title}" er lyrics khuje pawa jayni.`], "❌"));
 
       let truncated = false;
       if (lyrics.length > MAX_LYRICS_CHARS) {
@@ -114,15 +115,20 @@ module.exports = {
         truncated = true;
       }
 
-      let msg = `🎵 ${title} — ${singer}`;
-      if (best.albumName) msg += `\n💿 Album: ${best.albumName}`;
-      msg += `\n━━━━━━━━━━━━━━━━━━━━\n${lyrics}`;
-      if (truncated) msg += "\n\n…(lyrics lomba bole ekhane kata hoyeche)";
-      msg += "\n\n— Lyrics: LRCLIB";
+      const lyricLines = lyrics.split("\n");
+      if (truncated) lyricLines.push("", "…(lyrics lomba bole ekhane kata hoyeche)");
+      lyricLines.push("", "— Lyrics: LRCLIB");
 
-      return message.reply(msg.trim());
+      return message.reply(zkBox({
+        title: `${title} — ${singer}`,
+        icon: "🎵",
+        sections: [
+          ...(best.albumName ? [{ lines: [{ label: "Album", value: best.albumName }] }] : []),
+          { heading: "Lyrics", lines: lyricLines }
+        ]
+      }));
     } catch (err) {
-      return message.reply(`❌ Lyrics ante parlam na: ${err.message || err}`);
+      return message.reply(simpleBox("Lyrics", [`Lyrics ante parlam na: ${err.message || err}`], "❌"));
     }
   }
 };

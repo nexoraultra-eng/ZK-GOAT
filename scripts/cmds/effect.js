@@ -1,4 +1,10 @@
+// ============================================
+//  EFFECT.JS — Messenger send effects
+//  Author : ZK Zihad
+// ============================================
+
 const { EFFECT_LIST, resolveEffect, sendWithEffect } = require("./assets/zkFca.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 module.exports = {
   config: {
@@ -26,28 +32,36 @@ module.exports = {
     const effectName = (args[0] || "").toLowerCase();
 
     if (!effectName || effectName === "list" || effectName === "help") {
-      const list = EFFECT_LIST.map((e) => `${e.emoji} ${e.name} — ${e.label}`).join("\n");
-      return message.reply(
-        "✨ Messenger Send Effects (ZK Bot)\n"
-        + "━━━━━━━━━━━━━━━━━━━━\n"
-        + list + "\n\n"
-        + "Usage: /effect <effect> <message>\n"
-        + "Example: /effect confetti Happy Birthday! 🎂"
-      );
+      return message.reply(zkBox({
+        title: "Messenger Send Effects",
+        icon: "✨",
+        sections: [
+          { lines: EFFECT_LIST.map((e) => `${e.emoji} ${e.name} — ${e.label}`) },
+          {
+            lines: [
+              "Usage: /effect <effect> <message>",
+              "Example: /effect confetti Happy Birthday! 🎂"
+            ]
+          }
+        ]
+      }));
     }
 
     const resolved = resolveEffect(effectName);
     if (!resolved) {
-      return message.reply(
-        `❌ "${effectName}" name e kono effect nai.\n`
-        + "Available: love, gift, fire, confetti, magic\n"
-        + "List dekhte: /effect list"
-      );
+      return message.reply(simpleBox("Send Effects", [
+        `"${effectName}" name e kono effect nai.`,
+        "Available: love, gift, fire, confetti, magic",
+        "List dekhte: /effect list"
+      ], "❌"));
     }
 
     const body = args.slice(1).join(" ").trim();
     if (!body) {
-      return message.reply(`✨ ${resolved.emoji} ${resolved.label} effect diye message pathate likho:\n/effect ${resolved.name} <tomar message>`);
+      return message.reply(simpleBox("Send Effects", [
+        `${resolved.emoji} ${resolved.label} effect diye message pathate likho:`,
+        `/effect ${resolved.name} <tomar message>`
+      ], "✨"));
     }
 
     // v2.3.7: the user must always get a reply — if the effect

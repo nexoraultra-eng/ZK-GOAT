@@ -12,6 +12,7 @@
 const fs = require("fs-extra");
 const path = require("path");
 const { httpGetJson, httpGetBuffer } = require("./assets/zkFca.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 function withTimeout(promise, ms = 25000) {
   return Promise.race([
@@ -58,7 +59,7 @@ module.exports = {
 
   onStart: async function ({ args, message }) {
     const query = args.join(" ").trim();
-    if (!query) return message.reply("🎧 Gaan er naam dao:\n/songinfo Tumi Robe Nirobe");
+    if (!query) return message.reply(simpleBox("Song Info", ["Gaan er naam dao:", "/songinfo Tumi Robe Nirobe"], "🎧"));
 
     try {
       const data = await withTimeout(httpGetJson("https://itunes.apple.com/search", {
@@ -68,26 +69,29 @@ module.exports = {
         limit: 5
       }));
       const results = (data?.results || []).filter((r) => r.kind === "song" || r.wrapperType === "track");
-      if (!results.length) return message.reply(`❌ "${query}" diye kono gaan khuje pawa jayni.`);
+      if (!results.length) return message.reply(simpleBox("Song Info", [`"${query}" diye kono gaan khuje pawa jayni.`], "❌"));
 
       const song = results[0];
-      let msg = `🎵 ${song.trackName}\n`;
-      msg += "━━━━━━━━━━━━━━━━━━━━\n";
-      msg += `🎤 Artist: ${song.artistName}\n`;
-      if (song.collectionName) msg += `💿 Album: ${song.collectionName}\n`;
-      msg += `⏱️ Duration: ${fmtDuration(song.trackTimeMillis)}\n`;
-      if (song.primaryGenreName) msg += `🎼 Genre: ${song.primaryGenreName}\n`;
+      const infoLines = [{ label: "Artist", value: song.artistName }];
+      if (song.collectionName) infoLines.push({ label: "Album", value: song.collectionName });
+      infoLines.push({ label: "Duration", value: fmtDuration(song.trackTimeMillis) });
+      if (song.primaryGenreName) infoLines.push({ label: "Genre", value: song.primaryGenreName });
       const released = fmtDate(song.releaseDate);
-      if (released) msg += `📅 Released: ${released}\n`;
-      if (song.previewUrl) msg += `▶️ Preview (30s): ${song.previewUrl}\n`;
-      if (song.trackViewUrl) msg += `🔗 Apple Music: ${song.trackViewUrl}\n`;
+      if (released) infoLines.push({ label: "Released", value: released });
+      if (song.previewUrl) infoLines.push(`▶️ Preview (30s): ${song.previewUrl}`);
+      if (song.trackViewUrl) infoLines.push(`🔗 Apple Music: ${song.trackViewUrl}`);
 
       const others = results.slice(1, 4);
+      const sections = [{ lines: infoLines }];
       if (others.length) {
-        msg += "\n🎶 Aro result:\n";
-        for (const r of others) msg += `• ${r.trackName} — ${r.artistName}\n`;
+        sections.push({
+          heading: "Aro result",
+          lines: others.map((r) => `• ${r.trackName} — ${r.artistName}`)
+        });
       }
-      msg += "\nGaan shunte: /sing " + song.trackName;
+      sections.push({ lines: [`Gaan shunte: /sing ${song.trackName}`] });
+
+      const msg = zkBox({ title: song.trackName, icon: "🎵", sections });
 
       // Cover art as attachment when available; text-only fallback.
       const artUrl = bigArtwork(song.artworkUrl100);
@@ -109,7 +113,7 @@ module.exports = {
       }
       return message.reply(msg.trim());
     } catch (err) {
-      return message.reply(`❌ Song info ante parlam na: ${err.message || err}`);
+      return message.reply(simpleBox("Song Info", [`Song info ante parlam na: ${err.message || err}`], "❌"));
     }
   }
 };

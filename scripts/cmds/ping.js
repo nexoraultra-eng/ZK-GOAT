@@ -3,6 +3,8 @@
 //  Author : ZK Zihad
 // ============================================
 
+const { simpleBox } = require("./assets/zkBox.js");
+
 function formatUptime(seconds) {
   const d = Math.floor(seconds / 86400);
   const h = Math.floor((seconds % 86400) / 3600);
@@ -20,7 +22,7 @@ module.exports = {
   config: {
     name: "ping",
     aliases: ["speed"],
-    version: "1.0",
+    version: "2.0",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,
@@ -42,12 +44,11 @@ module.exports = {
 
     const mood = elapsed < 500 ? "🚀 Super fast!" : elapsed < 1500 ? "✅ Valo ache" : "🐢 Ektu slow";
 
-    await message.reply(
-      `🏓 Pong!\n` +
-        `⚡ Response time: ${elapsed}ms\n` +
-        `⏱️ Uptime: ${formatUptime(process.uptime())}\n` +
-        `${mood}`
-    );
+    await message.reply(simpleBox("Pong!", [
+      { label: "Response time", value: `${elapsed}ms` },
+      { label: "Uptime", value: formatUptime(process.uptime()) },
+      mood
+    ], "🏓"));
 
     if (sent?.messageID) message.unsend(sent.messageID).catch(() => {});
   }

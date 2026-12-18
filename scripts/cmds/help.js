@@ -1,15 +1,15 @@
 // ============================================
-//  HELP.JS — GoatBot V2 Command Menu
+//  HELP.JS — ZK Bot command list (simple)
 //  Author : ZK Zihad
 //  Place  : scripts/cmds/help.js
 //
 //  Usage:
-//    {p}help                 → category list (reply with a number)
-//    {p}help <category>      → commands of that category
+//    {p}help                 → ALL commands in one simple list
 //    {p}help <command>       → details of a command
-//    {p}help search <word>   → search commands
-//    {p}help all [page]      → all commands, page by page
+//    {p}help search <word>   → filtered list
 // ============================================
+
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 const CATEGORY_EMOJI = {
   system: "⚙️",
@@ -52,7 +52,9 @@ const ROLE_NAME = {
   4: "Developer"
 };
 
-const COMMANDS_PER_PAGE = 15;
+// Messenger gets unhappy with very long single messages; the
+// full list splits into a second plain message only past this.
+const MAX_MESSAGE_CHARS = 6000;
 
 // ---------- helpers ----------
 
@@ -149,60 +151,62 @@ function lockMark(config, userRole) {
   return need > userRole ? " 🔒" : "";
 }
 
-function formatCategoryList(groups, prefix, total) {
-  const lines = [
-    "╔══════════════════════╗",
-    "   📋  BOT COMMAND MENU",
-    "╚══════════════════════╝",
-    "",
-    `🔹 Prefix: ${prefix}`,
-    `🔹 Total commands: ${total}`,
-    "",
-    "📂 Categories (reply with a number):",
-    ""
-  ];
-
-  let i = 1;
-  for (const [category, cmds] of groups) {
-    const emoji = CATEGORY_EMOJI[category] || "📁";
-    lines.push(`${i}. ${emoji} ${category.toUpperCase()} — ${cmds.length} cmd`);
-    i++;
-  }
-
-  lines.push(
-    "",
-    "━━━━━━━━━━━━━━━━━━━━",
-    `💡 ${prefix}help <command> — command details`,
-    `💡 ${prefix}help search <word> — search`,
-    `💡 ${prefix}help all — all commands`
-  );
-
-  return lines.join("\n");
+function commandLine(item, prefix, userRole) {
+  const short = getShortDescription(item.config);
+  return `${prefix}${item.name}${lockMark(item.config, userRole)}${short ? ` — ${short}` : ""}`;
 }
 
-function formatCategoryCommands(category, cmds, prefix, userRole) {
-  const emoji = CATEGORY_EMOJI[category] || "📁";
-  const lines = [
-    `${emoji} ${category.toUpperCase()} (${cmds.length})`,
-    "━━━━━━━━━━━━━━━━━━━━",
-    ""
+// The whole menu: one simple box, every command grouped by
+// category. Returns an array of message strings (usually 1;
+// splits plainly into 2 only when the text is very long).
+function formatFullList(commands, prefix, userRole) {
+  const groups = groupByCategory(commands);
+  const sections = [
+    {
+      lines: [
+        { label: "Prefix", value: prefix },
+        { label: "Total commands", value: String(commands.length) }
+      ]
+    }
   ];
 
-  cmds.forEach((item, index) => {
-    const short = getShortDescription(item.config);
-    lines.push(
-      `${index + 1}. ${prefix}${item.name}${lockMark(item.config, userRole)}${short ? ` — ${short}` : ""}`
-    );
+  for (const [category, cmds] of groups) {
+    const emoji = CATEGORY_EMOJI[category] || "📁";
+    sections.push({
+      heading: `${emoji} ${category.toUpperCase()} (${cmds.length})`,
+      lines: cmds.map((item) => commandLine(item, prefix, userRole))
+    });
+  }
+
+  sections.push({
+    lines: [
+      `Details: ${prefix}help <command name>`,
+      `Search: ${prefix}help search <word>`,
+      "🔒 = permission nai oi command e"
+    ]
   });
 
-  lines.push(
-    "",
-    "━━━━━━━━━━━━━━━━━━━━",
-    `💡 Details: ${prefix}help <command name>`,
-    "🔒 = you don't have permission for that command"
-  );
+  const full = zkBox({ title: "ZK Bot Commands", icon: "📋", sections });
+  if (full.length <= MAX_MESSAGE_CHARS) return [full];
 
-  return lines.join("\n");
+  // Plain split: first box keeps as many whole categories as
+  // fit, the rest go into a second box. No pages, no numbers.
+  const messages = [];
+  let chunk = [sections[0]];
+  let chunkText = zkBox({ title: "ZK Bot Commands", icon: "📋", sections: chunk });
+  for (const section of sections.slice(1)) {
+    const trial = zkBox({ title: "ZK Bot Commands", icon: "📋", sections: [...chunk, section] });
+    if (trial.length > MAX_MESSAGE_CHARS && chunk.length > 1) {
+      messages.push(chunkText);
+      chunk = [section];
+      chunkText = zkBox({ title: "ZK Bot Commands (baki)", icon: "📋", sections: chunk });
+    } else {
+      chunk.push(section);
+      chunkText = trial;
+    }
+  }
+  messages.push(chunkText);
+  return messages;
 }
 
 function formatCommandDetails(item, prefix, userRole) {
@@ -212,70 +216,48 @@ function formatCommandDetails(item, prefix, userRole) {
   const cooldown = config.countDown ?? config.cooldowns ?? config.cooldown ?? 0;
 
   const lines = [
-    `📌 Command: ${prefix}${name}`,
-    "━━━━━━━━━━━━━━━━━━━━",
-    `📝 Description: ${getDescription(config)}`,
-    `📂 Category: ${category}`,
-    `🔐 Permission: ${ROLE_NAME[need] || `Role ${need}`}${need > userRole ? " 🔒 (you can't use this)" : ""}`,
-    `⏱️ Cooldown: ${cooldown}s`
+    { label: "Description", value: getDescription(config) },
+    { label: "Category", value: category },
+    {
+      label: "Permission",
+      value: `${ROLE_NAME[need] || `Role ${need}`}${need > userRole ? " 🔒 (tomar permission nai)" : ""}`
+    },
+    { label: "Cooldown", value: `${cooldown}s` }
   ];
+  if (aliases.length) lines.push({ label: "Aliases", value: aliases.join(", ") });
+  if (config.author) lines.push({ label: "Author", value: String(config.author) });
+  if (config.version) lines.push({ label: "Version", value: String(config.version) });
 
-  if (aliases.length) lines.push(`🔀 Aliases: ${aliases.join(", ")}`);
-  if (config.author) lines.push(`👤 Author: ${config.author}`);
-  if (config.version) lines.push(`🔖 Version: ${config.version}`);
-
-  lines.push("", "📖 Usage:", getGuide(config, prefix, name));
-
-  return lines.join("\n");
-}
-
-function formatAllCommands(commands, prefix, userRole, page) {
-  const totalPages = Math.max(1, Math.ceil(commands.length / COMMANDS_PER_PAGE));
-  const safePage = Math.min(Math.max(page, 1), totalPages);
-  const start = (safePage - 1) * COMMANDS_PER_PAGE;
-  const slice = commands.slice(start, start + COMMANDS_PER_PAGE);
-
-  const lines = [
-    `📋 ALL COMMANDS — Page ${safePage}/${totalPages}`,
-    "━━━━━━━━━━━━━━━━━━━━",
-    ""
-  ];
-
-  slice.forEach((item, index) => {
-    const short = getShortDescription(item.config);
-    lines.push(
-      `${start + index + 1}. ${prefix}${item.name}${lockMark(item.config, userRole)}${short ? ` — ${short}` : ""}`
-    );
+  return zkBox({
+    title: `Command: ${prefix}${name}`,
+    icon: "📌",
+    sections: [
+      { lines },
+      { heading: "Usage", lines: getGuide(config, prefix, name).split("\n") }
+    ]
   });
-
-  lines.push("", "━━━━━━━━━━━━━━━━━━━━");
-  if (safePage < totalPages) lines.push(`➡️ Next page: ${prefix}help all ${safePage + 1}`);
-  if (safePage > 1) lines.push(`⬅️ Previous page: ${prefix}help all ${safePage - 1}`);
-  lines.push(`💡 Details: ${prefix}help <command name>`);
-
-  return { text: lines.join("\n"), page: safePage, totalPages };
 }
 
 function formatSearchResults(results, prefix, userRole, keyword) {
   if (!results.length) {
-    return `❌ "${keyword}" diye kono command pawa gelo na.\n\n💡 ${prefix}help likhe full menu dekho.`;
+    return simpleBox("Search", [
+      `"${keyword}" diye kono command pawa gelo na.`,
+      `Full list: ${prefix}help`
+    ], "🔍");
   }
 
-  const lines = [
-    `🔍 Search: "${keyword}" (${results.length} found)`,
-    "━━━━━━━━━━━━━━━━━━━━",
-    ""
-  ];
-
-  results.slice(0, 20).forEach((item, index) => {
-    const short = getShortDescription(item.config);
-    lines.push(
-      `${index + 1}. ${prefix}${item.name}${lockMark(item.config, userRole)} [${item.category}]${short ? ` — ${short}` : ""}`
-    );
+  return zkBox({
+    title: `Search: "${keyword}" (${results.length})`,
+    icon: "🔍",
+    sections: [
+      {
+        lines: results
+          .slice(0, 30)
+          .map((item) => `${commandLine(item, prefix, userRole)} [${item.category}]`)
+      },
+      { lines: [`Details: ${prefix}help <command name>`] }
+    ]
   });
-
-  lines.push("", `💡 Details: ${prefix}help <command name>`);
-  return lines.join("\n");
 }
 
 async function getPrefix(event, threadsData) {
@@ -298,24 +280,22 @@ module.exports = {
   config: {
     name: "help",
     aliases: ["menu", "commands", "cmds"],
-    version: "2.0",
+    version: "3.0",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
     description: {
-      en: "Show all bot commands by category, search commands and view command details"
+      en: "Show all bot commands in one simple list"
     },
     shortDescription: "Show all bot commands",
     longDescription:
-      "Show the full command menu by category, view details of any command, search commands, or browse all commands page by page.",
+      "Show every command in one simple list grouped by category, view details of any command, or search commands.",
     category: "info",
     guide: {
       en:
-        "{pn} — category menu (reply with a number)\n" +
-        "{pn} <category> — commands of a category\n" +
+        "{pn} — all commands (one list)\n" +
         "{pn} <command> — details of a command\n" +
-        "{pn} search <word> — search commands\n" +
-        "{pn} all [page] — all commands"
+        "{pn} search <word> — search commands"
     }
   },
 
@@ -323,37 +303,17 @@ module.exports = {
     const prefix = await getPrefix(event, threadsData);
     const userRole = Number(role ?? 0);
     const commands = getAllCommands();
-    const groups = groupByCategory(commands);
 
     if (!commands.length) {
-      return message.reply("❌ Kono command load hoy nai. Bot restart kore abar try koro.");
+      return message.reply(simpleBox("Help", ["Kono command load hoy nai. Bot restart kore abar try koro."], "❌"));
     }
 
     const input = args.join(" ").trim().toLowerCase();
 
-    // {p}help all [page]
-    if (input === "all" || input.startsWith("all ")) {
-      const page = parseInt(input.split(" ")[1], 10) || 1;
-      const { text, page: currentPage, totalPages } = formatAllCommands(
-        commands, prefix, userRole, page
-      );
-      const sent = await message.reply(text);
-      if (sent?.messageID && global.GoatBot?.onReply) {
-        global.GoatBot.onReply.set(sent.messageID, {
-          commandName: "help",
-          author: event.senderID,
-          type: "all",
-          page: currentPage,
-          totalPages
-        });
-      }
-      return;
-    }
-
     // {p}help search <word>
     if (input.startsWith("search ")) {
       const keyword = input.slice(7).trim();
-      if (!keyword) return message.reply(`💡 Usage: ${prefix}help search <word>`);
+      if (!keyword) return message.reply(simpleBox("Search", [`Usage: ${prefix}help search <word>`], "🔍"));
       const results = commands.filter(
         (c) =>
           c.name.includes(keyword) ||
@@ -364,82 +324,32 @@ module.exports = {
       return message.reply(formatSearchResults(results, prefix, userRole, keyword));
     }
 
-    // {p}help <category> or {p}help <command>
+    // {p}help <command>
     if (input) {
-      if (groups.has(input)) {
-        return message.reply(formatCategoryCommands(input, groups.get(input), prefix, userRole));
-      }
-
       const found = findCommand(commands, input);
       if (found) {
         return message.reply(formatCommandDetails(found, prefix, userRole));
       }
 
-      // partial match suggestion
       const suggestions = commands
         .filter((c) => c.name.includes(input))
         .slice(0, 5)
         .map((c) => `${prefix}${c.name}`);
 
-      return message.reply(
-        `❌ "${input}" naam e kono command/category nai.` +
-          (suggestions.length ? `\n\n🔍 Tumi ki egulo khujcho?\n${suggestions.join("\n")}` : "") +
-          `\n\n💡 Full menu: ${prefix}help`
-      );
+      return message.reply(simpleBox("Help", [
+        `"${input}" naam e kono command nai.`,
+        ...(suggestions.length ? ["Tumi ki egulo khujcho?", ...suggestions] : []),
+        `Full list: ${prefix}help`
+      ], "❌"));
     }
 
-    // {p}help — main menu
-    const sent = await message.reply(formatCategoryList(groups, prefix, commands.length));
-    if (sent?.messageID && global.GoatBot?.onReply) {
-      global.GoatBot.onReply.set(sent.messageID, {
-        commandName: "help",
-        author: event.senderID,
-        type: "category",
-        categories: [...groups.keys()]
-      });
+    // {p}help — everything in one simple list
+    const messages = formatFullList(commands, prefix, userRole);
+    for (const text of messages) {
+      await message.reply(text);
     }
   },
 
-  onReply: async function ({ event, message, Reply, threadsData, role }) {
-    if (event.senderID !== Reply.author) return;
-
-    const prefix = await getPrefix(event, threadsData);
-    const userRole = Number(role ?? 0);
-    const commands = getAllCommands();
-    const groups = groupByCategory(commands);
-    const body = (event.body || "").trim().toLowerCase();
-
-    // reply with category number
-    if (Reply.type === "category") {
-      const index = parseInt(body, 10) - 1;
-      const category = Reply.categories?.[index];
-      if (!category || !groups.has(category)) {
-        return message.reply("❌ Vul number. Menu theke sothik number diye reply dao.");
-      }
-      return message.reply(formatCategoryCommands(category, groups.get(category), prefix, userRole));
-    }
-
-    // reply next / prev on all-commands pages
-    if (Reply.type === "all") {
-      let page = Reply.page || 1;
-      if (["next", "n", ">", "porer"].includes(body)) page++;
-      else if (["prev", "previous", "p", "<", "ager"].includes(body)) page--;
-      else if (!isNaN(parseInt(body, 10))) page = parseInt(body, 10);
-      else return;
-
-      const { text, page: currentPage, totalPages } = formatAllCommands(
-        commands, prefix, userRole, page
-      );
-      const sent = await message.reply(text);
-      if (sent?.messageID && global.GoatBot?.onReply) {
-        global.GoatBot.onReply.set(sent.messageID, {
-          commandName: "help",
-          author: event.senderID,
-          type: "all",
-          page: currentPage,
-          totalPages
-        });
-      }
-    }
-  }
+  // Exported for tests
+  _test: { formatFullList, formatCommandDetails, formatSearchResults, getAllCommands, MAX_MESSAGE_CHARS }
 };

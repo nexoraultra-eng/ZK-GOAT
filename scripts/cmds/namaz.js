@@ -7,6 +7,7 @@
  */
 
 const { httpGetJson } = require("./assets/zkFca.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 const PRAYERS = [
   ["Fajr", "🌅"],
@@ -90,7 +91,7 @@ module.exports = {
         method: 1
       }));
       const timings = data?.data?.timings;
-      if (!timings) return message.reply(`❌ "${city}" er namaz er somoy pawa jayni. City er naam thik kore try koro.`);
+      if (!timings) return message.reply(simpleBox("Namaz", [`"${city}" er namaz er somoy pawa jayni. City er naam thik kore try koro.`], "❌"));
 
       const meta = data.data.meta || {};
       const hijri = data.data.date?.hijri;
@@ -116,24 +117,34 @@ module.exports = {
         }
       }
 
-      let msg = `🕌 Namaz er somoy — ${city}, ${country}\n`;
-      if (readable) msg += `📅 ${readable}`;
-      if (hijri) msg += ` | ${hijri.day} ${hijri.month?.en || ""} ${hijri.year} AH`;
-      msg += "\n━━━━━━━━━━━━━━━━━━━━\n";
-      for (const [name, emoji] of PRAYERS) {
+      const dateLines = [];
+      if (readable) dateLines.push(`📅 ${readable}`);
+      if (hijri) dateLines.push(`${hijri.day} ${hijri.month?.en || ""} ${hijri.year} AH`);
+
+      const prayerLines = PRAYERS.map(([name, emoji]) => {
         const mark = nextName === name ? " ⏭️" : "";
-        msg += `${emoji} ${name}: ${to12h(timings[name])}${mark}\n`;
-      }
+        return `${emoji} ${name}: ${to12h(timings[name])}${mark}`;
+      });
+
+      const footLines = [];
       if (nextName && nextInMin != null) {
         const h = Math.floor(nextInMin / 60);
         const m = nextInMin % 60;
-        msg += `\n⏭️ Next: ${nextName} (${h ? `${h}h ` : ""}${m}m por)`;
+        footLines.push(`⏭️ Next: ${nextName} (${h ? `${h}h ` : ""}${m}m por)`);
       }
-      if (meta.method?.name) msg += `\n\n📐 Method: ${meta.method.name}`;
+      if (meta.method?.name) footLines.push(`📐 Method: ${meta.method.name}`);
 
-      return message.reply(msg.trim());
+      return message.reply(zkBox({
+        title: `Namaz er somoy — ${city}, ${country}`,
+        icon: "🕌",
+        sections: [
+          ...(dateLines.length ? [{ lines: dateLines }] : []),
+          { heading: "Prayer Times", lines: prayerLines },
+          ...(footLines.length ? [{ lines: footLines }] : [])
+        ]
+      }));
     } catch (err) {
-      return message.reply(`❌ Namaz er somoy ante parlam na: ${err.message || err}`);
+      return message.reply(simpleBox("Namaz", [`Namaz er somoy ante parlam na: ${err.message || err}`], "❌"));
     }
   }
 };
