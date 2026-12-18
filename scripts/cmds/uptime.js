@@ -94,7 +94,9 @@ function buildUptimeReport(event, now = Date.now(), stats = {}) {
       {
         heading: "System",
         lines: [
-          { label: "CPU", value: `${cpuModel} | CPU cores: ${cpus.length}` },
+          { label: "CPU", value: cpuModel },
+          { label: "CPU cores", value: String(cpus.length) },
+          { label: "CPU threads", value: String(cpus.length) },
           { label: "RAM", value: `${formatGB(usedMem)} / ${formatGB(totalMem)} (${usedPct}%)` },
           { label: "Memory", value: `RSS ${formatMB(mem.rss)} | Heap ${formatMB(mem.heapUsed)}` },
           { label: "Platform", value: `${os.platform()} ${os.arch()}` },

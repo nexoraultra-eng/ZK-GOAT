@@ -39,16 +39,18 @@ async function fetchMeme(deps = {}) {
   throw new Error(last?.url ? "SFW meme pawa jayni, abar try koro" : "Meme pawa jayni");
 }
 
-function formatCaption(meme) {
+function formatCaption(meme, noteLines = []) {
   const lines = [];
   if (meme.subreddit) lines.push({ label: "Subreddit", value: `r/${meme.subreddit}` });
   if (meme.author) lines.push({ label: "Author", value: meme.author });
   if (meme.ups != null) lines.push({ label: "Upvotes", value: formatNumber(meme.ups) });
   if (meme.postLink) lines.push(`🔗 ${meme.postLink}`);
+  const sections = [{ lines }];
+  if (noteLines.length) sections.push({ lines: noteLines });
   return zkBox({
     title: truncate(meme.title || "Random Meme", 90),
     icon: "🤣",
-    sections: [{ lines }]
+    sections
   });
 }
 
@@ -69,7 +71,10 @@ async function run(ctx, deps = {}) {
       });
     } catch (err) {
       if (file?.path) await cleanupFiles(file.path, 0);
-      return message.reply(`${caption}\n\n⚠️ Image attachment pathate parlam na (${safeErrorMessage(err)}).\nImage link: ${meme.url}`);
+      return message.reply(formatCaption(meme, [
+        `⚠️ Image attachment pathate parlam na (${safeErrorMessage(err)}).`,
+        `Image link: ${meme.url}`
+      ]));
     }
   } catch (err) {
     return message.reply(errorBox("Meme", safeErrorMessage(err, "Meme ante parlam na")));

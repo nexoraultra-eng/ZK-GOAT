@@ -4,29 +4,32 @@
  * zkBox.js — ZK Bot simple reply formatter
  * Author : ZK Zihad
  *
- * One clean framed-box style for every ZK Bot custom command,
- * so all replies look consistent and easy to read:
+ * One clean tree-box style for every ZK Bot custom command,
+ * matching the design of scripts/cmds/help.js:
  *
- *   ╔═ ZK BOT ══════════════════╗
- *   ║  ⏱️ UPTIME                 ║
- *   ╠════════════════════════════╣
- *   ║  Running for: 0d 0h 10m    ║
- *   ║  ── System ──              ║
- *   ║  Node: v20.20.2            ║
- *   ╠════════════════════════════╣
- *   ║  ZK Bot • by ZK Zihad      ║
- *   ╚════════════════════════════╝
+ *   ┌───── ZK Bot Uptime ⬤
+ *   │ Running for: 0d 0h 10m
+ *   ├───── SYSTEM ⬡
+ *   │ Node: v20.20.2
+ *   ├─────────⬡
+ *   │ » ZK Bot • by ZK Zihad
+ *   └──────────⬤
  *
- * Long lines are word-wrapped to the box width; very long
- * single tokens (URLs, Arabic text) are kept intact on their
- * own line instead of being cut in the middle.
+ * The first section opens with ┌───── TITLE ⬤, later sections
+ * use ├───── SECTION ⬡, every content line starts with "│ ",
+ * and the box closes with └──────────⬤. No padding or width
+ * tricks — long lines stay whole and Messenger wraps them.
  */
 
-const WIDTH = 34; // inner width (between the two border bars)
-const DEFAULT_FOOTER = "ZK Bot • by ZK Zihad";
+const DEFAULT_FOOTER = null; // no footer line by default (ZK Zihad's preference)
 
-// Visual width that copes with the emoji/symbols we use.
-// Emoji count as 2 cells, combining marks as 0.
+// Icons that carry status meaning; they prefix the first
+// content line instead of decorating the header.
+const STATUS_ICONS = new Set(["❌", "✅", "⚠️", "🚫", "⏳", "⭕"]);
+
+// Visual width helper kept for compatibility (emoji count as
+// 2 cells, combining marks as 0). The tree-box design does
+// not pad, so the builder itself does not need it.
 function displayWidth(str) {
   let width = 0;
   for (const ch of String(str)) {
@@ -55,10 +58,9 @@ function displayWidth(str) {
   return width;
 }
 
-// Word-wrap one logical line to `width` display cells.
-// A single token longer than the width stays whole (URLs,
-// Arabic words) — it simply makes that row wider.
-function wrapLine(text, width = WIDTH) {
+// Word-wrap helper kept for compatibility; the tree-box
+// builder keeps lines whole instead of wrapping.
+function wrapLine(text, width = 34) {
   const raw = String(text ?? "");
   if (!raw) return [""];
   const words = raw.split(/\s+/).filter(Boolean);
@@ -82,61 +84,76 @@ function wrapLine(text, width = WIDTH) {
   return lines.length ? lines : [""];
 }
 
-function padRow(text, width = WIDTH) {
-  const w = displayWidth(text);
-  const pad = w < width ? " ".repeat(width - w) : "";
-  return `║  ${text}${pad}║`;
+function headerLine(text, first) {
+  return first ? `┌───── ${text} ⬤` : `├───── ${text} ⬡`;
 }
 
-function borderRow(left, fill, right, width = WIDTH) {
-  return left + fill.repeat(width + 2) + right;
+function contentLines(entry) {
+  // { text, raw: true } keeps a line exactly as written
+  // (phrases users/tests read verbatim).
+  const text =
+    entry && typeof entry === "object" && "label" in entry
+      ? `${entry.label}: ${entry.value}`
+      : String(entry?.text ?? entry ?? "");
+  return text.split("\n").map((line) => (line ? `│ ${line}` : "│"));
 }
 
-// Build one framed box.
+function headingText(heading) {
+  const text = String(heading).trim();
+  // Short label headings read like help.js (NAME / INFO /
+  // USAGE); quoted or long headings keep their own case.
+  if (text.length <= 30 && !text.startsWith('"')) return text.toUpperCase();
+  return text;
+}
+
+// Build one tree box.
 //   zkBox({ title, icon, sections, footer })
 // sections: [{ heading, lines }] — heading optional; lines are
 // strings (already formatted) or { label, value } pairs.
 function zkBox({ title = "", icon = "", sections = [], footer = DEFAULT_FOOTER } = {}) {
   const out = [];
-  out.push(borderRow("╔", "═", "╗"));
+  const statusIcon = STATUS_ICONS.has(icon) ? icon : "";
+  let headerWritten = false;
+  let firstContentLine = true;
 
-  const titleText = `${icon ? icon + " " : ""}${title}`.trim();
-  if (titleText) {
-    for (const line of wrapLine(titleText)) out.push(padRow(line));
-    out.push(borderRow("╠", "═", "╣"));
-  }
+  const writeHeader = (text) => {
+    out.push(headerLine(text, !headerWritten));
+    headerWritten = true;
+  };
+  const writeLines = (lines) => {
+    for (const entry of lines) {
+      for (const line of contentLines(entry)) {
+        if (firstContentLine && statusIcon && line !== "│") {
+          out.push(`│ ${statusIcon} ${line.slice(2)}`);
+        } else {
+          out.push(line);
+        }
+        firstContentLine = false;
+      }
+    }
+  };
 
-  let firstSection = true;
+  const titleText = String(title || "").trim();
+  if (titleText) writeHeader(titleText);
+
   for (const section of sections) {
     if (!section) continue;
     const lines = Array.isArray(section.lines) ? section.lines : [];
     if (!section.heading && !lines.length) continue;
-    if (!firstSection) out.push(padRow(""));
-    firstSection = false;
-
-    if (section.heading) {
-      out.push(padRow(`── ${section.heading} ──`));
-    }
-    for (const entry of lines) {
-      // { text, raw: true } keeps a line unwrapped (exact
-      // instruction phrases users/tests read verbatim).
-      if (entry && typeof entry === "object" && entry.raw) {
-        out.push(padRow(String(entry.text ?? "")));
-        continue;
-      }
-      const text =
-        entry && typeof entry === "object" && "label" in entry
-          ? `${entry.label}: ${entry.value}`
-          : String(entry ?? "");
-      for (const line of wrapLine(text)) out.push(padRow(line));
-    }
+    if (section.heading) writeHeader(headingText(section.heading));
+    else if (!headerWritten) writeHeader("ZK Bot");
+    writeLines(lines);
   }
+
+  if (!headerWritten) writeHeader("ZK Bot");
 
   if (footer) {
-    out.push(borderRow("╠", "═", "╣"));
-    for (const line of wrapLine(footer)) out.push(padRow(line));
+    out.push("├─────────⬡");
+    for (const line of String(footer).split("\n")) {
+      out.push(line ? `│ » ${line}` : "│");
+    }
   }
-  out.push(borderRow("╚", "═", "╝"));
+  out.push("└──────────⬤");
   return out.join("\n");
 }
 
@@ -145,8 +162,8 @@ function simpleBox(title, lines, icon = "") {
   return zkBox({ title, icon, sections: [{ lines }] });
 }
 
-// Convenience: an error box (keeps the ❌ visible for users
-// scanning quickly, still in the same frame).
+// Convenience: an error box (keeps the ❌ visible inside the
+// box for users scanning quickly).
 function errorBox(title, message) {
   return zkBox({
     title,
@@ -161,6 +178,6 @@ module.exports = {
   errorBox,
   wrapLine,
   displayWidth,
-  WIDTH,
+  WIDTH: 34,
   DEFAULT_FOOTER
 };

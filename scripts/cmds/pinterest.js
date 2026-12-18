@@ -75,18 +75,20 @@ function pinTitle(pin) {
   return cleanText(pin?.title || pin?.grid_title || pin?.description || "Pinterest pin");
 }
 
-function formatCaption(query, pins) {
+function formatCaption(query, pins, noteLines = []) {
   const lines = pins.map((pin, index) => {
     const pinner = pin.pinner?.username ? ` — @${pin.pinner.username}` : "";
     return `${index + 1}. ${truncate(pinTitle(pin), 80)}${pinner}`;
   });
+  const sections = [
+    { lines },
+    { lines: [`Search page: https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}`] }
+  ];
+  if (noteLines.length) sections.push({ lines: noteLines });
   return zkBox({
     title: `Pinterest: ${truncate(query, 40)}`,
     icon: "📌",
-    sections: [
-      { lines },
-      { lines: [`Search page: https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}`] }
-    ]
+    sections
   });
 }
 
@@ -127,8 +129,11 @@ async function run(ctx, deps = {}) {
     }
 
     if (!files.length) {
-      const links = pins.map((pin, i) => `${i + 1}. ${pinTitle(pin)}\n${pinImageUrl(pin)}`).join("\n\n");
-      return message.reply(`${formatCaption(query, pins)}\n\n⚠️ Image attachment pathate parlam na. Links:\n${links}`);
+      const links = pins.flatMap((pin, i) => [`${i + 1}. ${pinTitle(pin)}`, pinImageUrl(pin)]);
+      return message.reply(formatCaption(query, pins, [
+        "⚠️ Image attachment pathate parlam na. Links:",
+        ...links
+      ]));
     }
 
     return await sendWithAttachments(message, formatCaption(query, sentPins), files, {

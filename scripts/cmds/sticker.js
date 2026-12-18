@@ -58,7 +58,7 @@ module.exports = {
       const keyword = args.slice(1).join(" ").trim();
       if (!keyword) return message.reply(simpleBox("Music Cover", ["Song er naam dao:", "/sticker cover <song name>"], "💿"));
 
-      const waitMsg = await message.reply(`💿 "${keyword}" er cover sticker banacchi...`);
+      const waitMsg = await message.reply(simpleBox("Music Cover", [`💿 "${keyword}" er cover sticker banacchi...`]));
       try {
         const results = await zkMedia.searchYouTube(keyword, 1);
         if (!results.length) throw new Error("Song pawa jayni");

@@ -41,6 +41,7 @@ global.temp = { createThreadDataError: [] };
 global.client = { countDown: {} };
 
 const utils = require(path.join(FORK, "utils.js"));
+global.utils = utils; // help.js destructures getPrefix from global.utils at load
 const zkWeb = require(path.join(FORK, "scripts/cmds/assets/zkWeb.js"));
 const noprefix = require(path.join(FORK, "scripts/cmds/noprefix.js"));
 const tiktok = require(path.join(FORK, "scripts/cmds/tiktok.js"));
@@ -234,14 +235,29 @@ test("utils.getPrefix returns empty string for no-prefix threads", () => {
   assert.equal(utils.getPrefix("789"), "_");
 });
 
-test("help: no-prefix list shows (no prefix) and bare command names", () => {
-  const commands = [
-    { cmd: {}, config: { name: "ping", category: "info", author: "ZK Zihad", shortDescription: "Ping" }, name: "ping", category: "info" }
-  ];
-  const text = help._test.formatFullList(commands, "", 0)[0];
-  assert.match(text, /Prefix: \(no prefix\)/);
-  assert.match(text, /ping — Ping/);
-  assert.doesNotMatch(text, /_ping/);
+test("help: no-prefix thread list uses tree box with bare command names", async () => {
+  global.GoatBot.commands.clear();
+  global.GoatBot.commands.set("ping", {
+    config: { name: "ping", category: "info", author: "ZK Zihad", role: 0, description: { en: "Ping" }, guide: { en: "{pn} — usage" } }
+  });
+  global.GoatBot.commands.set("guard", {
+    config: { name: "guard", category: "owner", author: "ZK Zihad", role: 2, description: { en: "Guard" }, guide: { en: "{pn}" } }
+  });
+
+  const message = fakeMessage();
+  await help.onStart({ message, args: [], event: EVENT, role: 0 });
+  const text = replyText(message);
+  assert.match(text, /^┌───── INFO ⬤/);
+  assert.match(text, /│ ping/);
+  assert.doesNotMatch(text, /guard/); // role-2 command hidden from role 0
+  assert.match(text, /Currently, the bot has 1 commands/);
+  assert.match(text, /└──────────⬤$/);
+
+  // Details on a no-prefix thread show the bare command name.
+  const detail = fakeMessage();
+  await help.onStart({ message: detail, args: ["ping"], event: EVENT, role: 0 });
+  assert.match(replyText(detail), /│ ping — usage/);
+  assert.doesNotMatch(replyText(detail), /_ping/);
 });
 
 test("dispatcher: no-prefix thread dispatches bare + prefixed commands, ignores chat", async () => {

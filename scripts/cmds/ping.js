@@ -39,7 +39,7 @@ module.exports = {
 
   onStart: async function ({ message }) {
     const start = Date.now();
-    const sent = await message.reply("🏓 Pinging...");
+    const sent = await message.reply(simpleBox("Ping", ["🏓 Pinging..."]));
     const elapsed = Date.now() - start;
 
     const mood = elapsed < 500 ? "🚀 Super fast!" : elapsed < 1500 ? "✅ Valo ache" : "🐢 Ektu slow";

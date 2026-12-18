@@ -39,7 +39,7 @@ async function fetchAnimeImage(category, deps = {}) {
   return result;
 }
 
-function formatCaption(category, result) {
+function formatCaption(category, result, noteLines = []) {
   const lines = [{ label: "Category", value: category }];
   if (result.dimensions?.width && result.dimensions?.height) {
     lines.push({ label: "Size", value: `${result.dimensions.width}×${result.dimensions.height}` });
@@ -48,10 +48,12 @@ function formatCaption(category, result) {
   if (result.source_url) lines.push(`🔗 Source: ${result.source_url}`);
   else if (result.artist_href) lines.push(`🔗 Artist: ${result.artist_href}`);
   lines.push("Source: nekos.best (SFW)");
+  const sections = [{ lines }];
+  if (noteLines.length) sections.push({ lines: noteLines });
   return zkBox({
     title: "Anime Wallpaper",
     icon: "🌸",
-    sections: [{ lines }]
+    sections
   });
 }
 
@@ -82,7 +84,10 @@ async function run(ctx, deps = {}) {
       });
     } catch (err) {
       if (file?.path) await cleanupFiles(file.path, 0);
-      return message.reply(`${caption}\n\n⚠️ Image attachment pathate parlam na (${safeErrorMessage(err)}).\nImage link: ${result.url}`);
+      return message.reply(formatCaption(category, result, [
+        `⚠️ Image attachment pathate parlam na (${safeErrorMessage(err)}).`,
+        `Image link: ${result.url}`
+      ]));
     }
   } catch (err) {
     return message.reply(errorBox("Anime Wallpaper", safeErrorMessage(err, "Anime image ante parlam na")));

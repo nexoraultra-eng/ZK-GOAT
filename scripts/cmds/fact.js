@@ -87,14 +87,16 @@ async function apiFact(deps = {}) {
   return text;
 }
 
-function formatFact(text, source = "ZK Bot fact list") {
+function formatFact(text, source = "ZK Bot fact list", note = "") {
+  const sections = [
+    { lines: [text] },
+    { lines: [{ label: "Source", value: source }] }
+  ];
+  if (note) sections.push({ lines: [note] });
   return zkBox({
     title: "Did You Know?",
     icon: "💡",
-    sections: [
-      { lines: [text] },
-      { lines: [{ label: "Source", value: source }] }
-    ]
+    sections
   });
 }
 
@@ -108,7 +110,11 @@ async function run(ctx, deps = {}) {
   try {
     return message.reply(formatFact(await apiFact(deps), "Useless Facts API"));
   } catch (err) {
-    return message.reply(`${formatFact(localFact(random))}\n\nℹ️ API kaj koreni (${safeErrorMessage(err)}), tai local fact dilam.`);
+    return message.reply(formatFact(
+      localFact(random),
+      "ZK Bot fact list",
+      `ℹ️ API kaj koreni (${safeErrorMessage(err)}), tai local fact dilam.`
+    ));
   }
 }
 

@@ -42,7 +42,7 @@ function scoreText(value) {
   return Number.isFinite(n) ? `${(n / 10).toFixed(1)}/10` : "n/a";
 }
 
-function formatAnime(item, others = []) {
+function formatAnime(item, others = [], coverFallback = "") {
   const a = item?.attributes || {};
   const lines = [
     { label: "Score", value: scoreText(a.averageRating) },
@@ -65,6 +65,8 @@ function formatAnime(item, others = []) {
       lines: others.slice(0, 4).map((o) => `• ${animeTitle(o)} (${scoreText(o.attributes?.averageRating)})`)
     });
   }
+
+  if (coverFallback) sections.push({ lines: [`🖼️ Cover: ${coverFallback}`] });
 
   return zkBox({ title: animeTitle(item), icon: "🌸", sections });
 }
@@ -103,7 +105,7 @@ async function run(ctx, deps = {}) {
         });
       } catch (_) {
         if (file?.path) await cleanupFiles(file.path, 0);
-        return message.reply(`${body}\n\n🖼️ Cover: ${cover}`);
+        return message.reply(formatAnime(first, others, cover));
       }
     }
     return message.reply(body);

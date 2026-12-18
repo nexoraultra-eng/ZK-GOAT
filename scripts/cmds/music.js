@@ -80,10 +80,10 @@ async function sendTrack({ api, message, event, track }) {
     return api.sendMusicSticker(track, event.threadID, { replyToMessage: event.messageID });
   }
   // Engine without the music surface: cover + preview send.
-  const lines = [`🎵 ${track.title}`, `🎤 ${track.artist}`];
+  const lines = [`🎤 ${track.artist}`];
   if (track.album) lines.push(`💿 ${track.album}`);
   const attachment = [track.coverUrl, track.previewUrl].filter(Boolean);
-  const form = { body: lines.join("\n") };
+  const form = { body: simpleBox(track.title, lines, "🎵") };
   if (attachment.length) form.attachment = attachment;
   return message.reply(form);
 }

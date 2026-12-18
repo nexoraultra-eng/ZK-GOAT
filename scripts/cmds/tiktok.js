@@ -99,7 +99,7 @@ function videoUrlFor(info) {
   return info.id ? `https://www.tiktok.com/video/${info.id}` : "";
 }
 
-function formatVideoCaption(info, chosen) {
+function formatVideoCaption(info, chosen, noteLines = []) {
   const author = info.author?.nickname || info.author?.unique_id || "Unknown";
   const lines = [
     { label: "Author", value: author },
@@ -110,10 +110,12 @@ function formatVideoCaption(info, chosen) {
   if (info.digg_count != null) lines.push({ label: "Likes", value: formatNumber(info.digg_count) });
   const link = videoUrlFor(info);
   if (link) lines.push(`🔗 ${link}`);
+  const sections = [{ lines }];
+  if (noteLines.length) sections.push({ lines: noteLines });
   return zkBox({
     title: truncate(info.title || "TikTok Video", 90),
     icon: "🎵",
-    sections: [{ lines }]
+    sections
   });
 }
 
@@ -141,7 +143,10 @@ async function runDownload(url, ctx, deps) {
 
   const caption = formatVideoCaption(info, chosen);
   if (chosen.size && chosen.size > LIMITS.video) {
-    return message.reply(`${caption}\n\n⚠️ Video ta Messenger limit er cheye boro (${formatBytes(chosen.size)}).\nDirect link: ${chosen.url}`);
+    return message.reply(formatVideoCaption(info, chosen, [
+      `⚠️ Video ta Messenger limit er cheye boro (${formatBytes(chosen.size)}).`,
+      `Direct link: ${chosen.url}`
+    ]));
   }
 
   let file = null;
@@ -160,7 +165,10 @@ async function runDownload(url, ctx, deps) {
     });
   } catch (err) {
     if (file?.path) await cleanupFiles(file.path, 0);
-    return message.reply(`${caption}\n\n⚠️ Attachment pathate parlam na (${safeErrorMessage(err)}).\nDirect link: ${chosen.url}`);
+    return message.reply(formatVideoCaption(info, chosen, [
+      `⚠️ Attachment pathate parlam na (${safeErrorMessage(err)}).`,
+      `Direct link: ${chosen.url}`
+    ]));
   }
 }
 
