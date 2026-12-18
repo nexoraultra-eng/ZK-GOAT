@@ -434,6 +434,8 @@ function createSession(arg, maybeOptions) {
 		userID: jar.get("c_user") || "",
 		iUserID: jar.get("i_user") || null,
 		fbDtsg: null,
+		dtsgPattern: null, // which extraction pattern found fbDtsg (name only, never the value)
+		dtsgMissing: true,
 		lsd: null,
 		spinR: null,
 		spinT: null,

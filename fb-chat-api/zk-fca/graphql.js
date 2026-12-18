@@ -113,7 +113,11 @@ function shapeFlags(parsed) {
  */
 function parseBatchResponse(text) {
 	let body = String(text == null ? "" : text).trim();
-	while (body.startsWith("for(;;);")) body = body.slice("for(;;);".length).trim();
+	for (;;) {
+		const stripped = body.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
+		if (stripped === body) break;
+		body = stripped;
+	}
 	if (!body) return null;
 	try {
 		return JSON.parse(body);
@@ -322,6 +326,68 @@ function htmlFailureClass(text, status) {
 	return null;
 }
 
+/**
+ * Sanitized forensics for a non-JSON GraphQL body (ZK v2.7.3): the
+ * v2.7.2 live failure was "HTTP 200, non-JSON, shape=none" with no
+ * way to tell a login page from a checkpoint from a consent wall.
+ * Only structural signals leave this function — content-type, body
+ * length, sanitized <title>, marker flags — never body content.
+ */
+function bodyForensics(text, res) {
+	const body = String(text == null ? "" : text);
+	let contentType = "";
+	try {
+		const raw = res && res.headers && typeof res.headers.get === "function"
+			? res.headers.get("content-type")
+			: null;
+		if (raw) contentType = redact(String(raw).split(";")[0]).slice(0, 40);
+	} catch (_) {
+		/* diagnostics only */
+	}
+	let markers = null;
+	if (zkForensics && typeof zkForensics.collectPageMarkers === "function") {
+		try {
+			markers = zkForensics.collectPageMarkers(body);
+		} catch (_) {
+			markers = null;
+		}
+	}
+	const lower = body.toLowerCase();
+	const loginForm = markers ? Boolean(markers.loginForm) : /login_form|name=["']pass["']/.test(lower);
+	const checkpoint = markers
+		? Boolean(markers.checkpoint || markers.confirmIdentity)
+		: /checkpoint|confirm your identity|verify your identity|suspicious|security check/.test(lower);
+	const dtsgPresent = markers
+		? Boolean(markers.dtsgFound)
+		: /DTSGInitData|DTSGInitialData|name=["']fb_dtsg["']|"fb_dtsg"\s*:/.test(body);
+	let title = "";
+	if (zkForensics && typeof zkForensics.extractTitle === "function") {
+		try {
+			title = zkForensics.extractTitle(body);
+		} catch (_) {
+			title = "";
+		}
+	}
+	if (!title) {
+		const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(body);
+		if (m) title = redact(m[1].replace(/<[^>]*>/g, " ")).slice(0, 80);
+	}
+	return {
+		contentType: contentType || "none",
+		bodyLength: body.length,
+		title,
+		loginForm,
+		checkpoint,
+		dtsgPresent
+	};
+}
+
+function forensicsSuffix(f) {
+	if (!f) return "";
+	return ` ct=${f.contentType} len=${f.bodyLength} loginForm=${f.loginForm ? "yes" : "no"} ` +
+		`checkpoint=${f.checkpoint ? "yes" : "no"} dtsgPresent=${f.dtsgPresent ? "yes" : "no"} title="${f.title}"`;
+}
+
 function createGraphql(session, http, deps = {}) {
 	const client = http || (session && session.http) || createHttpClient(session, deps);
 	const graphqlUrl = deps.graphqlUrl || GRAPHQL_URL;
@@ -329,14 +395,16 @@ function createGraphql(session, http, deps = {}) {
 	const diag = makeDiagLogger(deps);
 	const dtsgFound = () => Boolean(session && session.fbDtsg);
 
-	function diagFor(step, statusCode, fbCode, parsed) {
-		return {
+	function diagFor(step, statusCode, fbCode, parsed, forensics) {
+		const d = {
 			step,
 			httpStatus: statusCode != null ? statusCode : 0,
 			fbCode: fbCode != null ? fbCode : null,
 			shape: shapeFlags(parsed),
 			dtsgFound: dtsgFound()
 		};
+		if (forensics) d.forensics = forensics;
+		return d;
 	}
 
 	function logDiag(step, err, parsed, ok) {
@@ -344,8 +412,25 @@ function createGraphql(session, http, deps = {}) {
 		diag(
 			`getSeqID step=${step} ok=${ok ? "yes" : "no"} httpStatus=${d.httpStatus} ` +
 			`fbCode=${d.fbCode == null ? "none" : d.fbCode} class=${(err && err.zkErrorClass) || (ok ? "ok" : "unknown")} ` +
-			`dtsgFound=${d.dtsgFound ? "yes" : "no"} shape=${d.shape}`
+			`dtsgFound=${d.dtsgFound ? "yes" : "no"} shape=${d.shape}${forensicsSuffix(d.forensics)}`
 		);
+	}
+
+	/**
+	 * ZK v2.7.3: never POST GraphQL without an fb_dtsg. When the
+	 * session holds none (login hunt missed, token expired), run one
+	 * multi-surface refresh first; auth/checkpoint verdicts from the
+	 * refresh are authoritative and throw.
+	 */
+	async function ensureDtsg() {
+		if (!session || session.fbDtsg) return;
+		try {
+			const { refreshFbDtsg } = require("./login");
+			await refreshFbDtsg(session, client, deps);
+		} catch (err) {
+			if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+			diag(`dtsg refresh before GraphQL failed class=${(err && err.zkErrorClass) || "unknown"} — proceeding, response forensics will classify`);
+		}
 	}
 
 	async function postGraphqlOnce({ docId, variables, friendlyName, form, query }) {
@@ -378,12 +463,14 @@ function createGraphql(session, http, deps = {}) {
 		try {
 			parsed = typeof res.json === "function" ? res.json() : parseFacebookJson(res.text);
 		} catch (_) {
+			const forensics = bodyForensics(res.text, res);
+			const zkDiag = diagFor("graphql", res.status, null, null, forensics);
 			const failureClass = htmlFailureClass(res.text, res.status);
-			if (failureClass === "checkpoint") throw makeError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status });
-			if (failureClass === "auth") throw makeError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status });
-			if (failureClass === "rate-limit") throw makeError("Facebook rate limit / temporary block — backing off", "rate-limit", { statusCode: res.status });
-			if (failureClass === "network") throw makeError(`GraphQL server error (HTTP ${res.status})`, "network", { statusCode: res.status });
-			throw makeError(`GraphQL returned a non-JSON response (HTTP ${res.status})`, "unknown", { statusCode: res.status });
+			if (failureClass === "checkpoint") throw makeError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status, zkDiag });
+			if (failureClass === "auth") throw makeError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status, zkDiag });
+			if (failureClass === "rate-limit") throw makeError("Facebook rate limit / temporary block — backing off", "rate-limit", { statusCode: res.status, zkDiag });
+			if (failureClass === "network") throw makeError(`GraphQL server error (HTTP ${res.status})`, "network", { statusCode: res.status, zkDiag });
+			throw makeError(`GraphQL returned a non-JSON response (HTTP ${res.status})`, "unknown", { statusCode: res.status, zkDiag });
 		}
 		const errors = extractErrors(parsed);
 		if (errors.length) throw errorFromGraphqlErrors(errors, res.status);
@@ -451,7 +538,7 @@ function createGraphql(session, http, deps = {}) {
 			parsed = parseBatchResponse(res.text);
 		} catch (_) {
 			const failureClass = htmlFailureClass(res.text, res.status);
-			const zkDiag = diagFor(step, res.status, null, null);
+			const zkDiag = diagFor(step, res.status, null, null, bodyForensics(res.text, res));
 			if (failureClass === "checkpoint") throw makeError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status, zkDiag });
 			if (failureClass === "auth") throw makeError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status, zkDiag });
 			if (failureClass === "rate-limit") throw makeError("Facebook rate limit / temporary block — backing off", "rate-limit", { statusCode: res.status, zkDiag });
@@ -500,6 +587,8 @@ function createGraphql(session, http, deps = {}) {
 		const limit = args.limit != null ? args.limit : 1;
 		const tags = args.tags || ["INBOX", "PENDING", "OTHER"];
 		const before = args.before != null ? args.before : null;
+
+		await ensureDtsg();
 
 		let batchError = null;
 		try {
@@ -581,6 +670,8 @@ module.exports = {
 	buildSeqBatchForm,
 	parseBatchResponse,
 	shapeFlags,
+	bodyForensics,
+	htmlFailureClass,
 	GRAPHQL_URL,
 	GRAPHQLBATCH_URL,
 	SEQ_DOC_ID,

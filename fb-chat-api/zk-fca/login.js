@@ -33,6 +33,16 @@ try {
 
 const HOMEPAGE_URL = "https://www.facebook.com/";
 const MESSAGES_URL = "https://www.facebook.com/messages/";
+const ME_URL = "https://www.facebook.com/me";
+const MOBILE_URL = "https://m.facebook.com/";
+const AJAX_DTSG_URL = "https://www.facebook.com/ajax/dtsg/?__a=1";
+// ZK v2.7.3: token surfaces are always fetched with a DESKTOP UA.
+// The bot config UA is an Android Chrome string; Facebook serves a
+// different (token-poor) page shape to mobile UAs on www, which is
+// how the v2.7.2 live run ended with dtsgFound=no on a valid session.
+const DESKTOP_UA =
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+	"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 function unescapeFbValue(value) {
 	if (value == null) return null;
@@ -60,18 +70,38 @@ function firstMatch(html, patterns) {
 	return null;
 }
 
-function extractFbDtsg(html) {
+/**
+ * Named fb_dtsg patterns (ZK v2.7.3). The name is logged (never the
+ * value) so a live run can say WHICH markup shape carried the token
+ * — or that none did. Anchored `["DTSGInitData",[],{...}]` forms
+ * come first: they are the exact shape Facebook ships in homepage
+ * script data and the shape the proven legacy extractor matches.
+ */
+const DTSG_PATTERNS = [
+	["dtsg-init-anchored", /\["DTSGInitData",\[\],\{"token":"([^"]+)"/],
+	["dtsg-initial-anchored", /\["DTSGInitialData",\[\],\{"token":"([^"]+)"/],
+	["dtsg-init-window", /DTSGInitData[\s\S]{0,2000}?"token"\s*:\s*"([^"]+)"/],
+	["dtsg-initial-window", /DTSGInitialData[\s\S]{0,2000}?"token"\s*:\s*"([^"]+)"/],
+	["dtsg-init-escaped", /DTSGInitData[\s\S]{0,2000}?\\"token\\"\s*:\s*\\"([^"\\]+)\\"/],
+	["dtsg-object", /"dtsg"\s*:\s*\{[^}]*?"token"\s*:\s*"([^"]+)"/],
+	["input-name-first", /<input[^>]*name=["']fb_dtsg["'][^>]*value=["']([^"']+)["']/i],
+	["input-value-first", /<input[^>]*value=["']([^"']+)["'][^>]*name=["']fb_dtsg["']/i],
+	["fb_dtsg-json", /"fb_dtsg"\s*:\s*"([^"]+)"/],
+	["fbDtsg-json", /"fbDtsg"\s*:\s*"([^"]+)"/],
+	["fb_dtsg-assign", /fb_dtsg["']?\s*[:=]\s*["']([A-Za-z0-9_\-:.]+)["']/]
+];
+
+function extractFbDtsgWithPattern(html) {
 	const body = String(html || "");
-	return firstMatch(body, [
-		/DTSGInitData[\s\S]{0,400}?"token"\s*:\s*"([^"]+)"/,
-		/DTSGInitialData[\s\S]{0,400}?"token"\s*:\s*"([^"]+)"/,
-		/"dtsg"\s*:\s*\{[^}]*?"token"\s*:\s*"([^"]+)"/,
-		/<input[^>]*name=["']fb_dtsg["'][^>]*value=["']([^"']+)["']/i,
-		/<input[^>]*value=["']([^"']+)["'][^>]*name=["']fb_dtsg["']/i,
-		/"fb_dtsg"\s*:\s*"([^"]+)"/,
-		/"fbDtsg"\s*:\s*"([^"]+)"/,
-		/fb_dtsg["']?\s*[:=]\s*["']([A-Za-z0-9_\-:.]+)["']/
-	]);
+	for (const [name, pattern] of DTSG_PATTERNS) {
+		const m = pattern.exec(body);
+		if (m && m[1]) return { token: unescapeFbValue(m[1]), pattern: name };
+	}
+	return { token: null, pattern: null };
+}
+
+function extractFbDtsg(html) {
+	return extractFbDtsgWithPattern(html).token;
 }
 
 function extractLsd(html) {
@@ -205,7 +235,16 @@ function pageMarkers(html) {
 }
 
 /**
- * Classify a homepage fetch: "checkpoint" | "auth" | "ok" | "network".
+ * Classify a homepage fetch:
+ * "checkpoint" | "auth" | "ok" | "network" | "unknown".
+ *
+ * ZK v2.7.3: "ok" now requires positive evidence (logged-in markers
+ * or an fb_dtsg token on the page). The old `hasCUser → ok` shortcut
+ * produced shallow "login OK" results where the session held no
+ * fb_dtsg at all and every GraphQL post went out tokenless (live
+ * v2.7.2: HTTP 200 non-JSON, dtsgFound=no). A 200 page with neither
+ * markers nor a login form is "unknown" — the caller tries the next
+ * token surface instead of declaring success or death.
  */
 function classifyHomepage(html, status, finalUrl, jar) {
 	const body = String(html || "");
@@ -220,11 +259,13 @@ function classifyHomepage(html, status, finalUrl, jar) {
 		return "checkpoint";
 	}
 	if (markers.loginForm) return "auth";
+	// a redirect landing on a /login URL is a rejected session even
+	// when the form markup variant escapes the loginForm markers
+	if (/\/login(\/|$|\?)/i.test(url)) return "auth";
 	if (status === 401) return "auth";
 	if (hasCUser === false) return "auth";
 	if (markers.loggedInMarkers || markers.dtsgFound) return "ok";
-	if (hasCUser) return "ok";
-	return "auth";
+	return "unknown";
 }
 
 function classifiedError(message, zkErrorClass, details = {}) {
@@ -263,8 +304,11 @@ function asClassified(err, fallbackClass) {
 }
 
 function applyPageTokens(session, html) {
-	const fbDtsg = extractFbDtsg(html);
-	if (fbDtsg) session.fbDtsg = fbDtsg;
+	const { token: fbDtsg, pattern: dtsgPattern } = extractFbDtsgWithPattern(html);
+	if (fbDtsg) {
+		session.fbDtsg = fbDtsg;
+		session.dtsgPattern = dtsgPattern;
+	}
 	const lsd = extractLsd(html);
 	if (lsd) session.lsd = lsd;
 	const spin = extractSpin(html);
@@ -292,6 +336,188 @@ function logHomepage(deps, payload) {
 	} catch (_) {
 		/* diagnostics must never break login */
 	}
+}
+
+/** Sanitized one-line diagnostic logger (deps.log or npmlog). */
+function makeDiagLogger(deps) {
+	const injected = deps && deps.log;
+	return function diag(line) {
+		const text = `[ZK FCA] ${line} (ZK Bot)`;
+		try {
+			if (typeof injected === "function") injected(text);
+			else if (injected && typeof injected.info === "function") injected.info("zk-fca", text);
+			else require("npmlog").info("zk-fca", text);
+		} catch (_) {
+			/* diagnostics must never break login */
+		}
+	};
+}
+
+function pathnameOf(url) {
+	try {
+		return new URL(String(url || "")).pathname || "/";
+	} catch (_) {
+		return "/";
+	}
+}
+
+function pageTitle(html) {
+	if (zkForensics && typeof zkForensics.extractTitle === "function") {
+		try {
+			return zkForensics.extractTitle(html);
+		} catch (_) {
+			/* fall through */
+		}
+	}
+	const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(String(html || ""));
+	if (!m) return "";
+	return m[1].replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+/**
+ * One token-surface probe: fetch with a desktop UA, classify, apply
+ * tokens, log a sanitized forensics line (status / dtsg pattern /
+ * marker flags / title — never values or body).
+ */
+async function probeSurface(session, http, surface, deps) {
+	const diag = makeDiagLogger(deps);
+	let res;
+	try {
+		res = await http.get(surface.url, { headers: { "User-Agent": DESKTOP_UA } });
+	} catch (err) {
+		const classified = asClassified(err, "network");
+		diag(`dtsg surface=${surface.name} ok=no class=${classified.zkErrorClass} error=${classified.message}`);
+		return { surface, error: classified, classification: "network", markers: null, dtsgFound: false };
+	}
+	const markers = pageMarkers(res.text);
+	const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar);
+	let dtsgPattern = null;
+	if (classification === "ok" || classification === "unknown") {
+		const before = session.fbDtsg;
+		applyPageTokens(session, res.text);
+		if (session.fbDtsg && session.fbDtsg !== before) dtsgPattern = session.dtsgPattern;
+		else if (session.fbDtsg) dtsgPattern = session.dtsgPattern;
+	}
+	const markerFlags = [
+		markers.loggedInMarkers ? "loggedIn" : null,
+		markers.loginForm ? "loginForm" : null,
+		(markers.checkpoint || markers.confirmIdentity) ? "checkpoint" : null
+	].filter(Boolean).join("+") || "none";
+	diag(
+		`dtsg surface=${surface.name} status=${res.status} path=${pathnameOf(res.finalUrl)} ` +
+		`class=${classification} dtsgFound=${session.fbDtsg ? "yes" : "no"} pattern=${dtsgPattern || "none"} ` +
+		`markers=${markerFlags} title="${pageTitle(res.text)}"`
+	);
+	return { surface, res, classification, markers, dtsgFound: Boolean(session.fbDtsg) };
+}
+
+function tokenSurfaces(deps) {
+	return [
+		{ name: "home", url: deps.homepageUrl || HOMEPAGE_URL },
+		{ name: "messages", url: deps.messagesUrl || MESSAGES_URL },
+		{ name: "me", url: deps.meUrl || ME_URL },
+		{ name: "mobile", url: deps.mobileUrl || MOBILE_URL }
+	];
+}
+
+/**
+ * Last-resort fb_dtsg source: the /ajax/dtsg/ JSON endpoint. Returns
+ * true when a token was stored. Auth/checkpoint verdicts throw.
+ */
+async function fetchAjaxDtsg(session, http, deps) {
+	const diag = makeDiagLogger(deps);
+	const url = deps.ajaxDtsgUrl || AJAX_DTSG_URL;
+	let res;
+	try {
+		res = await http.get(url, { headers: { "User-Agent": DESKTOP_UA } });
+	} catch (err) {
+		const classified = asClassified(err, "network");
+		diag(`dtsg surface=ajax ok=no class=${classified.zkErrorClass} error=${classified.message}`);
+		return false;
+	}
+	const markers = pageMarkers(res.text);
+	const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar);
+	let token = null;
+	let pattern = null;
+	// JSON payload first: {"payload":{"token":"..."}} shapes
+	try {
+		const { parseFacebookJson } = require("./http");
+		const parsed = parseFacebookJson(res.text);
+		const findToken = (node, depth) => {
+			if (node == null || typeof node !== "object" || depth > 6) return null;
+			if (!Array.isArray(node)) {
+				for (const key of ["token", "fb_dtsg", "fbDtsg"]) {
+					if (typeof node[key] === "string" && node[key]) return node[key];
+				}
+			}
+			for (const value of Array.isArray(node) ? node : Object.values(node)) {
+				const found = findToken(value, depth + 1);
+				if (found) return found;
+			}
+			return null;
+		};
+		token = findToken(parsed, 0);
+		if (token) pattern = "ajax-json";
+	} catch (_) {
+		/* HTML fallback below */
+	}
+	if (!token) {
+		const extracted = extractFbDtsgWithPattern(res.text);
+		token = extracted.token;
+		pattern = extracted.pattern;
+	}
+	diag(
+		`dtsg surface=ajax status=${res.status} path=${pathnameOf(res.finalUrl)} ` +
+		`class=${classification} dtsgFound=${token ? "yes" : "no"} pattern=${pattern || "none"} ` +
+		`markers=${markers.loginForm ? "loginForm" : (markers.checkpoint || markers.confirmIdentity) ? "checkpoint" : markers.loggedInMarkers ? "loggedIn" : "none"} title="${pageTitle(res.text)}"`
+	);
+	if (classification === "checkpoint") {
+		throw classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status });
+	}
+	if (token) {
+		session.fbDtsg = token;
+		session.dtsgPattern = pattern;
+		session.dtsgMissing = false;
+		return true;
+	}
+	if (classification === "auth" || markers.loginForm) {
+		throw classifiedError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status });
+	}
+	return false;
+}
+
+/**
+ * Walk every token surface (home → messages → me → mobile →
+ * /ajax/dtsg/) until fb_dtsg is held. Checkpoint/auth verdicts throw
+ * immediately; network failures move to the next surface. Returns
+ * { found, sawLoggedInMarkers, lastNetworkError }.
+ */
+async function huntFbDtsg(session, http, deps) {
+	let sawLoggedInMarkers = false;
+	let lastNetworkError = null;
+	for (const surface of tokenSurfaces(deps)) {
+		const probe = await probeSurface(session, http, surface, deps);
+		if (probe.error) {
+			lastNetworkError = probe.error;
+			continue;
+		}
+		if (probe.markers && probe.markers.loggedInMarkers) sawLoggedInMarkers = true;
+		if (probe.classification === "checkpoint") {
+			throw classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: probe.res.status });
+		}
+		if (probe.classification === "auth" || !session.jar.has("c_user")) {
+			throw classifiedError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: probe.res.status });
+		}
+		if (probe.classification === "network") {
+			lastNetworkError = classifiedError(`Facebook page unavailable (HTTP ${probe.res.status})`, "network", { statusCode: probe.res.status });
+			continue;
+		}
+		if (session.fbDtsg) return { found: true, sawLoggedInMarkers, lastNetworkError };
+	}
+	if (await fetchAjaxDtsg(session, http, deps)) {
+		return { found: true, sawLoggedInMarkers: true, lastNetworkError };
+	}
+	return { found: Boolean(session.fbDtsg), sawLoggedInMarkers, lastNetworkError };
 }
 
 function appStateFromCredentials(credentials) {
@@ -334,54 +560,32 @@ async function loginWithAppState(credentials, options, deps = {}) {
 	}
 	const http = deps.http || createHttpClient(session, deps);
 	session.http = http;
-	const homepageUrl = deps.homepageUrl || HOMEPAGE_URL;
-	const messagesUrl = deps.messagesUrl || MESSAGES_URL;
+	const diag = makeDiagLogger(deps);
 
-	let home;
-	try {
-		home = await http.get(homepageUrl);
-	} catch (err) {
-		logHomepage(deps, { status: 0, finalUrl: homepageUrl, html: "", error: err, hasCUser: session.jar.has("c_user") });
-		throw asClassified(err, "network");
-	}
-	logHomepage(deps, {
-		status: home.status,
-		finalUrl: home.finalUrl,
-		html: home.text,
-		hasCUser: session.jar.has("c_user")
-	});
-	const classification = classifyHomepage(home.text, home.status, home.finalUrl, session.jar);
-	if (classification === "checkpoint") {
-		throw classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: home.status });
-	}
-	if (classification === "network") {
-		throw classifiedError(`Facebook homepage unavailable (HTTP ${home.status})`, "network", { statusCode: home.status });
-	}
-	if (classification === "auth" || !session.jar.has("c_user")) {
-		throw classifiedError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: home.status });
-	}
-	applyPageTokens(session, home.text);
-
-	if (!session.fbDtsg) {
-		// one retry on the messages surface, which carries the tokens
-		// even when the homepage markup hides them
-		try {
-			const messages = await http.get(messagesUrl);
-			const msgClass = classifyHomepage(messages.text, messages.status, messages.finalUrl, session.jar);
-			if (msgClass === "checkpoint") {
-				throw classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: messages.status });
-			}
-			if (msgClass === "auth" || !session.jar.has("c_user")) {
-				throw classifiedError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: messages.status });
-			}
-			if (msgClass === "ok") applyPageTokens(session, messages.text);
-		} catch (err) {
-			if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
-			// a failed messages probe does not kill an otherwise-ok
-			// homepage login; GraphQL verification decides later
+	// ZK v2.7.3: hunt fb_dtsg across every token surface before
+	// declaring login success. A session without fb_dtsg cannot make
+	// a single valid GraphQL post, so "login OK" without one is a
+	// lie that surfaces later as endless network-class probe failures.
+	const hunt = await huntFbDtsg(session, http, deps);
+	if (!hunt.found) {
+		if (hunt.lastNetworkError && !hunt.sawLoggedInMarkers) throw hunt.lastNetworkError;
+		if (!hunt.sawLoggedInMarkers) {
+			diag("login failed class=auth reason=dtsg_and_markers_absent");
+			throw classifiedError(
+				"Session not accepted (logged out or cookie expired)",
+				"auth",
+				{ zkReason: "dtsg_and_markers_absent" }
+			);
 		}
+		diag("login failed class=unknown reason=dtsg_not_found");
+		throw classifiedError(
+			"fb_dtsg not found on any Facebook surface — cannot start GraphQL session",
+			"unknown",
+			{ zkReason: "dtsg_not_found" }
+		);
 	}
-	session.dtsgMissing = !session.fbDtsg;
+	session.dtsgMissing = false;
+	diag(`login ok dtsgFound=yes pattern=${session.dtsgPattern || "none"}`);
 	return session;
 }
 
@@ -394,44 +598,50 @@ async function loginWithAppState(credentials, options, deps = {}) {
 async function refreshFbDtsg(session, http, deps = {}) {
 	if (!session) throw classifiedError("refreshFbDtsg requires a session", "validation");
 	const client = http || session.http || createHttpClient(session, deps);
-	const urls = [deps.homepageUrl || HOMEPAGE_URL, deps.messagesUrl || MESSAGES_URL];
-	for (const url of urls) {
-		let res;
-		try {
-			res = await client.get(url);
-		} catch (err) {
-			throw asClassified(err, "network");
-		}
-		const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar);
-		if (classification === "checkpoint") {
-			throw classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status });
-		}
-		if (classification === "auth" || !session.jar.has("c_user")) {
-			throw classifiedError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status });
-		}
-		if (classification === "network") {
-			throw classifiedError(`Facebook page unavailable (HTTP ${res.status})`, "network", { statusCode: res.status });
-		}
-		applyPageTokens(session, res.text);
-		if (session.fbDtsg) {
-			session.dtsgMissing = false;
-			return true;
-		}
+	// ZK v2.7.3: same multi-surface hunt as login (home → messages →
+	// me → mobile → /ajax/dtsg/), desktop UA, per-surface forensics.
+	// A stale token is cleared first so "found" means freshly found.
+	const previous = session.fbDtsg;
+	session.fbDtsg = null;
+	session.dtsgPattern = null;
+	const hunt = await huntFbDtsg(session, client, deps);
+	if (hunt.found) {
+		session.dtsgMissing = false;
+		return true;
 	}
-	session.dtsgMissing = !session.fbDtsg;
-	return Boolean(session.fbDtsg);
+	if (hunt.lastNetworkError && !hunt.sawLoggedInMarkers) {
+		session.fbDtsg = previous || null;
+		throw hunt.lastNetworkError;
+	}
+	if (!hunt.sawLoggedInMarkers) {
+		throw classifiedError(
+			"Session not accepted (logged out or cookie expired)",
+			"auth",
+			{ zkReason: "dtsg_and_markers_absent" }
+		);
+	}
+	session.dtsgMissing = true;
+	return false;
 }
 
 module.exports = {
 	extractFbDtsg,
+	extractFbDtsgWithPattern,
+	DTSG_PATTERNS,
 	extractLsd,
 	extractSpin,
 	extractMqttConfig,
 	classifyHomepage,
 	loginWithAppState,
 	refreshFbDtsg,
+	huntFbDtsg,
+	fetchAjaxDtsg,
 	applyPageTokens,
 	unescapeFbValue,
 	HOMEPAGE_URL,
-	MESSAGES_URL
+	MESSAGES_URL,
+	ME_URL,
+	MOBILE_URL,
+	AJAX_DTSG_URL,
+	DESKTOP_UA
 };

@@ -119,7 +119,12 @@ function parseFacebookJson(input) {
 	if (typeof input === "object") return input;
 	let text = String(input).trim();
 	if (!text) return null;
-	while (text.startsWith("for(;;);")) text = text.slice("for(;;);".length).trim();
+	// strip the for(;;); anti-hijack prefix (tolerate spacing variants)
+	for (;;) {
+		const stripped = text.replace(/^\s*for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
+		if (stripped === text) break;
+		text = stripped;
+	}
 	try {
 		return JSON.parse(text);
 	} catch (_) {
@@ -163,6 +168,11 @@ function buildCommonForm(session, extra) {
 	s.requestCounter += 1;
 	const userID = (typeof s.getCurrentUserID === "function" ? s.getCurrentUserID() : s.userID) || "";
 	const pageID = s.options && s.options.pageID;
+	// Field set matched against the proven legacy makeDefaults
+	// (fb-chat-api/utils.js): __user, __a=1, __req (base36 counter),
+	// __rev (when a revision is known), fb_dtsg, jazoest — plus av
+	// (actor id) and lsd when the session holds one. An empty lsd=
+	// is worse than none, so it is only sent when present.
 	const form = {
 		av: pageID || s.iUserID || userID || "",
 		__user: userID || "",
@@ -173,6 +183,7 @@ function buildCommonForm(session, extra) {
 		fb_dtsg: s.fbDtsg || "",
 		jazoest: computeJazoest(s.fbDtsg)
 	};
+	if (s.lsd) form.lsd = s.lsd;
 	// ZK v2.7.2: only send revision/spin fields we actually hold.
 	// Present-but-empty __rev/__spin_* values (when homepage spin
 	// extraction missed) make some GraphQL surfaces reject the
@@ -313,6 +324,9 @@ function createHttpClient(session, deps = {}) {
 				if (!hasHeader(headers, "accept-language")) headers["Accept-Language"] = "en-US,en;q=0.9";
 				if (method !== "GET" && method !== "HEAD" && !hasHeader(headers, "referer")) {
 					headers.Referer = "https://www.facebook.com/";
+				}
+				if (method !== "GET" && method !== "HEAD" && !hasHeader(headers, "origin")) {
+					headers.Origin = "https://www.facebook.com";
 				}
 				if (!hasHeader(headers, "cookie") && session && session.jar) {
 					const cookieHeader = session.jar.headerFor(currentUrl);
