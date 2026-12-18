@@ -40,22 +40,22 @@ Dead API gula replace kore free/no-key API bosano hoise:
 | `/sing` `/video` | 3-layer fallback: API → ytdl-core → video API |
 
 ### 🚀 Hosting ready (4 target)
-**Railway, Render, Replit, VPS** — shob config ready. Shob jaygay secret (cookie/UID) environment variable diye boshe, repo te file edit korte hoy na. Details: **DEPLOY.md** (Railway phone guide: **RAILWAY_DEPLOY.md**, VPS guide: **VPS_DEPLOY.md**)
+**Railway, Render, Replit, VPS** — shob config ready. Shob jaygay secret (cookie/UID) environment variable diye boshe, repo te file edit korte hoy na. Details: **DEPLOY.md** (Railway phone guide: **docs/RAILWAY_DEPLOY.md**, VPS guide: **docs/VPS_DEPLOY.md**)
 
 ### ⚙️ ZK FCA
 `fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
 
-v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine.js` adapter; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti nx te chole, magic plain jay. Details: **CHANGELOG_v2.3.5.md**
+v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine.js` adapter; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti nx te chole, magic plain jay. Details: **docs/CHANGELOG.md**
 
-**v2.5.0 — ZK FCA (nijer engine):** `fb-chat-api/zk-fca/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). Ekhon opt-in: `ZK_FCA_ENGINE=zk` dile cholbe; default ekhono nx, karon ZK engine er live Messenger test baki. Live test pass korle default zk hobe. Load fail hole fallback: zk → nx → legacy. Details: **CHANGELOG_v2.5.0.md**
+**v2.5.0 — ZK FCA (nijer engine):** `fb-chat-api/zk-fca/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). Ekhon opt-in: `ZK_FCA_ENGINE=zk` dile cholbe; default ekhono nx, karon ZK engine er live Messenger test baki. Live test pass korle default zk hobe. Load fail hole fallback: zk → nx → legacy. Details: **docs/CHANGELOG.md**
 
-**v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **CHANGELOG_v2.6.0.md**
+**v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **docs/CHANGELOG.md**
 
-**v2.8.0 — Effect + music sticker upgrade:** effect ekhon 14 ta — text (love, gift_wrap, fire, celebration, magic), seasonal (halloween, nom_nom_dash, new_years, valentines_day, anti_valentines — candidate id, na cholle verified fallback), avatar (avatar_love/anger/laugh/cry — bot avatar image + closest effect; nx te native AVATAR_*). `_effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback, avatar effect e message na dileo chole. `_uptime` reply random avatar effect shoho jay, `prefix` reply random text effect shoho (upstream file, NTKhang credit thakbe). Notun `_music` command: `_music <song>` best match music sticker pathay, `_music -c <n> <song>` cover thumbnail shoho list dey — reply diye number dile oi gan jay. ZK FCA te `api.searchMusic` (Facebook GraphQL best-effort → iTunes fallback, rate-limit mapping shoho) ar `api.sendMusicSticker` (native payload best-effort, na hole cover + preview fallback) add hoise. Live effect animation ar native music sticker payload deploy test e verify hobe. Details: **CHANGELOG_v2.8.0.md**
+**v2.8.0 — Effect + music sticker upgrade:** effect ekhon 14 ta — text (love, gift_wrap, fire, celebration, magic), seasonal (halloween, nom_nom_dash, new_years, valentines_day, anti_valentines — candidate id, na cholle verified fallback), avatar (avatar_love/anger/laugh/cry — bot avatar image + closest effect; nx te native AVATAR_*). `_effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback, avatar effect e message na dileo chole. `_uptime` reply random avatar effect shoho jay, `prefix` reply random text effect shoho (upstream file, NTKhang credit thakbe). Notun `_music` command: `_music <song>` best match music sticker pathay, `_music -c <n> <song>` cover thumbnail shoho list dey — reply diye number dile oi gan jay. ZK FCA te `api.searchMusic` (Facebook GraphQL best-effort → iTunes fallback, rate-limit mapping shoho) ar `api.sendMusicSticker` (native payload best-effort, na hole cover + preview fallback) add hoise. Live effect animation ar native music sticker payload deploy test e verify hobe. Details: **docs/CHANGELOG.md**
 
-**v2.7.1 — Bump (forward) command:** message e reply diye `_bump` dile forward hobe — target na dile bot admin er inbox e, `_bump <threadID>` dile oi thread e, `_bump all` (sudhu bot admin) bot er sob thread e (max 20, delay soho). Text, attachment ar sticker forward hoy; attachment na gele text + note jay. Cooldown: single 30s, all 5 min. Details: **CHANGELOG_v2.7.1.md**
+**v2.7.1 — Bump (forward) command:** message e reply diye `_bump` dile forward hobe — target na dile bot admin er inbox e, `_bump <threadID>` dile oi thread e, `_bump all` (sudhu bot admin) bot er sob thread e (max 20, delay soho). Text, attachment ar sticker forward hoy; attachment na gele text + note jay. Cooldown: single 30s, all 5 min. Details: **docs/CHANGELOG.md**
 
-**v2.7.0 — Notun command batch:** 14 ta notun original command (author ZK Zihad): `noprefix` (prefix chara command on/off, group admin), `tiktok` (video download/search), `anisearch` (anime info + cover), `pinterest` (pin image search), `fact`, `joke`, `quote`, `define`, `currency`, `calc` (safe parser, eval nai), `qr`, `wallpaper`, `meme`, `aniwallpaper`. Shob external API live-test kora (TikWM, Kitsu, Pinterest public JSON, Dictionary, open.er-api, QRServer, Picsum, Meme API, nekos.best); attachment size check + link fallback ache. Details: **CHANGELOG_v2.7.0.md**
+**v2.7.0 — Notun command batch:** 14 ta notun original command (author ZK Zihad): `noprefix` (prefix chara command on/off, group admin), `tiktok` (video download/search), `anisearch` (anime info + cover), `pinterest` (pin image search), `fact`, `joke`, `quote`, `define`, `currency`, `calc` (safe parser, eval nai), `qr`, `wallpaper`, `meme`, `aniwallpaper`. Shob external API live-test kora (TikWM, Kitsu, Pinterest public JSON, Dictionary, open.er-api, QRServer, Picsum, Meme API, nekos.best); attachment size check + link fallback ache. Details: **docs/CHANGELOG.md**
 
 ---
 
@@ -137,10 +137,10 @@ Dashboard: http://localhost:3001
 
 ### 5. Hosting (4 target)
 **DEPLOY.md** dekho — konta choose korba tar comparison shoho step-by-step ache:
-- **Railway** — phone diye shohoj ([RAILWAY_DEPLOY.md](RAILWAY_DEPLOY.md))
+- **Railway** — phone diye shohoj ([docs/RAILWAY_DEPLOY.md](docs/RAILWAY_DEPLOY.md))
 - **Render** — free plan ache (ghumay, ping lagbe)
 - **Replit** — GitHub import, Secrets e cookie (free te ghumay)
-- **VPS** — shobcheye stable, PM2/systemd/Docker ([VPS_DEPLOY.md](VPS_DEPLOY.md))
+- **VPS** — shobcheye stable, PM2/systemd/Docker ([docs/VPS_DEPLOY.md](docs/VPS_DEPLOY.md))
 
 ---
 
@@ -213,7 +213,7 @@ Dockerfile / railway.json / render.yaml — Railway + Render hosting
 .replit / replit.nix — Replit hosting (Node 20 + canvas library)
 docker-compose.yml / ecosystem.config.js / deploy/zk-bot.service — VPS hosting
 zkEnv.js — env var theke account.txt/config.json banay (secret repo te thake na)
-DEPLOY.md / RAILWAY_DEPLOY.md / VPS_DEPLOY.md — deploy guide
+DEPLOY.md / docs/RAILWAY_DEPLOY.md / docs/VPS_DEPLOY.md — deploy guide
 ```
 
 ## 📝 Notun command banate chaile

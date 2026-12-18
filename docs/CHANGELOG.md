@@ -1,0 +1,2192 @@
+# ZK Bot Changelog
+
+All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
+
+
+## v2.9.0 — Repo cleanup (2026-12-18)
+
+- Consolidated 26 per-version `CHANGELOG_v*.md` files into this single
+  `docs/CHANGELOG.md` (newest first, content preserved).
+- Moved docs into `docs/`: AUDIT_v2.2.md, RAILWAY_DEPLOY.md, VPS_DEPLOY.md,
+  upstream CHANGELOG.md (now UPSTREAM_CHANGELOG.md), DOCS.md, STEP_INSTALL.md.
+  README_ZK.md, DEPLOY.md and fb-chat-api/ZK_FCA.md links updated.
+- Deleted files that do not serve the bot: docs/original-help.js.txt
+  (superseded backup), docs/github-unzip.yml (superseded manual path),
+  .github/FUNDING.yml (upstream funding links), generated *.dev.* mirrors
+  (recreated by zkEnv at boot), stale versions.json (updater fetches it
+  fresh), local database/data/data.sqlite (runtime data, gitignored),
+  empty Fca_Database/ directory.
+- No runtime code changed. Full test suite and boot smoke pass.
+
+
+---
+
+# ZK Bot v2.8.9 — audit fixes (by ZK Zihad)
+
+Audit of v2.8.8 while the bot account appeal is pending and both
+Render services are suspended. Safe fixes only; nothing here
+attempts a Facebook login by itself.
+
+## Fixes
+
+1. **Gentle re-listen backoff** (`bot/login/zkRecovery.js`,
+   `bot/login/login.js`). The stop_listen path re-listened at a
+   fixed 30s cadence forever — during the ZK FCA test, listener
+   generations 1-40+ each fired a fresh getSeqID + MQTT connect
+   every 30s against a flagged account. Re-listens now back off
+   30s → 2m → 5m → 15m (cap), reset on any healthy event, and
+   after 5 consecutive stops without a healthy listen escalate
+   to the re-login recovery ladder instead of churning.
+
+2. **Conclusive-only session probe** (`bot/login/checkLiveCookie.js`,
+   `scripts/cmds/assets/zkFca.js`, `scripts/events/zkSession.js`,
+   `scripts/cmds/guard.js`). The recurring
+   `[zkSession] session probe failed (1/2) [network]` came from
+   mbasic answering datacenter IPs with HTTP 400s for healthy
+   sessions — and two such inconclusive probes declared the
+   session dead. Now: the bare substring "checkpoint" is no
+   longer a checkpoint marker (same false-positive class as the
+   v2.8.4 login bug); probes carry a `conclusive` flag;
+   inconclusive results never count toward session-death, are
+   logged once per streak, and a live FCA/MQTT state outweighs
+   an inconclusive cookie probe. Only conclusive auth/checkpoint
+   results move the dead logic (2 consecutive, checkpoint
+   immediate — unchanged).
+
+3. **Quiet socket.io** (`bot/login/socketIO.js`). The shipped
+   config leaves `serverUptime.socket.verifyToken` empty, so
+   every boot logged `SOCKET IO ... error`. The optional socket
+   channel now skips with one info line when unconfigured, and
+   attaches at most once per http server (login.js and
+   dashboard/app.js both call it).
+
+4. **Script-load wins** (`bot/login/loadScripts.js`). Boot
+   LOAD TIME was 34s on Render's free CPU. The loader no
+   longer re-reads command files from disk for envGlobal/
+   envConfig handling and only writes a file back when its
+   content actually changes (it used to rewrite files every
+   boot); the per-file progress line is TTY-only, with one
+   summary line per folder in hosted logs. Local profile:
+   requiring all 96 command files takes ~2.5s here (canvas
+   native load dominates via rank.js) — the rest of the 34s is
+   free-tier CPU scaling plus login time, not loader waste.
+
+5. **Command sweep** (ZK-original commands):
+   - Removed the last visible "ZK Bot • by ZK Zihad" footer
+     text: music caption (`fb-chat-api/zk-fca/music.js`),
+     music cover card watermark (`scripts/cmds/assets/zkFca.js`),
+     avatar card watermark (`scripts/cmds/avatar.js`). Config
+     `author` fields are unchanged.
+   - `_gpt` caps answers at 3500 chars (very long AI answers
+     could exceed send limits and fail silently).
+   - `_quran` splits long ayahs into two messages (Arabic,
+     then Bangla) instead of risking an oversized single send;
+     scripture is never truncated.
+   - `_help` packs its category list into ≤3500-char messages
+     so it stays sendable as the command count grows.
+   - Dispatcher already wraps onStart/onReply/onReaction in
+     try/catch (handlerEvents), and sing/video delegate to
+     zkMedia's guarded paths — no unhandled-rejection holes
+     found in ZK-original commands.
+
+6. **nx probe cannot kill a healthy session**
+   (`fb-chat-api/zkEngine.js`). `zkVerifyMessagingSession` now
+   honors a connected MQTT socket on network-class probe
+   errors and on probe timeout (same rule as the listen
+   watchdog): a connected fca-nx client proves the session was
+   accepted. Auth/checkpoint still reject and gate startup.
+   The verification gate in login.js already continued startup
+   on network-class probe failures; with fix 2 the session
+   guard also can no longer mark a healthy nx session dead
+   from mbasic probe noise.
+
+## Found but not fixed (with reasons)
+
+- **ZK FCA live MQTT still unverified.** v2.8.7's subprotocol
+  fix is in place but cannot be live-tested until the account
+  appeal clears; the bot stays on nx meanwhile. One careful
+  zk test after the appeal, per the resume plan.
+- **rank.js canvas load at require time** (~1.5s locally).
+  Upstream NTKhang file; canvas is loaded by zkFca anyway, so
+  lazy-loading it there saves little and risks behavior drift.
+- **Avatar effect ids on fca-nx remain unverified upstream**
+  (v2.8.8 note) — sends now carry the effect correctly, but
+  animation depends on Messenger client/server support.
+- **translate.js reply length** is bounded by the input
+  message length; left as-is (upstream file, low risk).
+
+## Tests
+
+- New `tests/zk-audit-v289.test.js` (17 tests): re-listen
+  ladder/escalation + login.js wiring, cookie-probe
+  classification (bare-substring regression, conclusive
+  flags), checkSessionLive semantics, guard inconclusive
+  handling, socket.io quiet + dedupe, loadScripts guards,
+  footer removal, long-reply caps, probe connected-socket
+  wiring.
+- `tests/zk-engine.test.js`: +2 functional cases (network
+  probe error and probe timeout with a connected socket both
+  verify via `mqtt-connected`).
+- Full suite: **331/331 pass** (314 baseline + 17 new);
+  `node --check` clean on all changed files. Loader smoke:
+  94 commands + 7 events load in ~0.4s locally (2 upstream
+  commands need real DB/config globals the smoke harness
+  lacks — pre-existing, unrelated).
+
+
+---
+
+# ZK Bot v2.8.8 — Messenger effect drop fix
+
+## The live bug
+
+On the nx engine, `_effect avatar_laugh` and `_uptime`'s random
+avatar effect sent without animation. fca-nx logged:
+
+```
+effect ignored (invalid or not a plain text send): AVATAR_LAUGH
+effect ignored (invalid or not a plain text send): AVATAR_CRY
+```
+
+fca-nx only applies `text_effect_id` to plain-text sends (no
+sticker, emoji, location or attachment). Our `sendWithEffect`
+attached the bot avatar image for avatar effects, which turned
+every avatar-effect send into an attachment send — so nx dropped
+the effect. The message itself always sent; only the animation
+was lost.
+
+## Fixes
+
+- `scripts/cmds/assets/zkFca.js` — `sendWithEffect` is now
+  engine-aware (`api.zkEngine`):
+  - On **nx**, avatar effects send as plain text + effect; the
+    native `AVATAR_*` effect animates (no avatar image attached).
+  - On **zk**, the ZK FCA send layer attaches the bot avatar
+    itself, so this layer no longer attaches it either.
+  - On **legacy/unknown** engines the previous avatar-image
+    behavior is unchanged.
+  - With an explicit **attachment + effect**, the attachment is
+    sent plain and the effect is skipped with one info log
+    (`[ZK Send] effect skipped (attachment send) ...`) instead of
+    nx's per-send warning. Callers may opt in with
+    `effectFollowUp: true` to send a short follow-up text carrying
+    the effect after the attachment lands; a failed follow-up
+    never fails the attachment send. Default: no extra message.
+- `fb-chat-api/zkEngine.js` — `normalizeOutgoing` mirrors nx's
+  plain-text rule as defense in depth:
+  - An auto-attached bot-avatar picture URL riding with an
+    `AVATAR_*` effect is dropped so the effect animates.
+  - Effects on genuinely non-plain sends (real attachment,
+    sticker, emoji, location) are stripped with one info log
+    (`[ZK Send] effect skipped (non-plain send) ...`), so nx's
+    "effect ignored" warning never fires.
+  - On the zk branch, an auto-attached avatar picture is dropped
+    for avatar effects (the ZK send layer attaches its own).
+
+`_uptime`'s boxed reply is a plain text body, so its random
+avatar effect now animates on nx.
+
+## Tests
+
+- New `tests/zk-effect-send.test.js` (13 tests): nx/zk/legacy
+  avatar send shapes, uptime-style boxed body, attachment+effect
+  fallback + info log, opt-in follow-up (incl. follow-up failure
+  isolation), adapter avatar mapping, auto-avatar attachment
+  drop, non-plain effect strip without warn spam, sticker strip,
+  plain-text regression.
+- Full suite: 314/314 pass. `node --check` clean on changed files.
+
+## Honest limits
+
+- fca-nx marks its avatar effect ids (1000–1003) as unverified;
+  the send now carries the effect correctly, but the live
+  animation still depends on Messenger client/server support.
+- Live verification pending: the bot account appeal must clear
+  before `_effect avatar_laugh` / `_uptime` can be re-tested on
+  Messenger. Nothing was pushed or deployed for this change.
+
+
+---
+
+# ZK Bot v2.8.7 — ZK FCA MQTT WebSocket subprotocol fix
+
+**Author:** ZK Zihad
+
+## What was wrong
+
+With the v2.8.4 login fix and the v2.8.6 MQTT connect-path fix in place, ZK FCA
+login and getSeqID succeeded on Render, but every MQTT attempt failed at the
+WebSocket handshake:
+
+```
+mqtt step=ws-error msg=Server sent no subprotocol wsCloseCode=1006 wsProtocol=none
+```
+
+Facebook's edge-chat WebSocket endpoint does not negotiate a
+`Sec-WebSocket-Protocol`. Our stream builder (like mqtt.js's own) offered the
+subprotocol `"mqtt"`, and the `ws` client aborts the handshake when the server
+selects none of the offered protocols. The MQTT 3.1.1 CONNECT was never sent.
+
+## The fix (`fb-chat-api/zk-fca/mqtt.js`)
+
+- The custom stream builder now constructs the WebSocket with an **empty
+  protocol list** (`new WS(endpoint, [], wsOptions)`), so `ws` omits the
+  `Sec-WebSocket-Protocol` header entirely and a server that selects no
+  subprotocol completes the handshake.
+- MQTT 3.1.1 CONNECT encoding is unchanged (`protocolId: "MQTT"`,
+  `protocolVersion: 4` still drive mqtt-packet).
+- All v2.8.6 improvements kept: desktop UA matching (WS upgrade UA == CONNECT
+  username `a`), sid/cid overwrite so endpoint params match the CONNECT
+  username, full cookie key set on the edge-chat host header, browser-shaped
+  upgrade headers, `perMessageDeflate: false`, and the self-explaining WS
+  diagnostics (close code/reason, upgrade status, negotiated protocol).
+- The `mqtt.connect` fallback was removed: mqtt.js's built-in builder always
+  offers a subprotocol, so falling back to it would reintroduce the failure.
+  If the `ws`/`MqttClient` pieces are unavailable the listener now fails with a
+  classified network error instead.
+- Connect-params diagnostic now logs `subprotocol=none`.
+
+## Tests
+
+- `tests/zk-fca-mqtt-connect.test.js`: 8/8 pass, including a new regression
+  test where the local server selects **no** subprotocol (`handleProtocols:
+  () => false`, the live edge-chat behavior) — the client handshakes, sends a
+  3.1.1 CONNECT, handles CONNACK and a `/t_ms` publish, and reaches healthy.
+  The upgrade test now asserts no `Sec-WebSocket-Protocol` header is sent. The
+  pre-CONNACK close diagnostics test (close code 1008) still passes.
+- Full suite: see the release test run (all pass).
+
+## Honest limits
+
+- Live ZK FCA MQTT is **unverified** until the bot account's appeal clears and
+  one careful zk-engine test runs on the host. The bot stays suspended
+  meanwhile; no login attempts are made by this change itself.
+- If edge-chat still refuses the connection after this fix, the WS diagnostics
+  (`wsCloseCode=`, `upgradeStatus=`, `wsProtocol=`) will name the refusing
+  layer.
+
+
+---
+
+# ZK Bot v2.8.6 — ZK FCA MQTT connect-path fix
+
+## Live failure
+
+On Render Singapore with the same cookie/account, ZK FCA login +
+getSeqID succeeded (v2.8.4) but the MQTT WebSocket to
+edge-chat.facebook.com closed immediately every generation:
+`mqtt step=connect-params ... userAgent=custom` →
+`mqtt step=close healthy=no` → `mqtt step=fatal class=network`.
+No CONNACK. The fca-nx engine connected fine on the same
+service/cookie (region CLN).
+
+## Diagnosis (ranked)
+
+1. **MQTT 3.1 instead of 3.1.1.** `protocolId: "MQIsdp"`,
+   `protocolVersion: 3` makes mqtt.js offer the WebSocket
+   subprotocol `mqttv3.1` and encode a 3.1 CONNECT. edge-chat
+   closed every such generation pre-CONNACK.
+2. **User-Agent mismatch.** The bot config UA is an Android
+   mobile UA; it rode both the WS upgrade and the CONNECT
+   username `a` field, against a web `aid` / `ct: "websocket"`
+   payload and a desktop-exported cookie session.
+3. **Endpoint sid/cid mismatch.** A page-extracted endpoint can
+   carry Facebook's own `sid`/`cid`; the old builder only
+   appended ours when absent, so the query params could
+   disagree with the CONNECT username (`s` / `d`).
+4. **Cookie header computed for the www host** instead of the
+   edge-chat host (browser-inaccurate cookie selection).
+5. **perMessageDeflate left on** (ws default) and no
+   browser-shaped WS headers beyond Origin/Referer.
+
+## Fix (`fb-chat-api/zk-fca/mqtt.js`)
+
+- MQTT **3.1.1** (`protocolId: "MQTT"`, `protocolVersion: 4`)
+  → WS subprotocol `mqtt`.
+- MQTT-only desktop UA: session UA is kept when it is a desktop
+  UA; a mobile session UA falls back to the desktop default for
+  the WS upgrade and username `a` (HTTP keeps the session UA).
+- Endpoint builder always sets `sid`/`cid` to the session's own
+  ids (overwriting page-extracted values) and lowercases
+  `region`.
+- Cookie header computed for the edge-chat host first (full
+  exported cookie set from the jar), then www, then appstate
+  pairs; connect-params log now lists cookie key **names**.
+- Browser-shaped upgrade headers (Origin, Referer,
+  Accept-Language, Sec-Fetch-*), `perMessageDeflate: false`.
+- **Self-explaining failures:** a custom mqtt stream builder
+  captures the raw ws socket's close code + reason, upgrade
+  HTTP status (`unexpected-response`), and negotiated
+  subprotocol; `ws-open` / `ws-close` / `ws-error` /
+  `ws-upgrade-rejected` diag lines plus `wsCloseCode=` /
+  `upgradeStatus=` fields on close/fatal lines. Sanitized —
+  header names only, never cookie values.
+- `ws` declared as a direct dependency (was transitive via
+  mqtt).
+
+## Tests
+
+- New `tests/zk-fca-mqtt-connect.test.js` (7 tests): UA
+  fallback, endpoint sid/cid overwrite, 3.1.1 options shape,
+  and real local-ws-server integration — upgrade subprotocol /
+  UA / full cookie keys, CONNECT packet fields (3.1.1,
+  username `s`/`d` matching query params), pre-CONNACK close
+  logging (1008), upgrade rejection logging (403), and
+  adapter-owned reconnect (single stop_listen,
+  reconnectPeriod 0).
+- Full suite: **300/300 pass** (293 baseline + 7 new);
+  `node --check` clean on changed files.
+
+## Honest limits
+
+- Live ZK FCA MQTT is **unverified** until one careful zk test
+  on the host; the bot stays on the nx engine meanwhile.
+- If edge-chat still closes the connection, the new ws
+  diagnostics (close code / upgrade status / subprotocol) will
+  name the layer that refused it.
+
+
+---
+
+# ZK Bot v2.8.5 — tree-box design for all ZK commands
+
+By ZK Zihad.
+
+## Why
+
+ZK Zihad supplied a new `help.js` with a simple tree-box
+design and asked for every command design to match it:
+
+```
+┌───── TITLE ⬤
+│ content line
+├───── SECTION ⬡
+│ Label: value
+├─────────⬡
+│ » ZK Bot • by ZK Zihad
+└──────────⬤
+```
+
+## What changed
+
+- `scripts/cmds/assets/zkBox.js` rewritten as the shared
+  builder for this design (same `zkBox` / `simpleBox` /
+  `errorBox` API, so callers change minimally):
+  - First section opens with `┌───── TITLE ⬤`; later
+    sections use `├───── SECTION ⬡` (short label headings
+    are uppercased like help.js NAME / INFO / USAGE).
+  - Every content line starts with `│ `; `{ label, value }`
+    pairs render as `Label: value`; multi-line entries are
+    split per line; `{ text, raw: true }` lines stay exact.
+  - Footer renders as `├─────────⬡` + `│ » ZK Bot • by
+    ZK Zihad`, closing with `└──────────⬤`.
+  - Status icons (❌ ✅ ⚠️ 🚫 ⏳ ⭕) prefix the first content
+    line inside the box; decorative icons no longer clutter
+    the header. `errorBox` keeps its ❌ inside the box.
+  - No wrapping or padding: long lines (URLs, lyrics,
+    Arabic text) stay whole and Messenger wraps them.
+    `wrapLine` / `displayWidth` remain exported for
+    compatibility.
+- All ZK-original commands now reply in this design:
+  ping, botinfo, uptime, pending, effect, sticker, guard,
+  namaz, quran, lyrics, songinfo, sing, video (via
+  zkMedia), music, bump, noprefix, tiktok, anisearch,
+  pinterest, fact, joke, quote, define, currency, calc,
+  qr, wallpaper, meme, aniwallpaper. Most already routed
+  through zkBox; the remaining plain replies were boxed:
+  - `ping` "Pinging..." placeholder and `sticker` cover
+    wait message now use `simpleBox`.
+  - `music` cover+preview fallback body is boxed.
+  - Attachment-failure notes in `tiktok`, `anisearch`,
+    `pinterest`, `fact`, `meme`, and `aniwallpaper` are
+    now extra sections inside the caption box instead of
+    text appended after the frame.
+- `help.js` is unchanged (it is the design reference).
+  Upstream NTKhang commands are untouched; `prefix.js`
+  keeps its effect behavior and text.
+- Presentation only: command logic, APIs, cooldowns, and
+  reply-approve flows are unchanged. Effect sends still
+  carry the user's own text (that is the effect payload,
+  not a bot-designed reply).
+
+## Tests
+
+- `tests/zk-box.test.js` rewritten for the tree frame:
+  frame/section/footer lines, first-heading opening,
+  no-wrap long lines, multi-line + raw entries, status
+  icons, custom/removed footer; help list/details tested
+  through the real `onStart` (category grouping, role
+  filtering, alias resolution, unknown command, and full
+  real-command coverage); uptime/pending frame checks.
+- `tests/zk-commands-v270.test.js`: help no-prefix test
+  updated to the new help (tree-box list, bare names in
+  usage); harness now sets `global.utils` before loading
+  help.js, matching the bot runtime.
+
+## Honest limits
+
+- Box alignment in Messenger's proportional font is
+  unverified live; the tree frame does not depend on
+  monospace alignment, so it should degrade gracefully.
+- Live rendering of every command still needs a Messenger
+  pass once the bot is back online.
+
+
+---
+
+# ZK Bot v2.8.4 — ZK FCA login-path fix + alias cleanup
+
+By ZK Zihad.
+
+## Why
+
+On Render Singapore with the same fresh cookie, ZK FCA's login
+failed (`dtsg surface=home ... class=checkpoint dtsgFound=no
+markers=loggedIn+checkpoint title="Facebook"`) while the fca-nx
+engine logged in within seconds and received messages. Same
+account, same cookie, same region — the blocker was ZK FCA's
+login request path, not Facebook's trust in the account.
+
+## Diagnosis (ranked)
+
+1. **Checkpoint false positive (primary).** Checkpoint detection
+   matched the bare substring "checkpoint" anywhere in the raw
+   HTML. Ordinary logged-in www home HTML contains that substring
+   in script data, so a healthy page classified `checkpoint`.
+   Worse, tokens were applied only on ok/unknown verdicts, so the
+   false verdict also hid the fb_dtsg the page carried — the log's
+   `dtsgFound=no` described session state after skipping
+   extraction, not the page. The hunt then threw immediately
+   without trying other surfaces.
+2. **Page GETs sent the legacy XHR/form header shape**
+   (Content-Type + Origin, no Accept, no sec-fetch-mode) — not a
+   shape any browser navigation produces.
+3. **Login used only the 5-key storage cookie subset**
+   (c_user, xs, datr, fr, sb), discarding the rest of the exported
+   cookie (dbln, presence, wd, dpr, fbl_st, wl_cbv, ...).
+4. **Surface order/UA:** the heavy www home went first, and
+   m.facebook.com was fetched with a desktop UA.
+
+## Changes
+
+- `fb-chat-api/src/zkForensics.js`: `collectPageMarkers` now also
+  reports `strongLoggedIn` (USER_ID / CurrentUserInitialData
+  payloads) and `checkpointStrong` (identity-confirmation content,
+  checkpoint form/title, account locked/suspended/disabled
+  notices). The bare-substring `checkpoint` flag remains for
+  diagnostics only.
+- `fb-chat-api/zk-fca/login.js`:
+  - `classifyHomepage` — strong checkpoint evidence (incl.
+    `/checkpoint/` final URL) decides checkpoint; an extracted
+    fb_dtsg or strong logged-in payload decides ok; weak
+    checkpoint substrings decide only when the page carries
+    neither. Weak "Log out"/"Notifications" markers alone no
+    longer prove ok (hunt continues).
+  - `probeSurface` extracts fb_dtsg **before** the verdict and
+    logs page-level `dtsgFound`; page fetches use the
+    browser-navigation header profile; the mobile surface uses a
+    mobile UA.
+  - Surface order: me → messages → home → mobile → /ajax/dtsg/
+    (least-challenging first).
+  - A checkpoint verdict on one surface no longer aborts the
+    hunt; it is thrown only if no surface yields a token. A real
+    checkpoint still classifies checkpoint.
+  - /ajax/dtsg/ uses the XHR header profile.
+- `fb-chat-api/zk-fca/http.js`: header profiles — `navigation`
+  (Accept: text/html..., Accept-Language, Upgrade-Insecure-
+  Requests, sec-fetch-dest/mode/site/user navigate set, no
+  Content-Type/Origin on GET) and `xhr` (Accept: */*, cors
+  sec-fetch set). Default profile unchanged (proven legacy shape
+  for GraphQL/form POSTs).
+- `bot/login/login.js`: login now uses the **full exported cookie
+  set** (deduped by key). Persistence and the checkpoint-quiet
+  fingerprint keep the filtered 5-key subset, so stored state
+  stays minimal and quiet-mode state survives this change.
+- Alias cleanup: `musicsticker` removed from `sticker.js`
+  (kept on `music.js`); `music` alias removed from `sing.js`
+  (it collided with the `music` command name).
+
+## Tests
+
+- New `tests/zk-fca-login-path.test.js` (13 tests): checkpoint
+  false-positive regression, real checkpoint still classified,
+  /checkpoint/ URL wins over token presence, surface order,
+  full cookie keys sent, navigation header shape, one-surface
+  checkpoint not hiding next-surface tokens, http profiles.
+- Updated 3 expectations in `tests/zk-fca-dtsg.test.js` /
+  `tests/zk-fca.test.js` for the intentional behavior changes
+  (weak markers → unknown, mobile UA, /me first).
+- Full suite: 292/292 pass. `node --check` clean on all changed
+  files.
+
+## Honest limits
+
+- Live ZK FCA login with the new path is **unverified** until one
+  careful test on the host (the bot is live on nx; switching
+  engines is itself a login attempt — do it once, deliberately).
+- If Facebook serves a genuine account checkpoint, classification
+  still reports checkpoint and quiet mode still governs retries;
+  this release fixes ZK FCA misreading healthy pages, it cannot
+  clear a real Facebook checkpoint.
+
+
+---
+
+# ZK Bot v2.8.3 — ZK FCA session-token refresh
+
+By ZK Zihad. Original code throughout; the only borrowed thing is
+the general idea (also used by other FCA arrangements) that
+periodically refreshing session tokens keeps an established
+session alive longer.
+
+## Why
+
+ZK FCA sessions previously sat untouched after login: fb_dtsg and
+cookies were only refreshed at login time or by the login-time
+`autoRefreshFbstate` write. When Facebook eventually expires an
+idle session, the bot has to re-login — and login churn from a
+datacenter IP is exactly what trips Facebook's checkpoint (see
+v2.8.2 quiet mode). A gentle in-session refresh keeps the session
+warm so re-logins are needed far less often.
+
+## What changed
+
+- New `fb-chat-api/zk-fca/tokenRefresh.js` (original ZK code):
+  - Timer (default every 30 minutes) re-fetches fb_dtsg through
+    the existing multi-surface extraction path
+    (`login.refreshFbDtsg`), which also refreshes lsd/spin/MQTT
+    config and stores any Set-Cookie updates in the jar.
+  - The appstate is persisted through the existing session store
+    (atomic writes to `account.txt` +
+    `database/zk-session-backups/latest.json`, same persisted
+    key set as `filterKeysAppState`) **only when the cookie set
+    actually changed** — detected with a one-way sha256
+    fingerprint, never by comparing logged values.
+  - Skips refresh while checkpoint-quiet mode is active for the
+    current cookie, and while the MQTT listener is unhealthy.
+  - Single-flight (one refresh at a time), ±20% jitter, timers
+    `unref`ed and always cleared on stop — no leaked timers.
+  - Failures are classified (network/auth/checkpoint) and logged
+    sanitized (`[ZK FCA] token-refresh ...`, no values).
+    Auth/checkpoint failures stop the timer and hand over to the
+    existing recovery path; network failures simply wait for the
+    next cycle. The refresher never retries a dead session.
+- `fb-chat-api/zk-fca/index.js` wires the lifecycle: refresh
+  starts on the MQTT `ready` signal, stops on `stop_listen`,
+  `account_inactive`, `stopListening`/`stopListeningAsync`/
+  `stopListenMqtt` and `logout`. On a session-dead refresh
+  failure it delivers `account_inactive` through the active
+  listen callback, so zkEngine → zkRecovery (with quiet mode)
+  takes over exactly as for a listener-reported death.
+  `api.zkTokenRefresh` exposes start/stop/refreshNow/getState.
+- Config: `config.antiSuspend.tokenRefreshMs` overrides the
+  interval in milliseconds; `0` disables refresh entirely;
+  positive values are floored at 60s; missing/invalid values use
+  the 30-minute default.
+
+## Honest limits
+
+- Token refresh helps an *established* session stay alive; it
+  cannot clear a checkpoint or make a flagged account trusted.
+  Quiet mode (v2.8.2) remains the checkpoint defence.
+- Persistence still depends on the host disk: on ephemeral-disk
+  hosts (Render free) the refreshed appstate survives only
+  within one instance life, same as the v2.4.0 session store.
+- Live behaviour (Facebook actually rotating cookies on the
+  refresh fetch) is unverified until the bot is back online;
+  the refresh path itself is the proven login-time extraction
+  path.
+
+## Tests
+
+`tests/zk-token-refresh.test.js`: interval resolution, fingerprint
+parity with zkCheckpointQuiet, timer start/stop with no leaks,
+±20% jitter bounds, disabled mode, quiet-mode skip,
+unhealthy-listener skip, changed-cookie persistence,
+unchanged-cookie no-write, single-flight, auth/checkpoint
+handover, network re-arm, no values in logs, and index.js
+lifecycle wiring.
+
+
+---
+
+# ZK Bot v2.8.1 — ZK FCA request-layer wire fix
+
+## Root cause
+
+ZK FCA's GETs to `https://www.facebook.com/` (and `/messages/`, `/me`,
+`m.facebook.com`) returned HTTP 400 "Error" with the same appstate
+fca-nx logged in with minutes earlier. The session was fine; the
+requests were malformed.
+
+Local echo-server comparison against the proven legacy transport
+(`fb-chat-api/utils.js`, `request` + tough-cookie jar) isolated it:
+
+- **Undici `fetch` forcibly sends `sec-fetch-mode: cors`** and
+  forbids overriding it or setting `Host` (verified on the wire:
+  setting `navigate` still produced `cors`). A top-level navigation
+  GET carrying `sec-fetch-mode: cors` is a contradictory shape, and
+  Facebook's edge answers it with HTTP 400. The legacy transport
+  sends no `sec-fetch-mode` at all.
+- Header shape also diverged: ZK sent `Accept`/`Accept-Language`
+  and no `Referer`/`Origin`/`Host`/`sec-fetch-site` on GETs; legacy
+  sends `Content-Type`, `Referer`, `Host`, `Origin`, `User-Agent`,
+  `Connection`, `sec-fetch-site: same-origin` on every method.
+- Cookie header **values** were byte-identical to legacy, but the
+  ordering differed (alphabetical tiebreak vs tough-cookie's
+  path-length + creation order).
+
+## Fixes
+
+- `fb-chat-api/zk-fca/http.js` — new Node http/https transport
+  (original code) reproducing the legacy wire shape: legacy header
+  set on every request, `Accept-Encoding: gzip, deflate` with zlib
+  decompression, manual redirect loop with per-hop Set-Cookie
+  capture, multipart serialisation with boundary, socket timeouts.
+  `deps.fetchImpl` remains an explicit test seam only; live traffic
+  never uses undici fetch.
+- `fb-chat-api/zk-fca/session.js` — `headerFor` ordering now matches
+  tough-cookie (longest path first, then insertion/creation order),
+  so the Cookie header byte-equals the legacy jar's for the same
+  appstate.
+- HTTP 400 forensics: on a 400 the client logs
+  `[ZK FCA] http 400 host=… path=… method=… cookieKeys=… headerNames=…`
+  — key/header **names only**, never values.
+
+## Tests
+
+- New `tests/zk-fca-http-wire.test.js` (7 tests): Cookie header
+  byte-equality vs the legacy jar, www/m domain matching, wire
+  header shape (no `sec-fetch-mode`, legacy set present, `xs`
+  verbatim), gzip + redirect cookie capture, 400 diagnostics
+  content, multipart round-trip, form POST shape.
+- Full suite: 259/259 pass. `node --check` clean on changed files.
+
+## Unverified (needs the live deploy)
+
+That Facebook now accepts ZK FCA's homepage GET (expect
+`dtsg surface=home status=200 … dtsgFound=yes`, then
+`getSeqID step=batch ok=yes` → MQTT healthy). If a 400 persists,
+the new diagnostic line shows exactly which cookie keys and header
+names went out.
+
+
+---
+
+# ZK Bot v2.8.0 — Effect + music sticker upgrade
+
+## What changed
+
+### Effects: 5 → 14 (ZK FCA + adapter + commands)
+
+The effect catalog now lives in one place
+(`fb-chat-api/src/zkTextEffects.js`, `EFFECT_CATALOG`) and is
+mirrored by the command helper (`scripts/cmds/assets/zkFca.js`):
+
+| Effect | Kind | Wire id | Verified | Fallback |
+|---|---|---|---|---|
+| love | text | 1 | yes | 1 |
+| gift_wrap | text | 2 | yes | 2 |
+| fire | text | 3 | yes | 3 |
+| celebration | text | 4 | yes | 4 |
+| magic | text | 5 | yes | 5 |
+| halloween | seasonal | 6 (candidate) | no | 3 (fire) |
+| nom_nom_dash | seasonal | 7 (candidate) | no | 4 (celebration) |
+| new_years | seasonal | 8 (candidate) | no | 4 (celebration) |
+| valentines_day | seasonal | 9 (candidate) | no | 1 (love) |
+| anti_valentines | seasonal | 10 (candidate) | no | 3 (fire) |
+| avatar_love | avatar | — | no | 1 (love) |
+| avatar_anger | avatar | — | no | 3 (fire) |
+| avatar_laugh | avatar | — | no | 4 (celebration) |
+| avatar_cry | avatar | — | no | 5 (magic) |
+
+Honesty notes:
+
+- Ids 1–5 are the long-standing numeric `text_effect` ids.
+  Seasonal candidate ids (6–10) are **best-effort and
+  unverified**: ZK FCA tries the candidate first and, on a
+  non-session failure, retries once with the verified
+  fallback id; the adapter's plain-send fallback still sits
+  behind that, so a wrong candidate can never lose a message.
+- Avatar effects are not plain text effects in Messenger —
+  the client animates the sender avatar. ZK FCA emulates
+  them by attaching the bot avatar image and applying the
+  closest verified text effect. On fca-nx the native
+  `AVATAR_*` names pass through; seasonal names degrade to
+  the closest nx effect; magic still sends plain on nx.
+- Unknown effect names resolve to a plain send, never an
+  error. Effect animation rendering remains Meta
+  client/server-dependent.
+
+### Commands
+
+- **`_effect`** (v2.0): `_effect list` shows all 14 effects
+  grouped by kind; `_effect <name> <text>` sends with
+  ⏳ → ✅/❌ reaction feedback; avatar effects work with no
+  text (`_effect avatar_love`).
+- **`_uptime`**: the report now goes out with a **random
+  avatar effect** (plain fallback inside the send helper)
+  plus ⏳ → ✅/❌ reaction feedback.
+- **`prefix`** (upstream file, NTKhang author credit kept —
+  minimal ZK patch): reset/confirm/success/myPrefix replies
+  use a **random text effect** via `sendWithEffect` with
+  plain fallback. The confirm flow now registers its
+  reaction handler from the send result's messageID.
+- **`_music`** (new, aliases `musicsticker`, `ms`):
+  `_music <song>` sends the best match as a music sticker;
+  `_music -c <n> <song>` lists n matches with cover
+  thumbnails — reply with a number to send that track
+  (5-minute list TTL). Reaction feedback + zkBox errors.
+  `_sing` is unchanged.
+
+### Music engine surface (ZK FCA)
+
+`fb-chat-api/zk-fca/music.js` adds `api.searchMusic` and
+`api.sendMusicSticker` (also exposed through the zkEngine
+adapter on nx/legacy with the same fallback behavior):
+
+- `searchMusic`: best-effort Facebook GraphQL music search
+  with generic result extraction; any non-session failure
+  falls back to the **iTunes Search API**. Resolves
+  `{ tracks, source, rateLimited }` — a Facebook rate limit
+  maps to `rateLimited: true` (class `rate-limit`, code
+  `RATE_LIMITED`) while iTunes still answers. Auth/checkpoint
+  verdicts stay authoritative.
+- `sendMusicSticker`: tracks with an `fbMusicId` first try
+  the native Messenger music-sticker payload (best effort —
+  **the exact live payload is unverified until deploy
+  test**); any failure, or no `fbMusicId`, falls back to a
+  cover image + preview audio attachment send with a
+  caption, so the user always receives something musical.
+
+### Reaction feedback helper
+
+`zkFca.withReactionFeedback` sets ⏳ on the triggering
+message while work runs, then ✅/❌. Reactions are cosmetic:
+every failure is swallowed.
+
+## Tests
+
+New `tests/zk-effects-music.test.js` (21 tests): catalog
+resolution/aliases, verified vs fallback ids, reaction
+feedback order, avatar attachment shape (command helper and
+ZK sender), seasonal fallback retry, unknown-effect plain
+send, adapter mapping on zk/nx, iTunes mapping, FB
+rate-limit fallback, FB track extraction, native sticker
+success/fallback, effect/uptime/prefix command wiring, and
+the music list → reply-to-choose flow.
+
+## Unverified (needs live deploy test)
+
+- Seasonal candidate ids 6–10 and whether Facebook accepts
+  them from this session.
+- Avatar effect appearance in real Messenger clients.
+- The native music-sticker payload (`music_sticker_id` /
+  `song_id`) against Facebook's current backend, and the
+  Facebook GraphQL music-search shape. Fallbacks cover both.
+
+
+---
+
+# ZK Bot v2.7.3 — ZK FCA fb_dtsg round 2
+
+## Live failure this fixes
+
+On Render with `ZK_FCA_ENGINE=zk`, getSeqID (batch AND the
+graphql fallback) returned **HTTP 200 with a non-JSON body**,
+`dtsgFound=no`, `shape=none`. "zk login OK" was shallow: the
+session never held an fb_dtsg, so every GraphQL post went out
+tokenless and Facebook answered 200 with an HTML page, which the
+parser rejected as non-JSON and the probe collapsed to
+`class=network`.
+
+Root causes:
+
+1. `classifyHomepage` returned `"ok"` whenever a `c_user` cookie
+   existed — no fb_dtsg, no logged-in markers required. Login
+   "succeeded" with no token at all.
+2. Token surfaces were fetched with the bot config UA (Android
+   Chrome). Facebook serves a token-poor page shape to mobile UAs
+   on www; the DTSGInitData script data the extractor needs is a
+   desktop-page feature.
+3. Non-JSON GraphQL bodies carried no forensics — a login page, a
+   checkpoint and a consent wall were indistinguishable in logs.
+
+## Fixes
+
+### fb_dtsg extraction (`fb-chat-api/zk-fca/login.js`)
+
+- Named patterns (`extractFbDtsgWithPattern`): anchored
+  `["DTSGInitData",[],{"token":...}]` /
+  `["DTSGInitialData",...]` first (the exact homepage script
+  shape), then 2000-char windows, escaped-JSON variant, `dtsg`
+  object, input variants, `fb_dtsg`/`fbDtsg` JSON. The matched
+  pattern **name** is logged; the value never is.
+- Multi-surface hunt with a **desktop UA** on every fetch:
+  `www.facebook.com/` → `/messages/` → `/me` → `m.facebook.com/`
+  → `/ajax/dtsg/?__a=1` (JSON `payload.token`, HTML fallback).
+  Each surface logs a sanitized line: status, path, class,
+  `dtsgFound`, pattern, marker flags, sanitized title.
+- Login fails classified instead of shallow-OK: checkpoint →
+  `checkpoint`; login form / `/login` redirect / lost `c_user` /
+  no token **and** no logged-in markers → `auth`
+  (`dtsg_and_markers_absent`); markers present but no token on
+  any surface → `unknown` (`dtsg_not_found`). `classifyHomepage`
+  `"ok"` now requires logged-in markers or a token; a bare 200
+  page is `"unknown"` and the hunt moves to the next surface.
+- `refreshFbDtsg` runs the same hunt (stale token cleared first,
+  restored if every surface fails on network).
+
+### GraphQL correctness (`http.js`, `graphql.js`)
+
+- Common form matched to the proven legacy `makeDefaults` field
+  set: `__user`, `__a=1`, `__req` (base36 counter), `__rev` +
+  `__spin_*` when a revision is known, `fb_dtsg`,
+  `jazoest = "2" + sum(char codes)`, `av`, and `lsd` when held
+  (never a present-but-empty `lsd=`).
+- POSTs now carry `Origin: https://www.facebook.com` alongside
+  the existing Referer; `X-FB-Friendly-Name` already set.
+- `for(;;);` stripping tolerates spacing variants and repeats.
+- **Non-JSON forensics**: parse failures attach
+  `{contentType, bodyLength, title (sanitized), loginForm,
+  checkpoint, dtsgPresent}` to `zkDiag` and the getSeqID log
+  line (`ct=… len=… loginForm=… checkpoint=… dtsgPresent=…
+  title="…"`). Classification: login form → `auth`, checkpoint
+  markers → `checkpoint`, else `unknown` (429/5xx keep their
+  classes).
+- `getSeqID` runs one multi-surface dtsg refresh first when the
+  session holds no token; auth/checkpoint verdicts from the
+  refresh throw immediately.
+
+## Tests
+
+- New `tests/zk-fca-dtsg.test.js`: **13/13 pass** — pattern
+  names, no-shallow-ok classification, login auth/unknown
+  failure modes, /me and /ajax/dtsg/ success paths, desktop-UA
+  assertion, jazoest sum, common-form completeness, `for(;;);`
+  variants, body forensics (login→auth, checkpoint→checkpoint),
+  getSeqID non-JSON diag, refresh-before-GraphQL.
+- Full suite **231/231 pass**; `node --check` clean on 268 JS
+  files. Boot smoke (no cookie, `ZK_FCA_ENGINE=zk`): healthz
+  200, `/uptime` truthfully `can't login`, waiting-mode retry
+  intact.
+
+## Unverified (needs the live deploy)
+
+Deploy with `ZK_FCA_ENGINE=zk` and watch for
+`dtsg surface=home … dtsgFound=yes pattern=dtsg-init-anchored` →
+`login ok` → `getSeqID step=batch ok=yes … dtsgFound=yes`. If a
+surface still misses, its log line now names the class, markers
+and title (e.g. a consent wall or a login redirect), and any
+non-JSON GraphQL body reports its content-type/length/title
+instead of a bare `class=network`.
+
+
+---
+
+# ZK Bot v2.7.2 — ZK FCA MQTT Listener Fix
+
+**Date:** 2026-12-18
+**Author:** ZK Zihad
+
+## What was broken
+
+With `ZK_FCA_ENGINE=zk` on Render the ZK FCA login succeeded, but
+the session probe was inconclusive and every listen generation
+stopped ~1 s later as `class=network` — no healthy listener, no
+messages. The same cookie/session worked on fca-nx, so the
+session itself was valid; ZK FCA's messaging probe and MQTT
+connect parameters were at fault.
+
+## Root causes found
+
+1. **getSeqID used the wrong GraphQL surface.** ZK FCA POSTed
+   `doc_id` + `variables` (Relay style) to `/api/graphql/`. The
+   Lightspeed seq doc `3336396659757871` is served by
+   `/api/graphqlbatch/` with a `queries` batch param
+   (`o0.query_params`) — the shape the proven legacy probe uses.
+   The Relay-style request returns no `sync_sequence_id`, so the
+   probe failed and every listen generation died at seq
+   resolution, collapsed to a generic network stop.
+2. **MQTT connect parameters missed gateway requirements.** The
+   WSS endpoint had no `cid` (device GUID) param and an uppercase
+   default region; the username payload used a bare hex token as
+   the device id `d` (not a GUID), a string session id, and
+   lacked the `a` (user agent) / `aids` fields; `wsOptions`
+   lacked the legacy `origin` / `protocolVersion: 13` /
+   `binaryType` / `Referer` / `Host` settings.
+3. **Connect order and sync flow.** The seq id was resolved only
+   after connecting, the sync-queue publish waited on SUBACKs
+   and went out at qos 0, `/foreground_state` and
+   `/set_client_settings` were never published, and `/t_ms` only
+   counted as healthy when the payload carried a `deltas` array.
+
+## Fixes
+
+- **graphql.js:** getSeqID now POSTs the batch form (`av` +
+  `queries`/`o0.query_params`, `includeDeliveryReceipts: false`)
+  to `/api/graphqlbatch/`, parses concatenated batch objects,
+  honours `error_results` / `successful_results`, and falls back
+  to the single-doc `/api/graphql/` path only for
+  unknown/network batch failures (auth/checkpoint/rate-limit
+  verdicts are authoritative). Empty `lsd=` is no longer sent.
+- **Diagnostics:** every probe/connect step logs a sanitized
+  `[ZK FCA]` line — step, HTTP status, FB error code, class,
+  `dtsgFound`, response-shape flags, connack return code,
+  endpoint host/path/region (sid/cid presence only). Errors
+  carry `zkDiag` forensics; no cookie/token values are logged.
+- **mqtt.js:** endpoint gains `cid` + lowercase region; username
+  `s` is numeric, `d` is a GUID, `a`/`aids` added; wsOptions
+  aligned with the proven legacy set (origin, protocolVersion
+  13, binaryType, Referer, Host); keepalive 60 + reschedulePings.
+  The seq id resolves **before** connecting; subscriptions are
+  fire-and-forget with SUBACK diagnostics; the sync queue
+  publishes at qos 1 followed by `/foreground_state` and
+  `/set_client_settings`; any parseable `/t_ms` payload marks
+  the listener healthy, with a 25 s no-sync timeout that fails
+  as a diagnosed network error. CONNACK refusals classify by
+  return code (4/5 → auth/session-dead, 3 → network).
+- **http.js / login.js / session.js:** GraphQL forms only carry
+  `__rev`/`__spin_*` when a real revision was extracted
+  (SiteData `revision` pattern added; `spinB` stored); the
+  session device id is a UUID.
+
+## Tests
+
+- New `tests/zk-fca-mqtt-fix.test.js` (13 tests): batch form
+  fields, concatenated-batch parsing, 1357004→auth /
+  1357001→checkpoint with no fallback, unknown→graphql fallback,
+  SEQ_NOT_FOUND diagnostics, username/endpoint/sync-payload
+  builders, connack classification, seq-before-connect ordering,
+  qos-1 sync publish, `/t_ms`-without-deltas healthy,
+  session-dead without connecting, connack-refusal
+  session-dead, `/t_ms` timeout diagnostics. No secret values
+  appear in diagnostic lines.
+- Full suite and `node --check` results are recorded in the
+  v2.7.2 delivery report.
+
+## Notes
+
+- Live verification still required: deploy with
+  `ZK_FCA_ENGINE=zk` and watch for
+  `getSeqID step=batch ok=yes`, `mqtt step=connack returnCode=0`,
+  `mqtt step=t_ms ok=yes`, then test `_ping` / `_effect` /
+  `_sing` / `_pending`. The new step diagnostics name the exact
+  failing stage if anything still refuses.
+
+
+---
+
+# ZK Bot v2.7.1 — Bump (Forward) Command
+
+**Date:** 2026-12-18
+**Author:** ZK Zihad
+
+## What is new
+
+### `_bump` — message forward command (original, by ZK Zihad)
+
+Reply to any message with `_bump` to forward it:
+
+| Usage | Effect |
+|---|---|
+| `_bump` (reply) | Forwards to the bot admin's inbox (first `adminBot` UID) |
+| `_bump <threadID>` (reply) | Forwards to that thread/group |
+| `_bump all` (reply) | Forwards to all threads the bot is in — **bot admin only**, capped at 20 threads, 800 ms delay between sends, source thread excluded, sent/failed count reported |
+
+Aliases: `forward`, `fwd`. Category: `utility`. Role 0 (the `all` mode checks bot-admin inside the command).
+
+### Forwarding behaviour
+
+- Text is preserved with a small `↪️ Forwarded by <name>` header line.
+- Attachments (photo, animated image, video, audio, file) are re-sent via `getStreamsFromAttachment`; if the attachment fetch fails, the text is forwarded with a note instead of failing silently.
+- Stickers are forwarded as stickers where the engine supports it; on failure the command retries as text with a note.
+- Confirmation box names the destination (group name or `admin (<name>)`).
+- Used without a reply → usage box explaining the three modes.
+- Errors are classified (checkpoint / auth / rate-limit / network / unknown) with a friendly Banglish hint box.
+
+### Rate limits
+
+- Single forward: 30 s per-user cooldown.
+- `_bump all`: 5 min per-user cooldown.
+- Cooldowns are in-memory (reset on restart) and reported with the remaining wait time.
+
+## Tests
+
+- New `tests/zk-bump.test.js` (10 tests): config/author, no-reply usage, explicit-thread forward, default admin forward, attachment forward + text fallback, sticker forward, `_bump all` admin gate + 20 cap + source exclusion + send delays, per-user cooldowns, classified error box, helper units.
+- Full suite and `node --check` results are recorded in the v2.7.1 delivery report.
+
+## Notes
+
+- Live Messenger verification (real attachment/sticker forward, `_bump all` against the real thread list) happens on the next deploy.
+- `config.json` / `account.txt` untouched.
+
+
+---
+
+# ZK Bot v2.7.0 — New Commands Batch
+
+**Author:** ZK Zihad
+**Date:** 2026-12-18
+
+## Ki add hoise
+
+14 ta notun original command add hoise — shob gulor author **ZK Zihad**, reply simple ZK box style e, error hole graceful box reply (bot crash kore na). Attachment pathanor age size check hoy (image 25MB, video 83MB limit), attachment fail hole direct link fallback ache jekhane somvob.
+
+| Command | Kaj | Source / API | Live test |
+|---|---|---|---|
+| `_noprefix on/off/status` | Thread e prefix chara command on/off (group admin) | Local thread data + dispatcher | Mock dispatcher test pass |
+| `_tiktok <link>` | TikTok video download (HD/no-watermark age) | TikWM `POST https://www.tikwm.com/api/` | ✅ HTTP 200, `code: 0`; HD video actual download verified (2,988,909 bytes, video/mp4) |
+| `_tiktok search <word>` | TikTok video search list | TikWM `POST /api/feed/search` | ⚠️ Test environment theke Cloudflare 403; code e search-page fallback ache, host IP te cholte pare |
+| `_anisearch <name>` | Anime score/episodes/status/synopsis + cover | Kitsu `GET https://kitsu.io/api/edge/anime` | ✅ HTTP 200 (Jikan test env theke unreachable, AniList 403 — tai Kitsu) |
+| `_pinterest <word> [1-4]` | Pinterest pin image search | Pinterest `BaseSearchResource` public JSON | ✅ HTTP 200 with X-Pinterest headers; pin image actual download verified (46,212 bytes JPEG) |
+| `_fact` / `_fact api` | Random fact | Local 56-fact list; optional Useless Facts API | ✅ API HTTP 200; local fallback ache |
+| `_joke` | Random clean joke | Local 48-joke list (Bangla Roman + English) | Local test pass |
+| `_quote` | Random motivational quote | Local 44-quote list | Local test pass |
+| `_define <word>` | English meaning/pronunciation/example/synonym | Dictionary API `api.dictionaryapi.dev` | ✅ HTTP 200 |
+| `_currency 100 USD BDT` | Currency convert | `open.er-api.com/v6/latest/<BASE>` | ✅ HTTP 200; 1h rate cache |
+| `_calc <expression>` | Safe calculator | Local parser (no eval) | Parser test pass |
+| `_qr <text/link>` | QR code image | QRServer `api.qrserver.com` | ✅ HTTP 200 PNG |
+| `_wallpaper [seed]` | Random HD wallpaper | Lorem Picsum `picsum.photos/seed/.../1920/1080` | ✅ HTTP 200 JPEG |
+| `_meme` | Random SFW meme | Meme API `meme-api.com/gimme` | ✅ HTTP 200; NSFW/spoiler skip kore |
+| `_aniwallpaper [category]` | SFW anime image | nekos.best `api/v2/<category>` | ✅ HTTP 200 with `ZKBot/2.7` User-Agent (browser UA te 403) |
+
+Shared helper: `scripts/cmds/assets/zkWeb.js` — timed fetch, JSON/text/buffer read, size-limit download, temp file cleanup, attachment send, error wording. Test e fake fetch diye chalano jay.
+
+## No-prefix implementation detail
+
+- `_noprefix on` thread data te `data.noPrefix=true`, `data.prefix=""`, ar `data.prefixBeforeNoPrefix=<ager prefix>` save kore. `_noprefix off` ager prefix restore kore (ager ta global default hole `data.prefix=null` diye global default e fire jay).
+- `utils.getPrefix()` ekhon no-prefix thread er jonno `""` return kore (age empty string default e fallback korto).
+- Dispatcher (`bot/handler/handlerEvents.js`): no-prefix thread e message er prothom word real command/alias holei command chole; normal chat message e command-not-found spam hoy na. Purono/global prefix diyeo command cholbe (jemon `_help`), ar `removeCommandNameFromBody` duita form ei thikmoto strip kore. Prefix regex ekhon escaped, tai special-character prefix eo bhangbe na.
+- Global-ban warning (`bot/login/login.js`) no-prefix thread e shudhu actual command word ei warn kore, prottek chat line e na.
+- `_prefix reset` ba notun prefix set korle no-prefix mode auto off hoye jay. `_help` no-prefix thread e `(no prefix)` dekhay ar command naam prefix chara list kore.
+- Permission: `_noprefix` role 1 (group admin / bot admin) — `prefix.js` er thread-prefix change er motoi thread-level setting, kintu admin chara keu bodlate parbe na.
+
+## Calculator safety
+
+`_calc` eval use kore na. Nijer tokenizer + recursive-descent parser: `+ - * / % ^`, parentheses, unary +/-, `pi/e/tau`, `sqrt/abs/floor/ceil/round/sin/cos/tan/log/ln/min/max`. Division by zero, unknown name, boro exponent, lomba expression — shob graceful error. Angle radian e.
+
+## Test
+
+- Notun `tests/zk-commands-v270.test.js` (23 test): config/author/category, zkWeb JSON/Cloudflare/size-limit, noprefix toggle + `getPrefix` + real dispatcher (bare command, prefixed command, normal chat silent, unknown prefixed command), TikTok download/search fallback, Kitsu anime, Pinterest JSON, fact/joke/quote list size, define 404, currency cache, calc parser safety, QR/wallpaper/meme/aniwallpaper attachment flow.
+- Live API test (2026-12-18): TikWM download, Kitsu, Pinterest BaseSearchResource, Dictionary, open.er-api, QRServer, Picsum, Meme API, nekos.best, Useless Facts — shob HTTP 200. TikWM search test environment e Cloudflare 403 (fallback ache). Jikan test environment theke unreachable ar AniList 403, tai anime source Kitsu.
+- Full suite: **195/195 pass**. `node --check`: 264 file, 0 failure. Live Messenger e attachment rendering deploy er por confirm korte hobe.
+
+
+---
+
+# ZK Bot v2.6.0 — Simple Design Update
+
+**Author:** ZK Zihad
+**Date:** 2026-12-18
+
+## Ki bodleche
+
+### 1. Notun simple box design (`scripts/cmds/assets/zkBox.js`)
+Shob ZK custom command er reply ekhon ekta clean framed box e ashe — ZK Bot er nijer design (title, section, footer `ZK Bot • by ZK Zihad`). Lomba line auto word-wrap hoy; URL/Arabic er moto lomba token majhkhane kata hoy na. Instruction phrase gulo (jemon pending er reply-approve hint) `raw` line hishebe exact thake.
+
+Box design apply hoise ei command gulote:
+- `uptime` — Runtime / System (CPU model + cores, RAM used/total %, bot memory, platform, Node, load) / Bot (commands, users, threads count jekhane pawa jay)
+- `ping`, `botinfo`, `guard` (status, tips, backup)
+- `namaz`, `quran`, `lyrics`, `songinfo`
+- `pending` — list, confirmation, error, usage, expiry
+- `effect`, `sticker` — list, usage, cover card caption, error
+- `sing`/`video` — download status, search result list, final file caption, error (via `zkMedia.js`)
+- `help` — full list, command details, search
+
+### 2. Help ekdom simple (`scripts/cmds/help.js`)
+- `_help` (aliases: `menu`, `commands`, `cmds`) ekhon **ekbare shob command er list** dey — category onujayi sajano, prottek command er naam + chhoto description, ekta simple box e.
+- Reply diye number deya, category open, page page ghora — shob jhamela baad.
+- `_help <command>` — oi command er details (description, category, permission, cooldown, aliases, author, usage) same box style e.
+- `_help search <word>` — filtered list.
+- List onek lomba hole (6000 character er beshi) plain vabe 2 ta message e vag hoy — page number nai.
+
+### 3. Author credit
+- Shob original ZK command file e author **ZK Zihad**: help, sing, video, ping, botinfo, effect, sticker, guard, namaz, quran, lyrics, songinfo, uptime, pending. ZK asset header guloteo (zkBox, zkFca, zkMedia) ZK Zihad credit ache.
+- Upstream NTKhang command file gulor author **NTKhang ei rakha hoise** (license credit) — ogulo bodlano hoy nai.
+
+## Scope note
+Ei design shudhu ZK custom command gulor jonno. Upstream NTKhang command gulor decorative reply jemon chilo temon e ache — ogulo te box design apply kora hoy nai.
+
+## Test
+- Notun `tests/zk-box.test.js` (14 test): box frame/wrap/sections/footer, lomba token safety, help full list e shob command naam, details/search box, original file gulote author ZK Zihad, upstream file e NTKhang credit, uptime/pending box output.
+- Full suite: 172/172 pass. `node --check`: 248 file, 0 failure.
+- Live Messenger e box er visual look deploy er por confirm korte hobe (proportional font e border alignment ektu edik-odik hote pare).
+
+
+---
+
+# ZK Bot v2.5.0 — ZK FCA (nijer original engine)
+
+## Ki hoiche
+
+ZK Bot ekhon **nijer FCA engine** peye geche: **ZK FCA**, ZK Zihad er
+original implementation (`fb-chat-api/zk-fca/`). Eta fca-nx ba legacy
+fb-chat-api theke copy kora na — protocol fact (appstate login,
+`fb_dtsg` extraction, GraphQL getSeqID, MQTT sync) theke scratch
+theke lekha.
+
+Engine selection `ZK_FCA_ENGINE` diye:
+
+| Value | Engine |
+|---|---|
+| `nx` (**default**) | fca-nx 7.7.0 (live-proven) |
+| `zk` | ZK FCA — original engine (opt-in) |
+| `legacy` | bundled ZK fb-chat-api |
+
+**Default ekhono nx.** ZK engine mock test e pass koreche, kintu real
+Messenger session e live test baki. Live test pass korle (login,
+session verify, `_ping`, `_effect`, `_sing`, `_pending`) default zk
+hobe. Load fail hole fallback chain: **zk → nx → legacy** (log shoho).
+Auth/checkpoint login fail hole onno engine e fall-through hobe na —
+extra login attempt checkpoint aro kharap kore; recovery
+`zkRecovery` handle kore (v2.4.0 gentle policy).
+
+## ZK FCA te ki ki ache
+
+- **Login/session:** appstate cookie jar (domain/path/secure/expiry),
+  homepage + messages page theke multi-pattern `fb_dtsg` extraction
+  (DTSGInitData shoho), checkpoint/auth/network classification,
+  cookie value kokhono log hoy na.
+- **GraphQL:** getSeqID doc `3336396659757871` (INBOX/PENDING/OTHER
+  tags), FB error code classification (1357004 auth, 1357001
+  checkpoint, rate-limit), dtsg stale hole ekbar refresh-retry.
+- **MQTT listen:** WSS `edge-chat.facebook.com`, seq-id sync queue,
+  `/t_ms` healthy signal, delta parsing GoatBot event shape e:
+  message, message_reply, message_reaction, message_unsend,
+  log events (join/leave/name/image/icon/color/nickname/admins),
+  typing, presence, read receipt. Group message e participant roster
+  enrichment (all/ban command er jonno).
+- **Send:** MQTT `/send_message2` ack tracking shoho; ack timeout hole
+  adapter HTTP `/messaging/send/` fallback kore. Text effects numeric
+  1–5 — **magic (5) ZK engine e ache** (nx e magic plain jeto).
+  Sticker, mentions (`profile_xmd`), reply, emoji size, location,
+  URL share, attachment upload (`/ajax/mercury/upload.php`).
+- **Info:** `getUserInfo`, `getThreadList`, `getThreadInfo`
+  (database j shape chay: adminIDs object, nicknames, emoji,
+  threadTheme), `getEmojiUrl`, `resolvePhotoUrl`.
+- **Actions:** reaction, unsend, markAsRead/Delivered/Seen/ReadAll,
+  `handleMessageRequest` (_pending), add/remove user, nickname,
+  title, thread color/emoji, group image, avatar, admin status,
+  createNewGroup, typing indicator (dual contract).
+- **Adapter:** v2.3.6 lifecycle semantics preserved — serialized
+  start/stop, generation guards, probe handover (verify er healthy
+  listener main listen adopt kore), watchdog `isMqttConnected` diye.
+  ZK raw listener o stop-serialization mane (stop shesh na hole notun
+  connect na).
+
+## Required API inventory (grep theke)
+
+Bot actually call kore: `sendMessage` (attachment/effect/sticker/
+mentions/reply), `listenMqtt`, `sendTypingIndicator`,
+`getCurrentUserID`, `getAppState`, `getUserInfo`, `getThreadInfo`,
+`getThreadList`, `handleMessageRequest`, `markAsRead/Delivered`,
+`setMessageReaction`, `unsendMessage`, `changeNickname`, `setTitle`,
+`changeThreadColor/Emoji`, `changeGroupImage`, `changeAvatar`,
+`addUserToGroup/removeUserFromGroup`, `resolvePhotoUrl`,
+`refreshFb_dtsg`, `setOptions`, `zkVerifyMessagingSession`,
+`zkSendHttp`, `httpPostFormData`. Shob cover kora hoiche.
+
+## Known gaps (fca-nx surface er tulonay)
+
+- Bot use kore na emon legacy method (`getFriendsList`, `getUserID`,
+  `getThreadHistory`, `searchForThread`, poll, block/unfriend ityadi)
+  ZK FCA v1 e explicit classified stub — crash na kore clear error
+  dey. Dorkar hole pore implement hobe.
+- `markAsDelivered`, `changeAvatar`, `changeAdminStatus`,
+  `createNewGroup` best-effort endpoint use kore; live verify baki.
+- Thread-info GraphQL doc id ar MQTT `/send_message2` payload shape
+  live session e verify baki (mock test e pass).
+- `getEmojiUrl` Facebook CDN er bodle Twemoji asset dey (same
+  codepoints; FB emoji URL guess kore 404 risk neya hoyni).
+- E2EE chat receive hoy na (nx engine er motoi limitation).
+- Proxy option accept kore kintu apply kore na (Node fetch e built-in
+  proxy nai).
+
+## Tests
+
+- Notun `tests/zk-fca.test.js`: 19 test — session/cookie jar, login
+  (success/checkpoint/auth/messages-fallback), getSeqID (success/
+  1357004/dtsg-retry), MQTT delta parsing, adapter probe handover,
+  stop serialization, MQTT ack + magic=5, HTTP fallback form fields,
+  attachment upload, info shapes, actions forms, engine fallback
+  chain. Shob pass.
+- Full suite: **158/158 pass**. `node --check`: 246 file, 0 fail.
+- Boot smoke (`ZK_FCA_ENGINE=zk`, cookie chara): waiting mode,
+  `/healthz` 200, `/uptime` truthful `can't login`.
+
+## Live verification (baki)
+
+Bot account Facebook verification clear hole: Render e
+`ZK_FCA_ENGINE=zk` set kore ekbar deploy, log e `FCA engine: zk`,
+`Session verified for messaging`, `[ZK Listen] healthy` check, tarpor
+Messenger e `_ping`, `_effect magic Hello`, `_sing`, `_pending`
+test. Pass korle default zk hobe; fail hole env `nx` te ferot
+(fallback chain o ache).
+
+## Changed paths
+
+- New: `fb-chat-api/zk-fca/{index,session,http,login,graphql,info,events,mqtt,send,actions}.js`,
+  `tests/zk-fca.test.js`, `CHANGELOG_v2.5.0.md`
+- Modified: `fb-chat-api/zkEngine.js` (zk engine + fallback chain +
+  numeric effects), `package.json`/`package-lock.json` (2.5.0),
+  `fb-chat-api/package.json` (2.5.0), `.env.example`, `render.yaml`
+  (comment; value `nx` unchanged), `README_ZK.md`,
+  `fb-chat-api/ZK_FCA.md`
+- `config.json` / `account.txt` untouched.
+
+
+---
+
+# ZK Bot v2.4.0 — anti-suspension / session hardening (by ZK Zihad)
+
+Live context (2026-12-18, Render): the bot ran fine, then
+Facebook killed the session mid-run — MQTT closed, getSeqId
+answered `login_blocked`, and the credential path reported
+`checkpoint=yes`. The session had survived several
+deploys/logins in one evening from a datacenter IP; the
+repeated logins themselves are a flag trigger. ZK Zihad asked
+for the bot to avoid ID suspension/logout as much as possible.
+
+Honest scope: no code can guarantee an account is never
+suspended or logged out. Account age/trust and IP reputation
+dominate. What v2.4.0 does is remove the bot's own flag
+triggers: login churn, hourly Facebook probes, instant-cadence
+replies, and password attempts against a checkpointed account.
+
+## Gentler recovery (`bot/login/zkRecovery.js`)
+
+- Auth/checkpoint refusals now back off **5m → 15m → 30m →
+  60m** (was 1m → 3m → 10m → 30m). Network failures keep the
+  faster **1m → 3m → 10m** ladder — a transport hiccup is not
+  an account problem. The two ladders have independent
+  counters.
+- **At most 4 re-logins per rolling hour** across all classes.
+  A schedule that would break the cap is deferred until the
+  oldest attempt leaves the window, with a clear log line.
+  Attempt timestamps survive a healthy recovery — a flapping
+  session does not earn a fresh burst allowance.
+- `getState()` exposes `nextRetryAt`; `/uptime` shows monitors
+  when the next attempt happens.
+- Waiting-mode retries (cookie missing/invalid at boot) also
+  gentled: 10m → 30m → 60m.
+
+## Credential pause on checkpoint (`bot/login/zkCredentialFallback.js`)
+
+- A checkpoint/2FA classification on the credential login
+  **pauses password attempts for 6 hours**. The cookie path
+  keeps its slow retry; the pause survives recovery-cycle
+  resets and ends only on a healthy session (checkpoint
+  cleared) or the 6h expiry. Pause start/resume are logged
+  with the resume time.
+- Wrong-password also pauses 6h (fix `FB_EMAIL`/`FB_PASSWORD`
+  and redeploy — a fresh process starts unpaused); rate-limit
+  pauses 1h. A bare network timeout does **not** pause — it is
+  inconclusive, not checkpoint evidence.
+- The periodic cookie refresh (`intervalGetNewCookie`) is a
+  credential login too: it now respects the pause, and a
+  checkpoint seen there triggers the same 6h pause.
+
+## Session persistence (`bot/login/zkSessionStore.js`, new)
+
+- Every refreshed fbstate is written **atomically** (temp file
+  + rename) to `account.txt` **and**
+  `database/zk-session-backups/latest.json`. `/guard backup`
+  and the 30-minute session guard refresh `latest.json` too.
+- On boot the fresher structurally-valid source wins: backup
+  valid + `account.txt` missing/invalid → backup; both valid
+  + backup newer (mtime) → backup; otherwise `account.txt`.
+  Token / email-password / Netscape `account.txt` formats are
+  operator choices and always win. With `FB_COOKIE` set,
+  zkEnv rewrites `account.txt` at boot, so the env cookie
+  stays authoritative.
+- The `account.txt` watcher re-arms on rename events (atomic
+  writes replace the watched inode), so manual cookie edits
+  still trigger a re-login.
+- **Honest limit:** Render's free disk is ephemeral — deploys
+  and restarts reset the filesystem to the image, so there the
+  backup only survives within one instance life (it still
+  covers in-process restarts/re-logins). On VPS, local, or a
+  Docker volume (`docker-compose.yml` already mounts one) the
+  backup persists across restarts and the bot reuses the
+  freshest session instead of re-logging in.
+
+## Less churn, human pacing
+
+- Scheduled MQTT listener restart floored at **6 hours** (the
+  shipped config says 1h; every restart is a fresh getSeqId
+  probe against Facebook). Explicit override:
+  `config.antiSuspend.mqttRestartMs`. The floor is logged at
+  startup; `/guard` shows the effective interval.
+- Command replies carry a **200–800ms random jitter** on top
+  of the existing typing delay (`utils.js` message send/reply
+  path, `zkFca` typing/sticker paths), so the account stops
+  answering on a fixed millisecond cadence. Disable with
+  `config.antiSuspend.humanDelay = false`. Defaults live in
+  code — `config.json` needs no edit.
+- Session guard probes stay classifier-only (HTTP cookie
+  probe, 30-minute cadence): the guard never attempts a login
+  itself.
+
+## `/uptime` tells the truth (`bot/login/zkSessionStatus.js`, new)
+
+- `statusAccountBot` is now one of `online` / `checkpoint` /
+  `recovery` / `can't login`, with `sessionState`,
+  `errorClass`, `nextRetryAt`, `retryInSeconds` and
+  `credentialPausedUntil` alongside. HTTP semantics unchanged
+  (200 online, 500 otherwise), so UptimeRobot keeps working —
+  and now sees *why* the bot is down and when it retries.
+- Before the first verified login, `/uptime` reports
+  `recovery`/`starting` instead of a false success. The
+  dashboard fallback and `autoUptime` logs distinguish
+  checkpoint from plain recovery; `/guard` shows the next
+  login attempt and any credential pause.
+
+## Account-trust advice (the part code cannot do)
+
+- Complete the bot account's profile (photo, cover, some
+  real friends added gradually) and enable **2FA**. A brand
+  new empty account on a datacenter IP is the highest-risk
+  combination.
+- Use the account normally for a few days (reactions, a post
+  or two) so it looks like a person, not a login machine.
+- Run the bot from **one host/IP only**; never run the same
+  cookie on two hosts at once, and avoid frequent
+  deploys/restarts — each one is a fresh login Facebook
+  notices.
+- When a checkpoint appears: approve "This was me" in the
+  Facebook app on the bot account, then restart once. Do not
+  keep redeploying into the checkpoint — v2.4.0 now waits
+  instead.
+
+## Docs / version
+
+- `README_ZK.md`: anti-suspend section updated (gentle
+  recovery, credential pause, session persistence, trust
+  advice, `antiSuspend` config keys).
+- Version bumped to 2.4.0 (`package.json`,
+  `package-lock.json`, `fb-chat-api/package.json`). No
+  dependency changes. `config.json`/`account.txt` untouched —
+  all new defaults live in code.
+
+## Tests
+
+- New `tests/zk-anti-suspend.test.js` (24 tests): class
+  ladders + independent counters, 4/hour cap deferral and
+  window slide, healthy reset keeping the attempt window,
+  checkpoint 6h pause (survives cycle reset, expires with
+  resume log, cleared by healthy), wrong-password/rate-limit
+  pauses, timeout not pausing, `noteCheckpoint`, atomic
+  persist + filtering, backup-preference matrix (newer /
+  invalid / empty / token / cookie-string / none), status
+  tracker values + retry timing, jitter bounds + disable
+  switch, utils reply pacing, MQTT restart floor/override,
+  `/uptime` payload surfacing, login wiring.
+- Updated `tests/zk-recovery.test.js` (5m/15m/30m/60m ladder;
+  post-recovery retry is cap-deferred) and
+  `tests/zk-credential-fallback.test.js` (persist wiring).
+
+## Unverified (needs live deploy)
+
+- Whether the gentler cadence + session reuse keeps the
+  current account out of `login_blocked` on Render's IP —
+  only time on the live host proves that. Watch `/uptime`
+  (`statusAccountBot`, `nextRetryAt`) and the
+  `[ZK Recovery]` / credential-pause log lines.
+- Backup preference on Render only helps within one instance
+  life (ephemeral disk); the full benefit needs a persistent
+  disk host.
+
+
+---
+
+# ZK Bot v2.3.9 — pending: reply-with-number approve (by ZK Zihad)
+
+ZK Zihad asked: after `_pending` shows the list, replying to that
+list message with just a number should approve that request.
+
+## `scripts/cmds/pending.js` (v1.1)
+
+- The pending list now registers an `onReply` handler using the
+  repo's GoatBot convention (`global.GoatBot.onReply` keyed by the
+  list message's ID, `commandName: "pending"`, `author` = the admin
+  who ran `_pending` — same pattern as `help.js`/`dhbc.js`).
+- List footer now says: "Reply diye number dao — approve hoye jabe
+  (reject korte: reject <number>)", with the direct
+  `approve/reject <number>` commands kept as fallback.
+- Reply grammar (`parseReplyAction`):
+  - bare number `1`–`10` → approve that entry
+  - `approve <n>` / `a <n>` → approve
+  - `reject <n>` / `r <n>` → reject
+  - anything else → ignored silently (unrelated chat on the list
+    message gets no bot reply)
+- Only the admin who created the list may act via reply. Another
+  user's number reply gets a short "Shudhu admin approve korte
+  parbe" denial; their unrelated replies stay silent. (The
+  handler's role-2 gate for `onReply` still applies first.)
+- Out-of-range numbers get a hint ("9 number e kono thread nai
+  (mot 3 ta)…") and the list stays active for a correct reply.
+- After a successful approve/reject via reply: confirmation is
+  sent, then the refreshed list (remaining requests, renumbered)
+  with a fresh `onReply` registration — or "Ar kono pending
+  request nai" when none remain. One active list per
+  thread+admin: a new list replaces the previous registration,
+  and direct `approve/reject` commands clear any stale list.
+- Expired lists (older than the 5-minute TTL) reply with an
+  expiry hint instead of acting on stale numbers. API errors are
+  classified as before and keep the list active for retry.
+
+## Docs / version
+
+- `README_ZK.md`: `/pending` row + file list updated.
+- Version bumped to 2.3.9 (`package.json`, `package-lock.json`,
+  `fb-chat-api/package.json`). No dependency changes.
+
+## Tests
+
+- `tests/zk-uptime-pending.test.js`: 9 new tests — reply grammar,
+  onReply registration + footer, single-active-list replacement,
+  bare-number approve with refresh/renumber, `reject <n>`,
+  last-request "none remain" + registration cleanup, non-owner
+  denial/silence, out-of-range hint, classified API error with
+  list kept active.
+- Full suite: **115/115 pass** (106 prior + 9 new); `node --check`
+  clean on all 231 JS files.
+
+## Unverified (needs live deploy)
+
+- Real Messenger reply-to-message flow against Facebook's current
+  backend (mock-tested only): admin replies "1" to the list in a
+  group and the request moves to the inbox, followed by the
+  refreshed list.
+
+
+---
+
+# ZK Bot v2.3.8 — uptime + pending commands (by ZK Zihad)
+
+User reported the `uptime` and `pending` command files were missing.
+Both are written from scratch (no code copied from other forks).
+
+## New commands
+
+- **`scripts/cmds/uptime.js`** — `_uptime` (aliases `_upt`, `_runtime`, role 0, category `info`):
+  bot runtime (d/h/m/s), start time in Asia/Dhaka, message latency
+  (`Date.now() - event.timestamp` when sane), Node version, RSS/heap
+  memory, platform/arch, CPU cores and 1/5/15m load average. No external APIs.
+- **`scripts/cmds/pending.js`** — `_pending` (alias `_pend`, role 2 bot admin,
+  category `owner` like `guard`):
+  - `_pending` lists up to 10 threads in the PENDING/OTHER folders
+    (name + participant count + folder tag).
+  - `_pending approve <n>` moves thread #n to the inbox;
+    `_pending reject <n>` moves it back to other.
+  - The last list is cached per sender for 5 minutes so numbers resolve
+    to the list the admin saw; the cache clears after an action.
+  - All API errors are classified (auth/checkpoint/network/rate-limit/unknown)
+    and replied plainly — the command never crashes the bot.
+
+## Adapter (`fb-chat-api/zkEngine.js`)
+
+- fca-nx already ships `getThreadList` and `handleMessageRequest`; the adapter
+  now wraps both (`api.getThreadList`, `api.handleMessageRequest`) so callers
+  get callback-or-promise duality and errors classified with `zkErrorClass`,
+  with auth/checkpoint failures marking the session dead (same as sendMessage).
+  Missing APIs reject with a classified error instead of throwing.
+- `pending.js` also promisifies defensively, so it works on the legacy
+  engine (`ZK_FCA_ENGINE=legacy`) unchanged.
+
+## Docs
+
+- `README_ZK.md`: command table + aliases + custom file list updated.
+- Help needs no change: categories come from each command's `config.category`
+  (`info` and `owner` already have emoji mappings in `help.js`).
+
+## Tests
+
+- `tests/zk-uptime-pending.test.js` (15 tests): uptime config/format/latency,
+  pending list/approve/reject/cache-TTL/error paths with a fake api, and the
+  two zkEngine wrappers (promise + callback, classified errors, missing API).
+- Full suite: see test run (all pass). `node --check` clean.
+
+## Unverified (needs live deploy)
+
+- Real PENDING/OTHER folder contents and `handleMessageRequest` moves on
+  Facebook's current backend (mock-tested only).
+- `_uptime` latency value in a real Messenger thread.
+
+
+---
+
+# ZK Bot v2.3.7 — stability fix (by ZK Zihad)
+
+## Live problem (Render, v2.3.6)
+
+The bot worked — commands executed, `_ping` replied — but the
+instance restarted every ~5 minutes: Render's health check on
+port 10000 timed out ("dial tcp ... i/o timeout while running
+your code"), with one earlier "Ran out of memory (used over
+512MB)" kill. Each restart meant ~35s offline. `_effect`
+replies also hit MQTT ack timeouts and fell back slowly.
+
+## Root causes found
+
+1. **`bot/autoUptime.js` pinged every 180 milliseconds.**
+   `setInterval(autoUptime, config.autoUptime.timeInterval)`
+   handed setInterval a value documented in *seconds* (180).
+   The bot self-pinged `/uptime` ~5.5×/s forever; every hit ran
+   the full dashboard middleware chain and — with
+   express-session's `saveUninitialized: true` — stored a new
+   session in the default MemoryStore. Unbounded session growth
+   + constant middleware work → memory climb to the 512MB kill
+   and an event loop too busy to answer Render's health check
+   (which rendered the dashboard home template on `/`).
+2. **Health checks were heavy and late.** Render checked `/`
+   (eta template render through session/passport/fileUpload
+   middleware), and the port only bound after the login flow
+   started the dashboard.
+3. **Canvas renders blocked the loop.** 900×520 cover cards
+   encoded synchronously as PNG; the first text render in a
+   process also pays a ~100–200ms fontconfig scan.
+4. **Slow send fallback.** fca-nx's MQTT send waits 18s for an
+   ack, soft-retries (≤25s), then falls back to HTTP — and the
+   ZK effect fallback re-entered that whole chain a second time.
+
+## Fixes
+
+- **`bot/healthServer.js` (new):** binds PORT at process start
+  (Goat.js, before login). `/healthz` answers a tiny JSON 200
+  with zero middleware; `/uptime` keeps its bot-status
+  semantics (200/500) via a small shim; everything else
+  delegates to the dashboard once it attaches. `render.yaml`
+  healthCheckPath and the Docker HEALTHCHECK now use
+  `/healthz`. Dashboard health routes are also registered
+  before session middleware for the standalone path, and
+  `saveUninitialized` is now `false`.
+- **`bot/autoUptime.js`:** interval computed in ms with a 300s
+  floor (config 180 → 300s), 10s request timeout, status logs
+  only on transitions (throttled to 1/min), single interval.
+- **`bot/watchdog.js` (new):** every 60s logs
+  `rss/heap/external MB + event-loop lag avg/max` (warns past
+  420MB RSS or 1000ms lag) and sweeps stale `onReply`/
+  `onReaction` entries (30min TTL, 1000-entry cap) plus the
+  Google-Drive file caches (newest 20 keys).
+- **Heap cap:** `NODE_OPTIONS=--max-old-space-size=384` in the
+  Dockerfile, `index.js` spawn env, and PM2 `node_args` — GC
+  runs before the 512MB platform kill.
+- **Canvas:** cover cards are 720×416 JPEG (was 900×520 PNG),
+  renders serialize through a 1-deep queue, draw phases yield
+  to the event loop, encode is async (callback form), and
+  canvas/fontconfig is warmed up at boot. Avatar frames use
+  async JPEG too. Cover temp files are `.jpg` now.
+- **Send reliability (`fb-chat-api/zkEngine.js`):** MQTT
+  known-disconnected → straight to HTTP (OldMessage); ack
+  timeout / network failure → ONE immediate HTTP attempt
+  (never a second MQTT chain); effect/sticker plain fallbacks
+  use HTTP when available; every send logs
+  `[ZK Send] via=mqtt|http|failed ms=… effect=… class=…`.
+  New `api.zkSendHttp()` for callers that already know MQTT
+  failed; `sendWithEffect`/`sendSticker` fallbacks and the
+  `_effect` command's last resort use it, so the user always
+  gets a reply.
+
+## Tests
+
+- `tests/zk-stability.test.js` (12 tests): healthz/uptime
+  semantics + delegation, healthz <50ms during cover renders
+  (after boot warmup), watchdog format/sweeps, autoUptime
+  interval math, ack-timeout → single HTTP fallback,
+  disconnected-MQTT → direct HTTP, zkSendHttp.
+- Full suite: 91/91 pass. `node --check`: 228 files clean.
+- Boot smoke (no cookie): health server listening at boot,
+  `/healthz` 200 in ~4ms, `/uptime` 200, dashboard attached,
+  WATCHDOG lines every interval (rss≈199MB, lagMax≈22ms
+  steady), waiting-mode retry line intact.
+
+## Unverified (needs the live deploy)
+
+- That the 5-minute restart loop is gone on Render (watch for
+  WATCHDOG lines staying flat and no health-check restarts).
+- `_effect` reply latency with the HTTP fallback path.
+- `/sing` cover cards at 720×416 JPEG in Messenger.
+
+
+---
+
+# ZK Bot v2.3.6 — Listener lifecycle fix (fca-nx engine)
+
+## Live symptom (v2.3.5 on Render)
+
+Login was fixed (`Logged in as: Zihad Bot`, `mqtt getSeqID ok`,
+`Session verified for messaging (probe OK)`, BOT_STARTED), but the
+listener looped forever: at every listen start fca-nx printed
+`mqtt stop requested` / `mqtt getSeqID skipped - ending` /
+`mqtt stopped`, ~90s later the adapter watchdog signalled
+`stop_listen`, login.js re-listened after 30s, same cycle, instance
+restart after cycles. No messages were ever received.
+
+## Root cause
+
+fca-nx ends its MQTT client **asynchronously**: `stopListening`
+sets an internal `_ending` flag, unsubscribes (up to 5s), ends the
+client, and only then resets `_ending`. A `listenMqtt` started
+while `_ending` is still true skips getSeqID
+(`mqtt getSeqID skipped - ending`) and — with `autoReconnect`
+forced off by the adapter (zkRecovery owns recovery) — never
+retries: the listener is silently dead.
+
+The v2.3.5 adapter raced that end in three ways:
+
+1. The verification probe stopped its listener on success, and the
+   adapter's stop resolved via a **5s guard** that fired before
+   fca-nx's end callback (its unsubscribe timeout is also 5s), so
+   login.js proceeded to `stopListening()` + `listenMqtt()` while
+   the probe's stop was still ending.
+2. `stopActive` was not idempotent: login.js's `stopListening()`
+   re-invoked fca-nx's `stopListening` on the already-stopping
+   emitter, re-setting `_ending` right as the real listen started.
+3. `zkListenMqtt` started the raw listener immediately without
+   waiting for any in-flight stop, and without stopping a previous
+   raw listener first.
+
+## Fix (`fb-chat-api/zkEngine.js`)
+
+- **Serialized lifecycle queue:** every raw fca-nx start/stop runs
+  through one promise queue. A stop resolves only when fca-nx's
+  own end callback fired (30s hard cap against a truly stuck
+  emitter), so a new listen can never begin while `_ending` is
+  still set.
+- **Generation guards:** each listen gets a generation; signals
+  from older generations are ignored, and a stop only tears down
+  its own generation. Stops are idempotent per generation.
+- **Probe handover:** `zkVerifyMessagingSession` no longer stops
+  its listener on success. The healthy probe listener is kept and
+  adopted by the main `listenMqtt` call (healthy signal + any
+  events buffered during the handover are replayed), removing the
+  stop/start race from the main flow entirely. The queued
+  stop→start path remains safe when login.js stops first.
+- **Watchdog:** before signalling `stop_listen`, the watchdog now
+  checks fca-nx's `api.isMqttConnected()` — a connected MQTT
+  client is treated as healthy (ready/`/t_ms` can lag the socket),
+  so a live listener is never watchdog-killed.
+- **Session-dead cleanup:** a session-dead signal now enqueues the
+  raw stop so zkRecovery's re-login never races teardown.
+- **Lifecycle logging:** `[ZK Listen]` lines for start queued /
+  raw listen started / healthy (via ready, event, or
+  watchdog-connected) / stop requested (with sanitised caller
+  frame) / stop completed / session-dead / adoption.
+
+Healthy criteria are unchanged in spirit — fca-nx `ready`
+(`/t_ms` sync), first normal event — plus the watchdog-connected
+check. Re-listen still happens only on real disconnect
+(`stop_listen` from login.js) or session-dead (zkRecovery
+re-login), with existing backoff semantics.
+
+## Tests
+
+- `tests/zk-engine.test.js`: 20/20 pass, including 5 new v2.3.6
+  lifecycle tests against a fake fca-nx that reproduces the
+  `_ending` poison (slow async end + getSeqID skip):
+  probe handover adoption + buffered-event replay, stop→listen
+  serialization (skipped=0), double-listen guard,
+  watchdog-connected healthy, session-dead raw-stop enqueue.
+- Full suite: **79/79 pass**. `node --check`: all files clean.
+- Boot smoke (no cookie): `GoatBot V2@2.3.6`, waiting mode,
+  dashboard `GET / → 200`, `GET /uptime → 200`.
+
+## Unverified (needs the live deploy)
+
+- That the Render listener now stays healthy and receives
+  messages: watch for `[ZK Listen] healthy gen=1 via=ready`,
+  `adopted probe listener`, and incoming message logs; the old
+  `mqtt getSeqID skipped - ending` + watchdog `stop_listen` cycle
+  should be gone.
+- Live effect animation and `/sing` host fallback (unchanged
+  from v2.3.5).
+
+`ZK_FCA_ENGINE=legacy` still rolls back to the bundled engine.
+
+
+---
+
+# ZK Bot v2.3.5 — probe/400 forensics + fca-nx engine swap
+
+By ZK Zihad. Live evidence addressed (Render, v2.3.4, after the
+Facebook login alert was approved in the app): failure unchanged —
+getSeqId probe `httpStatus=0 fbCode=none class=auth dtsgFound=no`,
+credential POSTs (mbasic + www) HTTP 400 at `/login/` with
+`checkpoint=no 2fa=no loginError=no`, `[m]` GET reaching
+`/home.php` 200 with c_user present, no BOT_STARTED/LISTEN.
+
+## What the 400 actually is (per the new markers)
+
+The v2.3.4 marker set could not distinguish three different
+Facebook answers that all look like "400, no checkpoint markers":
+
+1. **True checkpoint interstitial** — confirm-identity / suspicious
+   -login markers present. Approvable in the Facebook app.
+2. **Missing/invalid-field rejection** — the login form flow
+   changed under us (stale hidden fields such as lsd/jazoest).
+3. **Generic login rejection** — Facebook refuses the login POST
+   itself (e.g. a datacenter-IP login block). Nothing to approve
+   in the app; the fix is a fresh cookie or a different host IP.
+
+v2.3.5 markers now carry a sanitised `<title>` plus phrase flags
+(`confirmIdentity`, `loginApprovals`, `incorrect`, `tryAgain`,
+`rateLimit`, `suspicious`, `missingField`) and the classifier names
+the outcome: `success / two-factor / checkpoint / wrong-password /
+rate-limit / missing-field / login-rejected / unknown`. The live
+v2.3.4 response (400, every flag no) classifies as
+**login-rejected** — a generic rejection, not a checkpoint. The
+credential-fallback log line now says exactly that instead of
+implying an approvable checkpoint, and mbasic
+`login-rejected`/`missing-field` outcomes still get their one www
+attempt (wrong-password/2FA/rate-limit stop, to avoid hammering).
+
+## Probe forensics
+
+- `fb-chat-api/src/zkForensics.js` (new): sanitised title
+  extraction (token-like runs, emails, URLs, digit runs stripped),
+  phrase/page markers, safe error summaries, homepage + GraphQL
+  probe log lines. Flags only — never bodies, cookies or tokens.
+- Legacy engine: the homepage fetch outcome (status, final
+  pathname, loginForm/checkpoint/dtsgFound/loggedInMarkers) is
+  logged before `buildAPI`, and a thrown homepage request logs its
+  error class/name/message instead of a raw error dump.
+- Legacy getSeqId probe: the raw GraphQL response status/pathname
+  and markers are logged before parsing, and probe errors log
+  `errorClass/errorName/errorMessage` — `httpStatus=0` now comes
+  with the reason the request threw.
+
+## FCA engine swap: fca-nx 7.7.0 (default)
+
+The bundled fb-chat-api login/session flow is the aging part:
+handshake OK, messaging refused. v2.3.5 adds **fca-nx ^7.7.0**
+(npm, maintained fork) behind an adapter,
+`fb-chat-api/zkEngine.js`, selected with
+`ZK_FCA_ENGINE=legacy|nx` (**default nx**; invalid values fall
+back to legacy, and a fca-nx load failure on a host logs a
+sanitised summary and falls back to legacy instead of crashing).
+
+Preserved surface (commands and `bot/login/login.js` unchanged):
+
+- `login({ appState }, options, callback)` — appstate login via
+  fca-nx; the credential fallback in login.js is untouched (it
+  still produces an appstate, which the adapter then uses).
+  fca-nx's own credential auto-login is disabled
+  (`fca-config.json`: `autoLogin: false`, no apiServer, no
+  credentials), as are its auto-update, remote control and E2EE.
+- `api.zkVerifyMessagingSession()` — verifies through fca-nx's
+  own getSeqID + MQTT connect; healthy means the `/t_ms` sync was
+  received. Auth/checkpoint rejections gate startup exactly like
+  the legacy probe; timeouts are inconclusive network.
+- `api.listenMqtt(callback)` — fca-nx `ready` →
+  `{ type: "zk_listen_healthy" }`, `account_inactive` →
+  session-dead error (`zkSessionDead`, `zkErrorClass`,
+  `zkReason`), `stop_listen` → `stop_listen`; a 90s watchdog
+  emits `stop_listen` if the listener never becomes healthy so
+  login.js re-listen/recovery always engages. fca-nx internal
+  reconnect is forced off — `zkRecovery` (1m/3m/10m/30m) remains
+  the single recovery driver (`ZK_FCA_AUTO_RECONNECT=1` opts out).
+- `api.sendMessage(...)` — ZK effects map to fca-nx effects:
+  love→LOVE, gift→GIFT_WRAP, fire→FIRE, confetti→CELEBRATION.
+  **magic/sparkles has no fca-nx equivalent and sends plain**
+  (message preserved; legacy engine keeps the sparkles id).
+  Effect/sticker plain-send fallback and attachment size
+  pre-checks preserved; auth/checkpoint sends mark the session
+  dead for the guard.
+- `api.sendTypingIndicator(threadID, callback) -> end(cb)` —
+  legacy contract restored over fca-nx's typing API.
+- `api.getAppState()` normalised to the legacy key/value shape
+  (deduped); `api.httpPostFormData` aliased to fca-nx
+  `postFormData`; `api.stopListening/stopListeningAsync` always
+  present; login errors classified via `zkErrors` (new mappings:
+  `verification_required`/`login_blocked` → checkpoint,
+  `not_logged_in`/`auth_error` → auth, `login_in_progress` →
+  network).
+
+### Licensing note
+
+fca-nx is **AGPL-3.0-or-later**. ZK Bot uses it as an unmodified
+npm dependency for personal use; if the bot/repo is ever
+distributed or offered as a network service, AGPL obligations
+(source offer for the combined work) must be reviewed first. The
+repo itself remains private.
+
+### Install/hosting notes
+
+- `fca-nx@^7.7.0` added to `package.json` + lockfile. It pulls
+  mqtt ^5, sqlite3 ^6 and @signalapp/libsignal-client (nested;
+  prebuilt binaries on linux/x64 glibc, source-build fallback —
+  the Docker image already ships python3/make/g++).
+- fca-nx installs global unhandledRejection/uncaughtException
+  handlers that log-and-continue; noted here so a swallowed
+  crash in logs is not mistaken for ZK Bot behaviour.
+- First host build is the real install test (same caveat as
+  canvas/sqlite3 before it).
+
+## Preserved
+
+zkSanitize redaction on every new log line, zkRecovery backoff,
+dashboard PORT binding, all commands/events, cookie
+key-names-only logging, `config.json`/`account.txt` untouched.
+
+## Tests
+
+- New `tests/zk-engine.test.js` (15 tests, fake fca-nx injected):
+  engine selection + load-failure fallback, login classification,
+  listen mapping + zkRecovery drive, verification gating,
+  effect mapping/fallback, sticker fallback, typing contract,
+  getAppState normalisation.
+- `tests/zk-login-diagnostics.test.js` +7: bare-400 →
+  login-rejected, checkpoint/2FA/missing-field/rate-limit/
+  wrong-password 400 variants, title sanitisation, homepage and
+  probe-error forensics.
+- Full suite: see release verification (all green), `node
+  --check` clean across the tree, boot smoke in waiting mode.
+
+## Unverified (needs the live deploy)
+
+- Whether fca-nx's session flow is accepted for messaging from
+  the Render Ohio IP (the whole point of the swap) — watch for
+  `[ZK Probe]`/engine lines, `Session verified for messaging`,
+  BOT_STARTED, LISTEN_MQTT healthy.
+- Live effect animation (form wiring verified; Meta
+  client/server decides rendering), `/sing` download fallback on
+  host, Docker build with the new dependency tree.
+- If messaging is still refused: the v2.3.5 forensics name the
+  exact class; next levers are a fresh cookie export after
+  approval, account trust-building, or a residential-IP host.
+
+
+---
+
+# ZK Bot v2.3.4 — credential-login diagnostics + getSeqId probe audit
+
+Live problem (Render, v2.3.3): credential login failed
+`Credential login failed [unknown]` every cycle with no detail, and
+the messaging-session probe kept reporting 1357004 "Not logged in"
+even though the cookie login itself succeeded.
+
+## Credential-login diagnostics
+
+- New `bot/login/zkLoginDiagnostics.js`: every credential-login
+  response now logs one safe marker line — HTTP status, final URL
+  pathname (never the query string), and yes/no flags for
+  checkpoint / 2FA / login-error / save-device / c_user. Page
+  bodies, form values, cookies and credentials are never logged.
+- Classification strengthened: checkpoint / two-factor /
+  wrong-password are detected from markers; `[unknown]` only
+  remains when no marker matched. Wrong-password failures now log
+  a specific "check FB_EMAIL/FB_PASSWORD" line.
+- Second attempt path: if the mbasic flow fails unknown/checkpoint,
+  the www.facebook.com login flow runs once (same cycle/backoff
+  policy). Success on either path persists the fbstate and
+  continues the normal flow.
+- Phone-number identifiers pass through unchanged; logs show only
+  the identifier type (email/phone), never the value.
+- The m.facebook.com path (getFbstate1.js) attaches the same safe
+  markers to its errors and no longer propagates raw request
+  errors that could carry the credential form.
+
+## getSeqId probe audit (vs fca-nx 7.7.0, reference only)
+
+- **doc_id verdict: NOT stale.** Our probe uses doc_id
+  `3336396659757871` — the same one current fca-nx uses for the
+  identical `sync_sequence_id` GraphQL batch call.
+- Real gap found: `fb_dtsg` extraction only tried
+  `name="fb_dtsg" value="`, but current homepage markup ships the
+  token inside `DTSGInitData` script data. GraphQL posts (including
+  the probe) could carry an empty fb_dtsg, which Facebook answers
+  with 1357004 — masking a healthy session as refused. Extraction
+  now tries DTSGInitData / DTSGInitialData / input variants
+  (`utils.extractFbDtsg`, also used by refreshFb_dtsg) and logs
+  only whether a token was found.
+- Probe form: `av` falls back to the user ID for user accounts,
+  tags now `["INBOX", "PENDING", "OTHER"]`, fb_dtsg/jazoest carried
+  explicitly when known.
+- Probe failures log a safe diagnostic: HTTP status, Facebook
+  error code, error class, dtsgFound yes/no.
+- Error 1357032 ("Something went wrong") now classifies as
+  transient/network instead of unknown.
+
+## Tests
+
+- `tests/zk-login-diagnostics.test.js` (13 tests): marker
+  classification fixtures (checkpoint/2FA/wrong-password/
+  save-device/success/unknown), www-flow success with encpass,
+  checkpoint diagnostics without credential leakage, save-device
+  continuation, fb_dtsg extraction variants, probe form +
+  classification (1357004 auth / 1357032 network).
+- Full suite: 52/52 pass; `node --check` clean; boot smoke OK.
+
+## Unverified
+
+- Live Facebook behaviour from the host IP: whether the session is
+  accepted after the fb_dtsg fix and/or the www credential path is
+  the next host test. Success looks like `dtsgFound=yes` in the
+  probe diagnostic (or no probe failure at all), followed by
+  "Session verified for messaging" / BOT_STARTED lines. If the
+  probe still returns 1357004 with `dtsgFound=yes`, the refusal is
+  genuinely session/IP-side and the credential-login marker lines
+  will show exactly what Facebook returned.
+
+
+---
+
+# ZK Bot v2.3.3 — mbasic credential-login fix + log redaction (by ZK Zihad)
+
+Urgent fix for two live failures on Render (v2.3.2):
+
+1. The credential-login fallback never reached Facebook: it POSTed to
+   `https://mbasic.facebook.comundefined` (`ENOTFOUND`) because the old
+   obfuscated `loginMbasic` module string-concatenated an undefined form
+   action onto the host.
+2. **Security leak:** the raw request-promise error — including the login
+   form with the Facebook email and password in plaintext — was printed
+   into the hosting logs.
+
+## Changes
+
+- **`bot/login/loginMbasic.js` — rewritten from scratch** (the old
+  70 KB obfuscated/eval-packed module is gone). Plain fetch-based mbasic
+  login: parses the real login form (action + hidden `lsd`/`jazoest`/
+  `m_ts`/`li` fields), resolves the action with `new URL(action, base)`
+  and falls back to `/login/device-based/regular/login/` when the action
+  is missing/invalid/off-host — the POST URL is always a valid https
+  facebook.com URL. Manual redirects with a cookie jar; outcomes
+  classified as success (`c_user` → appstate), checkpoint, two-factor
+  (`approvals_code`, TOTP secret supported), wrong-password, unknown.
+  Errors are plain `Error` objects with a name and a safe message only.
+  Proxy note: the fetch login does not support proxies (the
+  m.facebook.com path already ran with the proxy first).
+- **`logger/zkSanitize.js` (new) + `logger/log.js`** — every log message
+  and error argument now passes through a sanitizer: registered secret
+  values (account email/password/2FA secret, including URL-encoded
+  forms) are scrubbed, credential patterns (`pass=`, `encpass=`, cookie
+  values, `access_token=`, `fb_dtsg`) are scrubbed even unregistered,
+  and `Error` objects are reduced to `Name: safe message` (+ primitive
+  code fields) — request options, form bodies, headers and response
+  payloads are never printed. Plain objects are shallow-summarised with
+  sensitive keys and appstate cookie values redacted.
+- **`bot/login/login.js`** — registers the account email/password/2FA
+  secret with the sanitizer (config + account.txt paths); the
+  `ACCOUNT INFO` line no longer prints the email; credential-path error
+  logs use `safeErrorMessage()`; the GBAN catch no longer `console.log`s
+  a raw error. Fallback policy unchanged: cookie path primary, one
+  credential attempt per recovery cycle, verification gate, backoff.
+- **`bot/login/getFbstate1.js`** — `LOGIN_FAILED` no longer attaches the
+  raw response (set-cookie headers/page bodies) to the error.
+- **`bot/login/handlerWhenListenHasError.js`** — mail/Telegram/Discord
+  error reports now carry only the sanitized one-line message instead
+  of raw error JSON/stack traces.
+- **`bot/login/loadScripts.js`** — script-load errors print sanitized.
+- **`package.json` / `package-lock.json`** — 2.3.3.
+
+## Action required (user)
+
+The v2.3.2 leak means the Facebook password may exist in earlier Render
+log history. **Change the bot account's Facebook password**, then update
+it wherever it is stored (Render `FB_PASSWORD` variable recommended —
+host Variables only, never commit). The repo stays private, but log
+history is the exposure here, so rotation is the safe move.
+
+## Verification
+
+- `node --test tests/zk-mbasic-login.test.js` — 16/16 pass (URL
+  resolution incl. the exact `...undefined` regression, form parsing,
+  classification, success/checkpoint/wrong-password/2FA flows with a
+  fake fetch, and redaction: request-promise-style errors, appstate
+  values, and live logger output contain no email/password/cookie).
+- Regression: `tests/zk-recovery.test.js` + `tests/zk-credential-fallback.test.js`
+  — 23/23 pass.
+- `node --check` on 220 JS files — 0 failures.
+- Boot smoke (no cookie/creds): waiting mode, dashboard `GET / → 200`,
+  `/uptime → 200`, "Will retry login in 10 minutes."
+
+## Unverified
+
+- Live credential login against real Facebook (needs the user's real
+  credentials on the host; by design never handled here). Facebook may
+  still checkpoint the host-IP login — the bot now classifies and logs
+  exactly that and keeps the cookie recovery loop running.
+- mbasic form shape can change; the parser tolerates missing actions
+  and extra hidden fields, but a wholesale mbasic redesign would need
+  a parser update.
+
+
+---
+
+# ZK Bot v2.3.2 — credential-login fallback (by ZK Zihad)
+
+## Problem
+
+On Render (v2.3.1), cookie login succeeds but Facebook refuses the
+session for messaging (`[auth]` session-not-accepted, getSeqId
+1357004) across repeated re-logins — and no login alert appears in
+the bot account's notifications to approve. The exported cookie's
+session is not honoured from the host's datacenter IP.
+
+## Fix
+
+- **Credential-login fallback**: when the cookie session is refused
+  for messaging with an auth/checkpoint class (post-login
+  verification gate or FCA login refusal), the bot now logs in with
+  email/password **from the host itself** via the existing
+  `getFbstate` flow (`getAppStateFromEmail`), establishing a fresh
+  session bound to the host IP. On success the fresh fbstate is
+  persisted to `account.txt` (existing refresh mechanism) and the
+  normal cookie login + verification flow re-runs.
+- **Credentials from env only**: `FB_EMAIL` + `FB_PASSWORD` host
+  Variables, applied by `zkEnv.js` into the runtime config at
+  startup. Both or neither; values are never logged. Never commit
+  them; use a spare alt account.
+- **No hot loops**: at most one credential attempt per recovery
+  cycle; the cycle resets on recovery re-login, waiting-mode retry,
+  verification success, or a healthy listen. Attempts are
+  time-boxed (120s).
+- **Checkpoint/2FA handling**: a checkpoint/2FA on the credential
+  login logs a clear "approve in the Facebook app" line and falls
+  back to the existing cookie recovery loop (1m → 3m → 10m → 30m
+  backoff unchanged).
+- Cookie path remains primary; all v2.3.1 behaviour (pre-check,
+  verification gate, recovery backoff, key-names-only logging,
+  dashboard binding) is preserved.
+- **Missing dependency fixed**: the upstream `loginMbasic.js`
+  fallback inside `getAppStateFromEmail` requires `request-promise`,
+  which was never declared — the credential path would have died
+  with `Cannot find module 'request-promise'` on the host. Declared
+  `request-promise@^4.2.6` (found by boot test).
+
+## Files
+
+- `bot/login/zkCredentialFallback.js` (new) — fallback policy
+- `bot/login/login.js` — wiring (verification + login-error paths)
+- `zkEnv.js` — `FB_EMAIL`/`FB_PASSWORD` env mapping
+- `.env.example`, `DEPLOY.md`, `RAILWAY_DEPLOY.md` — docs
+- `tests/zk-credential-fallback.test.js` (new) — 15 mock tests
+- `package.json` / `package-lock.json` — 2.3.2
+
+## Setup (optional)
+
+Set `FB_EMAIL` and `FB_PASSWORD` (bot alt account) in your hosting
+Variables (Railway/Render/Replit Secrets/VPS `.env`), then
+restart/redeploy. A checkpoint/2FA may still require approval in
+the Facebook app on the bot account.
+
+
+---
+
+# ZK Bot v2.3.1 — session-dead listener recovery
+
+Fixes the live v2.3.0 failure on Render: Facebook login succeeded and the
+bot declared itself started, but the session was then refused for
+messaging (`getSeqId` error 1357004 "Not logged in"). The listener stayed
+dead, no messages arrived, and no recovery ever ran.
+
+## Root cause
+
+- `getSeqId` threw the raw GraphQL errors array; `login.js` only matched
+  `error.error == "Not logged in"`, so the auth failure fell through to a
+  log-only branch.
+- With `autoReconnect: false` (shipped config), the FCA backoff path was
+  skipped entirely.
+- The old fallback probed a stale pre-login cookie string every 5s and
+  treated mbasic "valid" markers as proof messaging worked.
+
+## Changes
+
+- **Error classification** (`fb-chat-api/src/zkErrors.js`): 1357004 and
+  "session not accepted" classify as `auth`; GraphQL error arrays and
+  `extensions.code` are walked; new `isSessionDeadError()` helper.
+- **FCA listen path** (`fb-chat-api/src/listenMqtt.js`): auth/checkpoint
+  failures in `getSeqId` or MQTT now stop the dead listener and emit one
+  normalised session-dead signal (`zkSessionDead`) instead of retrying
+  with a refused session — regardless of `autoReconnect`. A successful
+  MQTT connect emits `zk_listen_healthy`. New
+  `api.zkVerifyMessagingSession()` runs the same getSeqId GraphQL probe
+  for post-login verification.
+- **Re-login recovery** (`bot/login/zkRecovery.js`, new): on a
+  session-dead signal, stops the listener and re-runs the full login
+  flow with the current (refreshed) fbstate, escalating backoff
+  1m → 3m → 10m → 30m, reset on a healthy listen. Single pending timer;
+  every step logged (classes/delays only, never cookie values).
+- **Post-login verification** (`bot/login/login.js`): after FCA login
+  succeeds, the messaging session is probed before the bot declares
+  itself started. Auth/checkpoint refusal logs a clear
+  login-alert/checkpoint message, keeps the dashboard/port bound, and
+  enters re-login recovery instead of a false "started" state.
+  Network-class probe failures do not block startup.
+- Transport `stop_listen` failures now re-listen once after 30s instead
+  of the old 5s stale-cookie probe loop.
+- Session guard behaviour unchanged (dead state still recorded for its
+  once-per-episode / 6h-capped admin alert).
+
+## Unverified
+
+- Live Messenger behaviour with a real account (recovery after the user
+  approves "This was me" still needs a host test).
+- Whether Facebook accepts the session after re-login from the same
+  datacenter IP depends on the account's checkpoint state; the bot now
+  logs exactly that and retries gently instead of sitting dead.
+
+
+---
+
+# ZK Bot v2.3.0 — Changelog (by ZK Zihad)
+
+## 🔐 Facebook login fix (false "cookie invalid")
+
+- **Root cause:** the old cookie pre-check (`bot/login/checkLiveCookie.js`)
+  used axios against mbasic and declared the cookie invalid whenever 3
+  markup markers were missing — and `login.js` then threw
+  `COOKIE_INVALID` **without ever attempting the real FCA login**. From
+  datacenter IPs (Render/Railway) Facebook often serves checkpoint or
+  login markup to mbasic, so structurally valid cookies were rejected
+  instantly.
+- **New classifier:** `checkLiveCookie` now uses global `fetch`, follows
+  redirects manually, and returns `{ status, detail }` with status one
+  of `valid` / `checkpoint` / `logged-out` / `unknown`
+  (`isLive()` kept for boolean callers).
+- **Login no longer gated:** `login.js` logs the pre-check classification
+  and the cookie key names (never values), then always attempts the real
+  FCA login. Checkpoint failures log a clear fix line (approve the
+  login alert / clear the checkpoint in the Facebook app, then redeploy).
+- **Retry backoff:** waiting-mode login retries escalate
+  10m → 20m → 40m → 60m (cap) on repeated cookie/checkpoint failures and
+  reset after a successful login.
+- **Session guard updated:** `zkFca.checkSessionLive` maps the classifier
+  to `checkpoint` / `auth` / `network` classes, so inconclusive probes
+  no longer look like dead sessions.
+- **`BOT_UA` env var:** override `facebookAccount.userAgent` from hosting
+  Variables so the bot can present the same user-agent the cookie was
+  exported from (fewer checkpoints). Documented in `.env.example` and
+  `DEPLOY.md`.
+
+## 🆕 New commands (original, no API keys)
+
+| Command | Kaj | Source |
+|---|---|---|
+| `/namaz [city]` | Prayer times + next prayer + Hijri date | Aladhan API |
+| `/quran [surah:ayah]` | Random or specific ayah, Arabic + Bangla | AlQuran Cloud |
+| `/lyrics <song> [- artist]` | Song lyrics (truncated if very long) | LRCLIB |
+| `/songinfo <song>` | Song info + cover art + 30s preview link | iTunes Search |
+
+All four were live-tested against their real APIs and mock-tested
+through `onStart`.
+
+## ✅ Verification
+
+- Classifier mock tests: valid / checkpoint / logged-out / unknown
+  fixtures all pass; live mbasic probe with a fake cookie returns a
+  classification instead of throwing.
+- `BOT_UA` bootstrap test: env value lands in
+  `config.facebookAccount.userAgent`.
+- Boot smoke (no cookie): waiting mode engages, dashboard binds PORT.
+- `node --check` clean across the tree.
+
+## ⚠️ Still unverified
+
+- Live Messenger login with a real account (needs the bot account's
+  checkpoint cleared and a fresh cookie; the pre-check can no longer
+  block it, but Facebook may still checkpoint datacenter IPs).
+- Effect animation remains Meta client/server-dependent.

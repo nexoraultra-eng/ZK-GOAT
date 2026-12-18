@@ -21,7 +21,7 @@ multi-pattern `fb_dtsg` extraction, GraphQL getSeqID doc
 send with HTTP `/messaging/send/` fallback, numeric text effects
 including magic=5, attachment upload, thread/user info, message
 requests, reactions, unsend, typing, and group actions). It covers
-the API surface ZK Bot actually calls; see `CHANGELOG_v2.5.0.md`
+the API surface ZK Bot actually calls; see `docs/CHANGELOG.md`
 for the inventory and known gaps.
 
 ZK stays **opt-in until live-proven**: mock tests cover login,
@@ -47,7 +47,7 @@ contract, normalised `getAppState()`, `httpPostFormData` alias,
 auto-update/auto-login/remote-control/E2EE are off
 (`fca-config.json`); recovery stays with `zkRecovery`.
 fca-nx is AGPL-3.0-or-later, used unmodified as an npm dependency.
-Details: `CHANGELOG_v2.3.5.md`, `CHANGELOG_v2.5.0.md`.
+Details: `docs/CHANGELOG.md`.
 
 ### ZK FCA modules (`zk-fca/`)
 

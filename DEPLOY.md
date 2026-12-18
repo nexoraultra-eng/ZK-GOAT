@@ -43,7 +43,7 @@ Full list + comment: `.env.example` file e ache.
 
 ## 1) Railway (phone diye, recommended beginner der jonno)
 
-📖 **Full Bangla phone guide: [RAILWAY_DEPLOY.md](RAILWAY_DEPLOY.md)**
+📖 **Full Bangla phone guide: [docs/RAILWAY_DEPLOY.md](docs/RAILWAY_DEPLOY.md)**
 
 Short version:
 1. GitHub e repo rakho (private holeo cholbe)
@@ -89,7 +89,7 @@ Bot er nijer auto-uptime-o on ache, tobe external ping-i reliable.
 
 ## 4) VPS (shobcheye stable)
 
-📖 **Full guide: [VPS_DEPLOY.md](VPS_DEPLOY.md)** — Node 20 install, PM2/systemd/Docker Compose, firewall, update procedure shoho.
+📖 **Full guide: [docs/VPS_DEPLOY.md](docs/VPS_DEPLOY.md)** — Node 20 install, PM2/systemd/Docker Compose, firewall, update procedure shoho.
 
 Short version:
 ```bash
@@ -103,7 +103,7 @@ sudo npm install -g pm2
 pm2 start ecosystem.config.js && pm2 save && pm2 startup
 ```
 
-Docker chaile: `docker compose up -d --build` (details VPS_DEPLOY.md te).
+Docker chaile: `docker compose up -d --build` (details docs/VPS_DEPLOY.md te).
 
 ---
 
