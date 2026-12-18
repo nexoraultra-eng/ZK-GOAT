@@ -50,6 +50,8 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 
 **v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **CHANGELOG_v2.6.0.md**
 
+**v2.7.1 — Bump (forward) command:** message e reply diye `_bump` dile forward hobe — target na dile bot admin er inbox e, `_bump <threadID>` dile oi thread e, `_bump all` (sudhu bot admin) bot er sob thread e (max 20, delay soho). Text, attachment ar sticker forward hoy; attachment na gele text + note jay. Cooldown: single 30s, all 5 min. Details: **CHANGELOG_v2.7.1.md**
+
 **v2.7.0 — Notun command batch:** 14 ta notun original command (author ZK Zihad): `noprefix` (prefix chara command on/off, group admin), `tiktok` (video download/search), `anisearch` (anime info + cover), `pinterest` (pin image search), `fact`, `joke`, `quote`, `define`, `currency`, `calc` (safe parser, eval nai), `qr`, `wallpaper`, `meme`, `aniwallpaper`. Shob external API live-test kora (TikWM, Kitsu, Pinterest public JSON, Dictionary, open.er-api, QRServer, Picsum, Meme API, nekos.best); attachment size check + link fallback ache. Details: **CHANGELOG_v2.7.0.md**
 
 ---
@@ -83,6 +85,7 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 | `/calc <expression>` | Safe math calculator |
 | `/qr <text/link>` | QR code image |
 | `/wallpaper [seed]` | Random HD wallpaper |
+| `/bump` (reply diye) | Message forward: admin / threadID / all (admin) |
 | `/meme` | Random SFW meme |
 | `/aniwallpaper [category]` | SFW anime image (waifu/neko/kitsune/husbando) |
 
@@ -189,6 +192,7 @@ scripts/cmds/wallpaper.js        — HD wallpaper (v2.7.0)
 scripts/cmds/meme.js             — SFW meme (v2.7.0)
 scripts/cmds/aniwallpaper.js     — SFW anime image (v2.7.0)
 scripts/cmds/assets/zkWeb.js     — web/API helper: fetch, download, attachment (v2.7.0)
+scripts/cmds/bump.js             — message forward: admin/thread/all (v2.7.1)
 scripts/cmds/assets/zkMedia.js  — song/video download engine
 scripts/cmds/assets/zkFca.js    — effects, stickers, cover card, session guard helpers
 scripts/events/zkSession.js     — auto session guard (30 min check)
