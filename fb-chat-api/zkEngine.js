@@ -719,12 +719,30 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	const rawSearchMusic = typeof api.searchMusic === "function" ? api.searchMusic : null;
 	const rawSendMusicSticker = typeof api.sendMusicSticker === "function" ? api.sendMusicSticker : null;
 
+	// v2.9.1: hard timeouts so a hung search/send can never
+	// leave _music silent (the command also guards, this
+	// protects every caller of the music surface).
+	function musicTimeout(promise, ms, label) {
+		return new Promise((resolve, reject) => {
+			const musicTimer = setTimeout(() => {
+				const err = new Error(`${label} timed out after ${ms}ms`);
+				err.zkErrorClass = "network";
+				err.code = "ZK_TIMEOUT";
+				reject(err);
+			}, ms);
+			Promise.resolve(promise).then(
+				(v) => { clearTimeout(musicTimer); resolve(v); },
+				(e) => { clearTimeout(musicTimer); reject(e); }
+			);
+		});
+	}
+
 	api.searchMusic = function (query, opts, callback) {
 		if (typeof opts === "function") {
 			callback = opts;
 			opts = {};
 		}
-		const promise = (async () => {
+		const promise = musicTimeout((async () => {
 			if (rawSearchMusic) return rawSearchMusic.call(api, query, opts || {});
 			const { searchMusicItunes } = require("./zk-fca/music");
 			const tracks = await searchMusicItunes(query, {
@@ -732,7 +750,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				fetchImpl: deps.fetchImpl || null
 			});
 			return { tracks, source: "itunes", rateLimited: false };
-		})();
+		})(), 10000, "Music search");
 		if (typeof callback === "function")
 			promise.then((v) => callback(null, v), (e) => callback(e));
 		return promise;
@@ -743,13 +761,23 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			callback = opts;
 			opts = {};
 		}
-		const promise = (async () => {
+		const promise = musicTimeout((async () => {
 			if (rawSendMusicSticker) return rawSendMusicSticker.call(api, track, threadID, opts || {});
 			const { buildMusicFallbackMessage } = require("./zk-fca/music");
 			const form = buildMusicFallbackMessage(track);
-			const result = await api.sendMessage(form, threadID, null, (opts && opts.replyToMessage) || null, opts && opts.isSingleUser);
-			return { ...result, via: "fallback" };
-		})();
+			try {
+				const result = await api.sendMessage(form, threadID, null, (opts && opts.replyToMessage) || null, opts && opts.isSingleUser);
+				return { ...result, via: "fallback" };
+			} catch (err) {
+				if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+				if (!form.attachment) throw err;
+				// Attachment (cover/preview URL) send failed —
+				// send the caption alone so the user still gets
+				// a reply instead of silence.
+				const result = await api.sendMessage({ body: form.body }, threadID, null, (opts && opts.replyToMessage) || null, opts && opts.isSingleUser);
+				return { ...result, via: "fallback-text" };
+			}
+		})(), 25000, "Music sticker send");
 		if (typeof callback === "function")
 			promise.then((v) => callback(null, v), (e) => callback(e));
 		return promise;

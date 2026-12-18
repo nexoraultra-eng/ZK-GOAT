@@ -15,6 +15,26 @@ const { fetchImageToTemp, sendWithAttachments, cleanupFiles } = require("./asset
 
 const LIST_TTL_MS = 5 * 60 * 1000;
 const MAX_LIST = 10;
+// v2.9.1: hard caps so _music always answers — a hung search
+// or send must end in a boxed error, never silence.
+const SEARCH_TIMEOUT_MS = 10000;
+const SEND_TIMEOUT_MS = 25000;
+const THUMB_TIMEOUT_MS = 8000;
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${ms}ms`);
+      err.zkErrorClass = "network";
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); }
+    );
+  });
+}
 
 function parseArgs(args) {
   const list = Array.isArray(args) ? [...args] : [];
@@ -70,22 +90,45 @@ async function searchTracks(api, query, limit) {
     err.zkErrorClass = "unknown";
     throw err;
   }
-  const result = await api.searchMusic(query, { limit });
+  const result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search");
   const tracks = result && Array.isArray(result.tracks) ? result.tracks : [];
   return { tracks, source: (result && result.source) || "itunes", rateLimited: Boolean(result && result.rateLimited) };
 }
 
 async function sendTrack({ api, message, event, track }) {
-  if (api && typeof api.sendMusicSticker === "function") {
-    return api.sendMusicSticker(track, event.threadID, { replyToMessage: event.messageID });
-  }
-  // Engine without the music surface: cover + preview send.
   const lines = [`🎤 ${track.artist}`];
   if (track.album) lines.push(`💿 ${track.album}`);
+  const caption = simpleBox(track.title, lines, "🎵");
+
+  if (api && typeof api.sendMusicSticker === "function") {
+    try {
+      return await withTimeout(
+        api.sendMusicSticker(track, event.threadID, { replyToMessage: event.messageID }),
+        SEND_TIMEOUT_MS,
+        "Music sticker send"
+      );
+    } catch (err) {
+      if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+      // v2.9.1: sticker/fallback send failed — a plain caption
+      // reply still beats silence. Only if that also fails do
+      // we surface the original error for the error box.
+      try {
+        return await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
+      } catch (_) {
+        throw err;
+      }
+    }
+  }
+  // Engine without the music surface: cover + preview send.
   const attachment = [track.coverUrl, track.previewUrl].filter(Boolean);
-  const form = { body: simpleBox(track.title, lines, "🎵") };
+  const form = { body: caption };
   if (attachment.length) form.attachment = attachment;
-  return message.reply(form);
+  try {
+    return await withTimeout(message.reply(form), SEND_TIMEOUT_MS, "Music send");
+  } catch (err) {
+    if (!attachment.length) throw err;
+    return withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
+  }
 }
 
 function registerListReply(sent, event, tracks) {
@@ -105,14 +148,20 @@ async function sendList({ api, message, event, tracks, query, source }) {
   const body = listBox(tracks, query, source);
   const files = [];
   try {
-    for (const track of tracks.slice(0, 5)) {
-      if (!track.coverUrl) continue;
-      try {
-        const file = await fetchImageToTemp(track.coverUrl, { label: "Music cover", prefix: "zkmusic" });
-        files.push(file.path || file);
-      } catch (_) {
-        /* thumbnails are best-effort */
-      }
+    // v2.9.1: thumbnails in parallel with a short cap — five
+    // sequential 60s downloads could delay the list for
+    // minutes and look like silence.
+    const thumbs = await Promise.allSettled(
+      tracks.slice(0, 5)
+        .filter((track) => track.coverUrl)
+        .map((track) => withTimeout(
+          fetchImageToTemp(track.coverUrl, { label: "Music cover", prefix: "zkmusic", timeoutMs: THUMB_TIMEOUT_MS }),
+          THUMB_TIMEOUT_MS + 2000,
+          "Music cover download"
+        ))
+    );
+    for (const thumb of thumbs) {
+      if (thumb.status === "fulfilled") files.push(thumb.value.path || thumb.value);
     }
     const sent = files.length
       ? await sendWithAttachments(message, body, files, { cleanupDelayMs: 4000 })
@@ -128,7 +177,7 @@ module.exports = {
   config: {
     name: "music",
     aliases: ["musicsticker", "ms"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
@@ -155,35 +204,61 @@ module.exports = {
       ], "🎵"));
     }
 
-    await withReactionFeedback({ message, api, event }, async () => {
-      let found;
+    // v2.9.1: _music must ALWAYS reply. Every path below ends
+    // in a send; if even the error box fails to send, one last
+    // plain-text attempt goes out before giving up.
+    let replied = false;
+    const replyOnce = async (form) => {
+      const sent = await message.reply(form);
+      replied = true;
+      return sent;
+    };
+    const replyError = async (err) => {
       try {
-        found = await searchTracks(api, query, count > 0 ? count : 5);
-      } catch (err) {
-        await message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌"));
-        throw err;
+        await replyOnce(simpleBox("Music Sticker", [errorHint(err)], "❌"));
+      } catch (_) {
+        /* the last-resort plain reply below still runs */
       }
-      const { tracks, source } = found;
-      if (!tracks.length) {
-        await message.reply(simpleBox("Music Sticker", [
-          `"${query}" name e kono gan paoa jayni.`,
-          "Onno spelling diye try koro."
-        ], "🔍"));
-        return;
-      }
-      if (count > 0) {
-        await sendList({ api, message, event, tracks, query, source });
-        return;
-      }
-      try {
-        await sendTrack({ api, message, event, track: tracks[0] });
-      } catch (err) {
-        await message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌"));
-        throw err;
-      }
-    }).catch(() => {
-      /* reaction feedback already marked ❌; error box sent */
-    });
+    };
+
+    try {
+      await withReactionFeedback({ message, api, event }, async () => {
+        let found;
+        try {
+          found = await searchTracks(api, query, count > 0 ? count : 5);
+        } catch (err) {
+          await replyError(err);
+          throw err;
+        }
+        const { tracks, source } = found;
+        if (!tracks.length) {
+          await replyOnce(simpleBox("Music Sticker", [
+            `"${query}" name e kono gan paoa jayni.`,
+            "Onno spelling diye try koro."
+          ], "🔍"));
+          return;
+        }
+        if (count > 0) {
+          await sendList({ api, message, event, tracks, query, source });
+          replied = true;
+          return;
+        }
+        try {
+          await sendTrack({ api, message, event, track: tracks[0] });
+          replied = true;
+        } catch (err) {
+          await replyError(err);
+          throw err;
+        }
+      });
+    } catch (_) {
+      /* reaction feedback already marked ❌ */
+    }
+    if (!replied) {
+      await message.reply(simpleBox("Music Sticker", [
+        "Music pathate somosya holo — ektu pore abar try koro."
+      ], "❌")).catch(() => {});
+    }
   },
 
   onReply: async function ({ event, message, Reply, api }) {
@@ -206,16 +281,28 @@ module.exports = {
       }
       return; // unrelated chat on the list message stays silent
     }
+    let replied = false;
     await withReactionFeedback({ message, api, event }, async () => {
       try {
         await sendTrack({ api, message, event, track: tracks[n - 1] });
+        replied = true;
       } catch (err) {
-        await message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌"));
+        await message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌"))
+          .then(() => { replied = true; })
+          .catch(() => {});
         throw err;
       }
     }).catch(() => {});
+    if (!replied) {
+      await message.reply(simpleBox("Music Sticker", [
+        "Music pathate somosya holo — ektu pore abar try koro."
+      ], "❌")).catch(() => {});
+    }
   },
 
   // Exported for tests
-  _test: { parseArgs, formatDuration, trackLine, listBox, errorHint, searchTracks, sendTrack, registerListReply }
+  _test: {
+    parseArgs, formatDuration, trackLine, listBox, errorHint, searchTracks, sendTrack, registerListReply,
+    withTimeout, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS
+  }
 };

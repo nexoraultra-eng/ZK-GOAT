@@ -440,6 +440,85 @@ test("music command: -c list registers reply; number reply sends chosen track", 
   assert.match(String(captured[0]), /kono gan nai/);
 });
 
+test("music command: hung search times out into an error reply, never silence (v2.9.1)", async () => {
+  const captured = [];
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
+  const api = {
+    searchMusic: () => new Promise(() => {}), // never settles
+    sendMusicSticker: async () => ({ messageID: "x" })
+  };
+  // Drive the command's own timeout quickly via withTimeout seam:
+  // searchTracks caps at SEARCH_TIMEOUT_MS, so race the whole
+  // onStart against a generous bound and assert a reply landed.
+  const started = Date.now();
+  await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
+  assert.ok(Date.now() - started < musicCmd._test.SEARCH_TIMEOUT_MS + 5000, "onStart returned after the search cap");
+  assert.ok(captured.length >= 1, "an error reply was sent");
+  assert.match(String(captured[0]), /Music Sticker/);
+  assert.deepEqual(reactions, ["⏳", "❌"]);
+});
+
+test("music command: failed sticker send falls back to caption reply (v2.9.1)", async () => {
+  const captured = [];
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
+  const api = {
+    searchMusic: async () => ({
+      tracks: [{ id: "1", title: "Mehbooba", artist: "Singer", coverUrl: "https://x/c.jpg", previewUrl: "" }],
+      source: "itunes"
+    }),
+    sendMusicSticker: async () => {
+      const err = new Error("attachment upload failed");
+      err.zkErrorClass = "network";
+      throw err;
+    }
+  };
+  await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
+  assert.ok(captured.length >= 1, "caption reply sent");
+  assert.match(String(captured[0]), /Mehbooba/);
+});
+
+test("music command: search failure still replies when the error box send fails once (v2.9.1)", async () => {
+  const captured = [];
+  const reactions = [];
+  let replyCalls = 0;
+  const message = mockMessage(captured, reactions);
+  const realReply = message.reply;
+  message.reply = async (form) => {
+    replyCalls += 1;
+    if (replyCalls === 1) throw new Error("send failed");
+    return realReply(form);
+  };
+  const api = {
+    searchMusic: async () => {
+      const err = new Error("boom");
+      err.zkErrorClass = "network";
+      throw err;
+    },
+    sendMusicSticker: async () => ({ messageID: "x" })
+  };
+  await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
+  assert.ok(replyCalls >= 2, "last-resort reply attempted");
+  assert.match(String(captured[0]), /Music Sticker/);
+});
+
+test("searchMusicItunes aborts a hung fetch with a network timeout (v2.9.1)", async () => {
+  const fetchImpl = (url, opts) => new Promise((resolve, reject) => {
+    if (opts && opts.signal) {
+      opts.signal.addEventListener("abort", () => {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    }
+  });
+  await assert.rejects(
+    musicEngine.searchMusicItunes("mehbooba", { limit: 5, fetchImpl, timeoutMs: 50 }),
+    (err) => err.zkErrorClass === "network" && err.code === "ZK_TIMEOUT"
+  );
+});
+
 test("music parseArgs handles -c forms", () => {
   assert.deepEqual(musicCmd._test.parseArgs(["-c", "5", "a", "b"]), { count: 5, query: "a b" });
   assert.deepEqual(musicCmd._test.parseArgs(["a", "b"]), { count: 0, query: "a b" });

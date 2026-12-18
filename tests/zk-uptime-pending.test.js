@@ -81,7 +81,7 @@ test("uptime: formatDuration covers d/h/m/s", () => {
 	assert.equal(f(-10), "0s");
 });
 
-test("uptime: report contains runtime, Dhaka start, node, memory, cpu, latency", async () => {
+test("uptime: compact report has runtime, Dhaka start, latency, cores, RAM, commands", async () => {
 	const message = fakeMessage();
 	await uptime.onStart({ event: EVENT, message });
 	// v2.8.0: the report goes out as an effect form ({ body, effect })
@@ -91,20 +91,30 @@ test("uptime: report contains runtime, Dhaka start, node, memory, cpu, latency",
 	assert.match(text, /ZK Bot Uptime/);
 	assert.match(text, /Running for: /);
 	assert.match(text, /Asia\/Dhaka/);
-	assert.match(text, /Node: v\d+/);
-	assert.match(text, /Memory: RSS [\d.]+ MB \| Heap [\d.]+ MB/);
+	assert.match(text, /Latency: \d+ms/);
 	assert.match(text, /CPU cores: \d+/);
-	assert.match(text, /Load avg \(1\/5\/15m\): /);
-	assert.match(text, /Message latency: \d+ms/);
+	assert.match(text, /RAM: [\d.]+ GB \/ [\d.]+ GB/);
+});
+
+test("uptime: compact report drops the system dump (v2.9.1)", () => {
+	const report = uptime._test.buildUptimeReport(EVENT, Date.now(), { commands: 96 });
+	assert.match(report, /Commands: 96/);
+	assert.doesNotMatch(report, /Node: v\d+/);
+	assert.doesNotMatch(report, /RSS/);
+	assert.doesNotMatch(report, /CPU threads/);
+	assert.doesNotMatch(report, /Load avg/);
+	assert.doesNotMatch(report, /Platform/);
+	assert.doesNotMatch(report, /Users:/);
+	assert.doesNotMatch(report, /Threads:/);
 });
 
 test("uptime: missing/stale timestamp shows n/a latency, never crashes", async () => {
 	const message = fakeMessage();
 	await uptime.onStart({ event: { senderID: "1" }, message });
 	const reply = message.replies[0];
-	assert.match(typeof reply === "string" ? reply : reply.body, /Message latency: n\/a/);
+	assert.match(typeof reply === "string" ? reply : reply.body, /Latency: n\/a/);
 	const report = uptime._test.buildUptimeReport({ timestamp: "not-a-number" });
-	assert.match(report, /Message latency: n\/a/);
+	assert.match(report, /Latency: n\/a/);
 });
 
 // ---------- pending ----------

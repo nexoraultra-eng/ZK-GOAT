@@ -121,7 +121,9 @@ function buildMusicFallbackMessage(track) {
   return form;
 }
 
-async function searchMusicItunes(query, { limit = 5, fetchImpl } = {}) {
+const ITUNES_TIMEOUT_MS = 8000;
+
+async function searchMusicItunes(query, { limit = 5, fetchImpl, timeoutMs = ITUNES_TIMEOUT_MS } = {}) {
   const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
   if (!fetchFn) {
     const err = new Error("fetch is not available for iTunes music search");
@@ -134,7 +136,30 @@ async function searchMusicItunes(query, { limit = 5, fetchImpl } = {}) {
     entity: "song",
     limit: String(Math.min(Math.max(Number(limit) || 5, 1), 25))
   }).toString()}`;
-  const res = await fetchFn(url, { headers: { "User-Agent": "ZKBot/2.8" } });
+  // v2.9.1: hard timeout — a hung iTunes request must never
+  // leave _music silent (the command wraps this too, but the
+  // abort also frees the socket).
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller && timeoutMs > 0
+    ? setTimeout(() => controller.abort(), timeoutMs)
+    : null;
+  let res;
+  try {
+    res = await fetchFn(url, {
+      headers: { "User-Agent": "ZKBot/2.8" },
+      signal: controller ? controller.signal : undefined
+    });
+  } catch (err) {
+    if (controller && controller.signal.aborted) {
+      const timeoutErr = new Error(`iTunes music search timed out after ${timeoutMs}ms`);
+      timeoutErr.zkErrorClass = "network";
+      timeoutErr.code = "ZK_TIMEOUT";
+      throw timeoutErr;
+    }
+    throw classifiedError(err);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (!res || !res.ok) {
     const err = new Error(`iTunes music search failed (HTTP ${res ? res.status : "no response"})`);
     err.zkErrorClass = res && res.status === 429 ? "rate-limit" : "network";
@@ -297,8 +322,24 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       throw err;
     }
     const form = buildMusicFallbackMessage(normalized);
-    const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
-    return { ...result, via: "fallback" };
+    try {
+      const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
+      return { ...result, via: "fallback" };
+    } catch (err) {
+      if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+      if (!form.attachment) throw err;
+      // v2.9.1: attachment send failed (bad cover/preview URL
+      // is the usual cause) — the caption alone must still go
+      // out so _music never ends in silence.
+      const result = await sender.sendMessage(
+        { body: form.body },
+        tid,
+        null,
+        opts.replyToMessage || null,
+        opts.isSingleUser
+      );
+      return { ...result, via: "fallback-text" };
+    }
   }
 
   function sendMusicSticker(track, threadID, opts, callback) {
@@ -323,5 +364,6 @@ module.exports = {
   buildMusicFallbackMessage,
   searchMusicItunes,
   extractFbTracks,
-  isRateLimited
+  isRateLimited,
+  ITUNES_TIMEOUT_MS
 };

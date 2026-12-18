@@ -233,21 +233,19 @@ test("authors: upstream NTKhang files keep their credit", () => {
 
 // ---------- custom commands reply in the tree-box style ----------
 
-test("uptime: report uses the tree box and keeps key facts", () => {
+test("uptime: compact report uses the tree box and keeps key facts", () => {
   const uptime = require(path.join(FORK, "scripts/cmds/uptime.js"));
   const text = uptime._test.buildUptimeReport({ timestamp: Date.now() - 120 }, Date.now(), {
-    commands: 85, users: 3, threads: 2
+    commands: 85
   });
   assert.match(text, /^┌───── ZK Bot Uptime ⬤/);
-  assert.match(text, /├───── RUNTIME ⬡/);
   assert.match(text, /│ Running for: /);
-  assert.match(text, /│ CPU: /);
+  assert.match(text, /│ Latency: /);
+  assert.match(text, /│ CPU cores: /);
   assert.match(text, /│ RAM: /);
-  assert.match(text, /│ Platform: /);
-  assert.match(text, /│ Node: v/);
   assert.match(text, /│ Commands: 85/);
-  assert.match(text, /│ Users: 3/);
-  assert.match(text, /│ Threads: 2/);
+  assert.doesNotMatch(text, /Platform/);
+  assert.doesNotMatch(text, /Node: v/);
   assert.match(text, /└──────────⬤$/);
 });
 

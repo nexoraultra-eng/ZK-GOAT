@@ -2,6 +2,27 @@
 
 All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
 
+## v2.9.1 — Compact uptime + _music always replies (2026-12-18)
+
+- `_uptime` is now a compact card: Running for, Started (Asia/Dhaka),
+  Latency, CPU cores, RAM used/total, Commands. Dropped CPU model,
+  threads, RSS/Heap, platform, Node, load average and Users/Threads
+  (ZK Zihad asked for the simple framed card). The random avatar
+  effect + reaction feedback on the reply are unchanged.
+- `_music` silence fix. Root causes: the iTunes search fetch had no
+  timeout (a hung request left the command waiting forever), the
+  sticker send had no timeout, and if the error-box reply itself
+  failed the error was swallowed with no reply at all. Now:
+  - iTunes search aborts after 8s; command-level search cap 10s,
+    send cap 25s (also enforced in the zkEngine music adapter).
+  - A failed cover/preview attachment send retries caption-only
+    (ZK FCA fallback and nx adapter), and a failed sticker send
+    falls back to a plain caption reply in the command.
+  - Every `_music` path ends in a reply: sticker, list, no-result
+    box, error box, or one last plain fallback message.
+  - `-c` list thumbnails download in parallel with an 8s cap
+    (was up to 5 × 60s sequential).
+
 
 ## v2.9.0 — Repo cleanup (2026-12-18)
 
