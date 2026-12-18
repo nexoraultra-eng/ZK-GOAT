@@ -313,13 +313,24 @@ function fallbackHelps(classified) {
   );
 }
 
+function logEffectInfo(text) {
+  try { global.utils?.log?.info("ZK FCA", text); } catch (_) {}
+}
+
 /**
  * Send a message with a Messenger effect. Falls back to a plain
  * message automatically if the effect send fails. (Transient network
  * retries happen inside fb-chat-api's sendMessage, so they are not
  * duplicated here.)
+ *
+ * Effects only animate on plain-text sends (fca-nx drops them on
+ * attachment/sticker/emoji/location sends). With an explicit
+ * attachment the attachment is sent plain and the effect is skipped
+ * (info log), unless the caller opts in with `effectFollowUp: true`
+ * — then a short follow-up text carries the effect after the
+ * attachment lands.
  */
-async function sendWithEffect({ api, message, event, body, effect, attachment }) {
+async function sendWithEffect({ api, message, event, body, effect, attachment, effectFollowUp, followUpBody }) {
   if (attachment) {
     const validation = zkErrors.validateAttachments(attachment);
     if (!validation.ok) {
@@ -330,27 +341,34 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
   }
 
   const resolved = resolveEffect(effect);
+  const engine = api && typeof api.zkEngine === "string" ? api.zkEngine : null;
   const form = { body };
   if (attachment) form.attachment = attachment;
-  if (resolved) {
+  const effectOnAttachment = Boolean(resolved && attachment);
+  if (resolved && !attachment) {
     form.effect = resolved.name;
     form.text_effect_id = resolved.id;
     form.text_effect_ids = [resolved.id];
-    // v2.8.0 avatar effects: attach the bot avatar image so
-    // the send looks like Messenger's animated avatar effect
-    // (ZK FCA's send layer does the same; an explicit caller
-    // attachment always wins). Body may be empty for avatar
-    // effects — the emoji keeps the message non-empty on
-    // engines that require one.
-    if (resolved.kind === "avatar" && !form.attachment) {
-      try {
-        const botID =
-          api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : "";
-        if (botID) {
-          form.attachment = `https://graph.facebook.com/${encodeURIComponent(String(botID))}/picture?type=large&width=720&height=720`;
+    if (resolved.kind === "avatar") {
+      // v2.8.0 avatar effects emulate Messenger's animated sender
+      // avatar. On nx the AVATAR_* effect is native and ZK FCA's
+      // send layer attaches the bot avatar itself — attaching the
+      // avatar image here would turn the send into an attachment
+      // send and nx would drop the effect ("not a plain text
+      // send"). Only legacy/unknown engines get the image attached
+      // at this layer. Body may be empty for avatar effects — the
+      // emoji keeps the message non-empty on engines that require
+      // one.
+      if (engine !== "nx" && engine !== "zk") {
+        try {
+          const botID =
+            api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : "";
+          if (botID) {
+            form.attachment = `https://graph.facebook.com/${encodeURIComponent(String(botID))}/picture?type=large&width=720&height=720`;
+          }
+        } catch (_) {
+          /* avatar image is best-effort */
         }
-      } catch (_) {
-        /* avatar image is best-effort */
       }
       if (!form.body) form.body = resolved.emoji || "";
     }
@@ -358,9 +376,32 @@ async function sendWithEffect({ api, message, event, body, effect, attachment })
 
   if (api && event?.threadID) await typingDelay(api, event.threadID, (body || "").length);
 
+  const sendForm = async (f) => {
+    if (message && typeof message.reply === "function") return await message.reply(f);
+    return await api.sendMessage(f, event.threadID, null, event.messageID);
+  };
+
   try {
-    if (message && typeof message.reply === "function") return await message.reply(form);
-    return await api.sendMessage(form, event.threadID, null, event.messageID);
+    const result = await sendForm(form);
+    if (effectOnAttachment) {
+      logEffectInfo(`[ZK Send] effect skipped (attachment send) effect=${resolved.name}`);
+      if (effectFollowUp) {
+        const followForm = {
+          body: followUpBody || resolved.emoji || body || "",
+          effect: resolved.name,
+          text_effect_id: resolved.id,
+          text_effect_ids: [resolved.id]
+        };
+        try {
+          await sendForm(followForm);
+        } catch (followErr) {
+          // The attachment already landed; a failed effect
+          // follow-up must not fail the command.
+          logEffectInfo(`[ZK Send] effect follow-up failed effect=${resolved.name} class=${tagErrorClass(followErr).class}`);
+        }
+      }
+    }
+    return result;
   } catch (err) {
     const classified = tagErrorClass(err);
     if (!resolved || !fallbackHelps(classified)) throw err;

@@ -137,7 +137,8 @@ function startMqttWsServer(behavior) {
 		const seen = { upgrades: [], packets: [], publishes: [] };
 		const wss = new WebSocketServer({
 			port: 0,
-			verifyClient: behavior.verifyClient
+			verifyClient: behavior.verifyClient,
+			handleProtocols: behavior.handleProtocols
 		});
 		wss.on("connection", (socket, req) => {
 			seen.upgrades.push({ headers: req.headers, url: req.url, protocol: socket.protocol });
@@ -192,7 +193,7 @@ function closeServer(wss) {
 	});
 }
 
-test("mqtt connect: real WS upgrade carries mqtt subprotocol, desktop UA, full cookie keys; CONNECT is 3.1.1", async () => {
+test("mqtt connect: real WS upgrade sends NO subprotocol, desktop UA, full cookie keys; CONNECT is 3.1.1", async () => {
 	const { wss, seen, port } = await startMqttWsServer({});
 	try {
 		const session = makeSession(MOBILE_UA);
@@ -206,7 +207,8 @@ test("mqtt connect: real WS upgrade carries mqtt subprotocol, desktop UA, full c
 		assert.ok(await waitFor(() => signals.some((s) => s && s.type === "ready")), `ready: ${JSON.stringify(signals)}`);
 		assert.equal(seen.upgrades.length, 1);
 		const upgrade = seen.upgrades[0];
-		assert.equal(upgrade.protocol, "mqtt", "3.1.1 subprotocol negotiated");
+		assert.equal(upgrade.headers["sec-websocket-protocol"], undefined, "no Sec-WebSocket-Protocol offered (edge-chat selects none)");
+		assert.equal(upgrade.protocol, "", "no subprotocol negotiated");
 		assert.equal(isMobileUserAgent(upgrade.headers["user-agent"]), false);
 		assert.equal(upgrade.headers.origin, "https://www.facebook.com");
 		assert.match(upgrade.headers.cookie || "", /c_user=111/);
@@ -229,11 +231,49 @@ test("mqtt connect: real WS upgrade carries mqtt subprotocol, desktop UA, full c
 
 		assert.ok(seen.publishes.some((p) => p.topic === "/messenger_sync_create_queue"));
 		const joined = logs.join("\n");
-		assert.ok(joined.includes("step=ws-open") && joined.includes("wsProtocol=mqtt"), joined);
+		assert.ok(joined.includes("step=ws-open") && joined.includes("wsProtocol=none"), joined);
+		assert.ok(joined.includes("subprotocol=none"), joined);
 		assert.ok(joined.includes("cookieKeys=") && joined.includes("presence"), joined);
 		assert.ok(joined.includes("ua=desktop-fallback"), joined);
 		assert.ok(joined.includes("step=connack") && joined.includes("returnCode=0"), joined);
 		assert.ok(!joined.includes("SECRET_XS_VALUE"), "cookie values never logged");
+		await listener.stopListeningAsync();
+	} finally {
+		await closeServer(wss);
+	}
+});
+
+test("mqtt connect: server selecting NO subprotocol completes handshake and reaches healthy (v2.8.7 regression)", async () => {
+	// Live edge-chat behavior: the server selects no
+	// Sec-WebSocket-Protocol. A client that offered "mqtt"
+	// aborts here with "Server sent no subprotocol" (1006);
+	// offering none must handshake, CONNECT (3.1.1), CONNACK,
+	// and go healthy on the /t_ms publish.
+	const { wss, seen, port } = await startMqttWsServer({
+		handleProtocols: () => false
+	});
+	try {
+		const session = makeSession(MOBILE_UA);
+		session.mqttEndpoint = `ws://127.0.0.1:${port}/chat?region=CLN`;
+		const logs = [];
+		const graphql = { getSeqID: async () => "777" };
+		const listener = createMqttListener(session, graphql, { log: (l) => logs.push(l) });
+		const signals = [];
+		listener.listen((err, event) => signals.push(err || event));
+
+		assert.ok(await waitFor(() => signals.some((s) => s && s.type === "ready")), `ready: ${JSON.stringify(signals)} logs: ${logs.join(" | ")}`);
+		assert.equal(listener.getState().healthy, true);
+		const upgrade = seen.upgrades[0];
+		assert.equal(upgrade.headers["sec-websocket-protocol"], undefined);
+		assert.equal(upgrade.protocol, "");
+		const connect = seen.packets.find((p) => p.cmd === "connect");
+		assert.ok(connect, "CONNECT received after no-subprotocol handshake");
+		assert.equal(connect.protocolId, "MQTT");
+		assert.equal(connect.protocolVersion, 4, "CONNECT still encodes MQTT 3.1.1");
+		const joined = logs.join("\n");
+		assert.ok(joined.includes("step=connack") && joined.includes("returnCode=0"), joined);
+		assert.ok(joined.includes("step=t_ms ok=yes"), joined);
+		assert.ok(!joined.includes("Server sent no subprotocol"), joined);
 		await listener.stopListeningAsync();
 	} finally {
 		await closeServer(wss);

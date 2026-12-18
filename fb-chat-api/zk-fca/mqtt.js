@@ -254,11 +254,15 @@ function cookieKeysOf(cookieHeader) {
  * MQTT CONNECT options for the edge-chat gateway.
  *
  * ZK v2.8.6 protocol fix: MQTT 3.1.1 ("MQTT", version 4). The
- * previous 3.1 settings (MQIsdp / 3) make mqtt.js offer the
- * WebSocket subprotocol "mqttv3.1" and encode a 3.1 CONNECT;
+ * previous 3.1 settings (MQIsdp / 3) encode a 3.1 CONNECT;
  * edge-chat closed every such generation immediately with no
  * CONNACK (live, same cookie the nx engine connected with).
- * 3.1.1 offers subprotocol "mqtt", matching the web client.
+ *
+ * ZK v2.8.7: the WS handshake must offer NO subprotocol —
+ * edge-chat selects none, and a client that offered one aborts
+ * ("Server sent no subprotocol"). The stream builder in
+ * defaultConnect passes an empty protocol list; these options
+ * only drive the MQTT 3.1.1 CONNECT encoding.
  *
  * wsOptions reproduce a browser WS upgrade from facebook.com:
  * Origin/Referer, desktop UA, Accept-Language, sec-fetch hints,
@@ -471,30 +475,39 @@ function createMqttListener(session, graphql, deps = {}) {
   function defaultConnect(endpoint, connectOptions, gen) {
     const mqtt = require("mqtt");
     // Custom stream builder so the raw ws socket's close code /
-    // upgrade status reach the diagnostics. Falls back to
-    // mqtt.connect (same options) if the pieces are unavailable.
-    try {
-      const WS = require("ws");
-      if (typeof mqtt.MqttClient === "function" && typeof WS.createWebSocketStream === "function") {
-        const streamBuilder = () => {
-          const socket = new WS(endpoint, ["mqtt"], connectOptions.wsOptions);
-          attachWsDiag(socket, gen);
-          const stream = WS.createWebSocketStream(socket);
-          socket.on("close", () => {
-            try {
-              stream.destroy();
-            } catch (_) {
-              /* stream already gone */
-            }
-          });
-          return stream;
-        };
-        return new mqtt.MqttClient(streamBuilder, connectOptions);
-      }
-    } catch (_) {
-      /* fall through to mqtt.connect */
+    // upgrade status reach the diagnostics.
+    //
+    // ZK v2.8.7 subprotocol fix: edge-chat does NOT negotiate a
+    // Sec-WebSocket-Protocol. Offering "mqtt" (what mqtt.js's own
+    // builder and our v2.8.6 builder did) makes the ws client
+    // abort the handshake with "Server sent no subprotocol"
+    // (live: wsCloseCode=1006, wsProtocol=none on every
+    // generation). Passing an EMPTY protocol list makes ws omit
+    // the Sec-WebSocket-Protocol header entirely, so a server
+    // that selects none completes the handshake. MQTT 3.1.1
+    // CONNECT encoding is unaffected (protocolId/protocolVersion
+    // in connectOptions still drive mqtt-packet).
+    const WS = require("ws");
+    if (typeof mqtt.MqttClient !== "function" || typeof WS.createWebSocketStream !== "function") {
+      const err = new Error("MQTT WebSocket transport unavailable (ws/MqttClient missing)");
+      err.zkErrorClass = "network";
+      err.code = "WS_TRANSPORT_UNAVAILABLE";
+      throw err;
     }
-    return mqtt.connect(endpoint, connectOptions);
+    const streamBuilder = () => {
+      const socket = new WS(endpoint, [], connectOptions.wsOptions);
+      attachWsDiag(socket, gen);
+      const stream = WS.createWebSocketStream(socket);
+      socket.on("close", () => {
+        try {
+          stream.destroy();
+        } catch (_) {
+          /* stream already gone */
+        }
+      });
+      return stream;
+    };
+    return new mqtt.MqttClient(streamBuilder, connectOptions);
   }
 
   function mqttConnectFn(gen) {
@@ -983,7 +996,7 @@ function createMqttListener(session, graphql, deps = {}) {
         diag(
           `mqtt step=connect-params ${endpointDiag(endpoint)} cookie=${cookie ? "yes" : "no"} ` +
           `cookieKeys=${keys.length ? keys.join(",") : "none"} ` +
-          `ua=${isMobileUserAgent(options().userAgent) ? "desktop-fallback" : "session"} subprotocol=mqtt protocol=mqtt311`
+          `ua=${isMobileUserAgent(options().userAgent) ? "desktop-fallback" : "session"} subprotocol=none protocol=mqtt311`
         );
         if (gen !== state.generation || state.stopped) return;
         const connect = mqttConnectFn(gen);

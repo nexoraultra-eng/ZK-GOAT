@@ -422,6 +422,24 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		};
 	};
 
+	// fca-nx only applies effects to plain-text sends (no sticker,
+	// emoji, location or attachment) and warns "effect ignored"
+	// otherwise. Mirror that rule here so the drop is deliberate
+	// and logged once at info level instead of warning per send.
+	function isPlainTextSend(out) {
+		return !out.sticker && !out.emoji && !out.location && !out.attachment;
+	}
+
+	// The auto-attached bot-avatar picture URL older send paths
+	// added for avatar effects. On nx it must not ride along: the
+	// AVATAR_* effect is native, and any attachment makes nx drop
+	// it. ZK FCA's send layer attaches its own avatar image.
+	function isAutoAvatarAttachment(attachment) {
+		const list = Array.isArray(attachment) ? attachment : [attachment];
+		return list.length > 0 && list.every((item) =>
+			typeof item === "string" && /^https:\/\/graph\.facebook\.com\/[^/]+\/picture(\?|$)/.test(item));
+	}
+
 	function normalizeOutgoing(msg) {
 		const source = typeof msg === "string" ? { body: msg } : (msg && typeof msg === "object" ? msg : { body: msg });
 		if (engineName === "zk") {
@@ -436,17 +454,32 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			}
 			// v2.8.0 avatar effects: ZK FCA's send layer attaches
 			// the bot avatar itself; keep the canonical effect
-			// name on the form so it can do so.
-			if (effectInfo && effectInfo.kind === "avatar") out.effect = effectInfo.name;
+			// name on the form so it can do so, and drop any
+			// auto-attached avatar picture so it attaches once.
+			if (effectInfo && effectInfo.kind === "avatar") {
+				out.effect = effectInfo.name;
+				if (out.attachment && isAutoAvatarAttachment(out.attachment)) delete out.attachment;
+			}
 			return {
 				out,
 				effectName: effectInfo ? effectInfo.name : effectId ? `zk-effect-${effectId}` : null,
 				effectId
 			};
 		}
-		const effectName = resolveNxEffect(source);
+		const resolvedEffect = resolveNxEffect(source);
 		const out = { ...source };
 		for (const key of LEGACY_EFFECT_KEYS) delete out[key];
+		let effectName = resolvedEffect;
+		if (effectName && effectName.startsWith("AVATAR_") && out.attachment && isAutoAvatarAttachment(out.attachment)) {
+			// Native avatar effect: the picture attachment would
+			// make this a non-plain send and nx would drop the
+			// effect — remove it so the effect animates.
+			delete out.attachment;
+		}
+		if (effectName && !isPlainTextSend(out)) {
+			log.info("sendMessage", `[ZK Send] effect skipped (non-plain send) effect=${effectName} (ZK Bot)`);
+			effectName = null;
+		}
 		if (effectName) out.effect = effectName;
 		else delete out.effect;
 		return { out, effectName };
