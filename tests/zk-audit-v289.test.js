@@ -243,15 +243,16 @@ test("music caption and image cards carry no footer branding", () => {
 	assert.ok(!avatar.includes('fillText("ZK Bot • by ZK Zihad"'));
 });
 
-test("gpt caps long answers, quran splits long ayahs, help chunks its list", () => {
+test("gpt caps long answers, quran splits long ayahs, help uses one two-column list", () => {
 	const gpt = fs.readFileSync(path.join(FORK, "scripts/cmds/gpt.js"), "utf8");
 	assert.ok(gpt.includes("MAX_ANSWER_CHARS = 3500"));
 	const quran = fs.readFileSync(path.join(FORK, "scripts/cmds/quran.js"), "utf8");
 	assert.ok(quran.includes("MAX_SINGLE_MESSAGE_CHARS"));
 	assert.ok(quran.includes("Split into two messages"));
 	const help = fs.readFileSync(path.join(FORK, "scripts/cmds/help.js"), "utf8");
-	assert.ok(help.includes("MAX_CHARS = 3500"));
-	assert.ok(help.includes("chunks.push"));
+	assert.ok(help.includes("MAX_HELP_LINE_WIDTH = 34"));
+	assert.ok(help.includes("formatCategoryRows"));
+	assert.ok(!help.includes("chunks.push"));
 });
 
 // ---------- 6. nx probe connected-socket rule ----------

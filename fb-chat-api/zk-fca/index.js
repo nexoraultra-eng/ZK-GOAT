@@ -297,7 +297,6 @@ function buildApi(session, deps = {}) {
 		},
 
 		sendMessage: sender.sendMessage,
-		bumpMessage: sender.bumpMessage,
 		OldMessage: sender.OldMessage,
 		zkSendHttp: sender.zkSendHttp,
 		sendTypingIndicator: sender.sendTypingIndicator,

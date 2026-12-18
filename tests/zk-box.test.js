@@ -147,16 +147,15 @@ async function runHelp(help, args, role) {
 test("help: list is one tree box grouped by category, role-filtered", async () => {
   const help = loadHelp(fakeHelpCommands());
   const text = await runHelp(help, [], 0);
-  assert.match(text, /^┌───── INFO ⬤/);
-  assert.match(text, /│ namaz/);
-  assert.match(text, /│ ping/);
-  assert.match(text, /├───── MEDIA ⬡\n│ sing/);
+  assert.match(text, /^╭─「 ZK Bot Help 」/);
+  assert.match(text, /├─ INFO ⬡\n│ namaz\s+ping/);
+  assert.match(text, /├─ MEDIA ⬡\n│ sing/);
   assert.doesNotMatch(text, /guard/); // role-2 command hidden from role 0
-  assert.match(text, /├─────────⬡\n│ » Currently, the bot has 3 commands that can be used\n└──────────⬤/);
+  assert.match(text, /╰─ Total: 3 commands$/);
 
   const adminText = await runHelp(help, [], 2);
-  assert.match(adminText, /├───── OWNER ⬡\n│ guard/);
-  assert.match(adminText, /Currently, the bot has 4 commands/);
+  assert.match(adminText, /├─ OWNER ⬡\n│ guard/);
+  assert.match(adminText, /╰─ Total: 4 commands$/);
 });
 
 test("help: list covers every real command file name", async () => {
@@ -179,9 +178,9 @@ test("help: list covers every real command file name", async () => {
   const help = loadHelp(commands);
   const text = await runHelp(help, [], 2);
   for (const name of commands.keys()) {
-    assert.ok(text.includes(`│ ${name}\n`) || text.endsWith(`│ ${name}`), `help list missing ${name}`);
+    assert.match(text, new RegExp(`(^|\\s)${name}(\\s|$)`, "m"), `help list missing ${name}`);
   }
-  assert.match(text, new RegExp(`Currently, the bot has ${commands.size} commands`));
+  assert.match(text, new RegExp(`╰─ Total: ${commands.size} commands$`));
 });
 
 test("help: command details use the tree box", async () => {

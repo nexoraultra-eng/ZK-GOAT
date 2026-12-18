@@ -86,7 +86,6 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 | `/calc <expression>` | Safe math calculator |
 | `/qr <text/link>` | QR code image |
 | `/wallpaper [seed]` | Random HD wallpaper |
-| `/bump [text]` (reply diye) | Reply kora message chat er niche bump kore |
 | `/meme` | Random SFW meme |
 | `/aniwallpaper [category]` | SFW anime image (waifu/neko/kitsune/husbando) |
 
@@ -194,7 +193,6 @@ scripts/cmds/wallpaper.js        — HD wallpaper (v2.7.0)
 scripts/cmds/meme.js             — SFW meme (v2.7.0)
 scripts/cmds/aniwallpaper.js     — SFW anime image (v2.7.0)
 scripts/cmds/assets/zkWeb.js     — web/API helper: fetch, download, attachment (v2.7.0)
-scripts/cmds/bump.js             — message forward: admin/thread/all (v2.7.1)
 scripts/cmds/assets/zkMedia.js  — song/video download engine
 scripts/cmds/assets/zkFca.js    — effects, stickers, cover card, session guard helpers
 scripts/events/zkSession.js     — auto session guard (30 min check)

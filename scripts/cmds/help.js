@@ -1,10 +1,45 @@
 const { getPrefix } = global.utils;
 const { commands, aliases } = global.GoatBot;
 
+const MAX_HELP_LINE_WIDTH = 34;
+
+// Two commands per line, left column padded to the category's
+// longest name + 2 spaces. If a pair would exceed the mobile
+// width cap, the longer name moves left; if it still cannot
+// fit, the pair falls back to two single lines.
+function formatCategoryRows(names) {
+	const list = [...names].sort();
+	const longest = list.reduce((max, name) => Math.max(max, name.length), 0);
+	const leftWidth = longest + 2;
+	const rows = [];
+
+	for (let i = 0; i < list.length; i += 2) {
+		let left = list[i];
+		let right = list[i + 1];
+		if (!right) {
+			rows.push(`│ ${left}`);
+			continue;
+		}
+
+		let line = `│ ${left.padEnd(leftWidth)}${right}`;
+		if (line.length > MAX_HELP_LINE_WIDTH && right.length > left.length) {
+			[left, right] = [right, left];
+			line = `│ ${left.padEnd(leftWidth)}${right}`;
+		}
+		if (line.length > MAX_HELP_LINE_WIDTH) {
+			rows.push(`│ ${left}`, `│ ${right}`);
+		}
+		else {
+			rows.push(line);
+		}
+	}
+	return rows;
+}
+
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.0",
+		version: "2.1",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -35,38 +70,16 @@ module.exports = {
 
 			let total = 0;
 			const catNames = Object.keys(categories).sort();
+			const lines = ["╭─「 ZK Bot Help 」"];
 
-			// v2.8.9: build one block per category, then pack blocks
-			// into messages of at most ~3500 chars so the list stays
-			// sendable as the command count grows (200-300 target).
-			const blocks = catNames.map((cat) => {
+			for (const cat of catNames) {
 				const list = categories[cat].sort();
 				total += list.length;
-				return { cat, lines: list.map((name) => `│ ${name}\n`) };
-			});
-			const footer = `├─────────⬡\n│ » Currently, the bot has ${total} commands that can be used\n└──────────⬤`;
-			const MAX_CHARS = 3500;
-			const chunks = [];
-			let current = "";
-			for (const block of blocks) {
-				const header = current === "" && chunks.length === 0
-					? `┌───── ${block.cat} ⬤\n`
-					: `├───── ${block.cat} ⬡\n`;
-				const blockText = header + block.lines.join("");
-				if (current && (current + blockText + footer).length > MAX_CHARS) {
-					chunks.push(current + `└──────────⬤`);
-					current = `┌───── ${block.cat} ⬤\n` + block.lines.join("");
-				}
-				else {
-					current += blockText;
-				}
+				lines.push(`├─ ${cat} ⬡`, ...formatCategoryRows(list));
 			}
-			chunks.push(current + footer);
+			lines.push(`╰─ Total: ${total} command${total === 1 ? "" : "s"}`);
 
-			let last;
-			for (const chunk of chunks)
-				last = await message.reply(chunk);
-			return last;
+			return message.reply(lines.join("\n"));
 		}
 
 		// ===== নির্দিষ্ট কমান্ডের ডিটেইলস =====
@@ -102,5 +115,7 @@ module.exports = {
 			`└──────────⬤`;
 
 		return message.reply(msg);
-	}
+	},
+
+	_test: { formatCategoryRows, MAX_HELP_LINE_WIDTH }
 };

@@ -939,22 +939,39 @@ function qualityHeight(label) {
 // can estimate the download size before probing.
 function pickPipedVideoPair(data, opts = {}) {
   const maxHeight = opts.maxHeight ?? 720;
-  const videos = (Array.isArray(data?.videoStreams) ? data.videoStreams : [])
+  const allVideos = (Array.isArray(data?.videoStreams) ? data.videoStreams : [])
     .filter((s) => s?.url && s.videoOnly && /video\/mp4/i.test(s.mimeType || ""))
-    .map((s) => ({ ...s, height: qualityHeight(s.quality) }))
-    .filter((s) => s.height && s.height <= maxHeight)
+    .map((s) => ({ ...s, height: qualityHeight(s.quality) }));
+  const allAudios = (Array.isArray(data?.audioStreams) ? data.audioStreams : [])
+    .filter((s) => s?.url)
+    .sort((a, b) => {
+      const mp4a = (s) => (/audio\/mp4|mp4a/i.test(`${s.mimeType || ""} ${s.codec || ""}`) ? 0 : 1);
+      return mp4a(a) - mp4a(b) || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+    });
+  // Strict pass (unchanged legacy behaviour): known height ≤ cap
+  // + mp4a audio. Relaxed pass (v2.9.27): an unparseable quality
+  // label or an opus-only audio list must not zero out the whole
+  // source — the mux re-encodes non-AAC audio, and an unknown
+  // height is still a downloadable video.
+  const strictVideos = allVideos.filter((s) => s.height && s.height <= maxHeight)
     .sort((a, b) => b.height - a.height);
-  const audios = (Array.isArray(data?.audioStreams) ? data.audioStreams : [])
-    .filter((s) => s?.url && /audio\/mp4|mp4a/i.test(`${s.mimeType || ""} ${s.codec || ""}`))
-    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+  const strictAudios = allAudios.filter((s) => /audio\/mp4|mp4a/i.test(`${s.mimeType || ""} ${s.codec || ""}`));
+  let videos = strictVideos;
+  let audios = strictAudios;
+  if (!videos.length || !audios.length) {
+    videos = allVideos
+      .filter((s) => !s.height || s.height <= maxHeight)
+      .sort((a, b) => (b.height || 0) - (a.height || 0));
+    audios = allAudios;
+  }
   if (!videos.length || !audios.length) return null;
   return {
     videoUrl: videos[0].url,
     audioUrl: audios[0].url,
-    height: videos[0].height,
+    height: videos[0].height || 0,
     videoBitrate: Number(videos[0].bitrate) || 0,
     audioBitrate: Number(audios[0].bitrate) || 0,
-    format: `video/mp4 ${videos[0].quality} + audio/mp4 (muxed)`
+    format: `video/mp4 ${videos[0].quality || (videos[0].height ? videos[0].height + "p" : "?")} + audio/mp4 (muxed)`
   };
 }
 
@@ -964,22 +981,42 @@ function pickPipedVideoPair(data, opts = {}) {
 function pickInvidiousVideoPair(data, opts = {}) {
   const maxHeight = opts.maxHeight ?? 720;
   const adapt = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
-  const videos = adapt
-    .filter((f) => f?.url && /^video\/mp4/i.test(f.type || "") && /avc1/i.test(f.type || ""))
-    .map((f) => ({ ...f, height: qualityHeight(f.qualityLabel || f.resolution) }))
-    .filter((f) => f.height && f.height <= maxHeight)
+  const allVideos = adapt
+    .filter((f) => f?.url && /^video\/mp4/i.test(f.type || ""))
+    .map((f) => ({ ...f, height: qualityHeight(f.qualityLabel || f.resolution) }));
+  const allAudios = adapt
+    .filter((f) => f?.url && /^audio\//i.test(f.type || ""))
+    .sort((a, b) => {
+      const mp4 = (f) => (/^audio\/mp4/i.test(f.type || "") ? 0 : 1);
+      return mp4(a) - mp4(b) || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+    });
+  // Strict pass (unchanged legacy behaviour): avc1 + known height
+  // ≤ cap + audio/mp4. Relaxed pass (v2.9.27): any mp4 video
+  // (avc preferred by sort) and any audio — a non-avc or
+  // height-less format still beats zero candidates.
+  const strictVideos = allVideos
+    .filter((f) => /avc1/i.test(f.type || "") && f.height && f.height <= maxHeight)
     .sort((a, b) => b.height - a.height);
-  const audios = adapt
-    .filter((f) => f?.url && /^audio\/mp4/i.test(f.type || ""))
-    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+  const strictAudios = allAudios.filter((f) => /^audio\/mp4/i.test(f.type || ""));
+  let videos = strictVideos;
+  let audios = strictAudios;
+  if (!videos.length || !audios.length) {
+    videos = allVideos
+      .filter((f) => !f.height || f.height <= maxHeight)
+      .sort((a, b) => {
+        const avc = (f) => (/avc1/i.test(f.type || "") ? 0 : 1);
+        return avc(a) - avc(b) || (b.height || 0) - (a.height || 0);
+      });
+    audios = allAudios;
+  }
   if (!videos.length || !audios.length) return null;
   return {
     videoUrl: videos[0].url,
     audioUrl: audios[0].url,
-    height: videos[0].height,
+    height: videos[0].height || 0,
     videoBitrate: Number(videos[0].bitrate) || 0,
     audioBitrate: Number(audios[0].bitrate) || 0,
-    format: `video/mp4 ${videos[0].qualityLabel || videos[0].height + "p"} + audio/mp4 (muxed)`
+    format: `video/mp4 ${videos[0].qualityLabel || (videos[0].height ? videos[0].height + "p" : "?")} + audio/mp4 (muxed)`
   };
 }
 
@@ -1485,25 +1522,43 @@ async function raceCobalt(videoId, type, dest, deps = {}) {
 // a failed download re-resolves with the NEXT client (fresh
 // signed URLs) instead of giving up on the source.
 const INNERTUBE_CLIENTS = ["VISIONOS", "ANDROID_VR", "MWEB", "ANDROID"];
-let innertubeClientPromise = null;
+// v2.9.27: cache the Innertube.create promise per client type.
+// The old code cached only VISIONOS; every ANDROID_VR/MWEB/
+// ANDROID resolve re-ran Innertube.create, whose player fetch +
+// JS evaluation is seconds of synchronous CPU on the 0.5-CPU
+// host — repeated across the fast path, the race and the
+// fallback in one download, it stacked into the 19-28s
+// event-loop blocks seen live.
+const innertubeClientPromises = new Map();
 
 async function getInnertubeClient(clientType = "VISIONOS", deps = {}) {
   if (deps.innertubeClient) return deps.innertubeClient;
-  if (clientType !== "VISIONOS") {
-    const { Innertube } = require("youtubei.js");
-    return Innertube.create({ client_type: clientType, retrieve_player: true });
-  }
-  if (!innertubeClientPromise) {
-    innertubeClientPromise = (async () => {
+  if (!innertubeClientPromises.has(clientType)) {
+    const promise = (async () => {
       const { Innertube } = require("youtubei.js");
-      return Innertube.create({ client_type: "VISIONOS", retrieve_player: true });
+      return Innertube.create({ client_type: clientType, retrieve_player: true });
     })().catch((err) => {
-      innertubeClientPromise = null;
+      innertubeClientPromises.delete(clientType);
       throw err;
     });
+    innertubeClientPromises.set(clientType, promise);
   }
-  return innertubeClientPromise;
+  return innertubeClientPromises.get(clientType);
 }
+
+// Bound one async step so a hung player fetch / getBasicInfo
+// fails with a named timeout instead of silently eating the
+// whole resolve budget (v2.9.27).
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timeout`)), ms))
+  ]);
+}
+
+// Yield to the event loop between synchronous decipher calls
+// so timers and network callbacks keep firing on slow hosts.
+const yieldLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 async function decipherFormat(format, player) {
   if (format.url && !format.signature_cipher && !format.cipher) return format.url;
@@ -1558,8 +1613,22 @@ async function innertubeResolveWithClient(client, videoId, type) {
     videoShortlist.push(f);
     if (videoShortlist.length >= 4) break;
   }
-  const muxed = await Promise.all(rawMuxed.map(normalize));
-  const adaptive = await Promise.all([...videoShortlist, ...audioShortlist].map(normalize));
+  // v2.9.27: decipher sequentially with event-loop yields.
+  // decipher() runs player JS synchronously; Promise.all over
+  // the shortlist still ran every decipher back-to-back in one
+  // microtask chain, starving timers/network for seconds on
+  // the 0.5-CPU host (live watchdog blocks of 19-28s during
+  // the legacy race, which shares this resolve).
+  const normalizeAll = async (formats) => {
+    const out = [];
+    for (const f of formats) {
+      out.push(await normalize(f));
+      await yieldLoop();
+    }
+    return out;
+  };
+  const muxed = await normalizeAll(rawMuxed);
+  const adaptive = await normalizeAll([...videoShortlist, ...audioShortlist]);
   const candidates = pickInnertubeCandidates({ muxed, adaptive }, type);
   if (!candidates.length) throw new Error("No suitable format found");
   return {
@@ -1877,27 +1946,35 @@ async function ytDlpAttempt(videoId, type, dest, deps, { client, timeoutMs, heig
 }
 
 async function downloadViaYtDlp(videoId, type, dest, deps = {}) {
-  const rotation = deps.ytDlpClients || YTDLP_CLIENT_ROTATION;
-  const timeoutMs = deps.ytDlpTimeoutMs ?? YTDLP_TIMEOUT_MS[type] ?? YTDLP_TIMEOUT_MS.video;
-  let lastErr;
-  for (const client of rotation) {
-    if (deps.signal?.aborted) break;
-    try {
-      return await ytDlpAttempt(videoId, type, dest, deps, { client, timeoutMs });
-    } catch (err) {
-      lastErr = err;
-      // Missing binary never recovers inside the rotation.
-      if (/yt-dlp not available/i.test(String(err?.message || err))) break;
+  // v2.9.27: yt-dlp's EJS challenge solving runs a node
+  // subprocess that saturates the 0.5-CPU host; serialize it
+  // through the heavy queue (as the fast path already did) so
+  // it never stacks with an ffmpeg mux or collage render —
+  // the stacking is what produced the 19-28s watchdog blocks
+  // during the legacy race/fallback.
+  return zkHeavy.runHeavy("yt-dlp", async () => {
+    const rotation = deps.ytDlpClients || YTDLP_CLIENT_ROTATION;
+    const timeoutMs = deps.ytDlpTimeoutMs ?? YTDLP_TIMEOUT_MS[type] ?? YTDLP_TIMEOUT_MS.video;
+    let lastErr;
+    for (const client of rotation) {
+      if (deps.signal?.aborted) break;
+      try {
+        return await ytDlpAttempt(videoId, type, dest, deps, { client, timeoutMs });
+      } catch (err) {
+        lastErr = err;
+        // Missing binary never recovers inside the rotation.
+        if (/yt-dlp not available/i.test(String(err?.message || err))) break;
+      }
     }
-  }
-  throw lastErr || new Error("yt-dlp download failed");
+    throw lastErr || new Error("yt-dlp download failed");
+  });
 }
 
 // yt-dlp racer: default clients only, bounded by the race
 // clock. The sequential fallback walks the full rotation.
 async function raceYtDlp(videoId, type, dest, deps = {}) {
   const timeoutMs = deps.ytDlpTimeoutMs ?? deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio;
-  return ytDlpAttempt(videoId, type, dest, deps, { client: null, timeoutMs });
+  return zkHeavy.runHeavy("yt-dlp", () => ytDlpAttempt(videoId, type, dest, deps, { client: null, timeoutMs }));
 }
 
 // v2.9.22: yt-dlp format dump for the fast-video probe. -J
@@ -1922,11 +1999,15 @@ function buildYtDlpDumpArgs({ videoId, client = null }) {
 async function ytDlpDump(videoId, deps = {}) {
   if (deps.ytDlpDump) return deps.ytDlpDump(videoId);
   const args = buildYtDlpDumpArgs({ videoId, client: deps.ytDlpClient ?? null });
-  const { stdout } = await runYtDlpOnce(args, {
+  // v2.9.27: the dump spawns the same EJS-solving subprocess
+  // as a download; heavy-queue it so resolve-time CPU work
+  // cannot stack with a mux/collage and starve the other
+  // resolvers' timers.
+  const { stdout } = await zkHeavy.runHeavy("yt-dlp-dump", () => runYtDlpOnce(args, {
     timeoutMs: deps.ytDlpDumpTimeoutMs ?? 15000,
     signal: deps.signal,
     deps
-  });
+  }));
   const start = String(stdout || "").indexOf("{");
   if (start === -1) throw new Error("yt-dlp returned no format data");
   return JSON.parse(String(stdout).slice(start));
@@ -2482,7 +2563,13 @@ const FAST_PROBE_BYTES = 1536 * 1024; // 1.5MB throughput probe
 const FAST_AUDIO_PROBE_BYTES = 256 * 1024;
 const FAST_PROBE_TIMEOUT_MS = 6000;
 const FAST_PROBE_CONCURRENCY = 3;
-const FAST_RESOLVE_DEADLINE_MS = 12000;
+const FAST_RESOLVE_DEADLINE_MS = 20000;
+// v2.9.27: when the soft deadline hits with ZERO candidates,
+// keep waiting for the pending resolvers until this hard cap —
+// on the 0.5-CPU SG host the 12s deadline fired while every
+// resolver was still queued behind event-loop blocks, so the
+// fast path reported resolved=0 and fell into the 7-way race.
+const FAST_RESOLVE_HARD_DEADLINE_MS = 35000;
 const FAST_SIZE_TARGET_BYTES = 12 * 1024 * 1024;
 const FAST_HD_MIN_MBPS = 3; // 720p only when the pipe is this fast
 const FAST_COLLAPSE_MIN_MBPS = 0.3;
@@ -2932,6 +3019,22 @@ function buildInvidiousFastCandidates(data, base, videoId) {
       format: f.type || "video/mp4"
     }));
   }
+  // v2.9.27 candidate guarantee: whenever the instance returned
+  // any formats at all, also offer the /latest_version itag-18
+  // single (the same last resort the legacy picker uses), so an
+  // Invidious resolve can never silently yield zero candidates
+  // just because formatStreams was empty and the pair pick
+  // missed.
+  const hasAnyFormat =
+    (Array.isArray(data?.adaptiveFormats) && data.adaptiveFormats.length > 0) ||
+    (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
+  if (base && videoId && hasAnyFormat) {
+    const url = `${base}/latest_version?id=${videoId}&itag=18`;
+    candidates.push(fastCandidate({
+      source: "invidious", label: "Invidious server", kind: "single", title, instance: base,
+      url, probeUrl: url, height: 360, estBytes: 0, format: "video/mp4"
+    }));
+  }
   const seen = new Set();
   for (const cap of [480, 360, 720]) {
     const pair = pickInvidiousVideoPair(data, { maxHeight: cap });
@@ -2954,9 +3057,16 @@ function buildInvidiousFastCandidates(data, base, videoId) {
 function buildInnertubeFastCandidates(resolved, clientType) {
   const title = resolved?.title || null;
   const durationSeconds = Number(resolved?.durationSeconds || 0);
-  const raw = resolved?.muxed || resolved?.adaptive
+  let raw = resolved?.muxed || resolved?.adaptive
     ? pickInnertubeFastCandidates({ muxed: resolved.muxed || [], adaptive: resolved.adaptive || [] })
     : (resolved?.candidates || []);
+  // v2.9.27: a successful Innertube resolve always carries the
+  // legacy picker's candidates; if the fast picker somehow
+  // yields nothing from the same format lists, fall back to
+  // those instead of reporting zero candidates.
+  if (!raw.length && Array.isArray(resolved?.candidates) && resolved.candidates.length) {
+    raw = resolved.candidates.filter((c) => c.kind === "single" || c.kind === "pair");
+  }
   return raw.map((c) => {
     if (c.kind === "pair") {
       return fastCandidate({
@@ -3044,16 +3154,34 @@ async function cobaltResolveTunnel(base, videoId, quality, deps = {}) {
 // that miss the deadline are ignored (their source stays in
 // the legacy fallback); failures are collected for the error
 // box. Returns { candidates, failures }.
+// v2.9.27 (SG zero-candidate fix): every resolver now logs its
+// outcome (candidates/ms or failure reason) as it settles —
+// the live failure was silent, so there was nothing to
+// diagnose. Piped/Invidious stream each instance's candidates
+// to the probe queue the moment that instance answers instead
+// of waiting for all instances. Innertube client attempts are
+// individually time-bounded. And when the soft deadline hits
+// with zero candidates, resolving continues until every
+// resolver settles (hard cap) instead of reporting
+// resolved=0 while slow-but-alive resolvers were still
+// queued behind event-loop blocks.
 async function resolveFastCandidates(videoId, deps = {}) {
   if (deps.fastResolveCandidates) return deps.fastResolveCandidates(videoId, deps);
+  const log = deps.log || (() => {});
   const getJson = deps.fetchJson || fetchJson;
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const streamCandidates = (batch) => {
+    if (typeof deps.onFastCandidates === "function" && batch?.length) {
+      try { deps.onFastCandidates(batch); } catch (_) {}
+    }
+  };
   const resolvers = [
     {
       id: "ytdlp", label: "YouTube (yt-dlp)",
       run: async () => {
         const dump = await ytDlpDump(videoId, deps);
         const { title, candidates } = buildYtDlpFastCandidates(dump);
+        if (!candidates.length) throw new Error("No suitable format found");
         return candidates.map((c) => fastCandidate({
           source: "ytdlp", label: "YouTube (yt-dlp)", kind: "ytdlp", title, instance: null,
           formatSelector: c.formatSelector, probeUrl: c.probeUrl, audioProbeUrl: c.audioProbeUrl || null,
@@ -3065,17 +3193,31 @@ async function resolveFastCandidates(videoId, deps = {}) {
       id: "innertube", label: "YouTube server",
       run: async () => {
         if (deps.innertubeResolve) {
-          const resolved = await deps.innertubeResolve(videoId, "video");
-          return buildInnertubeFastCandidates(resolved, null);
+          const resolved = await withTimeout(
+            deps.innertubeResolve(videoId, "video"),
+            deps.innertubeResolveTimeoutMs ?? 15000,
+            "Innertube resolve"
+          );
+          const candidates = buildInnertubeFastCandidates(resolved, null);
+          if (!candidates.length) throw new Error("No suitable format found");
+          return candidates;
         }
         const clients = deps.innertubeClients || INNERTUBE_CLIENTS;
         let lastErr;
         for (const clientType of clients.slice(0, 2)) {
+          const clientStartedAt = Date.now();
           try {
-            const resolved = await innertubeResolveClient(clientType, videoId, "video", deps);
-            return buildInnertubeFastCandidates(resolved, clientType);
+            const resolved = await withTimeout(
+              innertubeResolveClient(clientType, videoId, "video", deps),
+              deps.innertubeResolveTimeoutMs ?? 9000,
+              `Innertube ${clientType} resolve`
+            );
+            const candidates = buildInnertubeFastCandidates(resolved, clientType);
+            if (!candidates.length) throw new Error("No suitable format found");
+            return candidates;
           } catch (err) {
             lastErr = err;
+            log(`[ZK FastVideo] resolver innertube client=${clientType} FAIL ms=${Date.now() - clientStartedAt} reason=${shortReason(err)}`);
           }
         }
         throw lastErr || new Error("Innertube resolve failed");
@@ -3089,18 +3231,25 @@ async function resolveFastCandidates(videoId, deps = {}) {
           const startedAt = Date.now();
           try {
             const data = await getJson(`${base}/streams/${videoId}`, {
-              timeoutMs: deps.resolveTimeoutMs ?? 8000,
+              timeoutMs: deps.resolveTimeoutMs ?? 10000,
               signal: deps.signal
             });
             recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
-            return buildPipedFastCandidates(data, base);
+            const candidates = buildPipedFastCandidates(data, base);
+            const muxedCount = (data?.videoStreams || []).filter((s) => s?.url && !s.videoOnly).length;
+            const videoOnlyCount = (data?.videoStreams || []).filter((s) => s?.url && s.videoOnly).length;
+            const audioCount = (data?.audioStreams || []).filter((s) => s?.url).length;
+            log(`[ZK FastVideo] resolver piped instance=${base} ok candidates=${candidates.length} streams=muxed:${muxedCount},videoOnly:${videoOnlyCount},audio:${audioCount} ms=${Date.now() - startedAt}`);
+            streamCandidates(candidates);
+            return candidates;
           } catch (err) {
             recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
+            log(`[ZK FastVideo] resolver piped instance=${base} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)}`);
             throw err;
           }
         }));
         const candidates = settled.filter((s) => s.status === "fulfilled").flatMap((s) => s.value);
-        if (!candidates.length) throw settled.find((s) => s.status === "rejected")?.reason || new Error("Piped download failed");
+        if (!candidates.length) throw settled.find((s) => s.status === "rejected")?.reason || new Error("No suitable format found");
         return candidates;
       }
     },
@@ -3112,18 +3261,22 @@ async function resolveFastCandidates(videoId, deps = {}) {
           const startedAt = Date.now();
           try {
             const data = await getJson(`${base}/api/v1/videos/${videoId}?fields=title,lengthSeconds,adaptiveFormats,formatStreams`, {
-              timeoutMs: deps.resolveTimeoutMs ?? 8000,
+              timeoutMs: deps.resolveTimeoutMs ?? 10000,
               signal: deps.signal
             });
             recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
-            return buildInvidiousFastCandidates(data, base, videoId);
+            const candidates = buildInvidiousFastCandidates(data, base, videoId);
+            log(`[ZK FastVideo] resolver invidious instance=${base} ok candidates=${candidates.length} streams=muxed:${(data?.formatStreams || []).length},adaptive:${(data?.adaptiveFormats || []).length} ms=${Date.now() - startedAt}`);
+            streamCandidates(candidates);
+            return candidates;
           } catch (err) {
             recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
+            log(`[ZK FastVideo] resolver invidious instance=${base} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)}`);
             throw err;
           }
         }));
         const candidates = settled.filter((s) => s.status === "fulfilled").flatMap((s) => s.value);
-        if (!candidates.length) throw settled.find((s) => s.status === "rejected")?.reason || new Error("Invidious download failed");
+        if (!candidates.length) throw settled.find((s) => s.status === "rejected")?.reason || new Error("No suitable format found");
         return candidates;
       }
     },
@@ -3132,7 +3285,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
       run: async () => {
         const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps).slice(0, 1);
         const base = instances[0];
-        const { url, title } = await cobaltResolveTunnel(base, videoId, "480", { ...deps, cobaltResolveTimeoutMs: deps.cobaltResolveTimeoutMs ?? 12000 });
+        const { url, title } = await cobaltResolveTunnel(base, videoId, "480", { ...deps, cobaltResolveTimeoutMs: deps.cobaltResolveTimeoutMs ?? 15000 });
         return [fastCandidate({
           source: "cobalt", label: "Cobalt server", kind: "single", title, instance: base,
           url, probeUrl: url, height: 480, estBytes: 0, format: "video/mp4"
@@ -3143,7 +3296,14 @@ async function resolveFastCandidates(videoId, deps = {}) {
       id: "ytdl", label: "YouTube direct",
       run: async () => {
         const ytdl = deps.ytdlImpl || require("@distube/ytdl-core");
-        const info = await fetchYtdlInfo(ytdl, videoId, { ...deps, infoTimeoutMs: deps.infoTimeoutMs ?? 8000 });
+        // Bound the whole client-set walk: fetchYtdlInfo retries
+        // across sets with sleeps, which alone can eat 12s+ on a
+        // 429 — the fast path only needs ytdl's first answer.
+        const info = await withTimeout(
+          fetchYtdlInfo(ytdl, videoId, { ...deps, infoTimeoutMs: deps.infoTimeoutMs ?? 10000 }),
+          deps.infoTimeoutMs ?? 10000,
+          "ytdl resolve"
+        );
         const candidates = buildYtdlFastCandidates(info);
         if (!candidates.length) throw new Error("No suitable format found");
         return candidates;
@@ -3152,7 +3312,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
     {
       id: "api", label: "Video server (MP4 API)",
       run: async () => {
-        const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: 8000 }));
+        const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: 10000 }));
         const apiResult = await resolveApi(videoUrl, "video");
         if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
         return [fastCandidate({
@@ -3164,31 +3324,66 @@ async function resolveFastCandidates(videoId, deps = {}) {
   ];
 
   const deadlineMs = deps.fastResolveDeadlineMs ?? FAST_RESOLVE_DEADLINE_MS;
+  const hardDeadlineMs = Math.max(deadlineMs, deps.fastResolveHardDeadlineMs ?? FAST_RESOLVE_HARD_DEADLINE_MS);
+  const resolveStartedAt = Date.now();
   const settled = await new Promise((resolve) => {
     const results = new Array(resolvers.length).fill(null);
     let remaining = resolvers.length;
-    const finish = () => resolve(results);
-    const timer = setTimeout(finish, deadlineMs);
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(softTimer);
+      clearTimeout(hardTimer);
+      resolve(results);
+    };
+    const okCandidateCount = () =>
+      results.reduce((n, r) => n + (r?.ok ? r.candidates.length : 0), 0);
+    let softDeadlinePassed = false;
+    const softTimer = setTimeout(() => {
+      softDeadlinePassed = true;
+      // Soft deadline: finish only when something usable has
+      // landed. With zero candidates, slow resolvers get until
+      // the hard cap — reporting resolved=0 while Piped/
+      // Invidious were still in flight was the SG failure.
+      if (remaining === 0 || okCandidateCount() > 0) {
+        finish();
+        return;
+      }
+      const pending = resolvers.filter((_, i) => !results[i]).map((r) => r.id).join(",");
+      log(`[ZK FastVideo] resolve deadline ${deadlineMs}ms hit with 0 candidates; waiting for pending resolvers: ${pending}`);
+    }, deadlineMs);
+    const hardTimer = setTimeout(() => {
+      const pending = resolvers.filter((_, i) => !results[i]).map((r) => r.id).join(",");
+      if (pending) log(`[ZK FastVideo] resolve hard deadline ${hardDeadlineMs}ms hit; giving up on: ${pending}`);
+      finish();
+    }, hardDeadlineMs);
     resolvers.forEach((resolver, i) => {
+      const startedAt = Date.now();
       Promise.resolve()
         .then(resolver.run)
         .then((candidates) => {
           results[i] = { ok: true, candidates };
-          // v2.9.22: stream candidates to the probe queue the
-          // moment a resolver lands, so probing overlaps the
-          // slower resolvers (yt-dlp dump, Cobalt) instead of
-          // starting after the slowest one.
-          if (typeof deps.onFastCandidates === "function") {
-            try { deps.onFastCandidates(candidates); } catch (_) {}
-          }
+          log(`[ZK FastVideo] resolver ${resolver.id} ok candidates=${candidates.length} ms=${Date.now() - startedAt}`);
+          // Stream candidates to the probe queue the moment a
+          // resolver lands, so probing overlaps the slower
+          // resolvers (yt-dlp dump, Cobalt) instead of starting
+          // after the slowest one. (Piped/Invidious already
+          // streamed per-instance; enqueue dedupes by id.)
+          streamCandidates(candidates);
+          // Past the soft deadline, the first usable candidate
+          // ends the resolve wait (probes are already running
+          // on streamed candidates; the tail resolvers stay in
+          // the legacy fallback).
+          if (softDeadlinePassed && okCandidateCount() > 0) finish();
         })
-        .catch((err) => { results[i] = { ok: false, err }; })
+        .catch((err) => {
+          results[i] = { ok: false, err };
+          log(`[ZK FastVideo] resolver ${resolver.id} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)}`);
+        })
         .finally(() => {
           remaining--;
-          if (remaining === 0) {
-            clearTimeout(timer);
-            finish();
-          }
+          if (remaining === 0) finish();
         });
     });
   });
@@ -3212,6 +3407,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
       candidates.push(candidate);
     }
   });
+  log(`[ZK FastVideo] resolve done candidates=${candidates.length} failures=${failures.map((f) => `${f.source}:${f.reason}`).join("; ") || "none"} resolveMs=${Date.now() - resolveStartedAt}`);
 
   // Pre-probe cap: 480p first, then 360p, then 720p/unknown,
   // smallest estimated file first inside each band.
@@ -3446,6 +3642,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   });
   const resolvePromise = resolveFastCandidates(videoId, {
     ...deps,
+    log,
     onFastCandidates: enqueue
   }).then((result) => {
     resolveResult = result;
@@ -3465,6 +3662,11 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   if (!probed.length) {
     const err = new Error("No fast-video candidates resolved");
     err.fastFailures = failures;
+    // v2.9.27: zero candidates is its own failure class — the
+    // caller answers it with the sequential best-effort chain
+    // (generous per-source clocks, no CPU pile-up) instead of
+    // the 7-way legacy race.
+    err.fastZeroCandidates = true;
     throw err;
   }
   const probeTable = probed.map((c) => ({
@@ -3480,19 +3682,38 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
 
   const ranked = rankFastCandidates(probed, deps.rankOpts || {});
   const attemptFailures = [...failures];
-  if (!ranked.length) {
-    const err = new Error("No fast-video candidate passed the probe");
-    err.fastFailures = attemptFailures;
-    err.fastProbes = probeTable;
-    throw err;
+  // v2.9.27: the probe is a ranking signal, not a hard gate.
+  // A probe can fail for reasons the download would survive
+  // (Range-hostile CDN answering the probe's small Range with
+  // 403 but serving the parallel downloader, a transient
+  // stall, an audio-side hiccup). When every probe failed,
+  // still attempt downloads ordered by resolver priority —
+  // Piped/Invidious first, they are the sources that proved
+  // alive on SG — with collapse disabled and a generous
+  // deadline, instead of giving up to the legacy race.
+  const probeBypass = !ranked.length;
+  let attempts;
+  if (probeBypass) {
+    const priority = { piped: 0, invidious: 1, cobalt: 2, innertube: 3, ytdlp: 4, ytdl: 5, api: 6 };
+    const band = (c) => (c.height === 480 ? 0 : c.height > 0 && c.height <= 360 ? 1 : c.height > 480 ? 3 : 2);
+    attempts = [...probed]
+      .sort((a, b) =>
+        (priority[a.source] ?? 9) - (priority[b.source] ?? 9) ||
+        band(a) - band(b) ||
+        (a.estBytes || Infinity) - (b.estBytes || Infinity))
+      .slice(0, FAST_MAX_ATTEMPTS);
+    log(`[ZK FastVideo] probe gate bypass: all ${probed.length} probes failed; attempting ${attempts.length} downloads by resolver priority`);
+  } else {
+    attempts = ranked.slice(0, FAST_MAX_ATTEMPTS);
   }
 
   let lastErr;
-  const attempts = ranked.slice(0, FAST_MAX_ATTEMPTS);
   for (let i = 0; i < attempts.length; i++) {
     const candidate = attempts[i];
     if (Date.now() - startedAt > (deps.fastBudgetMs ?? FAST_BUDGET_MS)) break;
-    const attemptDeadlineMs = Math.max(20000, Math.min(60000, Math.round((candidate.etaSec || 20) * 2500 + 10000)));
+    const attemptDeadlineMs = probeBypass
+      ? (deps.fastBypassDeadlineMs ?? 120000)
+      : Math.max(20000, Math.min(60000, Math.round((candidate.etaSec || 20) * 2500 + 10000)));
     const downloadStartedAt = Date.now();
     try {
       const result = await downloadFastCandidate(candidate, videoId, dest, deps, {
@@ -3500,7 +3721,9 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
         signal: deps.signal,
         // Collapse-switching only helps when another candidate
         // is waiting; the last attempt runs to its deadline.
-        allowCollapse: i < attempts.length - 1
+        // Bypass attempts never collapse-abort: there is no
+        // probed rate to collapse from.
+        allowCollapse: !probeBypass && i < attempts.length - 1
       });
       const downloadMs = Date.now() - downloadStartedAt;
       const totalMs = Date.now() - startedAt;
@@ -3537,6 +3760,187 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   const err = lastErr || new Error("Fast video download failed");
   err.fastFailures = attemptFailures;
   err.fastProbes = probeTable;
+  throw err;
+}
+
+
+// v2.9.27 best-effort single-source chain, used when the fast
+// path resolved ZERO candidates. The old answer to that
+// failure was the 7-way legacy race: seven concurrent
+// resolves+downloads on a 0.5-CPU host, whose CPU pile-up
+// (yt-dlp EJS subprocess + Innertube player eval + ffmpeg)
+// starved the very timers the resolvers depended on, and
+// took 6m27s live. This chain is the opposite: one source at
+// a time, generous clocks, streaming downloads, every step
+// logged. Piped (cmf.sh pair) and Invidious (darkness muxed/
+// pair) lead — they are the sources that delivered from SG
+// even in the bad run. Each candidate is probed first (cheap
+// size/throughput truth) but attempted even when the probe
+// fails. Only when every step here fails does the caller
+// fall through to the sequential fallback.
+async function downloadBestEffortVideo(videoId, dest, deps = {}) {
+  const log = deps.log || ((line) => console.log(line));
+  const getJson = deps.fetchJson || fetchJson;
+  const startedAt = Date.now();
+  const failures = [];
+  const band = (c) => (c.height === 480 ? 0 : c.height > 0 && c.height <= 360 ? 1 : c.height > 480 ? 3 : 2);
+  const attemptCandidates = async (candidates, sourceLabel) => {
+    const ordered = [...candidates].sort((a, b) =>
+      band(a) - band(b) ||
+      (a.kind === "single" ? 0 : 1) - (b.kind === "single" ? 0 : 1) ||
+      (a.estBytes || Infinity) - (b.estBytes || Infinity));
+    let lastErr;
+    for (const candidate of ordered.slice(0, 3)) {
+      if (deps.signal?.aborted) break;
+      const attemptStartedAt = Date.now();
+      try {
+        const probed = await (deps.probeCandidate || probeCandidate)(candidate, deps, {});
+        log(`[ZK FastVideo] best-effort ${sourceLabel} attempt kind=${candidate.kind} height=${candidate.height || "?"} probe=${probed.probe?.ok ? `ok ${(probed.probe.mbps || 0).toFixed(2)}MB/s` : `FAIL ${shortReason(probed.probe?.error)}`}`);
+        const result = await downloadFastCandidate(probed, videoId, dest, deps, {
+          deadlineMs: deps.bestEffortDeadlineMs ?? 150000,
+          signal: deps.signal,
+          allowCollapse: false
+        });
+        const stat = await fs.stat(dest).catch(() => null);
+        const probeInfo = await ffprobeVideo(dest, deps);
+        log(`[ZK FastVideo] best-effort winner source=${candidate.source} kind=${candidate.kind} height=${probeInfo?.height || candidate.height || "?"} sizeMB=${((stat?.size || 0) / 1048576).toFixed(1)} attemptMs=${Date.now() - attemptStartedAt} totalMs=${Date.now() - startedAt}`);
+        return {
+          title: result.title || candidate.title,
+          format: result.format || candidate.format,
+          instance: result.instance || candidate.instance || null,
+          source: candidate.source,
+          height: probeInfo?.height || candidate.height || 0,
+          sizeBytes: stat?.size || 0
+        };
+      } catch (err) {
+        lastErr = err;
+        await fs.remove(dest).catch(() => {});
+        log(`[ZK FastVideo] best-effort ${sourceLabel} attempt failed ms=${Date.now() - attemptStartedAt} reason=${shortReason(err)}`);
+      }
+    }
+    throw lastErr || new Error("No suitable format found");
+  };
+  const step = async (id, label, run) => {
+    if (deps.signal?.aborted) throw new Error("Download aborted");
+    const stepStartedAt = Date.now();
+    try {
+      const result = await run();
+      return result;
+    } catch (err) {
+      failures.push({ source: id, label, reason: shortReason(err) });
+      log(`[ZK FastVideo] best-effort ${id} failed ms=${Date.now() - stepStartedAt} reason=${shortReason(err)}`);
+      return null;
+    }
+  };
+
+  // 1) Piped — every instance, health order, 12s resolve.
+  const pipedResult = await step("piped", "Piped server", async () => {
+    const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+    let lastErr;
+    for (const base of instances) {
+      if (deps.signal?.aborted) break;
+      const instanceStartedAt = Date.now();
+      try {
+        const data = await getJson(`${base}/streams/${videoId}`, {
+          timeoutMs: deps.bestEffortResolveMs ?? 12000,
+          signal: deps.signal
+        });
+        recordInstanceResult("piped", base, true, Date.now() - instanceStartedAt, deps);
+        const candidates = buildPipedFastCandidates(data, base);
+        log(`[ZK FastVideo] best-effort piped instance=${base} ok candidates=${candidates.length} ms=${Date.now() - instanceStartedAt}`);
+        if (!candidates.length) throw new Error("No suitable format found");
+        return await attemptCandidates(candidates, "piped");
+      } catch (err) {
+        lastErr = err;
+        if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - instanceStartedAt, deps);
+        log(`[ZK FastVideo] best-effort piped instance=${base} FAIL ms=${Date.now() - instanceStartedAt} reason=${shortReason(err)}`);
+      }
+    }
+    throw lastErr || new Error("Piped download failed");
+  });
+  if (pipedResult) return { ...pipedResult, failures, totalMs: Date.now() - startedAt };
+
+  // 2) Invidious — every instance, 12s resolve.
+  const invidiousResult = await step("invidious", "Invidious server", async () => {
+    const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+    let lastErr;
+    for (const base of instances) {
+      if (deps.signal?.aborted) break;
+      const instanceStartedAt = Date.now();
+      try {
+        const data = await getJson(`${base}/api/v1/videos/${videoId}?fields=title,lengthSeconds,adaptiveFormats,formatStreams`, {
+          timeoutMs: deps.bestEffortResolveMs ?? 12000,
+          signal: deps.signal
+        });
+        recordInstanceResult("invidious", base, true, Date.now() - instanceStartedAt, deps);
+        const candidates = buildInvidiousFastCandidates(data, base, videoId);
+        log(`[ZK FastVideo] best-effort invidious instance=${base} ok candidates=${candidates.length} ms=${Date.now() - instanceStartedAt}`);
+        if (!candidates.length) throw new Error("No suitable format found");
+        return await attemptCandidates(candidates, "invidious");
+      } catch (err) {
+        lastErr = err;
+        if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - instanceStartedAt, deps);
+        log(`[ZK FastVideo] best-effort invidious instance=${base} FAIL ms=${Date.now() - instanceStartedAt} reason=${shortReason(err)}`);
+      }
+    }
+    throw lastErr || new Error("Invidious download failed");
+  });
+  if (invidiousResult) return { ...invidiousResult, failures, totalMs: Date.now() - startedAt };
+
+  // 3) Cobalt tunnel at 480p.
+  const cobaltResult = await step("cobalt", "Cobalt server", async () => {
+    const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
+    const base = instances[0];
+    const { url, title } = await cobaltResolveTunnel(base, videoId, "480", { ...deps, cobaltResolveTimeoutMs: deps.cobaltResolveTimeoutMs ?? 20000 });
+    return attemptCandidates([fastCandidate({
+      source: "cobalt", label: "Cobalt server", kind: "single", title, instance: base,
+      url, probeUrl: url, height: 480, estBytes: 0, format: "video/mp4"
+    })], "cobalt");
+  });
+  if (cobaltResult) return { ...cobaltResult, failures, totalMs: Date.now() - startedAt };
+
+  // 4) Innertube — one bounded client at a time.
+  const innertubeResult = await step("innertube", "YouTube server", async () => {
+    if (deps.innertubeResolve) {
+      const resolved = await withTimeout(deps.innertubeResolve(videoId, "video"), deps.innertubeResolveTimeoutMs ?? 20000, "Innertube resolve");
+      const candidates = buildInnertubeFastCandidates(resolved, null);
+      if (!candidates.length) throw new Error("No suitable format found");
+      return attemptCandidates(candidates, "innertube");
+    }
+    const clients = deps.innertubeClients || INNERTUBE_CLIENTS;
+    let lastErr;
+    for (const clientType of clients.slice(0, 2)) {
+      try {
+        const resolved = await withTimeout(
+          innertubeResolveClient(clientType, videoId, "video", deps),
+          deps.innertubeResolveTimeoutMs ?? 20000,
+          `Innertube ${clientType} resolve`
+        );
+        const candidates = buildInnertubeFastCandidates(resolved, clientType);
+        if (!candidates.length) throw new Error("No suitable format found");
+        return await attemptCandidates(candidates, "innertube");
+      } catch (err) {
+        lastErr = err;
+        log(`[ZK FastVideo] best-effort innertube client=${clientType} FAIL reason=${shortReason(err)}`);
+      }
+    }
+    throw lastErr || new Error("Innertube resolve failed");
+  });
+  if (innertubeResult) return { ...innertubeResult, failures, totalMs: Date.now() - startedAt };
+
+  // 5) yt-dlp — one attempt with its own rotation (already
+  // heavy-queued inside downloadViaYtDlp).
+  const ytdlpResult = await step("ytdlp", "YouTube (yt-dlp)", async () => {
+    const run = deps.ytdlpDownload || downloadViaYtDlp;
+    const result = await run(videoId, "video", dest, deps);
+    const stat = await fs.stat(dest).catch(() => null);
+    log(`[ZK FastVideo] best-effort winner source=ytdlp sizeMB=${((stat?.size || 0) / 1048576).toFixed(1)} totalMs=${Date.now() - startedAt}`);
+    return { title: result.title || null, format: result.format || null, instance: result.instance || null, source: "ytdlp", height: 0, sizeBytes: stat?.size || 0 };
+  });
+  if (ytdlpResult) return { ...ytdlpResult, failures, totalMs: Date.now() - startedAt };
+
+  const err = new Error("Best-effort video download failed");
+  err.fastFailures = failures;
   throw err;
 }
 
@@ -3752,6 +4156,36 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
       (fastErr.fastFailures || []).forEach((f) => failureMap.set(f.source, f));
       timing.fastMs = Date.now() - startedAt;
       timing.fastProbes = fastErr.fastProbes || [];
+      // v2.9.27: zero resolved candidates means the parallel
+      // resolvers starved (SG live failure). Answer with the
+      // sequential best-effort chain — one source at a time,
+      // generous clocks — and skip the 7-way race entirely:
+      // its CPU pile-up is what starved the resolvers, and
+      // re-running it would repeat the 6m27s pile-up. The
+      // sequential fallback below remains the last resort.
+      if (fastErr.fastZeroCandidates) {
+        try {
+          const best = await downloadBestEffortVideo(videoId, dest, deps);
+          (best.failures || []).forEach((f) => failureMap.set(f.source, f));
+          timing.bestEffortMs = Date.now() - startedAt - timing.fastMs;
+          return {
+            title: best.title,
+            sendPath: dest,
+            audioAsVideo: false,
+            format: best.format,
+            instance: best.instance,
+            source: best.source,
+            failures: orderedFailures(failureMap),
+            timing: { ...timing, totalMs: Date.now() - startedAt, winner: best.source }
+          };
+        } catch (bestErr) {
+          (bestErr.fastFailures || []).forEach((f) => failureMap.set(f.source, f));
+          timing.bestEffortMs = Date.now() - startedAt - timing.fastMs;
+        }
+        // Skip the race: fall straight to the sequential
+        // fallback with the failures already recorded.
+        return runSequentialFallback();
+      }
     }
   }
 
@@ -3778,7 +4212,10 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     (raceErr.failures || []).forEach((f) => failureMap.set(f.source, f));
   }
 
+  return runSequentialFallback();
+
   // 2) Sequential fallback: full walks with retries, strongest first.
+  async function runSequentialFallback() {
   const fallbackStartedAt = Date.now();
   const thirdParty = (id, label, depKey, impl) => ({
     id,
@@ -3868,6 +4305,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   }
 
   throw aggregateSourceError(orderedFailures(failureMap), "All download sources failed");
+  }
 }
 
 // ---------- main flow ----------
@@ -4135,6 +4573,7 @@ module.exports = {
   // v2.9.22 fast video (probe-first, single-winner)
   downloadFastVideo,
   downloadFastCandidate,
+  downloadBestEffortVideo,
   resolveFastCandidates,
   rankFastCandidates,
   probeCandidate,
@@ -4149,6 +4588,8 @@ module.exports = {
   ffprobeVideo,
   fastVideoEnabled,
   FAST_PROBE_BYTES,
+  FAST_RESOLVE_DEADLINE_MS,
+  FAST_RESOLVE_HARD_DEADLINE_MS,
   FAST_SIZE_TARGET_BYTES,
   FAST_HD_MIN_MBPS,
   FAST_COLLAPSE_MIN_MBPS,

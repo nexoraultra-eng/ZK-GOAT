@@ -68,7 +68,6 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const zkErrors = require("./src/zkErrors");
-const zkBump = require("./src/zkBump");
 const zkForensics = require("./src/zkForensics");
 const { getTextEffectId, resolveEffectInfo, getEffectInfo } = require("./src/zkTextEffects");
 const { scrubString } = require("../logger/zkSanitize.js");
@@ -1113,58 +1112,6 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		api.__zkUnsendThreadAware = true;
 	}
 
-	// v2.9.12 bump: native Messenger bump wire. E2EE bump is
-	// a dedicated Armadillo content type (BumpExistingMessage
-	// carrying a MessageKey); non-E2EE Lightspeed has no
-	// public capture (mautrix/meta-extra/fca-nx have no bump
-	// label, send_type or LSInsertMessage column), so the
-	// send mirrors the E2EE semantics with LS conventions:
-	// bump reference fields + a bump metadata_dataclass entry
-	// + reply_metadata on a label-46 task (see src/zkBump.js
-	// for the full research note). Success requires a
-	// messageID-bearing ack; a fetch-back scan then reports
-	// nativeVerified when the stored message carries bump
-	// markers. Any failure rejects so the command can
-	// re-send the content itself as a quote.
-	const rawBumpMessage = typeof api.bumpMessage === "function" ? api.bumpMessage : null;
-	const rawGetMessage = typeof api.getMessage === "function" ? api.getMessage : null;
-	let bumpSender = null;
-	function getBumpSender() {
-		if (!bumpSender) {
-			bumpSender = zkBump.createBumpSender({
-				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
-				getMessage: rawGetMessage
-					? (tid, mid) => musicTimeout(rawGetMessage.call(api, tid, mid), 6000, "Bump verify")
-					: null,
-				log
-			});
-		}
-		return bumpSender;
-	}
-	api.bumpMessage = function (messageID, threadID, text, opts, callback) {
-		if (typeof text === "function") {
-			callback = text;
-			text = "";
-			opts = {};
-		}
-		if (typeof opts === "function") {
-			callback = opts;
-			opts = {};
-		}
-		if (text && typeof text === "object") {
-			opts = text;
-			text = "";
-		}
-		opts = opts && typeof opts === "object" ? opts : {};
-		const promise = musicTimeout((async () => {
-			if (rawBumpMessage) return rawBumpMessage.call(api, messageID, threadID, text || "", opts);
-			return getBumpSender().bumpMessage(messageID, threadID, text || "", opts);
-		})(), 15000, "Bump");
-		if (typeof callback === "function")
-			promise.then((v) => callback(null, v), (e) => callback(e));
-		return promise;
-	};
-
 	api.sendMessage = function (msg, threadID, callback, replyToMessage, isSingleUser) {
 		const promise = doSend(msg, threadID, replyToMessage, isSingleUser);
 		if (typeof callback === "function")
@@ -1244,13 +1191,6 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			state.activeCallback(mapped.error, null);
 			return;
 		}
-		// v2.9.14 bump wire capture: log incoming bump markers
-		// (always-on) and, with ZK_BUMP_CAPTURE=1, one bounded
-		// raw-shape line per incoming message so a bump made
-		// from the Messenger app can be diffed against our
-		// guessed send fields. Diagnostic only — wrapped so it
-		// can never break message delivery.
-		try { zkBump.captureIncomingBump(mapped.event, { env, log }); } catch (_) { /* capture must never break handling */ }
 		// A normal event also proves the session was accepted.
 		markHealthy(gen, "event");
 		if (state.probeHeld) {
