@@ -1,4 +1,3 @@
-const ytdl = require("@distube/ytdl-core");
 const fs = require("fs-extra");
 const zkMedia = require("./assets/zkMedia.js");
 const { getStreamFromURL, downloadFile, formatNumber } = global.utils;
@@ -18,27 +17,10 @@ async function fetchText(url) {
 }
 
 async function downloadWithFallback(videoId, type, dest, maxSize) {
-	try {
-		const { formats } = await ytdl.getInfo(videoId);
-		let format;
-		if (type == "video") {
-			const muxed = formats
-				.filter(f => f.hasVideo && f.hasAudio)
-				.sort((a, b) => (b.height || 0) - (a.height || 0));
-			format = muxed.find(f => (f.height || 0) <= 720) || muxed[0];
-		}
-		else {
-			format = ytdl.chooseFormat(formats, { quality: "highestaudio", filter: "audioonly" });
-		}
-		if (!format?.url) throw new Error("No suitable format");
-		const size = Number(format.contentLength || 0);
-		if (size && size > maxSize) throw new Error("File too large");
-		await zkMedia.downloadToFile(format.url, dest, maxSize);
-		return;
-	} catch (ytdlErr) {
-		const apiResult = await zkMedia.downloadViaApi(`https://www.youtube.com/watch?v=${videoId}`, type);
-		await zkMedia.downloadToFile(apiResult.downloadUrl, dest, maxSize);
-	}
+	// ZK Bot v2.9.2: shared resilient chain (API fresh-URL retry ->
+	// multi-format ytdl). A 403 from one source falls through to the
+	// next; the aggregate error names every source that failed.
+	await zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
 }
 
 module.exports = {

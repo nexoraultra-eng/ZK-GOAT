@@ -2,6 +2,31 @@
 
 All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
 
+## v2.9.2 — _sing/_video download 403 resilience (2026-12-18)
+
+- Live failure: `_sing mehabooba` → pick 1 → "Download failed
+  (HTTP 403)". Root cause: the chain did fall through (API → ytdl →
+  MP4 backup), but every download used a bare User-Agent-only request
+  and a single attempt per resolved URL. Download CDNs reject bare
+  datacenter requests and serve short-lived signed URLs, so the last
+  source's 403 became the user-facing error.
+- Downloads now carry browser-like headers (User-Agent, Accept,
+  Accept-Language, Referer — youtube.com for googlevideo, the API
+  origin for API mirrors) and partial files are removed on failure.
+- Each API source re-resolves a FRESH download URL and retries once
+  on 403/404/410/429/5xx/network failures instead of reusing the
+  dead URL.
+- ytdl path tries multiple formats (audio itags 251→140→139→250→249,
+  video 22→18→other muxed ≤720p), direct URL then stream per format,
+  and re-fetches fresh info/signatures once when all candidates fail
+  retryably. `getInfo` also sends browser headers.
+- Source chain is shared (`downloadWithSources`): API → YouTube
+  direct → MP4 backup (audio). `_ytb` uses the same chain. The user
+  only sees an error after every source fails, and the error box
+  names each source with a plain Banglish reason (e.g. "Gaaner
+  server (MP3 API): server block koreche (403)") instead of a raw
+  "HTTP 403".
+
 ## v2.9.1 — Compact uptime + _music always replies (2026-12-18)
 
 - `_uptime` is now a compact card: Running for, Started (Asia/Dhaka),

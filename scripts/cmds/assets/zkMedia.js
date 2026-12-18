@@ -21,6 +21,77 @@ const TMP_DIR = path.join(__dirname, "..", "tmp");
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
+// ---------- download error helpers ----------
+// v2.9.2: a 403 from one source must never be the end of the road.
+// Download CDNs (googlevideo, API mirrors) often reject bare requests
+// from datacenter IPs or serve short-lived signed URLs, so every
+// download carries browser-like headers and every source retries with
+// a freshly resolved URL before the next source is tried.
+
+function browserHeaders(url) {
+  let referer = "https://www.youtube.com/";
+  try {
+    const host = new URL(url).hostname;
+    if (/davidcyril/i.test(host)) referer = `${API_BASE}/`;
+    else if (!/googlevideo|youtube|ytimg/i.test(host)) referer = new URL(url).origin + "/";
+  } catch (_) {}
+  return {
+    "User-Agent": UA,
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    Referer: referer
+  };
+}
+
+function httpError(status, context = "Download failed") {
+  const err = new Error(`${context} (HTTP ${status})`);
+  err.status = status;
+  return err;
+}
+
+function errorStatus(err) {
+  if (!err) return null;
+  if (Number.isFinite(err.status)) return err.status;
+  const m = String(err.message || err).match(/HTTP\s+(\d{3})/i);
+  return m ? Number(m[1]) : null;
+}
+
+function isRetryableDownloadError(err) {
+  const status = errorStatus(err);
+  if (status) return [403, 404, 408, 410, 429].includes(status) || status >= 500;
+  const msg = String(err?.message || err || "");
+  if (/too large|empty/i.test(msg)) return false;
+  return true; // network/timeout style failures deserve a fresh-URL retry
+}
+
+function shortReason(err) {
+  const status = errorStatus(err);
+  if (status === 403) return "server block koreche (403)";
+  if (status === 404) return "link pawa jayni (404)";
+  if (status === 410) return "link expire hoye geche (410)";
+  if (status === 429) return "beshi request, server thamiye diyeche (429)";
+  if (status && status >= 500) return `server error (${status})`;
+  const msg = String(err?.message || err || "unknown error");
+  if (/too large/i.test(msg)) return "file Messenger er jonno beshi boro";
+  if (/timed?\s*out|timeout|abort/i.test(msg)) return "network timeout";
+  if (/fetch failed|network|ECONN|ENOTFOUND|socket/i.test(msg)) return "network somosya";
+  if (/no suitable format|no format/i.test(msg)) return "upojukto format pawa jayni";
+  if (/did not return a download link/i.test(msg)) return "download link dey ni";
+  return msg.length > 80 ? msg.slice(0, 77) + "..." : msg;
+}
+
+function downloadErrorBox(type, err) {
+  const title = type === "audio" ? "Sing" : "Video";
+  if (Array.isArray(err?.failures) && err.failures.length) {
+    return simpleBox(title, [
+      "Download fail hoise. Sob source try korechi:",
+      ...err.failures.map((f) => `• ${f.label}: ${f.reason}`),
+      "Ektu pore abar try koro, ba onno gaan/video try koro."
+    ], "❌");
+  }
+  return simpleBox(title, [`Download fail hoise: ${shortReason(err)}`], "❌");
+}
+
 // ---------- utils ----------
 
 function extractVideoId(input = "") {
@@ -182,6 +253,7 @@ async function downloadToFile(url, dest, maxSize) {
   await fs.ensureDir(path.dirname(dest));
   const { pipeline } = require("stream/promises");
   const { Transform, Readable } = require("stream");
+  const headers = browserHeaders(url);
   let downloaded = 0;
   const counter = new Transform({
     transform(chunk, enc, cb) {
@@ -191,72 +263,215 @@ async function downloadToFile(url, dest, maxSize) {
     }
   });
 
-  if (typeof fetch === "function") {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, redirect: "follow" });
-    if (!res.ok || !res.body) throw new Error(`Download failed (HTTP ${res.status})`);
-    const total = Number(res.headers.get("content-length") || 0);
+  try {
+    if (typeof fetch === "function") {
+      const res = await fetch(url, { headers, redirect: "follow" });
+      if (!res.ok || !res.body) throw httpError(res.status);
+      const total = Number(res.headers.get("content-length") || 0);
+      if (total && total > maxSize) {
+        throw new Error(`File too large (${(total / 1048576).toFixed(1)}MB)`);
+      }
+      await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(dest));
+      return dest;
+    }
+
+    const res = await axios.get(url, {
+      responseType: "stream",
+      timeout: 120000,
+      headers,
+      maxRedirects: 5
+    });
+    const total = Number(res.headers["content-length"] || 0);
     if (total && total > maxSize) {
+      res.data.destroy();
       throw new Error(`File too large (${(total / 1048576).toFixed(1)}MB)`);
     }
-    await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(dest));
+    await pipeline(res.data, counter, fs.createWriteStream(dest));
     return dest;
+  } catch (err) {
+    // Partial file rekhe next source ke confuse koro na.
+    await fs.remove(dest).catch(() => {});
+    if (err?.response?.status && !err.status) err.status = err.response.status;
+    throw err;
   }
+}
 
-  const res = await axios.get(url, {
-    responseType: "stream",
-    timeout: 120000,
-    headers: { "User-Agent": UA },
-    maxRedirects: 5
-  });
-  const total = Number(res.headers["content-length"] || 0);
-  if (total && total > maxSize) {
-    res.data.destroy();
-    throw new Error(`File too large (${(total / 1048576).toFixed(1)}MB)`);
+// One API source = resolve a FRESH download URL, then download it.
+// A 403/410 usually means the signed URL expired or the CDN rejected
+// that URL, so retry once with a newly resolved URL instead of
+// reusing the dead one.
+async function tryApiSource(videoUrl, type, dest, maxSize, deps = {}) {
+  const resolveApi = deps.resolveApi || downloadViaApi;
+  const downloadFile = deps.downloadFile || downloadToFile;
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const apiResult = await resolveApi(videoUrl, type);
+      if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
+      await downloadFile(apiResult.downloadUrl, dest, maxSize);
+      return { title: apiResult.title || null };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2 && isRetryableDownloadError(err)) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      throw err;
+    }
   }
-  await pipeline(res.data, counter, fs.createWriteStream(dest));
-  return dest;
+  throw lastErr;
 }
 
 // ---------- download: ytdl-core fallback ----------
 
-async function downloadViaYtdl(videoId, type, dest) {
-  const ytdl = require("@distube/ytdl-core");
-  const info = await ytdl.getInfo(videoId);
-  const title = info.videoDetails.title;
-  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+// Ordered format candidates. Audio: opus 251, then m4a 140/139, then
+// the lower opus itags. Video: muxed 22 (720p), then 18 (360p), then
+// other muxed formats. A 403 on one itag often clears on another.
+function pickYtdlFormats(formats, type) {
+  const list = Array.isArray(formats) ? formats.filter((f) => f && f.url) : [];
+  const byItag = (itag) => list.find((f) => Number(f.itag) === itag);
+  const picked = [];
+  const add = (f) => {
+    if (f && !picked.some((p) => p.itag === f.itag && p.url === f.url)) picked.push(f);
+  };
 
-  let format;
   if (type === "audio") {
-    format = ytdl.chooseFormat(info.formats, { quality: "highestaudio", filter: "audioonly" });
+    [251, 140, 139, 250, 249].forEach((itag) => add(byItag(itag)));
+    const audioOnly = list
+      .filter((f) => f.hasAudio && !f.hasVideo)
+      .sort((a, b) => (b.audioBitrate || 0) - (a.audioBitrate || 0));
+    audioOnly.forEach(add);
   } else {
-    const muxed = info.formats
+    [22, 18].forEach((itag) => add(byItag(itag)));
+    const muxed = list
       .filter((f) => f.hasVideo && f.hasAudio)
       .sort((a, b) => (b.height || 0) - (a.height || 0));
-    format = muxed.find((f) => (f.height || 0) <= 720) || muxed[0];
+    muxed.filter((f) => (f.height || 0) <= 720).forEach(add);
+    muxed.forEach(add);
   }
-  if (!format) throw new Error("No suitable format found");
+  return picked.slice(0, 3);
+}
 
-  // Prothome axios diye format URL ta download koro (proxy-friendly),
-  // fail hole ytdl stream diye try koro
+async function downloadViaYtdl(videoId, type, dest, deps = {}) {
+  const ytdl = deps.ytdlImpl || require("@distube/ytdl-core");
+  const downloadFile = deps.downloadFile || downloadToFile;
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+
+  const fetchInfo = () =>
+    ytdl.getInfo(videoId, { requestOptions: { headers: browserHeaders(videoUrl) } });
+
+  async function tryCandidates(info) {
+    const candidates = pickYtdlFormats(info.formats, type);
+    if (!candidates.length) throw new Error("No suitable format found");
+    let lastErr;
+    for (const format of candidates) {
+      const size = Number(format.contentLength || 0);
+      if (size && size > maxSize) {
+        lastErr = new Error(`File too large (${(size / 1048576).toFixed(1)}MB)`);
+        continue;
+      }
+      try {
+        await downloadFile(format.url, dest, maxSize);
+        return;
+      } catch (fileErr) {
+        lastErr = fileErr;
+      }
+      // Direct URL fail hole ytdl stream diye try koro
+      try {
+        await fs.ensureDir(path.dirname(dest));
+        const { pipeline } = require("stream/promises");
+        const { Transform } = require("stream");
+        let downloaded = 0;
+        const counter = new Transform({
+          transform(chunk, enc, cb) {
+            downloaded += chunk.length;
+            if (downloaded > maxSize) return cb(new Error("File too large for Messenger"));
+            cb(null, chunk);
+          }
+        });
+        // pipeline use korle stream error thikmoto catch hoy, bot crash kore na
+        await pipeline(ytdl(videoId, { format }), counter, fs.createWriteStream(dest));
+        return;
+      } catch (streamErr) {
+        lastErr = streamErr;
+        await fs.remove(dest).catch(() => {});
+      }
+    }
+    throw lastErr || new Error("No suitable format found");
+  }
+
+  let info = await fetchInfo();
+  const title = info.videoDetails?.title;
   try {
-    await downloadToFile(format.url, dest, maxSize);
-  } catch (axiosErr) {
-    await fs.ensureDir(path.dirname(dest));
-    const { pipeline } = require("stream/promises");
-    const { Transform } = require("stream");
-    let downloaded = 0;
-    const counter = new Transform({
-      transform(chunk, enc, cb) {
-        downloaded += chunk.length;
-        if (downloaded > maxSize) return cb(new Error("File too large for Messenger"));
-        cb(null, chunk);
+    await tryCandidates(info);
+  } catch (err) {
+    if (!isRetryableDownloadError(err)) throw err;
+    // Signed URLs expire / get rejected: fresh info, fresh signatures.
+    info = await fetchInfo();
+    await tryCandidates(info);
+  }
+  return { title };
+}
+
+// ---------- source chain ----------
+// API -> YouTube direct (ytdl) -> (audio only) MP4 backup. A failure
+// in one source ALWAYS falls through to the next; the user only sees
+// an error after every source failed, with each source's reason.
+
+async function downloadWithSources({ videoId, type, dest, allowVideoBackup = true }, deps = {}) {
+  const isAudio = type === "audio";
+  const maxSize = isAudio ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const failures = [];
+
+  const sources = [
+    {
+      id: "api",
+      label: isAudio ? "Gaaner server (MP3 API)" : "Video server (MP4 API)",
+      run: async () => {
+        const r = await tryApiSource(videoUrl, type, dest, maxSize, deps);
+        return { title: r.title, sendPath: dest, audioAsVideo: false };
+      }
+    },
+    {
+      id: "ytdl",
+      label: "YouTube direct",
+      run: async () => {
+        const ytdlDownload = deps.ytdlDownload || downloadViaYtdl;
+        const r = await ytdlDownload(videoId, type, dest, deps);
+        return { title: r.title, sendPath: dest, audioAsVideo: false };
+      }
+    }
+  ];
+
+  if (isAudio && allowVideoBackup) {
+    sources.push({
+      id: "video-backup",
+      label: "Video backup (MP4)",
+      run: async () => {
+        const mp4Dest = dest.replace(/\.[^.]+$/, ".mp4");
+        const r = await tryApiSource(videoUrl, "video", mp4Dest, MAX_VIDEO_SIZE, deps);
+        return { title: r.title, sendPath: mp4Dest, audioAsVideo: true };
       }
     });
-    // pipeline use korle stream error thikmoto catch hoy, bot crash kore na
-    await pipeline(ytdl(videoId, { format }), counter, fs.createWriteStream(dest));
   }
 
-  return { title };
+  for (const source of sources) {
+    try {
+      const result = await source.run();
+      return { ...result, source: source.id, failures };
+    } catch (err) {
+      failures.push({ source: source.id, label: source.label, reason: shortReason(err) });
+    }
+  }
+
+  const err = new Error(
+    "Sob download source fail hoise: " +
+      failures.map((f) => `${f.label} — ${f.reason}`).join("; ")
+  );
+  err.failures = failures;
+  throw err;
 }
 
 // ---------- main flow ----------
@@ -278,26 +493,13 @@ async function fetchAndSend({ type, videoId, title, message }) {
   let sendPath = dest;
   let audioAsVideo = false;
   try {
-    try {
-      const apiResult = await downloadViaApi(videoUrl, type);
-      if (apiResult.title) finalTitle = apiResult.title;
-      await downloadToFile(apiResult.downloadUrl, dest, maxSize);
-    } catch (apiErr) {
-      try {
-        // API fail hole local ytdl-core diye try koro
-        const ytdlResult = await downloadViaYtdl(videoId, type, dest);
-        if (ytdlResult.title) finalTitle = ytdlResult.title;
-      } catch (ytdlErr) {
-        if (!isAudio) throw ytdlErr;
-        // Audio shob fail hole last resort: video API diye MP4 pathao,
-        // jate user ontoto gaan ta shunte pare
-        const videoApi = await downloadViaApi(videoUrl, "video");
-        if (videoApi.title) finalTitle = videoApi.title;
-        sendPath = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.mp4`);
-        await downloadToFile(videoApi.downloadUrl, sendPath, MAX_VIDEO_SIZE);
-        audioAsVideo = true;
-      }
-    }
+    // Source chain: API (fresh-URL retry) -> YouTube direct (multi-format
+    // ytdl) -> MP4 backup for audio. Ekta source fail hole porer ta
+    // automatically try hobe; error shudhu shob fail holei user dekhbe.
+    const result = await downloadWithSources({ videoId, type, dest });
+    if (result.title) finalTitle = result.title;
+    sendPath = result.sendPath;
+    audioAsVideo = result.audioAsVideo;
 
     const stat = await fs.stat(sendPath).catch(() => null);
     if (!stat || stat.size === 0) throw new Error("Downloaded file is empty");
@@ -381,7 +583,7 @@ async function handleRequest({ type, args, message, event, commandName }) {
     try {
       return await fetchAndSend({ type, videoId, title: null, message });
     } catch (err) {
-      return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`Download fail hoise: ${err.message}`], "❌"));
+      return message.reply(downloadErrorBox(type, err));
     }
   }
 
@@ -453,7 +655,7 @@ async function handleReply({ type, event, message, Reply, api }) {
   try {
     await fetchAndSend({ type, videoId: picked.id, title: picked.title, message });
   } catch (err) {
-    return message.reply(simpleBox(type === "audio" ? "Sing" : "Video", [`Download fail hoise: ${err.message}`], "❌"));
+    return message.reply(downloadErrorBox(type, err));
   }
 }
 
@@ -466,5 +668,12 @@ module.exports = {
   handleReply,
   fetchAndSend,
   downloadViaApi,
-  downloadToFile
+  downloadToFile,
+  downloadWithSources,
+  downloadViaYtdl,
+  tryApiSource,
+  pickYtdlFormats,
+  browserHeaders,
+  shortReason,
+  downloadErrorBox
 };
