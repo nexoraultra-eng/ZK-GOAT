@@ -204,7 +204,7 @@ test("help: command details use the tree box", async () => {
 // ---------- author fields on original ZK files ----------
 
 const ORIGINALS = [
-  "help", "sing", "video", "ping", "botinfo", "effect", "sticker",
+  "help", "sing", "video", "ping", "sticker",
   "guard", "namaz", "quran", "lyrics", "songinfo", "uptime", "pending"
 ];
 

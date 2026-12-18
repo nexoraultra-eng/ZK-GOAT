@@ -940,8 +940,32 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return dual(promise, cb);
   }
 
+  // v2.9.9 bump (ZK FCA): no verified native bump wire, so
+  // bump = quote re-send of the original text as a reply,
+  // which lands at the bottom of the chat like a bump. The
+  // command re-sends attachments itself when this throws.
+  async function bumpMessage(messageID, threadID, text, callback) {
+    if (typeof text === "function") {
+      callback = text;
+      text = "";
+    }
+    const promise = (async () => {
+      assertThreadID(threadID);
+      if (!messageID) throw validationError("bumpMessage requires a messageID");
+      const sent = await sendMessage(
+        { body: text ? String(text) : "⬆️" },
+        threadID,
+        null,
+        String(messageID)
+      );
+      return { ...sent, via: "zk-quote" };
+    })();
+    return dual(promise, callback);
+  }
+
   return {
     sendMessage,
+    bumpMessage,
     OldMessage,
     zkSendHttp,
     sendTypingIndicator,

@@ -67,29 +67,26 @@ v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine
 | `/help <command>` / `/help search <word>` | Command details / search |
 | `/sing <song name/link>` | MP3 + music cover sticker card |
 | `/video <video name/link>` | MP4 download |
-| `/effect <effect> <message>` | 14 ta send effect (text/seasonal/avatar) + reaction feedback |
 | `/music <song>` / `/music -c <n> <song>` | Music sticker / cover shoho list, reply diye number dile gan jay |
 | `/sticker cover <song>` | Music cover sticker card |
 | `/guard` | Session guard (admin) |
 | `/ping` | Bot speed + uptime |
 | `/uptime` | Bot koto khon cholche + CPU/RAM/platform/Node + commands/users/threads (simple box) |
 | `/pending` | Pending message request list (admin) — list e reply diye number dile approve, `reject <number>` dile reject; direct `approve/reject <number>` o chole |
-| `/botinfo` | Bot info card |
 | `/namaz [city]` | Namaz er somoy + next prayer (Aladhan) |
 | `/quran [surah:ayah]` | Random/specific ayah, Arabic + Bangla onubad |
 | `/lyrics <song> [- artist]` | Gaan er lyrics (LRCLIB) |
 | `/songinfo <song>` | Gaan er info + cover art (iTunes) |
 | `/noprefix on/off` | Prefix chara command on/off (group admin) |
-| `/tiktok <link>` / `/tiktok search <word>` | TikTok video download / search |
-| `/anisearch <name>` | Anime info + cover art (Kitsu) |
-| `/pinterest <word> [1-4]` | Pinterest pin image search |
+| `/tiktok <link>` / `/tiktok <word>` | TikTok: link = download; word = 10 ta video er list, number reply = download, "next" = porer page |
+| `/pinterest <word>` / `/pinterest -v <word>` | Pinterest: 10 ta result er list, number reply = oi ta, "next" = porer page; -v = video |
 | `/fact` / `/joke` / `/quote` | Random fact, joke, motivational quote |
 | `/define <word>` | English word meaning + example |
 | `/currency 100 USD BDT` | Currency converter (live rate) |
 | `/calc <expression>` | Safe math calculator |
 | `/qr <text/link>` | QR code image |
 | `/wallpaper [seed]` | Random HD wallpaper |
-| `/bump` (reply diye) | Message forward: admin / threadID / all (admin) |
+| `/bump [text]` (reply diye) | Reply kora message chat er niche bump kore |
 | `/meme` | Random SFW meme |
 | `/aniwallpaper [category]` | SFW anime image (waifu/neko/kitsune/husbando) |
 

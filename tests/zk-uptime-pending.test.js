@@ -68,7 +68,7 @@ const EVENT = { senderID: "999", threadID: "555", timestamp: String(Date.now() -
 
 test("uptime: config matches spec", () => {
 	assert.equal(uptime.config.name, "uptime");
-	assert.deepEqual(uptime.config.aliases, ["upt", "runtime"]);
+	assert.deepEqual(uptime.config.aliases, ["up"]);
 	assert.equal(uptime.config.category, "info");
 	assert.equal(uptime.config.role, 0);
 });

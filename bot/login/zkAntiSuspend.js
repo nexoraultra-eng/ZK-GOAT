@@ -18,7 +18,7 @@
  *
  * Speed rework (v2.9.9): the user asked for SPEED first. The
  * default jitter dropped from 200-800ms to 0-150ms, and fast
- * local commands (uptime, prefix, help, ping, tid, uid, botinfo,
+ * local commands (uptime, prefix, help, ping, tid, uid,
  * admin/owner commands, calc, joke, quote, fact-local) skip the
  * jitter entirely so they reply in ~1s. The handler marks the
  * running command through an AsyncLocalStorage context
@@ -49,7 +49,7 @@ const MQTT_RESTART_MIN_OVERRIDE_MS = 30 * 60 * 1000; // sanity floor for explici
 // wait. Jitter on these only makes the bot feel broken, so they
 // skip it entirely (v2.9.9 speed rework).
 const FAST_COMMANDS = new Set([
-	"uptime", "prefix", "help", "ping", "tid", "uid", "botinfo",
+	"uptime", "prefix", "help", "ping", "tid", "uid",
 	"admin", "owner", "calc", "joke", "quote", "fact",
 	"adminonly", "restart", "eval", "shell", "cmd", "pending",
 	"guard", "bump", "noprefix", "setprefix", "threadinfo",
@@ -63,10 +63,10 @@ const FAST_COMMANDS = new Set([
 const SLOW_COMMANDS = new Set([
 	"sing", "song", "mp3", "video", "ytv", "mp4", "vid", "ytb",
 	"music", "weather", "define", "currency", "lyrics", "songinfo",
-	"pinterest", "anisearch", "tiktok", "translate", "gpt", "meme",
+	"pinterest", "tiktok", "translate", "gpt", "meme",
 	"wallpaper", "aniwallpaper", "qr", "emojimix", "avatar",
 	"hubble", "moon", "texttoimage", "appstore", "emojimean",
-	"sticker", "namaz", "quran", "anisearch", "image", "imagine"
+	"sticker", "namaz", "quran", "image", "imagine"
 ]);
 
 const commandContext = new AsyncLocalStorage();

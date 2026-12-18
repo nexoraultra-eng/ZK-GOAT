@@ -1,5 +1,100 @@
 # ZK Bot Changelog
 
+## v2.9.9 — Video download fix, Pinterest list/video, bump rework, command cleanup (2026-12-18)
+
+- **Video download root causes (live-probed):** Piped no longer
+  serves muxed formats (`pipedapi.cmf.sh`: 16 videoStreams, all
+  `videoOnly=true`) so the old `!videoOnly` filter found "no
+  suitable format"; other Piped instances answer 500
+  LOGIN_REQUIRED. Invidious muxed `formatStreams` are mostly
+  empty (darkness still serves itag 18). Cobalt's only keyless
+  instance needed longer resolve time and a quality ladder
+  (empty tunnels at 720p). pipedproxy stalls on full GETs but
+  serves Range chunks fast; googlevideo 403s plain GETs and
+  intermittently 403s large/parallel Range requests.
+- **Video fixes:** Piped/Invidious now fall back to a
+  video-only (≤720p mp4) + best-audio pair, downloaded in
+  1MB Range chunks and muxed with ffmpeg (`-c copy`, AAC
+  re-encode fallback). New **Innertube source**
+  (`youtubei.js`, ANDROID_VR → ANDROID clients, deciphered
+  formats, chunked Range download + mux) joins the race;
+  race order is now innertube-first. Cobalt sends
+  `youtubeVideoCodec: "h264"` and walks 720→480→360 on
+  empty/invalid tunnels with video-sized resolve clocks
+  (30s). Live VM verification: Piped pair+mux 720p
+  h264+aac 22.3MB in 32s; full race on "Jala 2" video OK in
+  19.6s (360p), audio 8.6s; Innertube resolve verified
+  (ANDROID_VR playability OK) though this VM's googlevideo
+  egress was 403-throttled during probing — the source is
+  ack/clock-guarded in the race either way. **Dockerfile
+  now installs ffmpeg** (required for muxing on Render).
+- **Search speed + list format:** search race cap tightened
+  to 4s (first result wins; cold list ~2.8s live, cached
+  ~0ms), thumbnail cap 1.5s. Sing/video/ytb lists now show
+  **only numbered names** — no URLs, no time/channel lines.
+- **Aliases:** `_sing` aliases are now `["sg"]`, `_uptime`
+  aliases are now `["up"]` (collision-checked across all
+  commands).
+- **Pinterest upgrade:** `_pinterest <word>` shows a numbered
+  list of 10 (🎬 marks videos); reply with a number to get
+  that image; reply **"next"** for the next 10 (bookmark
+  paging). `_pinterest -v <word>` searches videos and sends
+  the chosen video file (≤83MB; mp4 rendition preferred,
+  HLS via parallel segment download + ffmpeg mux — 3.5s for
+  a 720p clip live vs ~80s for naive ffmpeg HLS). The old
+  multi-image send remains as fallback when the list flow
+  fails.
+- **_bump reworked (Messenger Bump):** reply to a message +
+  `_bump [text]` brings it back to the bottom of the chat.
+  New `api.bumpMessage` on both engines: nx sends a
+  Lightspeed label-46 task carrying bump reference fields +
+  reply_metadata (messageID-ack required; no public native
+  bump wire capture exists in mautrix/fca-nx), ZK FCA uses
+  its quote re-send path; the command falls back to
+  re-sending the original content as a quote (text/media/
+  sticker) when the wire bump fails. Alias `b`, 5s cooldown.
+  The old forward behavior is gone (can return later as
+  `_forward` if wanted).
+- **Removed commands:** `_effect`, `_botinfo`, `_anisearch`
+  deleted (effect machinery in the engines stays). Fast/
+  slow command lists and tests adjusted.
+- **_noprefix replies are one short line** ("✅ No Prefix
+  ON/OFF"); dispatch behavior unchanged.
+- **_prefix replaced with ZK Zihad's card design**
+  ("╭─「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎" with Global/Group lines):
+  `_prefix` or a bare "prefix" chat word shows the card
+  (30s per-message dedupe); `_prefix <new>` asks for a
+  reaction confirm before setting the group prefix;
+  `_prefix <new> -g` changes the global prefix (bot admin
+  only, writes config); `_prefix reset` restores the
+  default. Setting/resetting a prefix still turns
+  no-prefix mode off for that thread. Author: ZK Zihad.
+- **TikTok UX + new download API:** plain text now searches
+  directly (no "search" keyword or link demanded — the
+  "TikTok Sasuke Uchiha" noprefix case). Search shows a
+  numbered list of 10 (title — author); reply with a number
+  to download that video, reply "next" for the next 10
+  (TikWM challenge cursor paging, 5-min reply session).
+  Download chain re-probed live: **Lovetik**
+  (`lovetik.app/api/ajaxSearch`) is the new primary —
+  verified 0.8s resolve and a real 4.19MB MP4 download
+  (ftyp sniff) — with TikWM as fallback (HD choice +
+  metadata). TikWM's free daily IP limit was exhausted from
+  the dev VM, which is also why live search verification
+  from the VM was blocked (challenge/feed both refused);
+  other probed APIs: tiklydown (down/521), agatz (down),
+  ryzendesu (401), siputzx (404), dreaded (down),
+  douyin.wtf (404), musicaldown (POST failed), TikTok web
+  search API (empty body). Search chain stays TikWM
+  challenge → feed with the Banglish block/limit error +
+  search-page link.
+- Tests: new `tests/zk-video-v299.test.js` (pair selection,
+  chunked downloads, mux, Cobalt ladder, Innertube via
+  injected resolver, names-only list, aliases) and rewritten
+  `tests/zk-bump.test.js`; Pinterest/noprefix tests updated
+  in `zk-commands-v270`; race-order/failure expectations
+  updated for the Innertube source.
+
 ## v2.9.8 — _music deep fix: native Lightspeed music sticker + playable preview fallback (2026-12-18)
 
 - **Native music sticker send (nx):** tracks with a Facebook

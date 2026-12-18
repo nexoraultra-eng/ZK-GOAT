@@ -1,58 +1,38 @@
 "use strict";
 
 /**
- * Bump (Forward) — ZK Bot (by ZK Zihad)
- * Kono message e reply diye _bump dile shei message ta
- * forward hoye jabe:
- *   _bump            → bot admin er inbox e
- *   _bump <threadID> → oi thread/group e
- *   _bump all        → bot er sob thread e (admin only, max 20)
+ * Bump — ZK Bot (by ZK Zihad)
+ * Kono purono message e reply diye _bump dile shei message
+ * ta chat er niche (sobcheye recent jaygay) chole ashe —
+ * Messenger er Bump feature er motoi.
  *
- * Text, photo/video/audio/file attachment ar sticker
- * forward hoy. Attachment na gele text + note jay.
+ *   _bump            → reply kora message bump
+ *   _bump <text>     → bump er sathe nijer text
  *
- * Usage: message e reply diye _bump [threadID | all]
+ * Age api.bumpMessage (Lightspeed wire bump) try hoy; seta
+ * na hole message ta quote/reply hishebe abar pathano hoy,
+ * jate dekhte bump er motoi lage (niche chole ashe).
+ *
+ * Usage: message e reply diye _bump [text]
  */
 
 const { zkBox, errorBox } = require("./assets/zkBox.js");
 
-const SINGLE_COOLDOWN_MS = 30 * 1000; // 30s per user
-const ALL_COOLDOWN_MS = 5 * 60 * 1000; // 5 min per user
-const ALL_CAP = 20;
-const ALL_DELAY_MS = 800;
+const COOLDOWN_MS = 5 * 1000;
 const MEDIA_TYPES = ["photo", "png", "animated_image", "video", "audio", "file"];
 
 // Per-user cooldown timestamps (in-memory; restart hole reset hoy, ok).
 const cooldowns = new Map();
 
-function getAdminBot(deps = {}) {
-  if (Array.isArray(deps.adminBot)) return deps.adminBot.map(String);
-  const list = global.GoatBot?.config?.adminBot;
-  return Array.isArray(list) ? list.map(String) : [];
-}
-
-function checkCooldown(senderID, kind, now) {
-  const entry = cooldowns.get(String(senderID)) || {};
-  const limit = kind === "all" ? ALL_COOLDOWN_MS : SINGLE_COOLDOWN_MS;
-  const last = Number(entry[kind]) || 0;
+function checkCooldown(senderID, now) {
+  const last = Number(cooldowns.get(String(senderID))) || 0;
   if (last <= 0) return 0;
-  const waitMs = last + limit - now;
+  const waitMs = last + COOLDOWN_MS - now;
   return waitMs > 0 ? waitMs : 0;
 }
 
-function markCooldown(senderID, kind, now) {
-  const key = String(senderID);
-  const entry = cooldowns.get(key) || {};
-  entry[kind] = now;
-  cooldowns.set(key, entry);
-}
-
-function formatWait(ms) {
-  const totalSeconds = Math.max(1, Math.ceil(ms / 1000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  if (minutes <= 0) return `${seconds}s`;
-  return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+function markCooldown(senderID, now) {
+  cooldowns.set(String(senderID), now);
 }
 
 function classifyError(err) {
@@ -80,11 +60,6 @@ function errorHint(cls) {
   }
 }
 
-function sleep(ms, deps = {}) {
-  if (typeof deps.sleep === "function") return deps.sleep(ms);
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 // Promise/callback dual call (same pattern as pending.js).
 function callApi(fn, thisArg, args) {
   return new Promise((resolve, reject) => {
@@ -105,37 +80,43 @@ function callApi(fn, thisArg, args) {
   });
 }
 
-async function sendTo(api, form, threadID) {
-  return callApi(api.sendMessage, api, [form, threadID]);
+function usageBox() {
+  return zkBox({
+    title: "Bump",
+    icon: "⬆️",
+    sections: [
+      {
+        lines: [
+          "Je message ta bump korte chao, shetay reply diye _bump dao — message ta chat er niche chole ashbe.",
+          { label: "_bump", value: "reply kora message bump" },
+          { label: "_bump <text>", value: "bump er sathe nijer text" }
+        ]
+      }
+    ]
+  });
 }
 
-async function buildForwardForm(ctx, deps = {}) {
-  const { event, usersData } = ctx;
+/**
+ * Fallback bump: original message ta quote/reply hishebe
+ * abar pathano hoy — chat er niche chole ashe, dekhte
+ * bump er motoi. Text + media/sticker joto ta para jay.
+ */
+async function fallbackBump(ctx, bumpText, deps = {}) {
+  const { event, api } = ctx;
   const reply = event.messageReply || {};
-  const senderName =
-    deps.senderName ||
-    (usersData?.getName ? await usersData.getName(event.senderID).catch(() => null) : null) ||
-    "Unknown";
-
   const originalBody = String(reply.body || "").trim();
   const attachments = Array.isArray(reply.attachments) ? reply.attachments : [];
   const media = attachments.filter(att => MEDIA_TYPES.includes(att?.type));
   const sticker = attachments.find(att => att?.type === "sticker" && (att.stickerID || att.stickerId));
 
-  let body = `↪️ Forwarded by ${senderName}`;
-  if (originalBody) body += `\n\n${originalBody}`;
-
-  const form = { body };
-  let attachmentNote = "";
+  const body = bumpText || originalBody;
+  const form = {};
+  if (body) form.body = body;
 
   if (sticker && media.length === 0) {
     form.sticker = sticker.stickerID || sticker.stickerId;
-    return { form, attachmentNote, kind: "sticker" };
-  }
-
-  if (media.length > 0) {
-    const getStreams =
-      deps.getStreamsFromAttachment || global.utils?.getStreamsFromAttachment;
+  } else if (media.length > 0) {
+    const getStreams = deps.getStreamsFromAttachment || global.utils?.getStreamsFromAttachment;
     try {
       if (typeof getStreams !== "function") throw new Error("attachment helper unavailable");
       const streams = await getStreams(media);
@@ -143,63 +124,12 @@ async function buildForwardForm(ctx, deps = {}) {
       if (list.length === 0) throw new Error("no attachment streams");
       form.attachment = list.length === 1 ? list[0] : list;
     } catch (_) {
-      attachmentNote = "(attachment forward kora jayni — sudhu text gelo)";
-      form.body += `\n\n${attachmentNote}`;
+      if (!form.body) form.body = "(bump: attachment ta abar pathano jayni)";
     }
   }
 
-  return { form, attachmentNote, kind: form.attachment ? "media" : "text" };
-}
-
-async function forwardToThread(ctx, form, threadID) {
-  const { api } = ctx;
-  try {
-    await sendTo(api, form, threadID);
-    return { ok: true };
-  } catch (err) {
-    // Sticker form may be unsupported on some engines: retry as text.
-    if (form.sticker) {
-      try {
-        await sendTo(api, { body: `${form.body}\n\n(sticker forward kora jayni)` }, threadID);
-        return { ok: true, degraded: true };
-      } catch (err2) {
-        return { ok: false, errorClass: classifyError(err2) };
-      }
-    }
-    return { ok: false, errorClass: classifyError(err) };
-  }
-}
-
-async function describeTarget(ctx, threadID, isAdminTarget) {
-  const { threadsData, usersData } = ctx;
-  try {
-    if (isAdminTarget && usersData?.getName) {
-      const name = await usersData.getName(threadID);
-      if (name) return `admin (${name})`;
-    }
-    if (threadsData?.get) {
-      const thread = await threadsData.get(threadID);
-      if (thread?.threadName) return thread.threadName;
-    }
-  } catch (_) { /* name is cosmetic */ }
-  return `thread ${threadID}`;
-}
-
-function usageBox() {
-  return zkBox({
-    title: "Bump (Forward)",
-    icon: "↪️",
-    sections: [
-      {
-        lines: [
-          "Je message ta forward korte chao, shetay reply diye _bump dao.",
-          { label: "_bump", value: "admin er inbox e forward" },
-          { label: "_bump <threadID>", value: "oi thread e forward" },
-          { label: "_bump all", value: "sob thread e forward (admin only)" }
-        ]
-      }
-    ]
-  });
+  if (!form.body && !form.attachment && !form.sticker) form.body = "⬆️ Bump";
+  return callApi(api.sendMessage, api, [form, event.threadID, reply.messageID]);
 }
 
 async function run(ctx, deps = {}) {
@@ -208,149 +138,75 @@ async function run(ctx, deps = {}) {
   const senderID = String(event.senderID);
 
   try {
-    if (!event.messageReply || (!event.messageReply.body && !(event.messageReply.attachments?.length > 0)))
+    const reply = event.messageReply;
+    if (!reply || !reply.messageID)
       return message.reply(usageBox());
 
-    const target = String(args[0] || "").trim().toLowerCase();
-    const isAll = target === "all";
-    const kind = isAll ? "all" : "single";
-
-    if (isAll && !getAdminBot(deps).includes(senderID)) {
-      return message.reply(
-        errorBox("Bump", "_bump all sudhu bot admin use korte parbe. Ekta thread e pathate _bump <threadID> dao.")
-      );
-    }
-
-    const waitMs = checkCooldown(senderID, kind, now);
+    const waitMs = checkCooldown(senderID, now);
     if (waitMs > 0) {
       return message.reply(
         zkBox({
           title: "Bump Cooldown",
           icon: "⏳",
-          sections: [{ lines: [`Aro ${formatWait(waitMs)} wait koro, tarpor abar bump korte parbe.`] }]
+          sections: [{ lines: [`Aro ${Math.max(1, Math.ceil(waitMs / 1000))}s wait koro, tarpor abar bump korte parbe.`] }]
         })
       );
     }
 
-    const { form } = await buildForwardForm(ctx, deps);
+    const bumpText = args.join(" ").trim();
+    markCooldown(senderID, now);
 
-    if (isAll) {
-      if (!api || typeof api.getThreadList !== "function")
-        return message.reply(errorBox("Bump", "Thread list pawa jacche na. Ektu pore abar try koro."));
-
-      const threads = await callApi(api.getThreadList, api, [100, null, ["INBOX"]]);
-      const targets = (Array.isArray(threads) ? threads : [])
-        .map(t => String(t?.threadID || ""))
-        .filter(id => id && id !== String(event.threadID))
-        .slice(0, ALL_CAP);
-
-      if (targets.length === 0)
-        return message.reply(errorBox("Bump", "Forward korar moto onno kono thread pawa jayni."));
-
-      markCooldown(senderID, "all", now);
-      let sent = 0;
-      let failed = 0;
-      for (let i = 0; i < targets.length; i++) {
-        const result = await forwardToThread(ctx, form, targets[i]);
-        if (result.ok) sent++;
-        else failed++;
-        if (i < targets.length - 1) await sleep(ALL_DELAY_MS, deps);
+    // 1) Wire bump (Lightspeed) — engine surface thakle.
+    let bumped = false;
+    let via = "fallback";
+    if (api && typeof api.bumpMessage === "function") {
+      try {
+        const result = await callApi(api.bumpMessage, api, [reply.messageID, event.threadID, bumpText]);
+        bumped = Boolean(result && (result.messageID || result.ok));
+        if (bumped) via = result.via || "wire";
+      } catch (_) {
+        bumped = false;
       }
-
-      return message.reply(
-        zkBox({
-          title: "Bump (Forward)",
-          icon: "↪️",
-          sections: [
-            {
-              lines: [
-                `✅ ${sent} ta thread e forward hoyeche.`,
-                ...(failed ? [`❌ ${failed} ta thread e jayni.`] : []),
-                { label: "Total target", value: String(targets.length) }
-              ]
-            }
-          ]
-        })
-      );
     }
 
-    let targetID;
-    let isAdminTarget = false;
-    if (/^\d{5,}$/.test(target)) {
-      targetID = target;
-    } else {
-      const admins = getAdminBot(deps);
-      if (admins.length === 0)
-        return message.reply(errorBox("Bump", "Bot er kono admin set kora nai, tai default forward hobe na. _bump <threadID> dao."));
-      targetID = admins[0];
-      isAdminTarget = true;
+    // 2) Fallback: quote re-send (dekhte bump er motoi).
+    if (!bumped) {
+      const sent = await fallbackBump(ctx, bumpText, deps);
+      bumped = Boolean(sent && (sent.messageID || sent.threadID));
     }
 
-    markCooldown(senderID, "single", now);
-    const result = await forwardToThread(ctx, form, targetID);
-    if (!result.ok) {
-      return message.reply(
-        errorBox("Bump", `Forward kora jayni. ${errorHint(result.errorClass)}`)
-      );
-    }
+    if (!bumped)
+      return message.reply(errorBox("Bump", `Bump kora jayni. ${errorHint("unknown")}`));
 
-    const targetName = await describeTarget(ctx, targetID, isAdminTarget);
-    return message.reply(
-      zkBox({
-        title: "Bump (Forward)",
-        icon: "↪️",
-        sections: [
-          {
-            lines: [
-              `✅ Forward hoyeche → ${targetName}`,
-              ...(result.degraded ? ["(sticker ta jayni, text geche)"] : [])
-            ]
-          }
-        ]
-      })
-    );
+    // Bump nijei niche dekha jay — extra confirmation message
+    // na diye sudhu reaction.
+    if (api && typeof api.setMessageReaction === "function" && event.messageID) {
+      try { await callApi(api.setMessageReaction, api, ["⬆️", event.messageID]); } catch (_) { /* cosmetic */ }
+    }
+    return { bumped: true, via };
   } catch (err) {
-    return message.reply(errorBox("Bump", `Forward kora jayni. ${errorHint(classifyError(err))}`));
+    return message.reply(errorBox("Bump", `Bump kora jayni. ${errorHint(classifyError(err))}`));
   }
 }
 
 module.exports = {
   config: {
     name: "bump",
-    aliases: ["forward", "fwd"],
-    version: "1.0",
+    aliases: ["b"],
+    version: "2.0",
     author: "ZK Zihad",
-    countDown: 3,
+    countDown: 5,
     role: 0,
-    description: {
-      en: "Forward a replied message to admin, a thread, or all threads"
-    },
-    shortDescription: "Forward a message (reply diye use koro)",
+    shortDescription: "Reply kora message chat er niche bump kore",
     longDescription:
-      "Reply to any message with _bump to forward it: no target sends it to the bot admin's inbox, _bump <threadID> sends it to that thread, and _bump all (bot admin only) sends it to up to 20 threads. Text, attachments and stickers are preserved where possible.",
-    category: "utility",
+      "Reply to any message with _bump to bring it back to the bottom of the chat (Messenger Bump). _bump <text> adds your own text. Uses the Lightspeed wire bump when available and falls back to a quote re-send that looks the same.",
+    category: "box chat",
     guide: {
-      en: "Message e reply diye:\n{pn} — admin er inbox e forward\n{pn} <threadID> — oi thread e forward\n{pn} all — sob thread e forward (admin only)"
+      en: "{pn} [text] — reply to a message first"
     }
   },
 
-  onStart: async function (ctx) {
-    return run(ctx);
-  },
+  onStart: async (ctx) => run(ctx),
 
-  _test: {
-    SINGLE_COOLDOWN_MS,
-    ALL_COOLDOWN_MS,
-    ALL_CAP,
-    ALL_DELAY_MS,
-    cooldowns,
-    checkCooldown,
-    markCooldown,
-    formatWait,
-    classifyError,
-    buildForwardForm,
-    forwardToThread,
-    usageBox,
-    run
-  }
+  _test: { run, fallbackBump, usageBox, checkCooldown, markCooldown, classifyError, COOLDOWN_MS }
 };

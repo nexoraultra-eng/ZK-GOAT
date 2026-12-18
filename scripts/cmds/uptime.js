@@ -155,7 +155,7 @@ async function collectStats(usersData, threadsData) {
 module.exports = {
   config: {
     name: "uptime",
-    aliases: ["upt", "runtime"],
+    aliases: ["up"],
     version: "2.2",
     author: "ZK Zihad",
     countDown: 5,

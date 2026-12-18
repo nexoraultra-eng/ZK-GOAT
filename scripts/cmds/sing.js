@@ -9,7 +9,7 @@ const { handleRequest, handleReply } = require("./assets/zkMedia.js");
 module.exports = {
   config: {
     name: "sing",
-    aliases: ["song", "mp3"],
+    aliases: ["sg"],
     version: "1.0",
     author: "ZK Zihad",
     countDown: 10,

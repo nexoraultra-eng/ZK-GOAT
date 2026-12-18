@@ -1050,6 +1050,73 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		return promise;
 	};
 
+	// v2.9.9 bump: Messenger Bump brings an older message
+	// back to the bottom of the chat. No public wire capture
+	// of the native bump exists in mautrix/fca-nx (checked
+	// 2026-12-18: no bump send_type, no bump task label), so
+	// the wire attempt is a Lightspeed label-46 send carrying
+	// bump reference fields plus reply_metadata to the
+	// original message; success requires a messageID-bearing
+	// ack (same proof discipline as the music sticker). If
+	// the server ignores the bump fields the result is still
+	// a quote at the bottom — visually a bump. Any failure
+	// rejects so the command can re-send the content itself.
+	const rawBumpMessage = typeof api.bumpMessage === "function" ? api.bumpMessage : null;
+	api.bumpMessage = function (messageID, threadID, text, callback) {
+		if (typeof text === "function") {
+			callback = text;
+			text = "";
+		}
+		const promise = musicTimeout((async () => {
+			if (rawBumpMessage) return rawBumpMessage.call(api, messageID, threadID, text || "");
+			if (!rawLsTask) {
+				const err = new Error("Lightspeed task surface unavailable for bump");
+				err.zkErrorClass = "network";
+				throw err;
+			}
+			const otid = (BigInt(Date.now()) << 22n).toString();
+			const payload = {
+				thread_id: String(threadID),
+				otid,
+				source: 2097153,
+				send_type: 1,
+				sync_group: 1,
+				text: text ? String(text) : null,
+				initiating_source: 0,
+				skip_url_preview_gen: 1,
+				text_has_links: 0,
+				multitab_env: 0,
+				bump_message_id: String(messageID),
+				reply_metadata: {
+					reply_source_id: String(messageID),
+					reply_source_type: 1,
+					reply_type: 0
+				}
+			};
+			const ack = await rawLsTask.call(api, {
+				taskType: "send_message_mqtt",
+				versionId: "24804310205905615",
+				tasks: [{
+					label: "46",
+					payload: JSON.stringify(payload),
+					queue_name: String(threadID),
+					task_id: 0,
+					failure_count: null
+				}]
+			});
+			const ackMessageID = ack && (ack.messageID || ack.messageId || ack.mid);
+			if (!ackMessageID) {
+				const err = new Error("Bump LS task ack carried no messageID");
+				err.zkErrorClass = "network";
+				throw err;
+			}
+			return { messageID: String(ackMessageID), threadID: String(threadID), via: "ls-bump" };
+		})(), 15000, "Bump");
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
+	};
+
 	api.sendMessage = function (msg, threadID, callback, replyToMessage, isSingleUser) {
 		const promise = doSend(msg, threadID, replyToMessage, isSingleUser);
 		if (typeof callback === "function")

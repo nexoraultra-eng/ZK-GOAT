@@ -18,7 +18,7 @@
  * works as a convenience while no-prefix is on.
  */
 
-const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
+const { errorBox } = require("./assets/zkBox.js");
 
 const ON_WORDS = new Set(["on", "enable", "enabled", "true", "1", "yes"]);
 const OFF_WORDS = new Set(["off", "disable", "disabled", "false", "0", "no", "reset"]);
@@ -54,30 +54,10 @@ function effectivePrefix(data) {
   return data?.prefix || globalPrefix();
 }
 
-function statusBox(data, prefixForUsage) {
-  const on = isNoPrefixData(data);
-  const restore = data?.prefixBeforeNoPrefix || globalPrefix();
-  return zkBox({
-    title: "No Prefix",
-    icon: "✨",
-    sections: [
-      {
-        lines: [
-          { label: "Mode", value: on ? "ON (prefix chara command cholbe)" : "OFF (prefix lagbe)" },
-          { label: "Current prefix", value: on ? "(none)" : effectivePrefix(data) },
-          { label: "Restore prefix", value: restore }
-        ]
-      },
-      {
-        heading: "Usage",
-        lines: [
-          `${prefixForUsage}noprefix on — prefix chara command on koro`,
-          `${prefixForUsage}noprefix off — ager prefix fire ano`,
-          on ? "Example: help / ping / uptime" : `Example: ${effectivePrefix(data)}help`
-        ]
-      }
-    ]
-  });
+// v2.9.9: replies are one short line only (user request) —
+// no examples, no usage block, no big box.
+function statusBox(data) {
+  return isNoPrefixData(data) ? "✅ No Prefix ON" : "✅ No Prefix OFF";
 }
 
 async function setNoPrefix(threadsData, threadID, data) {
@@ -113,62 +93,27 @@ async function run({ event, args = [], message, threadsData, prefix }) {
     const choice = parseToggle(args[0]);
 
     if (!args[0] || String(args[0]).toLowerCase() === "status") {
-      return message.reply(statusBox(data, usagePrefix));
+      return message.reply(statusBox(data));
     }
 
     if (choice === null) {
-      return message.reply(simpleBox("No Prefix", [
-        "Bujhlam na. Usage:",
-        `${usagePrefix}noprefix on`,
-        `${usagePrefix}noprefix off`,
-        `${usagePrefix}noprefix status`
-      ], "✨"));
+      return message.reply(`❌ ${usagePrefix}noprefix on/off`);
     }
 
     if (choice === true) {
       if (isNoPrefixData(data)) {
-        return message.reply(simpleBox("No Prefix", [
-          "No-prefix mode already ON ache.",
-          "Example: help / ping / uptime"
-        ], "✨"));
+        return message.reply("✅ No Prefix ON");
       }
-      const previous = await setNoPrefix(threadsData, threadID, data);
-      return message.reply(zkBox({
-        title: "No Prefix ON",
-        icon: "✅",
-        sections: [
-          {
-            lines: [
-              "Ekhon prefix charai command cholbe.",
-              "Example: help / ping / uptime / sing <song>",
-              { label: "Ager prefix", value: previous },
-              { label: "Off korte", value: "noprefix off" }
-            ]
-          }
-        ]
-      }));
+      await setNoPrefix(threadsData, threadID, data);
+      return message.reply("✅ No Prefix ON");
     }
 
     if (!isNoPrefixData(data)) {
-      return message.reply(simpleBox("No Prefix", [
-        "No-prefix mode already OFF ache.",
-        { label: "Current prefix", value: effectivePrefix(data) }
-      ], "✨"));
+      return message.reply("✅ No Prefix OFF");
     }
 
-    const restored = await clearNoPrefix(threadsData, threadID, data);
-    return message.reply(zkBox({
-      title: "No Prefix OFF",
-      icon: "✅",
-      sections: [
-        {
-          lines: [
-            { label: "Prefix fire esheche", value: restored },
-            `Example: ${restored}help`
-          ]
-        }
-      ]
-    }));
+    await clearNoPrefix(threadsData, threadID, data);
+    return message.reply("✅ No Prefix OFF");
   } catch (err) {
     return message.reply(errorBox("No Prefix", `Setting save korte parlam na: ${err.message || err}`));
   }

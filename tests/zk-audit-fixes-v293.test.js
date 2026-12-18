@@ -446,7 +446,7 @@ test("tiktok: blocked search replies with a clear Banglish message and link", as
   );
   const text = replyText(message);
   assert.ok(text.includes("┌"), "zkBox tree-box style");
-  assert.match(text, /search server ekhon bot request block koreche/);
+  assert.match(text, /search server ekhon bot request block\/limit koreche/);
   assert.match(text, /Direct video link diye try koro/);
   assert.match(text, /tiktok\.com\/search\?q=cat/);
 });
@@ -457,10 +457,10 @@ test("tiktok: search results render through run()", async () => {
     ["/challenge/search", makeResponse({ json: { code: 0, data: { challenge_list: [{ id: "7551", cha_name: "cat" }] } } })],
     ["/challenge/posts", makeResponse({ json: { code: 0, data: { videos: [CHALLENGE_VIDEO] } } })]
   ]);
-  await tiktok._test.run({ event: EVENT, args: ["search", "cat"], message }, { fetchImpl, sleep: async () => {} });
+  await tiktok._test.run({ event: EVENT, args: ["search", "cat"], message, commandName: "tiktok" }, { fetchImpl, sleep: async () => {}, onReplyRegistry: new Map() });
   assert.match(replyText(message), /TikTok Search: cat/);
   assert.match(replyText(message), /Cat Lover/);
-  assert.match(replyText(message), /@catlover\/video\/7487984133965106450/);
+  assert.match(replyText(message), /Number diye reply dao/);
 });
 
 test("tiktok: download path still works (unchanged)", async () => {

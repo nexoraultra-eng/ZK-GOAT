@@ -3,9 +3,11 @@
 FROM node:20-bookworm-slim
 
 # Canvas native dependencies + build tools (canvas/sqlite3/bcrypt fall back
-# to node-gyp source builds when no prebuilt binary matches)
+# to node-gyp source builds when no prebuilt binary matches).
+# ffmpeg: v2.9.9 video downloads mux separate audio+video streams
+# (Piped/Invidious/Innertube pairs) and convert Pinterest HLS to MP4.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl python3 make g++ pkg-config \
+    ca-certificates curl python3 make g++ pkg-config ffmpeg \
     libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
     fonts-noto fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*

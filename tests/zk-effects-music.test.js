@@ -8,7 +8,6 @@ const zkFca = require("../scripts/cmds/assets/zkFca.js");
 const { createSender } = require("../fb-chat-api/zk-fca/send");
 const musicEngine = require("../fb-chat-api/zk-fca/music");
 const zkEngine = require("../fb-chat-api/zkEngine");
-const effectCmd = require("../scripts/cmds/effect.js");
 const uptimeCmd = require("../scripts/cmds/uptime.js");
 // prefix.js captures global.utils at load time.
 global.utils = { getPrefix: () => "_" };
@@ -355,30 +354,6 @@ test("sendMusicSticker native success reports music-sticker via", async () => {
 
 // ---------- commands ----------
 
-test("effect command list shows text effects only; avatar_* gets list + removed note", async () => {
-  const captured = [];
-  const reactions = [];
-  const message = mockMessage(captured, reactions);
-  const api = { getCurrentUserID: () => "111" };
-  await effectCmd.onStart({ args: ["list"], message, event: baseEvent(), api });
-  const listText = String(captured[0]);
-  for (const name of effectCmd._test.EFFECT_NAMES) assert.ok(listText.includes(name), `list missing ${name}`);
-
-  assert.ok(!listText.includes("avatar_love"), "list has no avatar entries");
-  assert.ok(!listText.includes("Avatar effects"), "list has no avatar section");
-
-  captured.length = 0;
-  reactions.length = 0;
-  await effectCmd.onStart({ args: ["avatar_love"], message, event: baseEvent(), api });
-  assert.match(String(captured[0]), /Avatar effects ekhon nai/, "avatar_* replies with the removed note");
-  assert.match(String(captured[0]), /love/, "reply still lists the text effects");
-  assert.equal(captured[0].effect, undefined, "no effect send for avatar_*");
-
-  captured.length = 0;
-  await effectCmd.onStart({ args: ["bogus", "hi"], message, event: baseEvent(), api });
-  assert.match(String(captured[0]), /kono effect nai/);
-});
-
 test("uptime replies plain (no effect) + reaction feedback", async () => {
   const captured = [];
   const reactions = [];
@@ -399,8 +374,8 @@ test("uptime replies plain (no effect) + reaction feedback", async () => {
   assert.deepEqual(reactions, ["⏳", "✅"]);
 });
 
-test("prefix replies are plain text; NTKhang author kept", async () => {
-  assert.equal(prefixCmd.config.author, "NTKhang");
+test("prefix replies are the ZK prefix card (v2.9.9, author ZK Zihad)", async () => {
+  assert.equal(prefixCmd.config.author, "ZK Zihad");
   const captured = [];
   const message = mockMessage(captured, []);
   const api = { getCurrentUserID: () => "111" };
@@ -411,7 +386,7 @@ test("prefix replies are plain text; NTKhang author kept", async () => {
   await onChat();
   assert.equal(captured.length, 1);
   assert.equal(typeof captured[0] === "object" ? captured[0].effect : undefined, undefined, "prefix replies carry no effect");
-  assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /myPrefix/);
+  assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /ᴘʀᴇғɪx ɪɴғᴏ/);
 });
 
 test("music command: best match sends sticker with reaction feedback", async () => {

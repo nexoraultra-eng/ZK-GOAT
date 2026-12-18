@@ -45,7 +45,6 @@ global.utils = utils; // help.js destructures getPrefix from global.utils at loa
 const zkWeb = require(path.join(FORK, "scripts/cmds/assets/zkWeb.js"));
 const noprefix = require(path.join(FORK, "scripts/cmds/noprefix.js"));
 const tiktok = require(path.join(FORK, "scripts/cmds/tiktok.js"));
-const anisearch = require(path.join(FORK, "scripts/cmds/anisearch.js"));
 const pinterest = require(path.join(FORK, "scripts/cmds/pinterest.js"));
 const fact = require(path.join(FORK, "scripts/cmds/fact.js"));
 const joke = require(path.join(FORK, "scripts/cmds/joke.js"));
@@ -114,7 +113,7 @@ function fakeThreadsData(initialData = {}) {
 // ---------- configs ----------
 
 test("configs: all v2.7.0 commands are ZK Zihad originals with categories", () => {
-  const commands = [noprefix, tiktok, anisearch, pinterest, fact, joke, quote, define, currency, calc, qr, wallpaper, meme, aniwallpaper];
+  const commands = [noprefix, tiktok, pinterest, fact, joke, quote, define, currency, calc, qr, wallpaper, meme, aniwallpaper];
   const names = new Set();
   const aliases = new Set();
   for (const cmd of commands) {
@@ -130,7 +129,6 @@ test("configs: all v2.7.0 commands are ZK Zihad originals with categories", () =
   }
   assert.equal(noprefix.config.role, 1);
   assert.equal(tiktok.config.category, "download");
-  assert.equal(anisearch.config.category, "anime");
   assert.equal(pinterest.config.category, "image");
 });
 
@@ -198,8 +196,7 @@ test("noprefix: on saves previous prefix; off restores custom prefix", async () 
   assert.equal(threadsData.state.data.prefixBeforeNoPrefix, "!");
 
   await noprefix._test.run({ event: EVENT, args: ["off"], message, threadsData, prefix: "" });
-  assert.match(replyText(message, 1), /No Prefix OFF/);
-  assert.match(replyText(message, 1), /Prefix fire esheche: !/);
+  assert.equal(replyText(message, 1), "✅ No Prefix OFF");
   assert.equal(threadsData.state.data.noPrefix, false);
   assert.equal(threadsData.state.data.prefix, "!");
   assert.equal(threadsData.state.data.prefixBeforeNoPrefix, null);
@@ -212,16 +209,17 @@ test("noprefix: off with default previous prefix resets to global default", asyn
   assert.equal(threadsData.state.data.prefixBeforeNoPrefix, "_");
   await noprefix._test.run({ event: EVENT, args: ["off"], message, threadsData, prefix: "" });
   assert.equal(threadsData.state.data.prefix, null);
-  assert.match(replyText(message, 1), /Prefix fire esheche: _/);
+  assert.equal(replyText(message, 1), "✅ No Prefix OFF");
 });
 
-test("noprefix: status and invalid args are friendly", async () => {
+test("noprefix: status and invalid args are one short line", async () => {
   const threadsData = fakeThreadsData({ noPrefix: true, prefix: "", prefixBeforeNoPrefix: "_" });
   const message = fakeMessage();
   await noprefix._test.run({ event: EVENT, args: [], message, threadsData, prefix: "" });
-  assert.match(replyText(message), /Mode: ON/);
+  assert.equal(replyText(message), "✅ No Prefix ON");
   await noprefix._test.run({ event: EVENT, args: ["maybe"], message, threadsData, prefix: "" });
-  assert.match(replyText(message, 1), /Bujhlam na/);
+  assert.equal(replyText(message, 1), "❌ noprefix on/off");
+  assert.ok(!replyText(message).includes("\n"), "status reply is a single line");
 });
 
 test("utils.getPrefix returns empty string for no-prefix threads", () => {
@@ -343,89 +341,223 @@ test("tiktok: URL extraction and download choice", () => {
   assert.equal(tiktok._test.videoUrlFor(TIKTOK_INFO), "https://www.tiktok.com/@testauthor/video/7244190446103104774");
 });
 
-test("tiktok: download sends video attachment with caption", async () => {
+test("tiktok: URL downloads via Lovetik primary (TikWM fallback unused)", async () => {
+  const message = fakeMessage();
+  const calls = [];
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes("lovetik.app")) {
+      return makeResponse({ json: { status: "ok", data: `<h3>Lovetik Title</h3><a href="https://v16m.tiktokcdn-us.com/x/video.mp4?mime_type=video_mp4">dl</a>` } });
+    }
+    if (u.includes("tikwm.com/api")) return makeResponse({ json: { code: 0, msg: "success", data: TIKTOK_INFO } });
+    return makeResponse({ buffer: Buffer.from("fake-mp4"), headers: { "content-type": "video/mp4" }, url: u });
+  };
+  await tiktok._test.run(
+    { event: EVENT, args: ["https://www.tiktok.com/@testauthor/video/7244190446103104774"], message },
+    { fetchImpl, cleanupDelayMs: 0 }
+  );
+  assert.match(replyText(message), /Lovetik Title/);
+  assert.ok(message.replies[0].attachment, "video attachment expected");
+  assert.ok(!calls.some((u) => u.includes("tikwm.com/api/")), "TikWM not needed when Lovetik works");
+});
+
+test("tiktok: Lovetik failure falls back to TikWM download", async () => {
   const message = fakeMessage();
   const fetchImpl = async (url) => {
-    if (String(url).includes("tikwm.com/api")) return makeResponse({ json: { code: 0, msg: "success", data: TIKTOK_INFO } });
-    return makeResponse({ buffer: Buffer.from("fake-mp4"), headers: { "content-type": "video/mp4" }, url: String(url) });
+    const u = String(url);
+    if (u.includes("lovetik.app")) return makeResponse({ json: { status: "error" } });
+    if (u.includes("tikwm.com/api")) return makeResponse({ json: { code: 0, msg: "success", data: TIKTOK_INFO } });
+    return makeResponse({ buffer: Buffer.from("fake-mp4"), headers: { "content-type": "video/mp4" }, url: u });
   };
   await tiktok._test.run(
     { event: EVENT, args: ["https://www.tiktok.com/@testauthor/video/7244190446103104774"], message },
     { fetchImpl, cleanupDelayMs: 0 }
   );
   assert.match(replyText(message), /Test TikTok title/);
-  assert.ok(message.replies[0].attachment, "video attachment expected");
+  assert.ok(message.replies[0].attachment);
 });
 
-test("tiktok: search lists results; Cloudflare block falls back to search page", async () => {
-  const message = fakeMessage();
-  const fetchImpl = async () => makeResponse({
-    json: { code: 0, data: { videos: [TIKTOK_INFO] } }
+test("tiktok: plain text searches directly; list of 10, number downloads, next pages", async () => {
+  const mkVideo = (i) => ({
+    id: `70000000000000000${String(i).padStart(2, "0")}`,
+    title: `Sasuke edit ${i}`,
+    author: { nickname: `Editor ${i}`, unique_id: `editor${i}` }
   });
-  await tiktok._test.run({ event: EVENT, args: ["search", "cat"], message }, { fetchImpl });
-  assert.match(replyText(message), /TikTok Search: cat/);
-  assert.match(replyText(message), /Test Author/);
+  const page1 = Array.from({ length: 12 }, (_, i) => mkVideo(i + 1));
+  const page2 = [mkVideo(101)];
+  const postCalls = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("lovetik.app")) {
+      return makeResponse({ json: { status: "ok", data: `<h3>Chosen Video</h3><a href="https://v16m.tiktokcdn-us.com/y/video.mp4?mime_type=video_mp4">dl</a>` } });
+    }
+    if (u.includes("/challenge/search")) {
+      return makeResponse({ json: { code: 0, data: { challenge_list: [{ id: "cha1", cha_name: "sasukeuchiha" }] } } });
+    }
+    if (u.includes("/challenge/posts")) {
+      const body = new URLSearchParams(opts.body || "");
+      postCalls.push(body.get("cursor"));
+      if (body.get("cursor") === "cursor-2") {
+        return makeResponse({ json: { code: 0, data: { videos: page2, cursor: null, hasMore: false } } });
+      }
+      return makeResponse({ json: { code: 0, data: { videos: page1, cursor: "cursor-2", hasMore: true } } });
+    }
+    return makeResponse({ buffer: Buffer.from("fake-mp4"), headers: { "content-type": "video/mp4" }, url: u });
+  };
 
+  const registry = new Map();
+  const message = fakeMessage();
+  await tiktok._test.run(
+    { event: EVENT, args: ["Sasuke", "Uchiha"], message, commandName: "tiktok" },
+    { fetchImpl, cleanupDelayMs: 0, sleep: async () => {}, onReplyRegistry: registry }
+  );
+  const listText = replyText(message);
+  assert.match(listText, /TikTok Search: Sasuke Uchiha/);
+  assert.match(listText, /1\. Sasuke edit 1 — Editor 1/);
+  assert.match(listText, /10\. Sasuke edit 10/);
+  assert.doesNotMatch(listText, /11\. Sasuke edit 11/);
+  assert.match(listText, /next/);
+  const session = [...registry.values()].at(-1);
+  assert.equal(session.videos.length, 10);
+  assert.equal(session.restVideos.length, 2);
+
+  // number reply -> download that video
+  const dlMessage = fakeMessage();
+  await tiktok._test.handleReply(
+    { event: { ...EVENT, body: "3" }, message: dlMessage, Reply: session, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, sleep: async () => {}, onReplyRegistry: registry }
+  );
+  assert.ok(dlMessage.replies[0].attachment, "number reply downloads the video");
+  assert.match(replyText(dlMessage), /Chosen Video/);
+
+  // next -> local rest page, then cursor page
+  const nextMessage = fakeMessage();
+  await tiktok._test.handleReply(
+    { event: { ...EVENT, body: "next" }, message: nextMessage, Reply: session, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, sleep: async () => {}, onReplyRegistry: registry }
+  );
+  assert.match(replyText(nextMessage), /1\. Sasuke edit 11/);
+  const session2 = [...registry.values()].at(-1);
+  const next2Message = fakeMessage();
+  await tiktok._test.handleReply(
+    { event: { ...EVENT, body: "next" }, message: next2Message, Reply: session2, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, sleep: async () => {}, onReplyRegistry: registry }
+  );
+  assert.match(replyText(next2Message), /1\. Sasuke edit 101/);
+  assert.ok(postCalls.includes("cursor-2"), "cursor paging used");
+
+  // invalid number -> Banglish guidance
+  const badMessage = fakeMessage();
+  await tiktok._test.handleReply(
+    { event: { ...EVENT, body: "99" }, message: badMessage, Reply: session, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, sleep: async () => {}, onReplyRegistry: registry }
+  );
+  assert.match(replyText(badMessage), /1-10 er moddhe/);
+});
+
+test("tiktok: search block falls back to search page link", async () => {
   const blocked = fakeMessage();
   await tiktok._test.run(
-    { event: EVENT, args: ["search", "cat"], message: blocked },
-    { fetchImpl: async () => makeResponse({ status: 403, text: "Just a moment... Cloudflare" }) }
+    { event: EVENT, args: ["cat"], message: blocked },
+    { fetchImpl: async () => makeResponse({ status: 403, text: "Just a moment... Cloudflare" }), sleep: async () => {} }
   );
-  assert.match(replyText(blocked).replace(/║/g, " ").replace(/\s+/g, " "), /block koreche/);
+  assert.match(replyText(blocked).replace(/║/g, " ").replace(/\s+/g, " "), /block\/limit koreche/);
   assert.match(replyText(blocked), /tiktok\.com\/search\?q=cat/);
 });
 
-// ---------- anisearch / pinterest ----------
+// ---------- pinterest ----------
 
-test("anisearch: Kitsu result formats and sends cover", async () => {
-  const item = {
-    id: "1555",
-    attributes: {
-      canonicalTitle: "Naruto: Shippuuden",
-      slug: "naruto-shippuden",
-      averageRating: "82.5",
-      episodeCount: 500,
-      status: "finished",
-      subtype: "TV",
-      startDate: "2007-02-15",
-      synopsis: "Naruto returns after training.",
-      posterImage: { large: "https://cdn.test/poster.jpg" }
-    }
-  };
-  const message = fakeMessage();
-  const fetchImpl = async (url) => {
-    if (String(url).includes("kitsu.io")) return makeResponse({ json: { data: [item] } });
-    return makeResponse({ buffer: Buffer.from("jpg"), headers: { "content-type": "image/jpeg" }, url: String(url) });
-  };
-  await anisearch._test.run({ event: EVENT, args: ["Naruto"], message }, { fetchImpl, cleanupDelayMs: 0 });
-  assert.match(replyText(message), /Naruto: Shippuuden/);
-  assert.match(replyText(message), /Score: 8\.3\/10/);
-  assert.match(replyText(message), /Episodes: 500/);
-  assert.ok(message.replies[0].attachment);
-});
+test("pinterest: list of 10, reply number sends image, next pages, -v sends video", async () => {
+  assert.deepEqual(pinterest._test.parseArgs(["cat", "wallpaper", "2"]), { query: "cat wallpaper", count: 2, mode: "image" });
+  assert.deepEqual(pinterest._test.parseArgs(["cat"]), { query: "cat", count: 4, mode: "image" });
+  assert.deepEqual(pinterest._test.parseArgs(["-v", "cat"]), { query: "cat", count: 4, mode: "video" });
 
-test("pinterest: parse args, search JSON and send images", async () => {
-  assert.deepEqual(pinterest._test.parseArgs(["cat", "wallpaper", "2"]), { query: "cat wallpaper", count: 2 });
-  assert.deepEqual(pinterest._test.parseArgs(["cat"]), { query: "cat", count: 4 });
-
-  const pin = {
+  const mkPin = (i) => ({
     type: "pin",
-    id: "pin1",
-    title: "Cute cat",
-    images: { "736x": { url: "https://i.pinimg.com/736x/cat.jpg" } },
+    id: `pin${i}`,
+    title: `Cat ${i}`,
+    images: { "736x": { url: `https://i.pinimg.com/736x/cat${i}.jpg` } },
     pinner: { username: "catlover" }
-  };
-  const message = fakeMessage();
+  });
+  const page1 = Array.from({ length: 12 }, (_, i) => mkPin(i + 1));
+  const page2 = [mkPin(101), mkPin(102)];
+  const searchCalls = [];
   const fetchImpl = async (url) => {
-    if (String(url).includes("BaseSearchResource")) {
-      return makeResponse({ json: { resource_response: { data: { results: [{ type: "story", title: "skip" }, pin] } } } });
+    const u = String(url);
+    if (u.includes("BaseSearchResource")) {
+      const data = JSON.parse(decodeURIComponent(u.split("data=")[1]));
+      searchCalls.push(data.options);
+      if (data.options.scope === "videos") {
+        const vpin = { ...mkPin(7), videos: { video_list: { V_720P: { url: "https://v1.pinimg.com/videos/cat.mp4", width: 720, height: 1280, duration: 5000 } } } };
+        return makeResponse({ json: { resource_response: { data: { results: [vpin] }, bookmark: null } } });
+      }
+      if (data.options.bookmarks) {
+        return makeResponse({ json: { resource_response: { data: { results: page2 }, bookmark: null } } });
+      }
+      return makeResponse({ json: { resource_response: { data: { results: [{ type: "story", title: "skip" }, ...page1] }, bookmark: "bm-page-2" } } });
     }
-    return makeResponse({ buffer: Buffer.from("jpg"), headers: { "content-type": "image/jpeg" }, url: String(url) });
+    if (u.endsWith(".mp4")) return makeResponse({ buffer: Buffer.from("mp4data"), headers: { "content-type": "video/mp4" }, url: u });
+    return makeResponse({ buffer: Buffer.from("jpg"), headers: { "content-type": "image/jpeg" }, url: u });
   };
-  await pinterest._test.run({ event: EVENT, args: ["cat", "1"], message }, { fetchImpl, cleanupDelayMs: 0 });
-  assert.match(replyText(message), /Pinterest: cat/);
-  assert.match(replyText(message), /Cute cat — @catlover/);
-  assert.ok(message.replies[0].attachment);
+
+  const registry = new Map();
+  const message = fakeMessage();
+  await pinterest._test.run(
+    { event: EVENT, args: ["cat"], message, commandName: "pinterest" },
+    { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: registry }
+  );
+  const listText = replyText(message);
+  assert.match(listText, /1\. Cat 1/);
+  assert.match(listText, /10\. Cat 10/);
+  assert.doesNotMatch(listText, /11\. Cat 11/);
+  assert.match(listText, /next/);
+  assert.equal(registry.size, 1);
+  const [listID, session] = [...registry.entries()][0];
+  assert.equal(session.pins.length, 10);
+  assert.equal(session.restPins.length, 2);
+
+  // reply number -> image
+  const imgMessage = fakeMessage();
+  await pinterest._test.handleReply(
+    { event: { ...EVENT, body: "3" }, message: imgMessage, Reply: session, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: registry }
+  );
+  assert.ok(imgMessage.replies[0].attachment, "number reply sends the image");
+  assert.match(replyText(imgMessage), /Cat 3/);
+
+  // reply next -> restPins page (2 pins), then bookmark page fetch
+  const nextMessage = fakeMessage();
+  await pinterest._test.handleReply(
+    { event: { ...EVENT, body: "next" }, message: nextMessage, Reply: session, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: registry }
+  );
+  assert.match(replyText(nextMessage), /1\. Cat 11/);
+  assert.match(replyText(nextMessage), /page 2/);
+  const session2 = [...registry.values()].at(-1);
+  const next2Message = fakeMessage();
+  await pinterest._test.handleReply(
+    { event: { ...EVENT, body: "next" }, message: next2Message, Reply: session2, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: registry }
+  );
+  assert.match(replyText(next2Message), /1\. Cat 101/);
+  assert.ok(searchCalls.some((o) => Array.isArray(o.bookmarks) && o.bookmarks[0] === "bm-page-2"), "bookmark paging used");
+
+  // -v video flow
+  const vRegistry = new Map();
+  const vMessage = fakeMessage();
+  await pinterest._test.run(
+    { event: EVENT, args: ["-v", "cat"], message: vMessage, commandName: "pinterest" },
+    { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: vRegistry }
+  );
+  assert.match(replyText(vMessage), /🎬 Cat 7/);
+  const [, vSession] = [...vRegistry.entries()][0];
+  const vSendMessage = fakeMessage();
+  await pinterest._test.handleReply(
+    { event: { ...EVENT, body: "1" }, message: vSendMessage, Reply: vSession, api: { unsendMessage: async () => {} } },
+    { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: vRegistry }
+  );
+  assert.ok(vSendMessage.replies[0].attachment, "video reply sends the video file");
 });
 
 // ---------- fun local commands ----------

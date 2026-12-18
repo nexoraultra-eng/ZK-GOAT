@@ -143,9 +143,9 @@ module.exports = {
 			// host must not delay the result list.
 			thumbnails.push(Promise.race([
 				getStreamFromURL(info.thumbnail).catch(() => null),
-				new Promise(r => setTimeout(() => r(null), 2500))
+				new Promise(r => setTimeout(() => r(null), 1500))
 			]));
-			msg += `${i++}. ${info.title}\nTime: ${info.time}\nChannel: ${info.channel.name}\n\n`;
+			msg += `${i++}. ${info.title}\n`;
 		}
 
 		message.reply({
