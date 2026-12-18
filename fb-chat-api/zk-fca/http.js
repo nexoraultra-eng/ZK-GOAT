@@ -170,13 +170,20 @@ function buildCommonForm(session, extra) {
 		__req: s.requestCounter.toString(36),
 		dpr: "1",
 		__ccg: "EXCELLENT",
-		__rev: s.spinR || "",
-		__spin_r: s.spinR || "",
-		__spin_b: "trunk",
-		__spin_t: s.spinT || "",
 		fb_dtsg: s.fbDtsg || "",
 		jazoest: computeJazoest(s.fbDtsg)
 	};
+	// ZK v2.7.2: only send revision/spin fields we actually hold.
+	// Present-but-empty __rev/__spin_* values (when homepage spin
+	// extraction missed) make some GraphQL surfaces reject the
+	// request outright; the proven legacy form omits spin entirely
+	// and always carries a real revision when it sends __rev.
+	if (s.spinR) {
+		form.__rev = s.spinR;
+		form.__spin_r = s.spinR;
+		form.__spin_b = s.spinB || "trunk";
+	}
+	if (s.spinT) form.__spin_t = s.spinT;
 	if (extra && typeof extra === "object") {
 		for (const key of Object.keys(extra)) {
 			if (extra[key] !== undefined) form[key] = extra[key];

@@ -400,6 +400,27 @@ function randomToken(bytes) {
 }
 
 /**
+ * UUID for the MQTT device id (`d` + `cid`). Facebook's gateway
+ * expects a GUID-shaped device id; a bare hex token (the old
+ * randomToken) is one of the connect-parameter gaps behind the
+ * v2.7.1 listener dying ~1s after connect.
+ */
+function newGuid() {
+	try {
+		const crypto = require("crypto");
+		if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+	} catch (_) {
+		/* fall through to manual GUID */
+	}
+	let seed = Date.now();
+	return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+		const r = Math.floor((seed + Math.random() * 16) % 16);
+		seed = Math.floor(seed / 16);
+		return (c === "x" ? r : (r & 7) | 8).toString(16);
+	});
+}
+
+/**
  * Create the shared ZK FCA session. Accepts {appState, options, deps}
  * (or, leniently, createSession(appState, options)).
  */
@@ -420,7 +441,7 @@ function createSession(arg, maybeOptions) {
 		mqttAppId: null,
 		region: null,
 		irisSeqId: null,
-		clientID: randomToken(8),
+		clientID: newGuid(),
 		// numeric session id, matching the shape Facebook's MQTT
 		// username payload expects
 		sessionId: String(Math.floor(100000000000000 + Math.random() * 900000000000000)),
@@ -458,6 +479,7 @@ module.exports = {
 	createSession,
 	normalizeOptions,
 	splitSetCookieHeader,
+	newGuid,
 	DEFAULT_OPTIONS,
 	DEFAULT_USER_AGENT
 };

@@ -33,9 +33,30 @@
 const crypto = require("crypto");
 const zkErrors = require("../src/zkErrors");
 const defaultEvents = require("./events");
+const { newGuid } = require("./session");
 
-const SUBSCRIBE_TOPICS = ["/t_ms", "/t_sr", "/t_typ", "/thread_typing", "/orca_presence", "/t_p"];
+// ZK v2.7.2: subscribe to the topic set the proven legacy listener
+// uses on this gateway (plus /t_sr for send acks). The v2.7.1 set
+// omitted the sync/presence topics Facebook's gateway expects and
+// included topics it does not serve.
+const SUBSCRIBE_TOPICS = [
+  "/legacy_web",
+  "/webrtc",
+  "/rtc_multi",
+  "/onevc",
+  "/br_sr",
+  "/sr_res",
+  "/t_ms",
+  "/t_sr",
+  "/thread_typing",
+  "/orca_typing_notifications",
+  "/notify_disconnect",
+  "/orca_presence",
+  "/legacy_web_mtouch"
+];
 const SYNC_QUEUE_TOPIC = "/messenger_sync_create_queue";
+const DEFAULT_TMS_TIMEOUT_MS = 25000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_ACK_TIMEOUT_MS = 12000;
 const RECENT_ACK_TTL_MS = 30000;
 const RECENT_ACK_CAP = 50;
@@ -66,9 +87,141 @@ function stoppedError() {
   return err;
 }
 
+/** Sanitized one-line diagnostic logger (deps.log or npmlog). */
+function makeDiagLogger(deps) {
+  const injected = deps && deps.log;
+  return function diag(line) {
+    const text = `[ZK FCA] ${line} (ZK Bot)`;
+    try {
+      if (typeof injected === "function") injected(text);
+      else if (injected && typeof injected.info === "function") injected.info("zk-fca", text);
+      else require("npmlog").info("zk-fca", text);
+    } catch (_) {
+      /* diagnostics must never break the listener */
+    }
+  };
+}
+
+function scrubShort(value) {
+  let text = String(value == null ? "" : value);
+  try {
+    text = zkErrors.redactSecrets(text);
+  } catch (_) {
+    /* keep raw short text */
+  }
+  return text.replace(/https?:\/\/\S+/gi, "[url]").replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+/**
+ * Classify an MQTT-layer failure. CONNACK refusals carry a return
+ * code (mqtt.js surfaces it as err.code / packet.returnCode):
+ * 4/5 (bad credentials / not authorized) mean the session itself
+ * was refused -> auth (session-dead), 3 is a transient server
+ * refusal -> network. GraphQL errors keep their own class.
+ */
+function classifyMqttError(err) {
+  if (err && err.zkErrorClass) {
+    return { class: err.zkErrorClass, code: err.code != null ? err.code : null, message: scrubShort(err.message || err.error) };
+  }
+  const code = err && (err.returnCode != null ? err.returnCode : err.code);
+  const numeric = typeof code === "number" ? code : (/^\d+$/.test(String(code || "")) ? Number(code) : null);
+  const message = scrubShort((err && (err.message || err.error)) || err);
+  if (numeric === 4 || numeric === 5 || /not authorized|bad user name|bad credentials|unauthorized/i.test(message)) {
+    return { class: "auth", code: numeric, message: "MQTT connection refused: not authorized (session refused)" };
+  }
+  if (numeric === 3 || /server unavailable/i.test(message)) {
+    return { class: "network", code: numeric, message: "MQTT connection refused: server unavailable" };
+  }
+  const classified = zkErrors.classifyError(err);
+  return { class: classified.class, code: classified.code != null ? classified.code : numeric, message: classified.message };
+}
+
+/** MQTT username payload (JSON) — field set the gateway expects. */
+function buildUsername(session) {
+  const opts = (session && session.options) || {};
+  const userID = session && typeof session.getCurrentUserID === "function"
+    ? session.getCurrentUserID()
+    : str(session && session.userID);
+  return {
+    u: userID,
+    s: Number(ensureSessionIdOf(session)),
+    chat_on: opts.online !== false,
+    fg: false,
+    d: ensureClientIdOf(session),
+    ct: "websocket",
+    aid: session && session.mqttAppId ? String(session.mqttAppId) : "219994525426954",
+    mqtt_sid: "",
+    cp: 3,
+    ecp: 10,
+    st: [],
+    pm: [],
+    dc: "",
+    no_auto_fg: true,
+    gas: null,
+    pack: [],
+    a: opts.userAgent || FALLBACK_USER_AGENT,
+    aids: null
+  };
+}
+
+function ensureClientIdOf(session) {
+  if (!session.clientID || !UUID_RE.test(String(session.clientID))) {
+    session.clientID = newGuid();
+  }
+  return String(session.clientID);
+}
+
+function ensureSessionIdOf(session) {
+  if (!session.sessionId || !/^\d+$/.test(String(session.sessionId))) {
+    session.sessionId = String(Math.floor(100000000000000 + Math.random() * 900000000000000));
+  }
+  return String(session.sessionId);
+}
+
+/**
+ * Edge-chat WSS endpoint. The gateway requires sid AND cid (the
+ * device GUID) query params and a lowercase region — v2.7.1 sent
+ * neither cid nor a lowercase region, one of the connect gaps
+ * behind the ~1s listener deaths.
+ */
+function buildEndpoint(session) {
+  const sid = ensureSessionIdOf(session);
+  const cid = ensureClientIdOf(session);
+  let endpoint = session && session.mqttEndpoint ? String(session.mqttEndpoint) : "";
+  if (!endpoint) {
+    const region = session && session.region ? String(session.region) : "prn";
+    return `wss://edge-chat.facebook.com/chat?region=${encodeURIComponent(region.toLowerCase())}&sid=${encodeURIComponent(sid)}&cid=${encodeURIComponent(cid)}`;
+  }
+  if (!/[?&]sid=/.test(endpoint)) {
+    endpoint += `${endpoint.includes("?") ? "&" : "?"}sid=${encodeURIComponent(sid)}`;
+  }
+  if (!/[?&]cid=/.test(endpoint)) {
+    endpoint += `&cid=${encodeURIComponent(cid)}`;
+  }
+  return endpoint;
+}
+
+/** /messenger_sync_create_queue payload. */
+function buildSyncQueuePayload(session, seqId) {
+  const userID = session && typeof session.getCurrentUserID === "function"
+    ? session.getCurrentUserID()
+    : str(session && session.userID);
+  return {
+    sync_api_version: 10,
+    max_deltas_able_to_process: 1000,
+    delta_batch_size: 500,
+    encoding: "JSON",
+    entity_fbid: userID,
+    initial_titan_sequence_id: seqId,
+    device_params: null
+  };
+}
+
 function createMqttListener(session, graphql, deps = {}) {
   const parseMqttPayload =
     (deps && deps.parseMqttPayload) || defaultEvents.parseMqttPayload;
+  const diag = makeDiagLogger(deps);
+  const tmsTimeoutMs = deps && deps.tmsTimeoutMs != null ? deps.tmsTimeoutMs : DEFAULT_TMS_TIMEOUT_MS;
 
   const state = {
     client: null,
@@ -84,9 +237,17 @@ function createMqttListener(session, graphql, deps = {}) {
     syncToken: null,
     lastErrorClass: null,
     stopPromise: null,
+    tmsTimer: null,
     pendingAcks: new Map(),
     recentAcks: new Map()
   };
+
+  function clearTmsTimer() {
+    if (state.tmsTimer) {
+      clearTimeout(state.tmsTimer);
+      state.tmsTimer = null;
+    }
+  }
 
   function options() {
     return (session && session.options) || {};
@@ -105,32 +266,25 @@ function createMqttListener(session, graphql, deps = {}) {
   }
 
   function ensureClientID() {
-    if (!session.clientID) {
-      session.clientID =
-        typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : randomDigits(16);
-    }
-    return String(session.clientID);
+    return ensureClientIdOf(session);
   }
 
   function ensureSessionId() {
-    if (!session.sessionId) session.sessionId = randomDigits(15);
-    return String(session.sessionId);
+    return ensureSessionIdOf(session);
   }
 
-  function buildEndpoint() {
-    const sid = ensureSessionId();
-    let endpoint = session.mqttEndpoint ? String(session.mqttEndpoint) : "";
-    if (!endpoint) {
-      const region = session.region ? String(session.region) : "PRN";
-      endpoint = `wss://edge-chat.facebook.com/chat?region=${encodeURIComponent(region)}&sid=${encodeURIComponent(sid)}`;
-      return endpoint;
+  function buildEndpointLocal() {
+    return buildEndpoint(session);
+  }
+
+  function endpointDiag(endpoint) {
+    try {
+      const u = new URL(endpoint);
+      const region = u.searchParams.get("region") || "none";
+      return `host=${u.hostname} path=${u.pathname} region=${region} sid=${u.searchParams.has("sid") ? "yes" : "no"} cid=${u.searchParams.has("cid") ? "yes" : "no"}`;
+    } catch (_) {
+      return "host=unknown";
     }
-    if (!/[?&]sid=/.test(endpoint)) {
-      endpoint += `${endpoint.includes("?") ? "&" : "?"}sid=${encodeURIComponent(sid)}`;
-    }
-    return endpoint;
   }
 
   async function cookieHeader() {
@@ -167,39 +321,40 @@ function createMqttListener(session, graphql, deps = {}) {
 
   async function buildConnectOptions() {
     const opts = options();
-    const username = JSON.stringify({
-      u: currentUserID(),
-      s: ensureSessionId(),
-      chat_on: opts.online !== false,
-      fg: false,
-      d: ensureClientID(),
-      ct: "websocket",
-      aid: session.mqttAppId ? String(session.mqttAppId) : "219994525426954",
-      mqtt_sid: "",
-      cp: 3,
-      ecp: 10,
-      st: [],
-      pm: [],
-      dc: "",
-      no_auto_fg: true,
-      gas: null,
-      pack: []
-    });
+    const endpoint = buildEndpointLocal();
+    let host = "edge-chat.facebook.com";
+    try {
+      host = new URL(endpoint).hostname || host;
+    } catch (_) {
+      /* keep default host */
+    }
+    const cookie = await cookieHeader();
+    diag(
+      `mqtt step=connect-params ${endpointDiag(endpoint)} cookie=${cookie ? "yes" : "no"} ` +
+      `userAgent=${opts.userAgent ? "custom" : "default"}`
+    );
     return {
       clientId: "mqttwsclient",
-      username,
+      username: JSON.stringify(buildUsername(session)),
       password: "",
       protocolId: "MQIsdp",
       protocolVersion: 3,
       clean: true,
       reconnectPeriod: 0,
       connectTimeout: 15000,
+      keepalive: 60,
+      reschedulePings: true,
       wsOptions: {
         headers: {
-          Cookie: await cookieHeader(),
+          Cookie: cookie,
           Origin: "https://www.facebook.com",
-          "User-Agent": opts.userAgent || FALLBACK_USER_AGENT
-        }
+          "User-Agent": opts.userAgent || FALLBACK_USER_AGENT,
+          Referer: "https://www.facebook.com/",
+          Host: host
+        },
+        origin: "https://www.facebook.com",
+        protocolVersion: 13,
+        binaryType: "arraybuffer"
       }
     };
   }
@@ -245,36 +400,49 @@ function createMqttListener(session, graphql, deps = {}) {
     } catch (err) {
       // Session-dead errors must surface (account_inactive); a
       // transient GraphQL failure can still sync from a known seq id.
-      const cls = zkErrors.classifyError(err).class;
+      const cls = classifyMqttError(err).class;
+      const d = (err && err.zkDiag) || {};
+      diag(
+        `mqtt step=getSeqID ok=no class=${cls} fbCode=${d.fbCode != null ? d.fbCode : (err && err.code != null ? err.code : "none")} ` +
+        `httpStatus=${d.httpStatus != null ? d.httpStatus : (err && err.statusCode) || 0} shape=${d.shape || "unknown"}`
+      );
       const hasFallback =
         session.irisSeqId != null && String(session.irisSeqId) !== "";
       if (cls === "auth" || cls === "checkpoint" || !hasFallback) throw err;
+      diag("mqtt step=getSeqID fallback=session-irisSeqId");
       return String(session.irisSeqId);
     }
-    if (fromGraphql) return fromGraphql;
+    if (fromGraphql) {
+      diag("mqtt step=getSeqID ok=yes source=graphql");
+      return fromGraphql;
+    }
     if (session.irisSeqId != null && String(session.irisSeqId) !== "") {
+      diag("mqtt step=getSeqID ok=yes source=session-irisSeqId");
       return String(session.irisSeqId);
     }
+    diag("mqtt step=getSeqID ok=no class=unknown fbCode=none httpStatus=0 shape=none");
     return null;
   }
 
   function subscribeTopics(client) {
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (err) => {
-        if (settled) return;
-        settled = true;
-        if (err) reject(err);
-        else resolve();
-      };
-      try {
-        client.subscribe(SUBSCRIBE_TOPICS, (err) => done(err || null));
-        // Fakes (and some clients) never call back; do not hang on them.
-        if (client.subscribe.length < 2) done(null);
-      } catch (err) {
-        done(err);
-      }
-    });
+    // Fire-and-forget like the proven legacy listener: the sync
+    // queue publish must not wait on SUBACKs (the gateway does not
+    // SUBACK every topic promptly, and blocking here starved the
+    // sync queue). Failures surface in diagnostics only.
+    try {
+      client.subscribe(SUBSCRIBE_TOPICS, (err, granted) => {
+        if (err) {
+          diag(`mqtt step=subscribe ok=no class=${classifyMqttError(err).class} msg=${scrubShort(err.message || err.error)}`);
+          return;
+        }
+        const denied = Array.isArray(granted)
+          ? granted.filter((g) => g && (g.qos === 128 || g.qos === 0x80)).map((g) => g.topic)
+          : [];
+        diag(`mqtt step=subscribe ok=yes topics=${SUBSCRIBE_TOPICS.length} denied=${denied.length ? denied.join(",") : "none"}`);
+      });
+    } catch (err) {
+      diag(`mqtt step=subscribe ok=no class=${classifyMqttError(err).class} msg=${scrubShort(err.message || err.error)}`);
+    }
   }
 
   function publishRaw(client, topic, payload, opts) {
@@ -303,7 +471,9 @@ function createMqttListener(session, graphql, deps = {}) {
 
   function notifyReady(gen) {
     if (gen !== state.generation || state.stopped || state.healthy) return;
+    clearTmsTimer();
     state.healthy = true;
+    diag(`mqtt step=t_ms ok=yes gen=${gen}`);
     zkErrors.setSessionState("live", null);
     if (typeof state.callback === "function") {
       try {
@@ -485,6 +655,7 @@ function createMqttListener(session, graphql, deps = {}) {
   }
 
   function teardown(gen) {
+    clearTmsTimer();
     const client = state.client;
     state.client = null;
     state.connected = false;
@@ -496,7 +667,12 @@ function createMqttListener(session, graphql, deps = {}) {
   function handleFatal(gen, err) {
     if (gen !== state.generation || state.stopped) return;
     if (state.deadNotified || state.stopNotified) return;
-    const classified = zkErrors.classifyError(err);
+    const classified = classifyMqttError(err);
+    const d = (err && err.zkDiag) || {};
+    diag(
+      `mqtt step=fatal gen=${gen} class=${classified.class} code=${classified.code != null ? classified.code : "none"} ` +
+      `httpStatus=${d.httpStatus != null ? d.httpStatus : (err && err.statusCode) || 0} healthy=${state.healthy ? "yes" : "no"} msg=${scrubShort(classified.message)}`
+    );
     state.lastErrorClass = classified.class;
     state.failed = true;
     if (classified.class === "auth" || classified.class === "checkpoint") {
@@ -555,8 +731,11 @@ function createMqttListener(session, graphql, deps = {}) {
       if (topic === "/t_ms") trackSyncFields(data);
     }
     if (topic === "/t_ms") {
-      const valid = data != null && Array.isArray(data.deltas);
-      if (!valid) return;
+      // Any parseable /t_ms payload proves the sync queue is live
+      // (the legacy listener treats the first /t_ms the same way);
+      // requiring a deltas array here left healthy sessions
+      // unmarked when the first sync frame carried none.
+      if (data == null || typeof data !== "object") return;
       notifyReady(gen);
     }
     let events = [];
@@ -570,38 +749,49 @@ function createMqttListener(session, graphql, deps = {}) {
     }
   }
 
-  async function onConnect(gen, client) {
+  async function onConnect(gen, client, packet) {
     if (gen !== state.generation || state.stopped) return;
     state.connected = true;
-    let seqId;
+    const returnCode = packet && packet.returnCode != null ? packet.returnCode : 0;
+    diag(`mqtt step=connack gen=${gen} returnCode=${returnCode} sessionPresent=${packet && packet.sessionPresent ? "yes" : "no"}`);
+    if (returnCode !== 0) {
+      const err = new Error(`MQTT connection refused (connack ${returnCode})`);
+      err.returnCode = returnCode;
+      handleFatal(gen, err);
+      return;
+    }
+    // seqId was resolved BEFORE connecting (legacy order): a
+    // getSeqID failure now surfaces with its real class instead of
+    // racing a half-open MQTT client.
+    const seqId = state.seqId;
     try {
-      seqId = await resolveSeqId();
+      subscribeTopics(client);
+      if (gen !== state.generation || state.stopped) return;
+      await publishRaw(
+        client,
+        SYNC_QUEUE_TOPIC,
+        JSON.stringify(buildSyncQueuePayload(session, seqId)),
+        { qos: 1, retain: false }
+      );
+      diag(`mqtt step=sync-queue ok=yes gen=${gen} seq=${seqId != null ? "yes" : "no"}`);
+      const chatOn = options().online !== false;
+      await publishRaw(client, "/foreground_state", JSON.stringify({ foreground: chatOn }), { qos: 1 });
+      await publishRaw(client, "/set_client_settings", JSON.stringify({ make_user_available_when_in_foreground: true }), { qos: 1 });
     } catch (err) {
       handleFatal(gen, err);
       return;
     }
     if (gen !== state.generation || state.stopped) return;
-    state.seqId = seqId;
-    try {
-      await subscribeTopics(client);
-      if (gen !== state.generation || state.stopped) return;
-      await publishRaw(
-        client,
-        SYNC_QUEUE_TOPIC,
-        JSON.stringify({
-          sync_api_version: 10,
-          max_deltas_able_to_process: 1000,
-          delta_batch_size: 500,
-          encoding: "JSON",
-          entity_fbid: currentUserID(),
-          initial_titan_sequence_id: seqId,
-          device_params: null
-        }),
-        { qos: 0 }
-      );
-    } catch (err) {
+    clearTmsTimer();
+    state.tmsTimer = setTimeout(() => {
+      if (gen !== state.generation || state.stopped || state.healthy) return;
+      diag(`mqtt step=t_ms ok=no gen=${gen} class=network msg=no sync payload within ${tmsTimeoutMs}ms`);
+      const err = new Error("tms_timeout: no /t_ms sync payload");
+      err.zkErrorClass = "network";
+      err.code = "TMS_TIMEOUT";
       handleFatal(gen, err);
-    }
+    }, tmsTimeoutMs);
+    if (typeof state.tmsTimer.unref === "function") state.tmsTimer.unref();
   }
 
   function listen(callback) {
@@ -624,12 +814,35 @@ function createMqttListener(session, graphql, deps = {}) {
     state.stopPromise = null;
 
     const start = async () => {
+      // Resolve the seq id BEFORE dialling MQTT (legacy order).
+      // v2.7.1 connected first and resolved inside onConnect, so a
+      // getSeqID failure tore down a live client and surfaced only
+      // as a generic network stop_listen ~1s later.
+      let seqId;
+      try {
+        seqId = await resolveSeqId();
+      } catch (err) {
+        handleFatal(gen, err);
+        return;
+      }
+      if (gen !== state.generation || state.stopped) return;
+      if (seqId == null) {
+        const err = new Error("Sequence ID not found in GraphQL response");
+        err.zkErrorClass = "unknown";
+        err.code = "SEQ_NOT_FOUND";
+        handleFatal(gen, err);
+        return;
+      }
+      state.seqId = seqId;
+
       let client;
       try {
         const connect = mqttConnectFn();
         const connectOptions = await buildConnectOptions();
         if (gen !== state.generation || state.stopped) return;
-        client = connect(buildEndpoint(), connectOptions);
+        const endpoint = buildEndpointLocal();
+        diag(`mqtt step=connect gen=${gen} ${endpointDiag(endpoint)}`);
+        client = connect(endpoint, connectOptions);
       } catch (err) {
         handleFatal(gen, err);
         return;
@@ -639,14 +852,19 @@ function createMqttListener(session, graphql, deps = {}) {
         return;
       }
       state.client = client;
-      client.on("connect", () => {
-        onConnect(gen, client).catch((err) => handleFatal(gen, err));
+      client.on("connect", (packet) => {
+        onConnect(gen, client, packet).catch((err) => handleFatal(gen, err));
       });
       client.on("message", (topic, payload) => handleMessage(gen, topic, payload));
-      client.on("error", (err) => handleFatal(gen, err));
+      client.on("error", (err) => {
+        const c = classifyMqttError(err);
+        diag(`mqtt step=error gen=${gen} class=${c.class} code=${c.code != null ? c.code : "none"} msg=${scrubShort((err && (err.message || err.error)) || err)}`);
+        handleFatal(gen, err);
+      });
       client.on("close", () => {
         if (gen !== state.generation || state.stopped) return;
         state.connected = false;
+        diag(`mqtt step=close gen=${gen} healthy=${state.healthy ? "yes" : "no"}`);
         handleFatal(
           gen,
           new Error(
@@ -655,6 +873,10 @@ function createMqttListener(session, graphql, deps = {}) {
               : "MQTT connection closed before sync"
           )
         );
+      });
+      client.on("disconnect", (packet) => {
+        const reason = packet && packet.reasonCode != null ? packet.reasonCode : "none";
+        diag(`mqtt step=disconnect gen=${gen} reasonCode=${reason}`);
       });
       client.on("offline", () => {
         if (gen === state.generation) state.connected = false;
@@ -672,6 +894,7 @@ function createMqttListener(session, graphql, deps = {}) {
       return state.stopPromise;
     }
     state.stopped = true;
+    clearTmsTimer();
     const client = state.client;
     state.client = null;
     state.connected = false;
@@ -757,5 +980,9 @@ function createMqttListener(session, graphql, deps = {}) {
 module.exports = {
   createMqttListener,
   SUBSCRIBE_TOPICS,
-  SYNC_QUEUE_TOPIC
+  SYNC_QUEUE_TOPIC,
+  buildUsername,
+  buildEndpoint,
+  buildSyncQueuePayload,
+  classifyMqttError
 };

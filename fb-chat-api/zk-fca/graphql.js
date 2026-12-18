@@ -29,6 +29,12 @@ try {
 }
 
 const GRAPHQL_URL = "https://www.facebook.com/api/graphql/";
+// ZK v2.7.2: the Lightspeed seq doc is served by the BATCH endpoint
+// with a `queries` batch param (o0.query_params) — the same shape
+// the proven legacy probe uses. POSTing doc_id+variables to
+// /api/graphql/ (Relay style) does not return a sync_sequence_id,
+// which made every ZK listen generation die as "network".
+const GRAPHQLBATCH_URL = "https://www.facebook.com/api/graphqlbatch/";
 const SEQ_DOC_ID = "3336396659757871";
 const SEQ_FRIENDLY_NAME = "LSPlatformGraphQLLightspeedRequestQuery";
 const SEQ_KEYS = [
@@ -63,7 +69,100 @@ function makeError(message, zkErrorClass, details = {}) {
 	err.statusCode = details.statusCode != null ? details.statusCode : null;
 	err.status = err.statusCode;
 	if (details.fbErrors) err.fbErrors = details.fbErrors;
+	// Sanitized failure forensics (step / HTTP status / FB code /
+	// response-shape flags) so callers can log WHY a probe failed
+	// instead of collapsing everything to class=network.
+	if (details.zkDiag) err.zkDiag = details.zkDiag;
 	return err;
+}
+
+/** Sanitized one-line diagnostic logger (deps.log or npmlog). */
+function makeDiagLogger(deps) {
+	const injected = deps && deps.log;
+	return function diag(line) {
+		const text = `[ZK FCA] ${line} (ZK Bot)`;
+		try {
+			if (typeof injected === "function") injected(text);
+			else if (injected && typeof injected.info === "function") injected.info("zk-fca", text);
+			else require("npmlog").info("zk-fca", text);
+		} catch (_) {
+			/* diagnostics must never break the engine */
+		}
+	};
+}
+
+/** Response-shape flags for diagnostics — booleans/keys only. */
+function shapeFlags(parsed) {
+	if (Array.isArray(parsed)) {
+		const first = parsed[0] && typeof parsed[0] === "object" ? parsed[0] : {};
+		const o0 = first.o0 && typeof first.o0 === "object" ? first.o0 : null;
+		const data = o0 && o0.data && typeof o0.data === "object" ? o0.data : null;
+		const threads = data && data.viewer && data.viewer.message_threads;
+		return `array[${parsed.length}] o0=${o0 ? "yes" : "no"} data=${data ? "yes" : "no"} threads=${threads ? "yes" : "no"} seq=${threads && threads.sync_sequence_id != null ? "yes" : "no"}`;
+	}
+	if (parsed && typeof parsed === "object") {
+		const keys = Object.keys(parsed).slice(0, 8).join(",");
+		return `object keys=${keys || "none"}`;
+	}
+	return "none";
+}
+
+/**
+ * Parse a graphqlbatch body: Facebook returns several JSON objects
+ * back to back (separated by \r\n), optionally behind for(;;);.
+ */
+function parseBatchResponse(text) {
+	let body = String(text == null ? "" : text).trim();
+	while (body.startsWith("for(;;);")) body = body.slice("for(;;);".length).trim();
+	if (!body) return null;
+	try {
+		return JSON.parse(body);
+	} catch (_) {
+		/* concatenated objects below */
+	}
+	const joined = body.split(/\}\r?\n *\{/);
+	if (joined.length > 1) {
+		try {
+			return JSON.parse(`[${joined.join("},{")}]`);
+		} catch (_) {
+			/* fall through to line mode */
+		}
+	}
+	const lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+	const out = [];
+	for (const line of lines) {
+		try {
+			out.push(JSON.parse(line.replace(/^for\(;;\);/, "")));
+		} catch (_) {
+			out.length = 0;
+			break;
+		}
+	}
+	if (out.length) return out.length === 1 ? out[0] : out;
+	throw new Error("batch parse failed");
+}
+
+/** The proven Lightspeed seq batch form (av + queries/o0). */
+function buildSeqBatchForm(session, { limit, tags, before } = {}) {
+	const userID = (session && typeof session.getCurrentUserID === "function"
+		? session.getCurrentUserID()
+		: session && session.userID) || "";
+	const pageID = session && session.options && session.options.pageID;
+	return buildCommonForm(session, {
+		av: pageID || (session && session.iUserID) || userID || "",
+		queries: JSON.stringify({
+			o0: {
+				doc_id: SEQ_DOC_ID,
+				query_params: {
+					limit: limit != null ? limit : 1,
+					before: before != null ? before : null,
+					tags: tags || ["INBOX", "PENDING", "OTHER"],
+					includeDeliveryReceipts: false,
+					includeSeqID: true
+				}
+			}
+		})
+	});
 }
 
 /**
@@ -226,6 +325,28 @@ function htmlFailureClass(text, status) {
 function createGraphql(session, http, deps = {}) {
 	const client = http || (session && session.http) || createHttpClient(session, deps);
 	const graphqlUrl = deps.graphqlUrl || GRAPHQL_URL;
+	const batchUrl = deps.graphqlBatchUrl || GRAPHQLBATCH_URL;
+	const diag = makeDiagLogger(deps);
+	const dtsgFound = () => Boolean(session && session.fbDtsg);
+
+	function diagFor(step, statusCode, fbCode, parsed) {
+		return {
+			step,
+			httpStatus: statusCode != null ? statusCode : 0,
+			fbCode: fbCode != null ? fbCode : null,
+			shape: shapeFlags(parsed),
+			dtsgFound: dtsgFound()
+		};
+	}
+
+	function logDiag(step, err, parsed, ok) {
+		const d = (err && err.zkDiag) || diagFor(step, err && err.statusCode, err && err.code, parsed);
+		diag(
+			`getSeqID step=${step} ok=${ok ? "yes" : "no"} httpStatus=${d.httpStatus} ` +
+			`fbCode=${d.fbCode == null ? "none" : d.fbCode} class=${(err && err.zkErrorClass) || (ok ? "ok" : "unknown")} ` +
+			`dtsgFound=${d.dtsgFound ? "yes" : "no"} shape=${d.shape}`
+		);
+	}
 
 	async function postGraphqlOnce({ docId, variables, friendlyName, form, query }) {
 		const fields = buildCommonForm(session, {
@@ -233,9 +354,11 @@ function createGraphql(session, http, deps = {}) {
 			variables: typeof variables === "string" ? variables : JSON.stringify(variables || {}),
 			fb_api_req_friendly_name: friendlyName || "",
 			fb_api_caller_class: "RelayModern",
-			server_timestamps: "true",
-			lsd: (session && session.lsd) || ""
+			server_timestamps: "true"
 		});
+		// An empty lsd= field is worse than none (Facebook treats a
+		// present-but-blank token as a mismatch on some surfaces).
+		if (session && session.lsd) fields.lsd = session.lsd;
 		if (docId != null && docId !== "") fields.doc_id = String(docId);
 		if (query) fields.query = query;
 		let res;
@@ -299,6 +422,77 @@ function createGraphql(session, http, deps = {}) {
 		}
 	}
 
+	/**
+	 * Primary seq path: POST /api/graphqlbatch/ with the `queries`
+	 * batch form. Returns { seqId, raw } or throws a classified
+	 * error carrying zkDiag forensics.
+	 */
+	async function postSeqBatch({ limit, tags, before }) {
+		const step = "batch";
+		let res;
+		try {
+			res = await client.postForm(batchUrl, buildSeqBatchForm(session, { limit, tags, before }), {
+				headers: { "X-FB-Friendly-Name": SEQ_FRIENDLY_NAME }
+			});
+		} catch (err) {
+			if (err && err.zkErrorClass) {
+				if (!err.zkDiag) err.zkDiag = diagFor(step, err.statusCode, err.code, null);
+				throw err;
+			}
+			const classified = classify(err);
+			throw makeError(classified.message, classified.class, {
+				code: classified.code,
+				statusCode: classified.statusCode,
+				zkDiag: diagFor(step, classified.statusCode, classified.code, null)
+			});
+		}
+		let parsed;
+		try {
+			parsed = parseBatchResponse(res.text);
+		} catch (_) {
+			const failureClass = htmlFailureClass(res.text, res.status);
+			const zkDiag = diagFor(step, res.status, null, null);
+			if (failureClass === "checkpoint") throw makeError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status, zkDiag });
+			if (failureClass === "auth") throw makeError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status, zkDiag });
+			if (failureClass === "rate-limit") throw makeError("Facebook rate limit / temporary block — backing off", "rate-limit", { statusCode: res.status, zkDiag });
+			if (failureClass === "network") throw makeError(`GraphQL server error (HTTP ${res.status})`, "network", { statusCode: res.status, zkDiag });
+			throw makeError(`GraphQL batch returned a non-JSON response (HTTP ${res.status})`, "unknown", { statusCode: res.status, zkDiag });
+		}
+		const errors = extractErrors(parsed);
+		if (errors.length) {
+			const err = errorFromGraphqlErrors(errors, res.status);
+			err.zkDiag = diagFor(step, res.status, err.code, parsed);
+			throw err;
+		}
+		if (Array.isArray(parsed)) {
+			const tail = parsed[parsed.length - 1] || {};
+			if (tail.error_results > 0) {
+				const err = makeError("GraphQL batch reported error_results", "unknown", {
+					statusCode: res.status,
+					zkDiag: diagFor(step, res.status, null, parsed)
+				});
+				throw err;
+			}
+			if (tail.successful_results === 0) {
+				throw makeError("GraphQL batch had no successful results", "unknown", {
+					statusCode: res.status,
+					zkDiag: diagFor(step, res.status, null, parsed)
+				});
+			}
+		}
+		if (res.status >= 400) {
+			const failureClass = htmlFailureClass(res.text, res.status) || (res.status === 401 ? "auth" : res.status >= 500 ? "network" : "unknown");
+			const classified = classify({ statusCode: res.status });
+			throw makeError(
+				failureClass === "unknown" ? `GraphQL batch request failed (HTTP ${res.status})` : classified.message,
+				failureClass,
+				{ statusCode: res.status, zkDiag: diagFor(step, res.status, classified.code, parsed) }
+			);
+		}
+		const seq = findFirstValue(parsed, SEQ_KEYS);
+		return { seqId: seq == null ? null : String(seq), raw: parsed, status: res.status };
+	}
+
 	async function getSeqIDWithRaw(opts = {}) {
 		// tolerate getSeqID(session) callers from sibling ZK modules
 		const sessionLike = opts && typeof opts === "object" && (opts.jar || opts.userID != null && opts.options);
@@ -306,21 +500,66 @@ function createGraphql(session, http, deps = {}) {
 		const limit = args.limit != null ? args.limit : 1;
 		const tags = args.tags || ["INBOX", "PENDING", "OTHER"];
 		const before = args.before != null ? args.before : null;
-		const parsed = await postGraphql({
-			docId: SEQ_DOC_ID,
-			friendlyName: SEQ_FRIENDLY_NAME,
-			variables: {
-				limit,
-				tags,
-				before,
-				includeDeliveryReceipts: true,
-				includeSeqID: true
+
+		let batchError = null;
+		try {
+			const { seqId, raw, status } = await postSeqBatch({ limit, tags, before });
+			if (seqId) {
+				if (session) session.irisSeqId = seqId;
+				logDiag("batch", null, raw, true);
+				return { seqId, raw, data: raw };
 			}
-		});
-		const seq = findFirstValue(parsed, SEQ_KEYS);
-		const seqId = seq == null ? null : String(seq);
-		if (seqId && session) session.irisSeqId = seqId;
-		return { seqId, raw: parsed, data: parsed };
+			batchError = makeError("Sequence ID not found in GraphQL batch response", "unknown", {
+				code: "SEQ_NOT_FOUND",
+				statusCode: status,
+				zkDiag: diagFor("batch", status, null, raw)
+			});
+		} catch (err) {
+			batchError = err;
+			logDiag("batch", err, null, false);
+			// Session-dead / rate-limit verdicts are authoritative —
+			// a second endpoint cannot overturn them.
+			if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint" || err.zkErrorClass === "rate-limit")) throw err;
+		}
+
+		// Fallback: single-document /api/graphql/ (kept for the day
+		// Facebook moves the seq doc off the batch surface).
+		try {
+			const parsed = await postGraphql({
+				docId: SEQ_DOC_ID,
+				friendlyName: SEQ_FRIENDLY_NAME,
+				variables: {
+					limit,
+					tags,
+					before,
+					includeDeliveryReceipts: false,
+					includeSeqID: true
+				}
+			});
+			const seq = findFirstValue(parsed, SEQ_KEYS);
+			const seqId = seq == null ? null : String(seq);
+			if (seqId) {
+				if (session) session.irisSeqId = seqId;
+				logDiag("graphql-fallback", null, parsed, true);
+				return { seqId, raw: parsed, data: parsed };
+			}
+			const err = makeError("Sequence ID not found in GraphQL response", "unknown", {
+				code: "SEQ_NOT_FOUND",
+				zkDiag: diagFor("graphql-fallback", 200, null, parsed)
+			});
+			logDiag("graphql-fallback", err, parsed, false);
+			throw batchError || err;
+		} catch (err) {
+			if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) {
+				if (!err.zkDiag) err.zkDiag = diagFor("graphql-fallback", err.statusCode, err.code, null);
+				logDiag("graphql-fallback", err, null, false);
+				throw err;
+			}
+			logDiag("graphql-fallback", err, null, false);
+			// Surface the batch error: it came from the proven path
+			// and carries the richest forensics.
+			throw batchError || err;
+		}
 	}
 
 	async function getSeqID(opts = {}) {
@@ -339,7 +578,11 @@ module.exports = {
 	findFirstValue,
 	findAllValues,
 	extractErrors,
+	buildSeqBatchForm,
+	parseBatchResponse,
+	shapeFlags,
 	GRAPHQL_URL,
+	GRAPHQLBATCH_URL,
 	SEQ_DOC_ID,
 	SEQ_KEYS
 };

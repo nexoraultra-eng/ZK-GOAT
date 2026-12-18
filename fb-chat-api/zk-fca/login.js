@@ -93,6 +93,11 @@ function extractSpin(html) {
 		/__spin_r["']?\s*[:=]\s*["']?(\d+)/,
 		/"__rev"\s*:\s*"?(\d+)"?/,
 		/"spin_r"\s*:\s*"?(\d+)"?/,
+		// ZK v2.7.2: SiteData revision (the legacy makeDefaults
+		// source for __rev) — without it GraphQL forms went out
+		// with an empty revision.
+		/"revision"\s*:\s*"?(\d+)"?/,
+		/revision["']?\s*[:=]\s*["']?(\d{6,})/,
 		/"rev"\s*:\s*"?(\d{6,})"?/
 	]);
 	const spinT = firstMatch(body, [
@@ -265,6 +270,7 @@ function applyPageTokens(session, html) {
 	const spin = extractSpin(html);
 	if (spin.spinR) session.spinR = spin.spinR;
 	if (spin.spinT) session.spinT = spin.spinT;
+	if (spin.spinB) session.spinB = spin.spinB;
 	const mqtt = extractMqttConfig(html);
 	if (mqtt) {
 		if (mqtt.endpoint) session.mqttEndpoint = mqtt.endpoint;
