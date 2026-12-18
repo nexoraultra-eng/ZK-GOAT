@@ -1,5 +1,9 @@
 # ZK Bot Changelog
 
+## v2.9.20 — Alive check follows the current prefix (2026-12-18)
+
+- The alive check now fires on "-" or the thread's **current prefix** alone (handler-provided prefix, utils.getPrefix/global fallback): after ZK Zihad set a group prefix to "!", sending "!" gets "✅ ZK Bot is online"; default "_" threads keep working as before. On no-prefix threads only "-" replies. "!h", "!!", "__" and other text stay silent; dedupe/cooldown unchanged.
+
 ## v2.9.19 — "_" alive check too (2026-12-18)
 
 - The alive-check trigger now also fires on "_" alone (the prefix by itself), not just "-": live logs showed ZK Zihad sends "_" to check the bot. Exact trimmed "-" or "_" → "✅ ZK Bot is online" with the same 30s per-message dedupe and 10s per-thread cooldown. "__", "_h" and other text do nothing.

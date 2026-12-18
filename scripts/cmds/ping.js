@@ -5,7 +5,8 @@
 
 const { simpleBox } = require("./assets/zkBox.js");
 
-// "-"/"_" alive check: exact "-" or "_" message -> one short reply
+// "-"/prefix alive check: exact "-" or the thread's current
+// prefix alone -> one short reply
 const ONCE_GUARD_MS = 30 * 1000;
 const THREAD_COOLDOWN_MS = 10 * 1000;
 const seenDash = new Map(); // messageID -> timestamp
@@ -37,10 +38,19 @@ function threadCoolingDown(threadID, now = Date.now()) {
   return false;
 }
 
-async function onChat({ event, message }) {
+function currentPrefix(threadID, utilsImpl) {
+  const utils = utilsImpl || global.utils;
+  try {
+    if (typeof utils?.getPrefix === "function") return utils.getPrefix(threadID) || "";
+  } catch (_) { /* fall through to global prefix */ }
+  return global.GoatBot?.config?.prefix || "_";
+}
+
+async function onChat({ event, message, prefix, utils }) {
   if (!event?.body) return;
   const body = String(event.body).trim();
-  if (body !== "-" && body !== "_") return;
+  const threadPrefix = typeof prefix === "string" ? prefix : currentPrefix(event.threadID, utils);
+  if (body !== "-" && !(threadPrefix && body === threadPrefix)) return;
   if (seenRecently(event.messageID)) return;
   if (threadCoolingDown(event.threadID)) return;
   return () => message.reply("✅ ZK Bot is online");
@@ -74,7 +84,7 @@ module.exports = {
     longDescription: "Measure how fast the bot replies and show how long it has been running.",
     category: "info",
     guide: {
-      en: "{pn} — check bot speed and uptime\nSend \"-\" or \"_\" alone — quick alive check"
+      en: "{pn} — check bot speed and uptime\nSend \"-\" or the current prefix alone — quick alive check"
     }
   },
 
@@ -96,5 +106,5 @@ module.exports = {
 
   onChat,
 
-  _test: { onChat, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS }
+  _test: { onChat, currentPrefix, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS }
 };

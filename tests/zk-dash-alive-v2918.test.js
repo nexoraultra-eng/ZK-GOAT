@@ -14,9 +14,9 @@ function makeMessage() {
   };
 }
 
-async function runChat(event) {
+async function runChat(event, prefix) {
   const message = makeMessage();
-  const result = await onChat({ event, message });
+  const result = await onChat({ event, message, prefix });
   if (typeof result === "function") await result();
   return message.replies;
 }
@@ -31,13 +31,40 @@ test("'-' with surrounding spaces still counts (trimmed)", async () => {
   assert.deepEqual(replies, ["✅ ZK Bot is online"]);
 });
 
-test("exact '_' gets the online reply", async () => {
-  const replies = await runChat({ body: "_", messageID: "u1", threadID: "tu1" });
+test("exact '_' gets the online reply on a default-prefix thread", async () => {
+  const replies = await runChat({ body: "_", messageID: "u1", threadID: "tu1" }, "_");
   assert.deepEqual(replies, ["✅ ZK Bot is online"]);
 });
 
 test("'_' with surrounding spaces still counts (trimmed)", async () => {
-  const replies = await runChat({ body: "  _  ", messageID: "u2", threadID: "tu2" });
+  const replies = await runChat({ body: "  _  ", messageID: "u2", threadID: "tu2" }, "_");
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
+test("thread prefix '!' -> '!' gets the online reply", async () => {
+  const replies = await runChat({ body: "!", messageID: "b1", threadID: "tb1" }, "!");
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
+test("thread prefix '!' -> '_' and '!h'/'!!' get no reply", async () => {
+  for (const [i, body] of ["_", "!h", "!!", "! hello"].entries()) {
+    const replies = await runChat({ body, messageID: `bx${i}`, threadID: `tbx${i}` }, "!");
+    assert.deepEqual(replies, [], `body=${JSON.stringify(body)}`);
+  }
+});
+
+test("'-' still replies on a '!' prefix thread", async () => {
+  const replies = await runChat({ body: "-", messageID: "b2", threadID: "tb2" }, "!");
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
+test("no-prefix thread: only '-' replies", async () => {
+  assert.deepEqual(await runChat({ body: "-", messageID: "np1", threadID: "tnp1" }, ""), ["✅ ZK Bot is online"]);
+  assert.deepEqual(await runChat({ body: "_", messageID: "np2", threadID: "tnp2" }, ""), []);
+});
+
+test("without a prefix param, falls back to utils/global prefix", async () => {
+  const replies = await runChat({ body: "_", messageID: "fb1", threadID: "tfb1" });
   assert.deepEqual(replies, ["✅ ZK Bot is online"]);
 });
 
@@ -85,5 +112,5 @@ test("_ping command config is unchanged", () => {
   assert.deepEqual(ping.config.aliases, ["speed"]);
   assert.equal(typeof ping.onStart, "function");
   assert.equal(typeof ping.onChat, "function");
-  assert.match(ping.config.guide.en, /"-" or "_"/);
+  assert.match(ping.config.guide.en, /"-" or the current prefix/);
 });
