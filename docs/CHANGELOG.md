@@ -1,5 +1,47 @@
 # ZK Bot Changelog
 
+## v2.9.14 — Bump wire capture logging (2026-12-18)
+
+- **Why:** the v2.9.12 native bump send was acked live
+  (`via=ls-bump`) but the server stored no bump marker
+  under our guessed field names (`nativeVerified=false`),
+  so Messenger rendered a plain quote, not the native
+  "bumped …'s message" system line. No public capture of
+  the non-E2EE bump wire exists, so the next step is a
+  live capture of a bump made from the Messenger app.
+- **Capture logging in `zkEngine` `deliver()`** (the
+  incoming-message path), implemented in
+  `fb-chat-api/src/zkBump.js`:
+  - **Always-on:** any incoming message carrying a bump
+    marker logs one `[ZK BumpCap] marker-found …` line
+    with the marker paths + bounded values
+    (`collectBumpHits`, the same bounded scan behind
+    `detectBumpMarker`).
+  - **Gated by `ZK_BUMP_CAPTURE=1`:** every incoming
+    message logs one bounded `[ZK BumpCap] {…}` line —
+    message/sender/thread IDs, body presence + length
+    (never body text), reply metadata + reply fields,
+    raw `metadata_dataclass`, rendering/reply types, all
+    top-level scalar fields, nested metadata scalars,
+    bump-named keys anywhere, and a bounded dump of any
+    raw LS row / numeric indexes (indexes > 80 flagged
+    as unknown). Each line is capped at ~2KB with a
+    truncation marker; sensitive keys (dtsg/token/cookie
+    material) are never logged.
+  - Capture is wrapped in try/catch at both layers, so
+    it can never break message handling.
+- **How to run the capture:** set `ZK_BUMP_CAPTURE=1` in
+  the Render env, redeploy, then bump a message from the
+  Messenger app in a test group the bot is in; the
+  `[ZK BumpCap]` lines in the Render logs carry the real
+  bump fields to diff against the v2.9.12 send. Remove
+  the env var afterwards (marker-found logging stays).
+- Tests: `tests/zk-bump-capture-v2914.test.js` (11 new) —
+  capture shape, raw-row/unknown-index dump, sensitive-key
+  redaction, 2KB truncation, env gate, marker-found
+  logging, circular/garbage safety, and `deliver()`
+  wiring incl. capture-failure isolation.
+
 ## v2.9.13 — Whitelist + angry-react unsend (2026-12-18)
 
 - **New `_wl` whitelist command** (author ZK Zihad, alias

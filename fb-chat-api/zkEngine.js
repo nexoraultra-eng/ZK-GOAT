@@ -68,6 +68,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const zkErrors = require("./src/zkErrors");
+const zkBump = require("./src/zkBump");
 const zkForensics = require("./src/zkForensics");
 const { getTextEffectId, resolveEffectInfo, getEffectInfo } = require("./src/zkTextEffects");
 const { scrubString } = require("../logger/zkSanitize.js");
@@ -1068,8 +1069,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	let bumpSender = null;
 	function getBumpSender() {
 		if (!bumpSender) {
-			const { createBumpSender } = require("./src/zkBump");
-			bumpSender = createBumpSender({
+			bumpSender = zkBump.createBumpSender({
 				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
 				getMessage: rawGetMessage
 					? (tid, mid) => musicTimeout(rawGetMessage.call(api, tid, mid), 6000, "Bump verify")
@@ -1182,6 +1182,13 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			state.activeCallback(mapped.error, null);
 			return;
 		}
+		// v2.9.14 bump wire capture: log incoming bump markers
+		// (always-on) and, with ZK_BUMP_CAPTURE=1, one bounded
+		// raw-shape line per incoming message so a bump made
+		// from the Messenger app can be diffed against our
+		// guessed send fields. Diagnostic only — wrapped so it
+		// can never break message delivery.
+		try { zkBump.captureIncomingBump(mapped.event, { env, log }); } catch (_) { /* capture must never break handling */ }
 		// A normal event also proves the session was accepted.
 		markHealthy(gen, "event");
 		if (state.probeHeld) {
