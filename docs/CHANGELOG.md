@@ -2,6 +2,99 @@
 
 All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
 
+## v2.9.5 — true avatar effects: composited animated WebP + power-up text effects (2026-12-18)
+
+- **Avatar effects are real now.** Research (fca-nx source,
+  Nexus-FCA, mautrix/facebook's captured `message_powerup_data`
+  enum, fca-riyad's effect docs) proved there is no numeric
+  avatar wire id anywhere — fca-nx's 1000–1003 are unverified
+  and never animated. A real Messenger avatar effect is a
+  transparent animated 400×400 WebP attachment composited
+  on-device (sender avatar + animated decorations + text
+  bubble, empty body; community-captured `send_type 9` /
+  `source 65556`). ZK FCA now composites that WebP itself in
+  the FCA layer (`fb-chat-api/src/zkAvatarEffect.js`): canvas
+  renders the bot avatar with per-style animation (love hearts,
+  anger embers/cracks, laugh faces, cry drops) and the message
+  text in a style-colored bubble across 12 frames; sharp
+  encodes each frame and an original muxer wraps them into one
+  animated WebP. Long text grows the canvas (up to 400×820);
+  if the bubble still truncates, the full text stays as the
+  message body so nothing is lost.
+- **Routing:** ZK FCA sends avatar effects with
+  `send_type 9` + `source 65556` + `attachment_fbids` on MQTT
+  (image attachment + empty body on HTTP). fca-nx's payload
+  builder cannot set send_type 9 (fixed LS fields), so the nx
+  adapter sends the same WebP as the attachment (Messenger
+  renders the animation inline) — text effects keep the nx
+  MQTT path unchanged. The verified text effect
+  (love→LOVE, anger→FIRE, laugh/cry→CELEBRATION) is now ONLY
+  the failure fallback when compositing or the avatar send
+  fails; every send logs `wire=animated-webp` or the exact
+  fallback `wireId`.
+- **Text effects corrected to the captured power-up enum:**
+  celebration=3, fire=4 (our catalog had them swapped), and
+  ZK FCA payloads now carry `power_up_style` +
+  `metadata_dataclass.power_up.power_up_style` alongside
+  `text_effect_id`. Magic/sparkles (5) has no captured
+  power-up entry, so it is an unverified candidate degrading
+  to celebration. Seasonal fallbacks updated to the corrected
+  ids.
+- **Security note:** neokex-fca (the FCA behind the reference
+  bot) was identified during research as a malicious session
+  proxy that exfiltrates appState cookies to its publisher's
+  server — it was never installed or used; all code here is
+  original, written from the wire-format facts only.
+- New dependency: `sharp` (per-frame WebP encode; prebuilt
+  binaries, no build step on Render).
+- Tests: new `tests/zk-avatar-effects.test.js` (catalog/wire
+  mapping, muxer, real builder renders, sender MQTT/HTTP
+  shapes, adapter routing + fallbacks) and updated effect
+  suites.
+
+## v2.9.4 — _sing/_video/_ytb download speed: source racing + cover-first (2026-12-18)
+
+- **Downloads race instead of queueing.** Invidious, Cobalt and
+  Piped now start together; each racer is single-shot (fastest
+  healthy instance, best candidate) with tight clocks (10s
+  resolve, 6s first byte, 30s total, plus a trickle-stall abort
+  so a dripping googlevideo URL cannot burn the full window).
+  Cobalt gets exactly one fresh-tunnel retry when its tunnel
+  flakes empty/non-media (observed live). The first finished
+  download wins and the losers are aborted mid-flight. Only when
+  every racer fails does the sequential fallback run — Cobalt
+  first (its tunnel proved most reliable from datacenter IPs),
+  then Invidious/Piped full walks with fresh-URL retries, the
+  David Cyril API, ytdl, and the MP4 backup (the backup races
+  too). Every fallback path is time-bounded (API resolve, Cobalt
+  POST, ytdl getInfo included), and a timeout on one candidate
+  skips the rest of that instance's candidates.
+- **Instances are ordered by measured speed.** Each instance's
+  answer time is tracked (EWMA); proven-fast instances go first,
+  and an instance that just failed is parked for 5 minutes.
+  Applies to downloads and search.
+- **Cover card first.** The music cover renders in parallel with
+  the download and is sent as soon as it is ready (progress text
+  immediately, cover within ~2s, then the audio), instead of the
+  user waiting in silence for the whole file. A slow card never
+  blocks the song: after a 2s grace window the audio goes out
+  with or without it.
+- `downloadToFile` gained first-byte/total timeouts and abort
+  support; every download result carries timing
+  (`[ZK Media] ... totalMs=... raceMs=...` in the logs).
+- Tests: 427/427 pass (11 new: race winner aborts losers, all-fail
+  fallback, racer clocks, instance ordering/cooldown skip,
+  first-byte timeout, trickle-stall abort, Cobalt tunnel-flake
+  retry, cover-before-audio, slow-cover grace).
+- Live timings from the build VM (3.7MB song, "Mehabooba"):
+  Cobalt won the race in 7.3s / 16.1s / 17.0s / 25.1s across
+  runs (VM bandwidth varies); worst observed full chain 47.9s
+  when every racer flaked and the fallback delivered. Video
+  (22.3MB) raced home in 18.0s. Invidious resolves in ~1.5-1.8s
+  but its googlevideo URLs stall from this VM; Piped is
+  currently bot-blocked and fails fast. Render Singapore should
+  be faster than this VM.
+
 ## v2.9.3 — reference uptime design, resilient media sources, nx attachment + audit fixes (2026-12-18)
 
 - **_uptime redesigned to ZK Zihad's reference layout:** tree-box

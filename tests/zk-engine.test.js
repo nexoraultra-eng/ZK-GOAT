@@ -337,9 +337,11 @@ test("sendMessage effect mapping: legacy names/ids → fca-nx effects, magic pla
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
-	await api.sendMessage({ body: "hi", effect: "confetti", text_effect_id: "4", text_effect_ids: ["4"] }, "123");
+	// v2.9.5: numeric ids are the captured power-up wire ids
+	// (celebration=3, fire=4) — the old catalog had 3/4 swapped.
+	await api.sendMessage({ body: "hi", effect: "confetti", text_effect_id: "3", text_effect_ids: ["3"] }, "123");
 	await api.sendMessage({ body: "hi", effect: "gift" }, "123");
-	await api.sendMessage({ body: "hi", textEffect: 3 }, "123");
+	await api.sendMessage({ body: "hi", textEffect: 4 }, "123");
 	await api.sendMessage({ body: "hi", effect: "magic" }, "123");
 	await api.sendMessage("plain string", "123");
 	const effects = nxApi._sent.map((s) => s.msg.effect || null);

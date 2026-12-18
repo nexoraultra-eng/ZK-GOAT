@@ -410,8 +410,12 @@ test("send: HTTP fallback form fields (effect ids, mentions, DM target)", async 
 	const send = calls.filter((c) => c.url.includes("/messaging/send")).pop();
 	const params = new URLSearchParams(send.body);
 	assert.equal(params.get("thread_fbid"), "999");
-	assert.equal(params.get("text_effect_id"), "4");
-	assert.equal(params.get("text_effect_ids[0]"), "4");
+	// v2.9.5: confetti/celebration is wire id 3 (captured
+	// power-up enum) and carries the power-up fields.
+	assert.equal(params.get("text_effect_id"), "3");
+	assert.equal(params.get("text_effect_ids[0]"), "3");
+	assert.equal(params.get("power_up_style"), "3");
+	assert.equal(params.get("metadata_dataclass"), JSON.stringify({ power_up: { power_up_style: "CELEBRATION" } }));
 	assert.equal(params.get("replied_to_message_id"), "m0");
 	assert.equal(params.get("profile_xmd[0][id]"), "222");
 

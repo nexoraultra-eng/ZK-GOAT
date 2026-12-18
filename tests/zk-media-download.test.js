@@ -122,24 +122,36 @@ test("downloadWithSources: API 403 falls through to ytdl success", async () => {
   assert.match(result.failures[3].reason, /403/);
 });
 
-test("downloadWithSources: Piped 403 falls through to Invidious success", async () => {
+test("downloadWithSources: Invidious wins the race, losers never reach the fallback", async () => {
+  const calls = { piped: 0, cobalt: 0, api: 0, ytdl: 0 };
   const deps = {
-    pipedDownload: async () => { throw httpErr(403); },
-    invidiousDownload: async () => ({ title: "Via Invidious", format: "audio/mp4" }),
-    cobaltDownload: async () => { throw httpErr(403); },
-    resolveApi: async () => ({ downloadUrl: "https://cdn.example/a.mp3" }),
+    pipedDownload: async () => { calls.piped++; throw httpErr(403); },
+    invidiousDownload: async (videoId, type, dest) => {
+      fs.writeFileSync(dest, FTYP);
+      return { title: "Via Invidious", format: "audio/mp4" };
+    },
+    cobaltDownload: async () => { calls.cobalt++; throw httpErr(403); },
+    resolveApi: async () => { calls.api++; return { downloadUrl: "https://cdn.example/a.mp3" }; },
     downloadFile: async () => { throw httpErr(403); },
-    ytdlDownload: async () => { throw httpErr(429); }
+    ytdlDownload: async () => { calls.ytdl++; throw httpErr(429); }
   };
-  const result = await zkMedia.downloadWithSources(
-    { videoId: "abc12345678", type: "audio", dest: tmpDest() },
-    deps
-  );
-  assert.equal(result.source, "invidious");
-  assert.equal(result.title, "Via Invidious");
-  assert.equal(result.failures.length, 1);
-  assert.equal(result.failures[0].source, "piped");
-  assert.match(result.failures[0].reason, /403/);
+  const dest = tmpDest();
+  try {
+    const result = await zkMedia.downloadWithSources(
+      { videoId: "abc12345678", type: "audio", dest },
+      deps
+    );
+    assert.equal(result.source, "invidious");
+    assert.equal(result.title, "Via Invidious");
+    assert.ok(fs.readFileSync(dest).subarray(4, 8).toString() === "ftyp");
+    // Race win: the sequential fallback (API/ytdl) never runs.
+    assert.equal(calls.api, 0);
+    assert.equal(calls.ytdl, 0);
+    assert.equal(result.timing.winner, "invidious");
+    assert.ok(result.timing.raceMs >= 0);
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
 });
 
 test("downloadWithSources: audio falls back to MP4 backup after API + ytdl fail", async () => {
@@ -584,5 +596,318 @@ test("ytb: search 429 path and download all-fail both reply with Banglish boxes"
     zkMedia.searchYouTube = originalSearch;
     zkMedia.getVideoInfo = originalInfo;
     zkMedia.downloadWithSources = originalDownload;
+  }
+});
+
+// ---------- v2.9.4: racing, instance health, cover-first ----------
+
+test("race: winner aborts losers and losers' files are cleaned up", async () => {
+  const aborted = { cobalt: false, piped: false };
+  const slowLoser = (key) => (videoId, type, dest, deps) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        fs.writeFileSync(dest, MP3);
+        resolve({ title: "Slow", format: "audio/mpeg" });
+      }, 5000);
+      deps.signal.addEventListener("abort", () => {
+        aborted[key] = true;
+        clearTimeout(timer);
+        reject(new Error("aborted"));
+      }, { once: true });
+    });
+  const deps = {
+    invidiousDownload: async (videoId, type, dest) => {
+      await new Promise((r) => setTimeout(r, 20));
+      fs.writeFileSync(dest, FTYP);
+      return { title: "Fast", format: "audio/mp4" };
+    },
+    cobaltDownload: slowLoser("cobalt"),
+    pipedDownload: slowLoser("piped")
+  };
+  const dest = tmpDest();
+  try {
+    const startedAt = Date.now();
+    const result = await zkMedia.downloadWithSources(
+      { videoId: "abc12345678", type: "audio", dest },
+      deps
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.equal(result.source, "invidious");
+    assert.ok(elapsed < 1000, `race should finish fast, took ${elapsed}ms`);
+    assert.equal(aborted.cobalt, true);
+    assert.equal(aborted.piped, true);
+    assert.ok(fs.readFileSync(dest).subarray(4, 8).toString() === "ftyp");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fs.existsSync(`${dest}.race-cobalt`), false);
+    assert.equal(fs.existsSync(`${dest}.race-piped`), false);
+    assert.equal(fs.existsSync(`${dest}.race-invidious`), false);
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("race: all racers fail -> sequential fallback retries with full walks", async () => {
+  let invidiousCalls = 0;
+  const deps = {
+    invidiousDownload: async (videoId, type, dest, d) => {
+      invidiousCalls++;
+      if (d.race) throw httpErr(403); // racer: single-shot fails
+      fs.writeFileSync(dest, FTYP); // sequential walk succeeds
+      return { title: "Fallback Win", format: "audio/mp4" };
+    },
+    cobaltDownload: async () => { throw httpErr(500); },
+    pipedDownload: async () => { throw httpErr(403); },
+    resolveApi: async () => { throw new Error("API should not be reached"); },
+    ytdlDownload: async () => { throw new Error("ytdl should not be reached"); }
+  };
+  const dest = tmpDest();
+  try {
+    const result = await zkMedia.downloadWithSources(
+      { videoId: "abc12345678", type: "audio", dest },
+      deps
+    );
+    assert.equal(result.source, "invidious");
+    assert.equal(result.title, "Fallback Win");
+    assert.equal(invidiousCalls, 2, "race attempt + sequential attempt");
+    assert.ok(result.timing.fallbackMs >= 0);
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("race: racers receive tight clocks (10s resolve / 6s first byte / 30s total)", async () => {
+  const seen = {};
+  const deps = {
+    invidiousDownload: async (videoId, type, dest, d) => {
+      seen.resolveTimeoutMs = d.resolveTimeoutMs;
+      seen.firstByteTimeoutMs = d.firstByteTimeoutMs;
+      seen.totalTimeoutMs = d.totalTimeoutMs;
+      seen.race = d.race;
+      fs.writeFileSync(dest, FTYP);
+      return { title: "Timed", format: "audio/mp4" };
+    },
+    cobaltDownload: async () => { throw httpErr(500); },
+    pipedDownload: async () => { throw httpErr(500); }
+  };
+  const dest = tmpDest();
+  try {
+    await zkMedia.downloadWithSources({ videoId: "abc12345678", type: "audio", dest }, deps);
+    assert.equal(seen.race, true);
+    assert.equal(seen.resolveTimeoutMs, 10000);
+    assert.equal(seen.firstByteTimeoutMs, 6000);
+    assert.equal(seen.totalTimeoutMs, 30000);
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("orderInstances: fastest first, just-failed instance parked for 5 minutes", () => {
+  const health = new Map();
+  const now = 1000000;
+  health.set("invidious:https://slow.example", { ewmaMs: 9000, failUntil: 0 });
+  health.set("invidious:https://fast.example", { ewmaMs: 800, failUntil: 0 });
+  health.set("invidious:https://down.example", { ewmaMs: 100, failUntil: now + 60000 });
+  const ordered = zkMedia.orderInstances(
+    "invidious",
+    ["https://slow.example", "https://down.example", "https://fast.example", "https://new.example"],
+    { instanceHealth: health, now: () => now }
+  );
+  assert.deepEqual(ordered, ["https://fast.example", "https://new.example", "https://slow.example"]);
+
+  // After the cooldown expires the parked instance returns.
+  const later = zkMedia.orderInstances(
+    "invidious",
+    ["https://down.example", "https://fast.example"],
+    { instanceHealth: health, now: () => now + 61000 }
+  );
+  assert.equal(later[0], "https://down.example");
+});
+
+test("raceInvidious: skips a cooling-down instance and uses the next one", async () => {
+  const health = new Map();
+  health.set("invidious:https://yt.chocolatemoo53.com", { failUntil: Date.now() + 60000 });
+  const fetched = [];
+  const dest = tmpDest();
+  const deps = {
+    instanceHealth: health,
+    invidiousInstances: ["https://yt.chocolatemoo53.com", "https://invidious.darkness.services"],
+    fetchJson: async (url) => {
+      fetched.push(url);
+      return {
+        title: "Darkness Song",
+        adaptiveFormats: [
+          { itag: "140", url: "https://cdn.example/a.m4a", type: 'audio/mp4; codecs="mp4a.40.2"', bitrate: "130000" }
+        ],
+        formatStreams: []
+      };
+    },
+    downloadFile: async (url, d) => fs.writeFileSync(d, FTYP)
+  };
+  try {
+    const result = await zkMedia.raceInvidious("abc12345678", "audio", dest, deps);
+    assert.equal(result.instance, "https://invidious.darkness.services");
+    assert.ok(fetched[0].startsWith("https://invidious.darkness.services/"));
+    // Success is recorded for future ordering.
+    assert.ok(health.get("invidious:https://invidious.darkness.services").ewmaMs >= 0);
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("downloadToFile: first-byte timeout aborts a hanging source fast", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (url, opts) =>
+    new Promise((resolve, reject) => {
+      opts.signal.addEventListener("abort", () => reject(opts.signal.reason), { once: true });
+    });
+  const dest = tmpDest();
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      zkMedia.downloadToFile("https://cdn.example/hang.mp3", dest, 1024, {
+        firstByteTimeoutMs: 40,
+        totalTimeoutMs: 5000
+      }),
+      /timeout/
+    );
+    assert.ok(Date.now() - startedAt < 1000);
+    assert.equal(fs.existsSync(dest), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchAndSend: cover card is sent before the audio finishes downloading", async () => {
+  const events = [];
+  const message = {
+    reply: async (form) => {
+      const body = typeof form === "string" ? form : form.body;
+      events.push({ body, hasAttachment: Boolean(form.attachment), at: Date.now() });
+      return { messageID: `m${events.length}` };
+    },
+    unsend: async () => {}
+  };
+  let downloadResolvedAt = null;
+  const deps = {
+    fetchThumb: async () => Buffer.alloc(8),
+    buildMusicCoverCard: async () => Buffer.from("fake-jpeg"),
+    downloadWithSources: async ({ dest }) => {
+      await new Promise((r) => setTimeout(r, 120));
+      fs.writeFileSync(dest, FTYP);
+      downloadResolvedAt = Date.now();
+      return { title: "Gaan", sendPath: dest, audioAsVideo: false, source: "invidious", timing: { totalMs: 120, raceMs: 120 } };
+    }
+  };
+  await zkMedia.fetchAndSend(
+    { type: "audio", videoId: "abc12345678", title: "Gaan", message },
+    deps
+  );
+  // 1) immediate progress text, 2) cover card, 3) audio.
+  assert.equal(events.length, 3);
+  assert.match(events[0].body, /Download hocche/);
+  assert.equal(events[0].hasAttachment, false);
+  assert.match(events[1].body, /Gaan ashtese/);
+  assert.equal(events[1].hasAttachment, true);
+  assert.ok(events[1].at < downloadResolvedAt, "cover must land before the download completes");
+  assert.equal(events[2].hasAttachment, true);
+  assert.ok(events[2].at >= downloadResolvedAt);
+});
+
+test("fetchAndSend: slow cover never blocks the song (cover+audio together)", async () => {
+  const events = [];
+  const message = {
+    reply: async (form) => {
+      events.push({ body: typeof form === "string" ? form : form.body, attachment: form.attachment });
+      return { messageID: `m${events.length}` };
+    },
+    unsend: async () => {}
+  };
+  const deps = {
+    fetchThumb: async () => Buffer.alloc(8),
+    buildMusicCoverCard: async () => {
+      await new Promise((r) => setTimeout(r, 60));
+      return Buffer.from("fake-jpeg");
+    },
+    downloadWithSources: async ({ dest }) => {
+      fs.writeFileSync(dest, FTYP);
+      return { title: "Gaan", sendPath: dest, audioAsVideo: false, source: "cobalt", timing: { totalMs: 5, raceMs: 5 } };
+    }
+  };
+  const startedAt = Date.now();
+  await zkMedia.fetchAndSend(
+    { type: "audio", videoId: "abc12345678", title: "Gaan", message },
+    deps
+  );
+  // Progress text, then ONE combined cover+audio message.
+  assert.equal(events.length, 2);
+  assert.ok(Array.isArray(events[1].attachment));
+  assert.equal(events[1].attachment.length, 2);
+  assert.ok(Date.now() - startedAt < 2000, "song must not wait on a slow card beyond the grace window");
+});
+
+test("raceCobalt: empty tunnel gets one fresh-tunnel retry inside the race", async () => {
+  const dest = tmpDest();
+  let posts = 0;
+  const deps = {
+    cobaltInstances: ["https://cobalt.example"],
+    fetchJson: async () => {
+      posts++;
+      return { status: "tunnel", url: `https://cobalt.example/tunnel?id=${posts}`, filename: "Song.mp3" };
+    },
+    downloadFile: async (url, d) => fs.writeFileSync(d, url.endsWith("id=1") ? "" : MP3)
+  };
+  try {
+    const result = await zkMedia.raceCobalt("abc12345678", "audio", dest, deps);
+    assert.equal(result.title, "Song");
+    assert.equal(posts, 2, "exactly one fresh-tunnel retry");
+    assert.equal(fs.readFileSync(dest, "latin1").slice(0, 3), "ID3");
+  } finally {
+    fs.rmSync(dest, { force: true });
+  }
+});
+
+test("raceCobalt: non-flake failure does not retry", async () => {
+  let posts = 0;
+  const deps = {
+    cobaltInstances: ["https://cobalt.example"],
+    fetchJson: async () => {
+      posts++;
+      throw httpErr(500);
+    },
+    downloadFile: async () => {}
+  };
+  await assert.rejects(zkMedia.raceCobalt("abc12345678", "audio", tmpDest(), deps), /500/);
+  assert.equal(posts, 1);
+});
+
+test("downloadToFile: trickling source aborts at the stall mark", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024)); // one drip, then silence
+        opts.signal.addEventListener("abort", () => {
+          try { controller.error(opts.signal.reason); } catch (_) {}
+        }, { once: true });
+      }
+    });
+    return new Response(stream, { status: 200, headers: { "content-length": "1048576" } });
+  };
+  const dest = tmpDest();
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      zkMedia.downloadToFile("https://cdn.example/trickle.mp3", dest, 2 * 1024 * 1024, {
+        firstByteTimeoutMs: 5000,
+        totalTimeoutMs: 60000,
+        stallTimeoutMs: 60,
+        stallMinBytes: 256 * 1024
+      }),
+      /stalled/
+    );
+    assert.ok(Date.now() - startedAt < 2000, "stall abort must beat the 60s total cap");
+    assert.equal(fs.existsSync(dest), false);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

@@ -41,9 +41,9 @@ try {
 const FALLBACK_CATALOG = [
   { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, emoji: "❤️", label: "Hearts / Love" },
   { name: "gift_wrap", kind: "text", id: "2", fallbackId: "2", verified: true, emoji: "🎁", label: "Gift Wrap" },
-  { name: "fire", kind: "text", id: "3", fallbackId: "3", verified: true, emoji: "🔥", label: "Fire" },
-  { name: "celebration", kind: "text", id: "4", fallbackId: "4", verified: true, emoji: "🎉", label: "Celebration / Confetti" },
-  { name: "magic", kind: "text", id: "5", fallbackId: "5", verified: true, emoji: "✨", label: "Sparkles / Magic" }
+  { name: "celebration", kind: "text", id: "3", fallbackId: "3", verified: true, emoji: "🎉", label: "Celebration / Confetti" },
+  { name: "fire", kind: "text", id: "4", fallbackId: "4", verified: true, emoji: "🔥", label: "Fire" },
+  { name: "magic", kind: "text", id: "5", fallbackId: "3", verified: false, emoji: "✨", label: "Sparkles / Magic" }
 ];
 
 const EFFECT_CATALOG =
@@ -347,19 +347,20 @@ async function sendWithEffect({ api, message, event, body, effect, attachment, e
   const effectOnAttachment = Boolean(resolved && attachment);
   if (resolved && !attachment) {
     form.effect = resolved.name;
-    form.text_effect_id = resolved.id;
-    form.text_effect_ids = [resolved.id];
     if (resolved.kind === "avatar") {
-      // v2.8.0 avatar effects emulate Messenger's animated sender
-      // avatar. On nx the AVATAR_* effect is native and ZK FCA's
-      // send layer attaches the bot avatar itself — attaching the
-      // avatar image here would turn the send into an attachment
-      // send and nx would drop the effect ("not a plain text
-      // send"). Only legacy/unknown engines get the image attached
-      // at this layer. Body may be empty for avatar effects — the
-      // emoji keeps the message non-empty on engines that require
-      // one.
+      // v2.9.5 true avatar effects: no numeric wire id
+      // exists — the FCA layer composites an animated WebP
+      // (bot avatar + style animation + text bubble) and
+      // sends it as the attachment. On nx/zk this layer
+      // passes ONLY the effect name + body (the bubble
+      // text); attaching anything here would fight the
+      // FCA layer's own WebP. Only legacy/unknown engines
+      // (no adapter) keep the old degrade: bot avatar
+      // picture + the verified fallback text-effect id.
+      // Body may be empty — the emoji becomes bubble text.
       if (engine !== "nx" && engine !== "zk") {
+        form.text_effect_id = resolved.id;
+        form.text_effect_ids = [resolved.id];
         try {
           const botID =
             api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : "";
@@ -371,6 +372,9 @@ async function sendWithEffect({ api, message, event, body, effect, attachment, e
         }
       }
       if (!form.body) form.body = resolved.emoji || "";
+    } else {
+      form.text_effect_id = resolved.id;
+      form.text_effect_ids = [resolved.id];
     }
   }
 
@@ -388,10 +392,15 @@ async function sendWithEffect({ api, message, event, body, effect, attachment, e
       if (effectFollowUp) {
         const followForm = {
           body: followUpBody || resolved.emoji || body || "",
-          effect: resolved.name,
-          text_effect_id: resolved.id,
-          text_effect_ids: [resolved.id]
+          effect: resolved.name
         };
+        // Avatar follow-ups carry the name only on nx/zk
+        // (the FCA layer composites the WebP); numeric ids
+        // are for text effects and the legacy degrade.
+        if (resolved.kind !== "avatar" || (engine !== "nx" && engine !== "zk")) {
+          followForm.text_effect_id = resolved.id;
+          followForm.text_effect_ids = [resolved.id];
+        }
         try {
           await sendForm(followForm);
         } catch (followErr) {

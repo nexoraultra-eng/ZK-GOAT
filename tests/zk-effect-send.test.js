@@ -7,11 +7,18 @@
  * or not a plain text send): AVATAR_LAUGH / AVATAR_CRY" — avatar
  * effects sent without animation because sendWithEffect attached
  * the bot avatar image, turning the send into an attachment send
- * (nx only applies effects to plain-text sends). These tests pin:
- * avatar effects stay plain-text on nx/zk, attachment+effect
- * falls back gracefully with one info log, the opt-in effect
- * follow-up works, and the nx adapter strips effects on
- * non-plain sends instead of letting nx warn per send.
+ * (nx only applies effects to plain-text sends).
+ *
+ * v2.9.5: research showed avatar effects have no numeric wire
+ * id at all (fca-nx's 1000-1003 are unverified and never
+ * animated) — a real one is a transparent animated WebP
+ * attachment composited on-device. These tests pin: sendWithEffect
+ * passes only the avatar effect name + bubble text on nx/zk
+ * (legacy keeps the picture+fallback degrade), the nx adapter
+ * composites the WebP and sends it as the attachment with
+ * wire=animated-webp logging, compositing/send failure falls
+ * back to the verified text effect, and text effects keep the
+ * nx MQTT path unchanged.
  *
  * Run: node --test tests/zk-effect-send.test.js
  */
@@ -48,9 +55,9 @@ const baseEvent = () => ({
   timestamp: Date.now()
 });
 
-// ---------- sendWithEffect: avatar effects stay plain-text ----------
+// ---------- sendWithEffect: avatar effects pass name + bubble text ----------
 
-test("nx avatar effect sends plain text + effect, no avatar attachment", async () => {
+test("nx avatar effect sends effect name + body only, no ids, no attachment", async () => {
   const captured = [];
   const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
   await zkFca.sendWithEffect({
@@ -63,10 +70,12 @@ test("nx avatar effect sends plain text + effect, no avatar attachment", async (
   assert.equal(captured.length, 1);
   assert.equal(captured[0].effect, "avatar_laugh");
   assert.equal(captured[0].body, "hahaha");
-  assert.equal(captured[0].attachment, undefined, "no attachment: nx would drop the effect");
+  assert.equal(captured[0].attachment, undefined, "the FCA layer composites the WebP itself");
+  assert.equal(captured[0].text_effect_id, undefined, "avatar effects have no numeric wire id");
+  assert.equal(captured[0].text_effect_ids, undefined);
 });
 
-test("nx avatar effect with empty body keeps emoji body, still plain", async () => {
+test("nx avatar effect with empty body uses emoji as bubble text", async () => {
   const captured = [];
   const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
   await zkFca.sendWithEffect({
@@ -77,11 +86,12 @@ test("nx avatar effect with empty body keeps emoji body, still plain", async () 
     effect: "avatar_cry"
   });
   assert.equal(captured[0].effect, "avatar_cry");
-  assert.ok(captured[0].body, "emoji keeps the send a text send");
+  assert.ok(captured[0].body, "emoji becomes the bubble text");
   assert.equal(captured[0].attachment, undefined);
+  assert.equal(captured[0].text_effect_id, undefined);
 });
 
-test("zk avatar effect leaves avatar attach to the ZK send layer", async () => {
+test("zk avatar effect leaves WebP compositing to the ZK send layer", async () => {
   const captured = [];
   const api = { zkEngine: "zk", getCurrentUserID: () => "4242" };
   await zkFca.sendWithEffect({
@@ -93,9 +103,10 @@ test("zk avatar effect leaves avatar attach to the ZK send layer", async () => {
   });
   assert.equal(captured[0].effect, "avatar_love");
   assert.equal(captured[0].attachment, undefined);
+  assert.equal(captured[0].text_effect_id, undefined, "no numeric id: ZK FCA sends send_type 9 + WebP");
 });
 
-test("legacy avatar effect still attaches the bot avatar image", async () => {
+test("legacy avatar effect still attaches the bot avatar image + fallback id", async () => {
   const captured = [];
   const api = { zkEngine: "legacy", getCurrentUserID: () => "4242" };
   await zkFca.sendWithEffect({
@@ -106,9 +117,10 @@ test("legacy avatar effect still attaches the bot avatar image", async () => {
     effect: "avatar_laugh"
   });
   assert.match(String(captured[0].attachment), /graph\.facebook\.com\/4242\/picture/);
+  assert.equal(captured[0].text_effect_id, "3", "legacy degrade: avatar_laugh fallback is celebration=3");
 });
 
-test("uptime-style boxed body + avatar effect stays a plain text send on nx", async () => {
+test("uptime-style boxed body + avatar effect passes name + full body on nx", async () => {
   const captured = [];
   const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
   const boxed = "┌───── ZK Bot Uptime ⬤\n│ Running for: 1m\n└──────────⬤";
@@ -232,21 +244,50 @@ function makeFakeNxApi() {
   return api;
 }
 
-async function makeNxApi() {
+const FAKE_WEBP = Buffer.concat([
+  Buffer.from("RIFF", "ascii"),
+  Buffer.from([16, 0, 0, 0]),
+  Buffer.from("WEBP", "ascii"),
+  Buffer.from("ANIM-fake-frames", "ascii")
+]);
+
+async function makeNxApi(extraDeps = {}) {
   const nxApi = makeFakeNxApi();
   const log = fakeLog();
   // v2.9.2: the nx adapter downloads URL attachments to temp
   // streams before sending (fca-nx silently drops URL
   // strings), so the harness stubs fetch for attachment tests.
+  // v2.9.5: avatar compositing is stubbed too (fast, no
+  // canvas/sharp) — the real builder is covered in
+  // zk-avatar-effects.test.js.
   const fetchImpl = async () => ({
     ok: true,
     status: 200,
     headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "image/jpeg" : null) },
     arrayBuffer: async () => Buffer.from("fake-jpeg")
   });
+  const buildAvatarEffect = async ({ effect, text }) => ({
+    buffer: FAKE_WEBP,
+    width: 400,
+    height: 400,
+    frames: 12,
+    truncated: String(text || "").length > 200,
+    style: "laugh",
+    effect
+  });
   const engineLogin = zkEngine.createEngineLogin(
     (creds, opts, cb) => cb(null, { legacy: true }),
-    { loadNxLogin: () => (creds, opts, cb) => cb(null, nxApi), env: {}, log, fetchImpl, verifyTimeoutMs: 500, listenWatchdogMs: 80 }
+    {
+      loadNxLogin: () => (creds, opts, cb) => cb(null, nxApi),
+      env: {},
+      log,
+      fetchImpl,
+      buildAvatarEffect,
+      fetchAvatarBuffer: async () => null,
+      verifyTimeoutMs: 500,
+      listenWatchdogMs: 80,
+      ...extraDeps
+    }
   );
   const api = await new Promise((resolve, reject) => {
     engineLogin({ appState: [{ key: "c_user", value: "100000000000001", domain: "facebook.com", path: "/" }] }, {}, (err, a) => (err ? reject(err) : resolve(a)));
@@ -254,21 +295,51 @@ async function makeNxApi() {
   return { api, nxApi, log };
 }
 
-test("adapter: body+avatar effect maps to verified text effect with no attachment (v2.9.2)", async () => {
+test("adapter: avatar effect composites WebP and sends it as attachment (v2.9.5)", async () => {
   const { api, nxApi, log } = await makeNxApi();
   await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "123");
-  // fca-nx's AVATAR_* wire ids 1000-1003 are unverified and did
-  // not animate live; avatar_laugh degrades to CELEBRATION (3).
-  assert.equal(nxApi._sent[0].msg.effect, "CELEBRATION");
-  assert.equal(nxApi._sent[0].msg.attachment, undefined);
+  // No numeric avatar wire id exists (fca-nx 1000-1003 never
+  // animated): the adapter sends the composited animated
+  // WebP as the attachment with an empty body.
+  assert.equal(nxApi._sent[0].msg.effect, undefined, "no text effect rides along");
+  const att = nxApi._sent[0].msg.attachment;
+  assert.ok(att && typeof att.pipe === "function", "WebP buffer became a read stream for fca-nx");
+  att.resume();
+  assert.equal(nxApi._sent[0].msg.body, "", "empty body: text lives in the bubble");
   assert.ok(
-    log.lines.some((l) => l.includes("effect=CELEBRATION") && l.includes("wireId=3") && l.includes("requested=avatar_laugh")),
-    "send log records requested effect + exact wire id"
+    log.lines.some((l) => l.includes("effect=avatar_laugh") && l.includes("wire=animated-webp")),
+    "send log records the avatar wire"
   );
 });
 
-test("adapter: avatar mapping covers all four avatar effects (v2.9.2)", async () => {
+test("adapter: all four avatar effects route to the WebP send (v2.9.5)", async () => {
   const { api, nxApi, log } = await makeNxApi();
+  for (const requested of ["avatar_love", "avatar_anger", "avatar_laugh", "avatar_cry"]) {
+    nxApi._sent.length = 0;
+    log.lines.length = 0;
+    await api.sendMessage({ body: "hi", effect: requested }, "123");
+    assert.equal(nxApi._sent[0].msg.effect, undefined, `${requested} sends no text effect`);
+    const att = nxApi._sent[0].msg.attachment;
+    assert.ok(att && typeof att.pipe === "function", `${requested} sends the WebP attachment`);
+    att.resume();
+    assert.ok(log.lines.some((l) => l.includes(`effect=${requested}`) && l.includes("wire=animated-webp")));
+  }
+});
+
+test("adapter: avatar compositing failure falls back to verified text effect (v2.9.5)", async () => {
+  const { api, nxApi, log } = await makeNxApi({ buildAvatarEffect: async () => null });
+  await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "123");
+  assert.equal(nxApi._sent[0].msg.effect, "CELEBRATION");
+  assert.equal(nxApi._sent[0].msg.attachment, undefined);
+  assert.equal(nxApi._sent[0].msg.body, "hahaha");
+  assert.ok(
+    log.lines.some((l) => l.includes("effect=CELEBRATION") && l.includes("wireId=3") && l.includes("requested=avatar_laugh")),
+    "fallback log records requested effect + exact wire id"
+  );
+});
+
+test("adapter: avatar fallback mapping covers all four avatar effects (v2.9.5)", async () => {
+  const { api, nxApi, log } = await makeNxApi({ buildAvatarEffect: async () => null });
   const cases = [
     ["avatar_love", "LOVE", 1],
     ["avatar_anger", "FIRE", 4],
@@ -279,20 +350,22 @@ test("adapter: avatar mapping covers all four avatar effects (v2.9.2)", async ()
     nxApi._sent.length = 0;
     log.lines.length = 0;
     await api.sendMessage({ body: "hi", effect: requested }, "123");
-    assert.equal(nxApi._sent[0].msg.effect, wireName, `${requested} -> ${wireName}`);
+    assert.equal(nxApi._sent[0].msg.effect, wireName, `${requested} fallback -> ${wireName}`);
     assert.ok(log.lines.some((l) => l.includes(`wireId=${wireId}`) && l.includes(`requested=${requested}`)));
   }
 });
 
-test("adapter: auto avatar picture attachment dropped so the effect animates", async () => {
+test("adapter: auto avatar picture attachment replaced by the composited WebP", async () => {
   const { api, nxApi } = await makeNxApi();
   await api.sendMessage({
     body: "😢",
     effect: "avatar_cry",
     attachment: "https://graph.facebook.com/4242/picture?type=large&width=720&height=720"
   }, "123");
-  assert.equal(nxApi._sent[0].msg.effect, "CELEBRATION");
-  assert.equal(nxApi._sent[0].msg.attachment, undefined, "auto avatar attachment removed");
+  assert.equal(nxApi._sent[0].msg.effect, undefined);
+  const att = nxApi._sent[0].msg.attachment;
+  assert.ok(att && typeof att.pipe === "function", "auto picture dropped, WebP stream sent instead");
+  att.resume();
 });
 
 test("adapter: real attachment + effect strips effect, URL attachment becomes a stream (v2.9.2)", async () => {

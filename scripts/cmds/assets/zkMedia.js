@@ -6,12 +6,16 @@
 //  Download flow (YouTube blocks datacenter IPs, so the resilient
 //  third-party sources run BEFORE anything that talks to YouTube
 //  directly from this host):
-//    1) Piped API instances
-//    2) Invidious instances
-//    3) Cobalt public instance (keyless)
-//    4) David Cyril API (ytmp3 / ytmp4)
-//    5) @distube/ytdl-core (multi player-client)
-//    6) MP4 backup (audio only)
+//    1) RACE: Invidious + Cobalt + Piped concurrently (single-shot,
+//       tight clocks, first finished download wins, losers aborted)
+//    2) Sequential fallback: Invidious -> Piped -> Cobalt (full
+//       multi-instance walks, fresh-URL retries)
+//    3) David Cyril API (ytmp3 / ytmp4)
+//    4) @distube/ytdl-core (multi player-client)
+//    5) MP4 backup (audio only, itself raced)
+//  Instances are ordered by measured speed; an instance that just
+//  failed is parked for 5 minutes. The music cover card renders in
+//  parallel with the download and is sent first when it wins.
 //  Search and video-info use the same resilient sources first and
 //  only scrape youtube.com as the last resort.
 // ============================================
@@ -227,6 +231,52 @@ function findTitle(data) {
   );
 }
 
+// ---------- instance health / speed ordering ----------
+// v2.9.4: remember how fast each third-party instance answered and
+// park instances that just failed for 5 minutes, so the race (and
+// the sequential fallback) always starts from the instance most
+// likely to deliver first. In-memory only — a restart re-learns.
+const INSTANCE_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
+const instanceHealth = new Map();
+
+function healthKey(source, base) {
+  return `${source}:${base}`;
+}
+
+function orderInstances(source, instances, deps = {}) {
+  const health = deps.instanceHealth || instanceHealth;
+  const now = (deps.now || Date.now)();
+  const scored = (instances || []).map((base, i) => {
+    const h = health.get(healthKey(source, base));
+    return {
+      base,
+      i,
+      coolingDown: Boolean(h && h.failUntil > now),
+      // Unknown instances sit in the middle: proven-fast first,
+      // proven-slow last, new instances get a fair chance.
+      score: h && Number.isFinite(h.ewmaMs) ? h.ewmaMs : 5000
+    };
+  });
+  const healthy = scored.filter((s) => !s.coolingDown);
+  const pool = healthy.length ? healthy : scored;
+  return pool.sort((a, b) => a.score - b.score || a.i - b.i).map((s) => s.base);
+}
+
+function recordInstanceResult(source, base, ok, ms, deps = {}) {
+  const health = deps.instanceHealth || instanceHealth;
+  const now = (deps.now || Date.now)();
+  const key = healthKey(source, base);
+  const prev = health.get(key) || {};
+  if (ok) {
+    const ewmaMs = Number.isFinite(prev.ewmaMs)
+      ? Math.round(prev.ewmaMs * 0.6 + ms * 0.4)
+      : Math.round(ms);
+    health.set(key, { ewmaMs, failUntil: 0, lastOkAt: now });
+  } else {
+    health.set(key, { ...prev, failUntil: now + INSTANCE_FAIL_COOLDOWN_MS, lastFailAt: now });
+  }
+}
+
 // ---------- http helpers (fetch first, axios fallback) ----------
 // Node 18+ e global fetch ache — proxy/hosting environment e axios er cheye
 // beshi reliable. Node 16 hole axios fallback kaj korbe.
@@ -243,7 +293,10 @@ async function httpGetText(url) {
 
 async function httpGetJson(url) {
   if (typeof fetch === "function") {
-    const res = await fetch(url, { headers: { "User-Agent": UA } });
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA },
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined
+    });
     const text = await res.text();
     let data;
     try {
@@ -261,13 +314,14 @@ async function httpGetJson(url) {
 // JSON fetch with a hard timeout and status-preserving errors, for the
 // Piped/Invidious/Cobalt sources. A dead instance must fail fast so the
 // chain can move to the next instance instead of hanging the reply.
-async function fetchJson(url, { method = "GET", body, headers = {}, timeoutMs = 15000 } = {}) {
+async function fetchJson(url, { method = "GET", body, headers = {}, timeoutMs = 15000, signal } = {}) {
   if (typeof fetch !== "function") {
     const res = await axios({
       url,
       method,
       data: body,
       timeout: timeoutMs,
+      signal,
       headers: { "User-Agent": UA, Accept: "application/json", ...headers },
       validateStatus: () => true
     });
@@ -277,27 +331,41 @@ async function fetchJson(url, { method = "GET", body, headers = {}, timeoutMs = 
     }
     return res.data;
   }
-  const res = await fetch(url, {
-    method,
-    headers: { "User-Agent": UA, Accept: "application/json", ...headers },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
-  });
-  const text = await res.text();
-  let data = null;
-  try {
-    data = JSON.parse(text);
-  } catch (_) {}
-  if (!res.ok) {
-    const detail =
-      data?.error?.code ||
-      (typeof data?.error === "string" ? data.error : null) ||
-      data?.message ||
-      `HTTP ${res.status}`;
-    throw httpError(res.status, detail);
+  // Combine the caller's abort signal (race loser cancellation) with
+  // our own timeout so either one stops the request.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("Request timeout")), timeoutMs);
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
   }
-  if (data === null) throw new Error(`Invalid API response (HTTP ${res.status})`);
-  return data;
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: { "User-Agent": UA, Accept: "application/json", ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch (_) {}
+    if (!res.ok) {
+      const detail =
+        data?.error?.code ||
+        (typeof data?.error === "string" ? data.error : null) ||
+        data?.message ||
+        `HTTP ${res.status}`;
+      throw httpError(res.status, detail);
+    }
+    if (data === null) throw new Error(`Invalid API response (HTTP ${res.status})`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
 }
 
 // ---------- search ----------
@@ -355,15 +423,18 @@ function parseInvidiousSearchItems(data, limit = 6, base = "") {
 
 async function searchViaPiped(keyword, limit, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = deps.pipedInstances || PIPED_INSTANCES;
+  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
   let lastErr;
   for (const base of instances) {
+    const startedAt = Date.now();
     try {
       const data = await getJson(`${base}/search?q=${encodeURIComponent(keyword)}&filter=videos`);
       const results = parsePipedSearchItems(data, limit);
       if (!results.length) throw new Error("No suitable format found");
+      recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
       return results;
     } catch (err) {
+      recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
       lastErr = err;
     }
   }
@@ -372,17 +443,20 @@ async function searchViaPiped(keyword, limit, deps = {}) {
 
 async function searchViaInvidious(keyword, limit, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = deps.invidiousInstances || INVIDIOUS_INSTANCES;
+  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
   let lastErr;
   for (const base of instances) {
+    const startedAt = Date.now();
     try {
       const data = await getJson(
         `${base}/api/v1/search?q=${encodeURIComponent(keyword)}&type=video&fields=type,title,videoId,lengthSeconds,author,videoThumbnails`
       );
       const results = parseInvidiousSearchItems(data, limit, base);
       if (!results.length) throw new Error("No suitable format found");
+      recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
       return results;
     } catch (err) {
+      recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
       lastErr = err;
     }
   }
@@ -476,16 +550,49 @@ async function validateMediaFile(dest) {
 // source serves m4a/opus bytes — the same behaviour the ytdl source
 // already had with opus itag 251, and Messenger/FCA sniff the actual
 // content. The real format is returned for logging/reporting.
-async function downloadCandidate(url, dest, maxSize, deps = {}) {
+async function downloadCandidate(url, dest, maxSize, deps = {}, opts = {}) {
   const downloadFile = deps.downloadFile || downloadToFile;
   const validate = deps.validateFile || validateMediaFile;
   try {
-    await downloadFile(url, dest, maxSize);
+    await downloadFile(url, dest, maxSize, opts);
     await validate(dest);
   } catch (err) {
     await fs.remove(dest).catch(() => {});
     throw err;
   }
+}
+
+// Race caps (v2.9.4): a racer gets one resolve + one download, with
+// tight clocks so a slow source can never hold the song hostage.
+// The sequential fallback keeps the generous caps.
+const RACE_RESOLVE_TIMEOUT_MS = 10000;
+const RACE_FIRST_BYTE_MS = 6000;
+const RACE_TOTAL_MS = 30000;
+const RACE_STALL_MS = 8000;
+const RACE_STALL_MIN_BYTES = 256 * 1024;
+const FALLBACK_FIRST_BYTE_MS = 10000;
+const FALLBACK_TOTAL_MS = { audio: 35000, video: 120000 };
+const FALLBACK_STALL_MS = 20000;
+const FALLBACK_STALL_MIN_BYTES = 128 * 1024;
+
+function raceOpts(deps = {}) {
+  return {
+    signal: deps.signal,
+    firstByteTimeoutMs: deps.firstByteTimeoutMs ?? RACE_FIRST_BYTE_MS,
+    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS,
+    stallTimeoutMs: deps.stallTimeoutMs ?? RACE_STALL_MS,
+    stallMinBytes: deps.stallMinBytes ?? RACE_STALL_MIN_BYTES
+  };
+}
+
+function fallbackOpts(type, deps = {}) {
+  return {
+    signal: deps.signal,
+    firstByteTimeoutMs: deps.firstByteTimeoutMs ?? FALLBACK_FIRST_BYTE_MS,
+    totalTimeoutMs: deps.totalTimeoutMs ?? FALLBACK_TOTAL_MS[type] ?? FALLBACK_TOTAL_MS.audio,
+    stallTimeoutMs: deps.stallTimeoutMs ?? FALLBACK_STALL_MS,
+    stallMinBytes: deps.stallMinBytes ?? FALLBACK_STALL_MIN_BYTES
+  };
 }
 
 // Ordered Piped candidates. Audio: m4a/mp4a first (Messenger-friendly),
@@ -514,27 +621,60 @@ function pickPipedStreams(data, type) {
 
 async function downloadViaPiped(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = deps.pipedInstances || PIPED_INSTANCES;
+  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   let lastErr;
   for (const base of instances) {
+    const startedAt = Date.now();
     try {
-      const data = await getJson(`${base}/streams/${videoId}`);
+      const data = await getJson(`${base}/streams/${videoId}`, { signal: deps.signal });
       const candidates = pickPipedStreams(data, type);
       if (!candidates.length) throw new Error("No suitable format found");
       for (const candidate of candidates) {
         try {
-          await downloadCandidate(candidate.url, dest, maxSize, deps);
+          await downloadCandidate(candidate.url, dest, maxSize, deps, fallbackOpts(type, deps));
+          recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
           return { title: data.title || null, format: candidate.format, instance: base };
         } catch (err) {
           lastErr = err;
+          // A timeout means this instance's CDN path is stalling;
+          // its other candidates share that path, so move to the
+          // next instance instead of burning a timeout per format.
+          if (/timeout|abort/i.test(String(err?.message || err))) break;
         }
       }
+      recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
     } catch (err) {
+      if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
       lastErr = err;
     }
   }
   throw lastErr || new Error("Piped download failed");
+}
+
+// Single-shot Piped racer: fastest healthy instance, best candidate,
+// one attempt, tight clocks. The sequential downloadViaPiped above
+// remains the fallback with every instance/candidate.
+async function racePiped(videoId, type, dest, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+  const base = instances[0];
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const startedAt = Date.now();
+  try {
+    const data = await getJson(`${base}/streams/${videoId}`, {
+      timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+      signal: deps.signal
+    });
+    const candidates = pickPipedStreams(data, type);
+    if (!candidates.length) throw new Error("No suitable format found");
+    await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(deps));
+    recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
+    return { title: data.title || null, format: candidates[0].format, instance: base };
+  } catch (err) {
+    if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
+    throw err;
+  }
 }
 
 // Ordered Invidious candidates. Audio: adaptiveFormats audio/mp4
@@ -568,67 +708,148 @@ function pickInvidiousFormats(data, type, videoId, base = "") {
 
 async function downloadViaInvidious(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = deps.invidiousInstances || INVIDIOUS_INSTANCES;
+  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   let lastErr;
   for (const base of instances) {
+    const startedAt = Date.now();
     try {
       const data = await getJson(
-        `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`
+        `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
+        { signal: deps.signal }
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       if (!candidates.length) throw new Error("No suitable format found");
       for (const candidate of candidates) {
         try {
-          await downloadCandidate(candidate.url, dest, maxSize, deps);
+          await downloadCandidate(candidate.url, dest, maxSize, deps, fallbackOpts(type, deps));
+          recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
           return { title: data.title || null, format: candidate.format, instance: base };
         } catch (err) {
           lastErr = err;
+          // Same stall shortcut as Piped: every candidate here is a
+          // googlevideo URL, so one timeout condemns the instance.
+          if (/timeout|abort/i.test(String(err?.message || err))) break;
         }
       }
+      recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
     } catch (err) {
+      if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
       lastErr = err;
     }
   }
   throw lastErr || new Error("Invidious download failed");
 }
 
+// Single-shot Invidious racer (fastest healthy instance, best
+// candidate, one attempt). Invidious was the strongest live source
+// (yt.chocolatemoo53.com first until health data says otherwise).
+async function raceInvidious(videoId, type, dest, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+  const base = instances[0];
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const startedAt = Date.now();
+  try {
+    const data = await getJson(
+      `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
+      { timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, signal: deps.signal }
+    );
+    const candidates = pickInvidiousFormats(data, type, videoId, base);
+    if (!candidates.length) throw new Error("No suitable format found");
+    await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(deps));
+    recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
+    return { title: data.title || null, format: candidates[0].format, instance: base };
+  } catch (err) {
+    if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
+    throw err;
+  }
+}
+
 // Cobalt: keyless instances only. POST / returns a short-lived tunnel
 // URL; if the tunnel download fails, re-POST once for a fresh tunnel
 // (same fresh-URL retry idea as tryApiSource).
-async function downloadViaCobalt(videoId, type, dest, deps = {}) {
-  const getJson = deps.fetchJson || fetchJson;
-  const instances = deps.cobaltInstances || COBALT_INSTANCES;
-  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
-  const payload = type === "audio"
+function cobaltPayload(videoId, type) {
+  return type === "audio"
     ? { url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "audio", audioFormat: "mp3" }
     : { url: `https://www.youtube.com/watch?v=${videoId}`, downloadMode: "auto", videoQuality: "720" };
+}
+
+async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, downloadOpts }) {
+  const getJson = deps.fetchJson || fetchJson;
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const data = await getJson(`${base}/`, {
+    method: "POST",
+    body: cobaltPayload(videoId, type),
+    headers: { "Content-Type": "application/json" },
+    timeoutMs: resolveTimeoutMs,
+    signal: deps.signal
+  });
+  let url = data?.url || null;
+  if (!url && Array.isArray(data?.picker)) {
+    url = data.picker.find((p) => p?.url)?.url || null;
+  }
+  if (!url) throw new Error(data?.error?.code || "API did not return a download link");
+  await downloadCandidate(url, dest, maxSize, deps, downloadOpts);
+  const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
+  return { title, format: type === "audio" ? "audio/mpeg" : "video/mp4", instance: base };
+}
+
+async function downloadViaCobalt(videoId, type, dest, deps = {}) {
+  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
   let lastErr;
   for (const base of instances) {
+    const startedAt = Date.now();
+    let instanceOk = false;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const data = await getJson(`${base}/`, {
-          method: "POST",
-          body: payload,
-          headers: { "Content-Type": "application/json" },
-          timeoutMs: 30000
+        const result = await cobaltOnce(base, videoId, type, dest, deps, {
+          resolveTimeoutMs: 15000,
+          downloadOpts: fallbackOpts(type, deps)
         });
-        let url = data?.url || null;
-        if (!url && Array.isArray(data?.picker)) {
-          url = data.picker.find((p) => p?.url)?.url || null;
-        }
-        if (!url) throw new Error(data?.error?.code || "API did not return a download link");
-        await downloadCandidate(url, dest, maxSize, deps);
-        const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
-        return { title, format: type === "audio" ? "audio/mpeg" : "video/mp4", instance: base };
+        recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
+        instanceOk = true;
+        return result;
       } catch (err) {
         lastErr = err;
         if (attempt < 2 && isRetryableDownloadError(err)) continue;
         break;
       }
     }
+    if (!instanceOk && !deps.signal?.aborted) {
+      recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
+    }
   }
   throw lastErr || new Error("Cobalt download failed");
+}
+
+// Cobalt racer: one POST + one tunnel download, plus exactly one
+// fresh-tunnel retry when the tunnel itself flakes (empty body or
+// non-media bytes — observed live). The retry is bounded by the
+// same race clocks and never reuses the dead tunnel URL; all other
+// failures go straight to the sequential fallback.
+async function raceCobalt(videoId, type, dest, deps = {}) {
+  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
+  const base = instances[0];
+  const startedAt = Date.now();
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const result = await cobaltOnce(base, videoId, type, dest, deps, {
+        resolveTimeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+        downloadOpts: raceOpts(deps)
+      });
+      recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const tunnelFlake = /empty|invalid media/i.test(String(err?.message || err));
+      if (attempt < 2 && tunnelFlake && !deps.signal?.aborted) continue;
+      break;
+    }
+  }
+  if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
+  throw lastErr;
 }
 
 // ---------- video info (used by ytb -i and ytb downloads) ----------
@@ -816,7 +1037,7 @@ async function downloadViaApi(videoUrl, type) {
   throw lastErr;
 }
 
-async function downloadToFile(url, dest, maxSize) {
+async function downloadToFile(url, dest, maxSize, opts = {}) {
   await fs.ensureDir(path.dirname(dest));
   const { pipeline } = require("stream/promises");
   const { Transform, Readable } = require("stream");
@@ -830,21 +1051,62 @@ async function downloadToFile(url, dest, maxSize) {
     }
   });
 
+  // v2.9.4 clocks: firstByteTimeoutMs bounds connect+headers (a
+  // source that cannot start streaming quickly loses the race),
+  // totalTimeoutMs bounds the whole transfer, and opts.signal lets
+  // the race abort losers the moment a winner lands.
+  const firstByteTimeoutMs = opts.firstByteTimeoutMs ?? 15000;
+  const totalTimeoutMs = opts.totalTimeoutMs ?? 120000;
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(opts.signal.reason);
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort(opts.signal.reason);
+    else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let firstByteTimer = setTimeout(
+    () => controller.abort(new Error("Download first byte timeout")),
+    firstByteTimeoutMs
+  );
+  let totalTimer = null;
+  let stallTimer = null;
+  const armTotalTimer = () => {
+    clearTimeout(firstByteTimer);
+    firstByteTimer = null;
+    totalTimer = setTimeout(
+      () => controller.abort(new Error("Download timeout")),
+      totalTimeoutMs
+    );
+    // Trickle guard: googlevideo sometimes drips bytes for the full
+    // total window. If almost nothing arrived by the stall mark,
+    // this source is not going to deliver — abort and move on.
+    if (opts.stallTimeoutMs) {
+      stallTimer = setTimeout(() => {
+        if (downloaded < (opts.stallMinBytes ?? 0)) {
+          controller.abort(new Error("Download stalled (timeout)"));
+        }
+      }, opts.stallTimeoutMs);
+    }
+  };
+
   try {
     if (typeof fetch === "function") {
-      const res = await fetch(url, { headers, redirect: "follow" });
+      const res = await fetch(url, { headers, redirect: "follow", signal: controller.signal });
       if (!res.ok || !res.body) throw httpError(res.status);
       const total = Number(res.headers.get("content-length") || 0);
       if (total && total > maxSize) {
         throw new Error(`File too large (${(total / 1048576).toFixed(1)}MB)`);
       }
-      await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(dest));
+      armTotalTimer();
+      await pipeline(Readable.fromWeb(res.body), counter, fs.createWriteStream(dest), {
+        signal: controller.signal
+      });
       return dest;
     }
 
     const res = await axios.get(url, {
       responseType: "stream",
-      timeout: 120000,
+      timeout: firstByteTimeoutMs,
+      signal: controller.signal,
       headers,
       maxRedirects: 5
     });
@@ -853,13 +1115,19 @@ async function downloadToFile(url, dest, maxSize) {
       res.data.destroy();
       throw new Error(`File too large (${(total / 1048576).toFixed(1)}MB)`);
     }
-    await pipeline(res.data, counter, fs.createWriteStream(dest));
+    armTotalTimer();
+    await pipeline(res.data, counter, fs.createWriteStream(dest), { signal: controller.signal });
     return dest;
   } catch (err) {
     // Partial file rekhe next source ke confuse koro na.
     await fs.remove(dest).catch(() => {});
     if (err?.response?.status && !err.status) err.status = err.response.status;
     throw err;
+  } finally {
+    if (firstByteTimer) clearTimeout(firstByteTimer);
+    if (totalTimer) clearTimeout(totalTimer);
+    if (stallTimer) clearTimeout(stallTimer);
+    if (opts.signal) opts.signal.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -875,7 +1143,7 @@ async function tryApiSource(videoUrl, type, dest, maxSize, deps = {}) {
     try {
       const apiResult = await resolveApi(videoUrl, type);
       if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
-      await downloadFile(apiResult.downloadUrl, dest, maxSize);
+      await downloadFile(apiResult.downloadUrl, dest, maxSize, fallbackOpts(type, deps));
       return { title: apiResult.title || null };
     } catch (err) {
       lastErr = err;
@@ -940,10 +1208,17 @@ async function fetchYtdlInfo(ytdl, videoId, deps = {}) {
   let lastErr;
   for (let i = 0; i < clientSets.length; i++) {
     try {
-      return await ytdl.getInfo(videoId, {
-        playerClients: clientSets[i],
-        requestOptions: { headers: browserHeaders(videoUrl) }
-      });
+      // ytdl-core has no request timeout of its own; bound each
+      // client attempt so the fallback can never hang on it.
+      return await Promise.race([
+        ytdl.getInfo(videoId, {
+          playerClients: clientSets[i],
+          requestOptions: { headers: browserHeaders(videoUrl) }
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("ytdl getInfo timeout")), deps.infoTimeoutMs ?? 20000)
+        )
+      ]);
     } catch (err) {
       lastErr = err;
       const status = errorStatus(err);
@@ -975,7 +1250,7 @@ async function downloadViaYtdl(videoId, type, dest, deps = {}) {
         continue;
       }
       try {
-        await downloadFile(format.url, dest, maxSize);
+        await downloadFile(format.url, dest, maxSize, fallbackOpts(type, deps));
         return;
       } catch (fileErr) {
         lastErr = fileErr;
@@ -1018,33 +1293,154 @@ async function downloadViaYtdl(videoId, type, dest, deps = {}) {
 }
 
 // ---------- source chain ----------
-// Piped -> Invidious -> Cobalt -> David Cyril API -> YouTube direct
-// (ytdl) -> (audio only) MP4 backup. The third-party sources run
-// first because YouTube blocks/429s datacenter IPs (Render evidence:
-// David Cyril "Unable to retrieve download link", ytdl HTTP 429, MP4
-// backup 403). A failure in one source ALWAYS falls through to the
-// next; the user only sees an error after every source failed, with
-// each source's Banglish reason.
+// v2.9.4 speed rework. The old sequential chain (Piped -> Invidious
+// -> Cobalt -> API -> ytdl -> MP4 backup, each with retries) could
+// take minutes when early sources hung. Now the top three resilient
+// sources RACE: Invidious (strongest live), Cobalt and Piped start
+// together, each single-shot with tight clocks (6s resolve, 6s
+// first byte, 30s total), first finished download wins and the
+// losers are aborted. Only if every racer fails does the sequential
+// fallback run (full multi-instance/multi-candidate walks with
+// fresh-URL retries, then API, ytdl, MP4 backup). The user only
+// sees an error after every source failed, with each source's
+// Banglish reason, in the canonical order below.
+
+const FAILURE_ORDER = ["piped", "invidious", "cobalt", "api", "ytdl", "video-backup"];
+
+function orderedFailures(failureMap) {
+  return FAILURE_ORDER.filter((id) => failureMap.has(id)).map((id) => failureMap.get(id));
+}
+
+// Generic first-success race. Racers receive one shared AbortSignal;
+// the moment one wins, the signal aborts the rest. Failures that
+// settled before the win are reported; late loser settlements are
+// ignored (they were cancelled, not failed).
+function raceSources(racers) {
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    const failures = [];
+    const timings = [];
+    let done = false;
+    racers.forEach((racer) => {
+      const startedAt = Date.now();
+      Promise.resolve()
+        .then(() => racer.run(controller.signal))
+        .then((result) => {
+          timings.push({ source: racer.id, ms: Date.now() - startedAt, ok: true });
+          if (done) return;
+          done = true;
+          controller.abort(new Error("Race won by another source"));
+          resolve({ winner: racer, result, failures, timings });
+        })
+        .catch((err) => {
+          timings.push({ source: racer.id, ms: Date.now() - startedAt, ok: false });
+          if (done) return;
+          failures.push({ source: racer.id, label: racer.label, reason: shortReason(err) });
+          if (failures.length === racers.length) {
+            done = true;
+            const raceErr = new Error("Sob race source fail hoise");
+            raceErr.failures = failures;
+            raceErr.timings = timings;
+            reject(raceErr);
+          }
+        });
+    });
+  });
+}
+
+const RACER_IMPLS = {
+  invidious: { label: "Invidious server", depKey: "invidiousDownload", impl: raceInvidious },
+  cobalt: { label: "Cobalt server", depKey: "cobaltDownload", impl: raceCobalt },
+  piped: { label: "Piped server", depKey: "pipedDownload", impl: racePiped }
+};
+const RACE_ORDER = ["invidious", "cobalt", "piped"];
+
+// One racer: download into its own temp file (losers can never
+// corrupt the winner's file), then move it onto dest only if this
+// racer still owns the race.
+async function runRacer(id, videoId, type, dest, deps, signal) {
+  const { depKey, impl } = RACER_IMPLS[id];
+  const raceDest = `${dest}.race-${id}`;
+  const raceDeps = {
+    ...deps,
+    signal,
+    race: true,
+    resolveTimeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+    firstByteTimeoutMs: deps.firstByteTimeoutMs ?? RACE_FIRST_BYTE_MS,
+    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS
+  };
+  try {
+    const r = await (deps[depKey] || impl)(videoId, type, raceDest, raceDeps);
+    if (signal.aborted) throw new Error("Race won by another source");
+    await fs.move(raceDest, dest, { overwrite: true });
+    return { title: r.title, sendPath: dest, audioAsVideo: false, format: r.format || null, instance: r.instance || null };
+  } catch (err) {
+    await fs.remove(raceDest).catch(() => {});
+    throw err;
+  }
+}
+
+async function raceThirdParty(videoId, type, dest, deps) {
+  const racers = RACE_ORDER.map((id) => ({
+    id,
+    label: RACER_IMPLS[id].label,
+    run: (signal) => runRacer(id, videoId, type, dest, deps, signal)
+  }));
+  const { winner, result, failures, timings } = await raceSources(racers);
+  return { ...result, source: winner.id, raceFailures: failures, raceTimings: timings };
+}
 
 async function downloadWithSources({ videoId, type, dest, allowVideoBackup = true }, deps = {}) {
   const isAudio = type === "audio";
   const maxSize = isAudio ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const failures = [];
+  const startedAt = Date.now();
+  const failureMap = new Map();
+  const recordFailure = (id, label, err) =>
+    failureMap.set(id, { source: id, label, reason: shortReason(err) });
+  const timing = { raceMs: null, fallbackMs: null, racers: [] };
 
+  // 1) Race the top three resilient sources.
+  const raceStartedAt = Date.now();
+  try {
+    const raced = await raceThirdParty(videoId, type, dest, deps);
+    timing.raceMs = Date.now() - raceStartedAt;
+    timing.racers = raced.raceTimings;
+    raced.raceFailures.forEach((f) => failureMap.set(f.source, f));
+    return {
+      title: raced.title,
+      sendPath: raced.sendPath,
+      audioAsVideo: false,
+      format: raced.format,
+      instance: raced.instance,
+      source: raced.source,
+      failures: orderedFailures(failureMap),
+      timing: { ...timing, totalMs: Date.now() - startedAt, winner: raced.source }
+    };
+  } catch (raceErr) {
+    timing.raceMs = Date.now() - raceStartedAt;
+    timing.racers = raceErr.timings || [];
+    (raceErr.failures || []).forEach((f) => failureMap.set(f.source, f));
+  }
+
+  // 2) Sequential fallback: full walks with retries, strongest first.
+  const fallbackStartedAt = Date.now();
   const thirdParty = (id, label, depKey, impl) => ({
     id,
     label,
     run: async () => {
       const r = await (deps[depKey] || impl)(videoId, type, dest, deps);
-      return { title: r.title, sendPath: dest, audioAsVideo: false, format: r.format || null };
+      return { title: r.title, sendPath: dest, audioAsVideo: false, format: r.format || null, instance: r.instance || null };
     }
   });
 
+  // Cobalt leads the fallback: its tunnel downloads proved the most
+  // reliable from datacenter IPs, while Invidious/Piped hand out
+  // googlevideo URLs that can stall for a full timeout each.
   const sources = [
-    thirdParty("piped", "Piped server", "pipedDownload", downloadViaPiped),
-    thirdParty("invidious", "Invidious server", "invidiousDownload", downloadViaInvidious),
     thirdParty("cobalt", "Cobalt server", "cobaltDownload", downloadViaCobalt),
+    thirdParty("invidious", "Invidious server", "invidiousDownload", downloadViaInvidious),
+    thirdParty("piped", "Piped server", "pipedDownload", downloadViaPiped),
     {
       id: "api",
       label: isAudio ? "Gaaner server (MP3 API)" : "Video server (MP4 API)",
@@ -1069,13 +1465,17 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
       id: "video-backup",
       label: "Video backup (MP4)",
       run: async () => {
-        // The old backup was David Cyril ytmp4 alone, which 403'd
-        // live. Try the resilient muxed-video sources first.
+        // Muxed-video backup: race the resilient video sources
+        // first, then walk them sequentially, API last.
         const mp4Dest = dest.replace(/\.[^.]+$/, ".mp4");
+        try {
+          const raced = await raceThirdParty(videoId, "video", mp4Dest, deps);
+          return { title: raced.title, sendPath: mp4Dest, audioAsVideo: true };
+        } catch (_) {}
         const backupRuns = [
-          () => (deps.pipedDownload || downloadViaPiped)(videoId, "video", mp4Dest, deps),
-          () => (deps.invidiousDownload || downloadViaInvidious)(videoId, "video", mp4Dest, deps),
           () => (deps.cobaltDownload || downloadViaCobalt)(videoId, "video", mp4Dest, deps),
+          () => (deps.invidiousDownload || downloadViaInvidious)(videoId, "video", mp4Dest, deps),
+          () => (deps.pipedDownload || downloadViaPiped)(videoId, "video", mp4Dest, deps),
           () => tryApiSource(videoUrl, "video", mp4Dest, MAX_VIDEO_SIZE, deps)
         ];
         const reasons = [];
@@ -1095,75 +1495,144 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   for (const source of sources) {
     try {
       const result = await source.run();
-      return { ...result, source: source.id, failures };
+      timing.fallbackMs = Date.now() - fallbackStartedAt;
+      return {
+        ...result,
+        source: source.id,
+        failures: orderedFailures(failureMap),
+        timing: { ...timing, totalMs: Date.now() - startedAt, winner: source.id }
+      };
     } catch (err) {
-      failures.push({ source: source.id, label: source.label, reason: shortReason(err) });
+      recordFailure(source.id, source.label, err);
     }
   }
 
-  throw aggregateSourceError(failures, "Sob download source fail hoise");
+  throw aggregateSourceError(orderedFailures(failureMap), "Sob download source fail hoise");
 }
 
 // ---------- main flow ----------
 
-async function fetchAndSend({ type, videoId, title, message }) {
+// Thumbnail for the cover card, fetched in parallel with the
+// download and hard-capped so a slow thumbnail can never delay the
+// song.
+async function fetchThumbBuffer(videoId, deps = {}) {
+  if (deps.fetchThumb) return deps.fetchThumb(videoId);
+  try {
+    const thumbRes = await fetch(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, {
+      headers: { "User-Agent": UA },
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
+    });
+    if (thumbRes.ok) return Buffer.from(await thumbRes.arrayBuffer());
+  } catch (_) {}
+  return null;
+}
+
+async function buildCoverFile(videoId, coverTitle, deps, thumbPromise) {
+  try {
+    const buildMusicCoverCard = deps.buildMusicCoverCard || require("./zkFca.js").buildMusicCoverCard;
+    const thumbBuffer = thumbPromise ? await thumbPromise.catch(() => null) : null;
+    const card = await buildMusicCoverCard({
+      title: coverTitle,
+      channel: "",
+      duration: "",
+      thumbnailBuffer: thumbBuffer
+    });
+    if (!card) return null;
+    const coverPath = path.join(TMP_DIR, `zk_cover_${videoId}_${Date.now()}.jpg`);
+    await fs.ensureDir(TMP_DIR);
+    await fs.writeFile(coverPath, card);
+    return coverPath;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchAndSend({ type, videoId, title, message }, deps = {}) {
   const isAudio = type === "audio";
-  const maxSize = isAudio ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   const ext = isAudio ? "mp3" : "mp4";
   const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.${ext}`);
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const download = deps.downloadWithSources || downloadWithSources;
 
+  // Immediate progress text (~instant), then the cover card as soon
+  // as it renders, then the audio — the user sees movement within
+  // ~2s instead of staring at silence until the file lands.
   const waitMsg = await message.reply(simpleBox(
     `Downloading ${isAudio ? "song" : "video"}`,
-    [...(title ? [`"${title}"`] : []), "⏳ Ektu wait koro."],
+    [...(title ? [`"${title}"`] : []), "🎵 Download hocche..."],
     isAudio ? "🎵" : "🎬"
   ));
 
   let finalTitle = title || "Unknown title";
   let sendPath = dest;
   let audioAsVideo = false;
+  let coverPath = null;
+  let coverSent = false;
+  let downloadDone = false;
+  const unsendWait = () => {
+    if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
+  };
+
+  // Cover renders in parallel with the download. When the title is
+  // already known (search-picked flow) the finished card is sent
+  // immediately, before the audio arrives.
+  const thumbPromise = isAudio ? fetchThumbBuffer(videoId, deps) : Promise.resolve(null);
+  let coverPromise = Promise.resolve(null);
+  let coverSendPromise = null;
+  if (isAudio && title) {
+    coverPromise = buildCoverFile(videoId, title, deps, thumbPromise).then((cp) => {
+      coverPath = cp;
+      return cp;
+    });
+    coverSendPromise = coverPromise
+      .then(async (cp) => {
+        if (!cp || downloadDone) return;
+        await message.reply({
+          body: simpleBox(title, [`🔗 ${videoUrl}`, "🎵 Gaan ashtese..."], "🎵"),
+          attachment: fs.createReadStream(cp)
+        });
+        coverSent = true;
+        unsendWait();
+      })
+      .catch(() => {});
+  }
+
   try {
-    // Source chain: Piped -> Invidious -> Cobalt -> API (fresh-URL
-    // retry) -> YouTube direct (multi-client ytdl) -> MP4 backup for
-    // audio. Ekta source fail hole porer ta automatically try hobe;
-    // error shudhu shob fail holei user dekhbe.
-    const result = await downloadWithSources({ videoId, type, dest });
+    const result = await download({ videoId, type, dest }, deps);
+    downloadDone = true;
     if (result.title) finalTitle = result.title;
     sendPath = result.sendPath;
     audioAsVideo = result.audioAsVideo;
+    if (result.timing) {
+      console.log(
+        `[ZK Media] ${type} ${videoId} source=${result.source} totalMs=${result.timing.totalMs} raceMs=${result.timing.raceMs ?? "n/a"}`
+      );
+    }
 
     const stat = await fs.stat(sendPath).catch(() => null);
     if (!stat || stat.size === 0) throw new Error("Downloaded file is empty");
 
-    // Music cover sticker card (audio request hole cover card + file ekshathe,
-    // audio-as-video fallback holeo cover card jabe)
-    let coverPath = null;
-    const attachments = [];
-    if (isAudio) {
-      try {
-        const { buildMusicCoverCard } = require("./zkFca.js");
-        let thumbBuffer = null;
-        try {
-          const thumbRes = await fetch(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, {
-            headers: { "User-Agent": UA }
-          });
-          if (thumbRes.ok) thumbBuffer = Buffer.from(await thumbRes.arrayBuffer());
-        } catch (_) {}
-        const card = await buildMusicCoverCard({
-          title: finalTitle,
-          channel: "",
-          duration: "",
-          thumbnailBuffer: thumbBuffer
-        });
-        if (card) {
-          coverPath = path.join(TMP_DIR, `zk_cover_${videoId}_${Date.now()}.jpg`);
-          await fs.writeFile(coverPath, card);
-          attachments.push(fs.createReadStream(coverPath));
-        }
-      } catch (_) {
-        coverPath = null;
+    // If the cover-first send is in flight, let it land first so the
+    // chat order stays cover -> audio.
+    if (coverSendPromise) await coverSendPromise;
+
+    if (isAudio && !coverSent) {
+      // Cover lost the race (or the title only arrived with the
+      // download): give the parallel render a short grace window,
+      // then send cover+audio together — never block the song on a
+      // slow card.
+      const lateCover = title ? coverPromise : buildCoverFile(videoId, finalTitle, deps, thumbPromise);
+      coverPath = await Promise.race([
+        lateCover.catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 2000))
+      ]);
+      if (!coverPath) {
+        lateCover.then((cp) => cp && fs.remove(cp).catch(() => {})).catch(() => {});
       }
     }
+
+    const attachments = [];
+    if (coverPath && !coverSent) attachments.push(fs.createReadStream(coverPath));
     attachments.push(fs.createReadStream(sendPath));
 
     const form = {
@@ -1187,11 +1656,11 @@ async function fetchAndSend({ type, videoId, title, message }) {
         attachment: fs.createReadStream(sendPath)
       });
     }
-    if (coverPath) await fs.remove(coverPath).catch(() => {});
   } finally {
+    if (coverPath) await fs.remove(coverPath).catch(() => {});
     await fs.remove(dest).catch(() => {});
     if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
-    if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
+    unsendWait();
   }
 }
 
@@ -1312,6 +1781,16 @@ module.exports = {
   downloadViaPiped,
   downloadViaInvidious,
   downloadViaCobalt,
+  racePiped,
+  raceInvidious,
+  raceCobalt,
+  raceSources,
+  raceThirdParty,
+  orderInstances,
+  recordInstanceResult,
+  instanceHealth,
+  buildCoverFile,
+  fetchThumbBuffer,
   fetchYtdlInfo,
   pickPipedStreams,
   pickInvidiousFormats,

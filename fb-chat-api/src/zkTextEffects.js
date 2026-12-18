@@ -6,10 +6,20 @@
  *
  * Messenger message effects (iPhone-style send effects).
  *
- * Mapping honesty (v2.8.0):
- *   - love=1, gift=2, fire=3, confetti/celebration=4 and
- *     magic/sparkles=5 are the long-standing numeric
- *     text_effect ids observed on the Messenger wire.
+ * Mapping honesty (v2.9.5, researched 2026-12-18):
+ *   - Text effects are Messenger "power-up" messages. The
+ *     numeric ids come from mautrix/facebook's captured
+ *     message_powerup_data enum and match Nexus-FCA's
+ *     live-verified list (also fca-nx EFFECT_IDS):
+ *     love=1, gift_wrap=2, celebration=3, fire=4. The LS
+ *     send payload (task label 46) carries the numeric
+ *     power_up_style plus metadata_dataclass.power_up
+ *     .power_up_style (named: LOVE / GIFTWRAP /
+ *     CELEBRATION / FIRE); ZK FCA sends those fields and
+ *     keeps text_effect_id alongside for Mercury paths.
+ *     magic/sparkles=5 has no captured power-up entry, so
+ *     it stays an unverified candidate with a verified
+ *     fallback (celebration=3).
  *   - Seasonal names (halloween, nom_nom_dash, new_years,
  *     valentines_day, anti_valentines) exist in Messenger
  *     clients, but their numeric ids are NOT verified from
@@ -18,41 +28,60 @@
  *     candidate first and degrade to the fallback (then to
  *     a plain send) if Facebook rejects it, so a wrong
  *     candidate can never lose the message.
- *   - Avatar effects (avatar_love/anger/laugh/cry) are not
- *     plain text effects in Messenger: the client animates
- *     the sender's avatar. ZK FCA emulates them by sending
- *     the bot avatar image with the closest verified text
- *     effect (see zkFca.sendWithEffect / zkEngine). On
- *     fca-nx they degrade to the closest verified text
- *     effect too (v2.9.2): fca-nx's AVATAR_* wire ids
- *     1000-1003 are unverified in its own source and live
- *     sends with them produced no animation.
+ *   - Avatar effects (avatar_love/anger/laugh/cry) have NO
+ *     numeric wire id anywhere in public sources: fca-nx's
+ *     1000-1003 are flagged unverified in its own source
+ *     and produced no animation live. A real Messenger
+ *     avatar effect is a transparent animated 400x400
+ *     WebP attachment — the app composites the sender's
+ *     avatar + animated decorations + a text bubble
+ *     on-device and sends it with an empty body
+ *     (community-captured send_type 9 / source 65556).
+ *     ZK FCA therefore generates that WebP itself
+ *     (fb-chat-api/src/zkAvatarEffect.js) and sends it as
+ *     the attachment; the verified text effect in
+ *     fallbackId is used ONLY if the true avatar send
+ *     fails, never as the primary mapping.
  *
  * Usage: api.sendMessage({ body: "Hello", effect: "confetti" }, threadID)
  *        api.sendMessage({ body: "Hello", textEffect: 3 }, threadID)
  */
 
+// v2.9.5: a real avatar effect is an animated-WebP
+// attachment send (empty body), community-captured as
+// send_type 9 with source 65556 on the LS send task.
+// No numeric text_effect_id exists for avatar effects.
+const AVATAR_SEND_TYPE = 9;
+const AVATAR_SOURCE = 65556;
+
 const EFFECT_CATALOG = Object.freeze([
-  { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, emoji: "❤️", label: "Hearts / Love" },
-  { name: "gift_wrap", kind: "text", id: "2", fallbackId: "2", verified: true, emoji: "🎁", label: "Gift Wrap" },
-  { name: "fire", kind: "text", id: "3", fallbackId: "3", verified: true, emoji: "🔥", label: "Fire" },
-  { name: "celebration", kind: "text", id: "4", fallbackId: "4", verified: true, emoji: "🎉", label: "Celebration / Confetti" },
-  { name: "magic", kind: "text", id: "5", fallbackId: "5", verified: true, emoji: "✨", label: "Sparkles / Magic" },
+  { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, powerUpName: "LOVE", emoji: "❤️", label: "Hearts / Love" },
+  { name: "gift_wrap", kind: "text", id: "2", fallbackId: "2", verified: true, powerUpName: "GIFTWRAP", emoji: "🎁", label: "Gift Wrap" },
+  { name: "celebration", kind: "text", id: "3", fallbackId: "3", verified: true, powerUpName: "CELEBRATION", emoji: "🎉", label: "Celebration / Confetti" },
+  { name: "fire", kind: "text", id: "4", fallbackId: "4", verified: true, powerUpName: "FIRE", emoji: "🔥", label: "Fire" },
+  // magic/sparkles: no captured power-up entry (Nexus-FCA's
+  // live-verified list stops at fire=4), so id 5 is an
+  // unverified candidate that degrades to celebration.
+  { name: "magic", kind: "text", id: "5", fallbackId: "3", verified: false, powerUpName: null, emoji: "✨", label: "Sparkles / Magic" },
   // Seasonal: candidate ids are best-effort and unverified;
   // fallbackId is the verified effect used if Facebook
   // rejects the candidate (send paths degrade, never fail).
-  { name: "halloween", kind: "seasonal", id: "6", fallbackId: "3", verified: false, emoji: "🎃", label: "Halloween" },
-  { name: "nom_nom_dash", kind: "seasonal", id: "7", fallbackId: "4", verified: false, emoji: "🍬", label: "Nom Nom Dash" },
-  { name: "new_years", kind: "seasonal", id: "8", fallbackId: "4", verified: false, emoji: "🎆", label: "New Years" },
-  { name: "valentines_day", kind: "seasonal", id: "9", fallbackId: "1", verified: false, emoji: "💝", label: "Valentines Day" },
-  { name: "anti_valentines", kind: "seasonal", id: "10", fallbackId: "3", verified: false, emoji: "💔", label: "Anti Valentines" },
-  // Avatar: id stays null (no verified numeric id); the
-  // send layer attaches the bot avatar image and applies
-  // fallbackId so something always animates.
-  { name: "avatar_love", kind: "avatar", id: null, fallbackId: "1", verified: false, emoji: "😍", label: "Avatar Love" },
-  { name: "avatar_anger", kind: "avatar", id: null, fallbackId: "3", verified: false, emoji: "😡", label: "Avatar Anger" },
-  { name: "avatar_laugh", kind: "avatar", id: null, fallbackId: "4", verified: false, emoji: "😂", label: "Avatar Laugh" },
-  { name: "avatar_cry", kind: "avatar", id: null, fallbackId: "5", verified: false, emoji: "😢", label: "Avatar Cry" }
+  { name: "halloween", kind: "seasonal", id: "6", fallbackId: "4", verified: false, powerUpName: null, emoji: "🎃", label: "Halloween" },
+  { name: "nom_nom_dash", kind: "seasonal", id: "7", fallbackId: "3", verified: false, powerUpName: null, emoji: "🍬", label: "Nom Nom Dash" },
+  { name: "new_years", kind: "seasonal", id: "8", fallbackId: "3", verified: false, powerUpName: null, emoji: "🎆", label: "New Years" },
+  { name: "valentines_day", kind: "seasonal", id: "9", fallbackId: "1", verified: false, powerUpName: null, emoji: "💝", label: "Valentines Day" },
+  { name: "anti_valentines", kind: "seasonal", id: "10", fallbackId: "4", verified: false, powerUpName: null, emoji: "💔", label: "Anti Valentines" },
+  // Avatar: id stays null — there is no numeric wire id.
+  // mechanism "animated-webp": the FCA layer composites
+  // the bot avatar + style animation + text bubble into
+  // a transparent animated WebP (zkAvatarEffect.js) and
+  // sends it as an attachment (send_type 9 / source
+  // 65556 where the transport allows). fallbackId is the
+  // verified text effect used ONLY if that send fails.
+  { name: "avatar_love", kind: "avatar", id: null, fallbackId: "1", verified: false, mechanism: "animated-webp", style: "love", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😍", label: "Avatar Love" },
+  { name: "avatar_anger", kind: "avatar", id: null, fallbackId: "4", verified: false, mechanism: "animated-webp", style: "anger", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😡", label: "Avatar Anger" },
+  { name: "avatar_laugh", kind: "avatar", id: null, fallbackId: "3", verified: false, mechanism: "animated-webp", style: "laugh", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😂", label: "Avatar Laugh" },
+  { name: "avatar_cry", kind: "avatar", id: null, fallbackId: "3", verified: false, mechanism: "animated-webp", style: "cry", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😢", label: "Avatar Cry" }
 ]);
 
 const EFFECT_ALIASES = Object.freeze({
@@ -195,6 +224,28 @@ function getEffectInfo(message) {
   return null;
 }
 
+/**
+ * Power-up wire fields for a text effect (v2.9.5). The LS
+ * send task carries the numeric power_up_style AND the
+ * named metadata_dataclass.power_up.power_up_style; both
+ * come from the captured message_powerup_data enum
+ * (love=1, giftwrap=2, celebration=3, fire=4). Returns
+ * null for effects without a captured power-up entry
+ * (magic, seasonal candidates, avatar effects) so send
+ * paths only attach fields Messenger is known to read.
+ */
+function getPowerUpFields(effect) {
+  const info = effect && typeof effect === "object" && effect.name
+    ? effect
+    : resolveEffectInfo(effect);
+  if (!info || !info.powerUpName || !info.id) return null;
+  return {
+    power_up_style: Number(info.id),
+    powerUpName: info.powerUpName,
+    metadata_dataclass: { power_up: { power_up_style: info.powerUpName } }
+  };
+}
+
 function randomFrom(list, randomFn) {
   const pick = typeof randomFn === "function" ? randomFn : Math.random;
   return list[Math.floor(pick() * list.length)] || list[0];
@@ -213,10 +264,13 @@ module.exports = {
   TEXT_EFFECTS,
   EFFECT_CATALOG,
   EFFECT_ALIASES,
+  AVATAR_SEND_TYPE,
+  AVATAR_SOURCE,
   getTextEffectId,
   toTextEffectId,
   resolveEffectInfo,
   getEffectInfo,
+  getPowerUpFields,
   randomTextEffect,
   randomAvatarEffect
 };

@@ -41,7 +41,10 @@
  *     gift->GIFT_WRAP, fire->FIRE, confetti->CELEBRATION; magic/
  *     sparkles has no fca-nx equivalent and sends plain), with the
  *     legacy plain-send fallback on effect/sticker failure and
- *     attachment size pre-checks preserved
+ *     attachment size pre-checks preserved. Avatar effects
+ *     (v2.9.5) composite a true animated WebP in the adapter
+ *     and send it as the attachment (no numeric wire id
+ *     exists); the verified text effect is only a fallback
  *   - api.sendTypingIndicator(threadID, callback) -> end(cb) —
  *     legacy contract restored over fca-nx's (threadID, isTyping)
  *   - api.getAppState() normalised to the legacy key/value shape;
@@ -70,23 +73,26 @@ const zkForensics = require("./src/zkForensics");
 const { getTextEffectId, resolveEffectInfo, getEffectInfo } = require("./src/zkTextEffects");
 const { scrubString } = require("../logger/zkSanitize.js");
 
-// v2.9.2 avatar-effect fix: fca-nx maps AVATAR_LOVE/ANGER/
+// v2.9.5 true avatar effects: fca-nx maps AVATAR_LOVE/ANGER/
 // LAUGH/CRY to text_effect_id 1000-1003, which its own source
 // flags "unverified" (src/api/socket/sendMessage.js) — live
 // evidence (2026-12-18 uptime reply, effect=AVATAR_CRY via
 // MQTT) shows those ids produce NO animation in Messenger,
-// and no public source (fca-nx docs, Nexus-FCA, FCA-META,
-// mautrix-meta) documents verified avatar wire ids. fca-nx's
-// HTTP path cannot carry effects at all (OldMessage deletes
-// effect keys). So avatar effects now degrade to the closest
-// VERIFIED nx text effect (LOVE=1, GIFT_WRAP=2, CELEBRATION=3,
-// FIRE=4 — the ids Nexus-FCA live-verified and text effects
-// animate with today), exactly like seasonal names already
-// degrade. avatar_cry's catalog fallback is magic/sparkles,
-// which has no nx equivalent, so it degrades to CELEBRATION
-// (nearest animating burst) instead of sending plain. Every
-// send logs the requested effect, the wire name and the exact
-// numeric wire id so the next live test is diagnosable.
+// and no public source (fca-nx docs, Nexus-FCA, mautrix-meta)
+// documents avatar wire ids at all. Research finding: a real
+// Messenger avatar effect is a transparent animated WebP
+// attachment composited on-device (avatar + style animation
+// + text bubble, empty body; community-captured send_type 9 /
+// source 65556). fca-nx's payload builder cannot set
+// send_type 9 (fixed LS fields, strict ALLOWED keys), so on
+// nx the adapter composites the WebP itself
+// (src/zkAvatarEffect.js) and sends it as the attachment —
+// Messenger renders the animation inline either way. The
+// closest VERIFIED nx text effect (LOVE=1, GIFT_WRAP=2,
+// CELEBRATION=3, FIRE=4 — Nexus-FCA live-verified) is now
+// ONLY the failure fallback when compositing or the avatar
+// send fails. Every send logs the requested effect and the
+// wire actually used (wire=animated-webp or wireId=<n>).
 const NX_EFFECT_NAMES = new Set([
 	"LOVE", "GIFT_WRAP", "CELEBRATION", "FIRE"
 ]);
@@ -98,14 +104,24 @@ const NX_WIRE_IDS = {
 	FIRE: 4
 };
 
-// Legacy ZK effect ids (zkTextEffects): 1 love, 2 gift, 3 fire,
-// 4 confetti, 5 sparkles/magic. fca-nx ids differ (FIRE=4,
-// CELEBRATION=3) and it has no sparkles equivalent.
+// ZK effect ids (zkTextEffects, v2.9.5): 1 love, 2 gift,
+// 3 celebration, 4 fire, 5 sparkles/magic (unverified) —
+// the captured power-up enum, identical to fca-nx's ids.
+// fca-nx has no sparkles equivalent.
 const NX_EFFECT_BY_LEGACY_ID = {
 	"1": "LOVE",
 	"2": "GIFT_WRAP",
-	"3": "FIRE",
-	"4": "CELEBRATION"
+	"3": "CELEBRATION",
+	"4": "FIRE"
+};
+
+// v2.9.5: verified text effect used ONLY when the true
+// avatar send (animated WebP) fails to composite or send.
+const NX_AVATAR_FALLBACK = {
+	avatar_love: "LOVE",
+	avatar_anger: "FIRE",
+	avatar_laugh: "CELEBRATION",
+	avatar_cry: "CELEBRATION"
 };
 
 const NX_EFFECT_BY_NAME = {
@@ -124,13 +140,9 @@ const NX_EFFECT_BY_NAME = {
 	party: "CELEBRATION",
 	celebrate: "CELEBRATION",
 	celebration: "CELEBRATION",
-	// v2.9.2: avatar effects degrade to the closest verified
-	// nx text effect (see NX_EFFECT_NAMES note) — fca-nx's
-	// AVATAR_* ids 1000-1003 are unverified and do not animate.
-	avatar_love: "LOVE",
-	avatar_anger: "FIRE",
-	avatar_laugh: "CELEBRATION",
-	avatar_cry: "CELEBRATION",
+	// v2.9.5: avatar effects are NOT text effects — they
+	// route to the animated-WebP send (see NX_EFFECT_NAMES
+	// note); NX_AVATAR_FALLBACK applies only on failure.
 	halloween: "FIRE",
 	nom_nom_dash: "CELEBRATION",
 	new_years: "CELEBRATION",
@@ -157,12 +169,12 @@ function normalizeEngineName(value) {
 const ZK_EFFECT_BY_NX_NAME = {
 	LOVE: "1",
 	GIFT_WRAP: "2",
-	FIRE: "3",
-	CELEBRATION: "4",
+	CELEBRATION: "3",
+	FIRE: "4",
 	AVATAR_LOVE: "1",
-	AVATAR_ANGER: "3",
-	AVATAR_LAUGH: "4",
-	AVATAR_CRY: "5"
+	AVATAR_ANGER: "4",
+	AVATAR_LAUGH: "3",
+	AVATAR_CRY: "3"
 };
 
 function resolveZkEffectId(msg) {
@@ -181,6 +193,11 @@ function stripEffectFields(out) {
 
 function resolveNxEffect(msg) {
 	if (!msg || typeof msg !== "object") return null;
+	// v2.9.5: avatar effects never resolve to a text effect
+	// here (getTextEffectId would otherwise surface their
+	// fallback id) — they take the animated-WebP route.
+	const info = getEffectInfo(msg);
+	if (info && info.kind === "avatar") return null;
 	if (typeof msg.effect === "string") {
 		const raw = msg.effect.trim();
 		if (NX_EFFECT_NAMES.has(raw.toUpperCase())) return raw.toUpperCase();
@@ -473,17 +490,19 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			// ZK FCA speaks numeric Messenger effect ids natively,
 			// including magic/sparkles (5), which fca-nx lacks.
 			const effectInfo = getEffectInfo(source);
-			const effectId = resolveZkEffectId(source);
+			const isAvatar = Boolean(effectInfo && effectInfo.kind === "avatar");
+			const effectId = isAvatar ? null : resolveZkEffectId(source);
 			const out = stripEffectFields(source);
 			if (effectId) {
 				out.text_effect_id = effectId;
 				out.text_effect_ids = [effectId];
 			}
-			// v2.8.0 avatar effects: ZK FCA's send layer attaches
-			// the bot avatar itself; keep the canonical effect
-			// name on the form so it can do so, and drop any
-			// auto-attached avatar picture so it attaches once.
-			if (effectInfo && effectInfo.kind === "avatar") {
+			// v2.9.5 avatar effects: ZK FCA's send layer
+			// composites the animated WebP itself — keep only
+			// the canonical effect name on the form (no numeric
+			// id exists), and drop any auto-attached avatar
+			// picture so the WebP is the only attachment.
+			if (isAvatar) {
 				out.effect = effectInfo.name;
 				if (out.attachment && isAutoAvatarAttachment(out.attachment)) delete out.attachment;
 			}
@@ -492,7 +511,9 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				effectName: effectInfo ? effectInfo.name : effectId ? `zk-effect-${effectId}` : null,
 				effectId,
 				requestedEffect: effectInfo ? effectInfo.name : null,
-				wireId: effectId || null
+				wireId: effectId || null,
+				wire: isAvatar ? "animated-webp" : null,
+				avatarEffect: isAvatar ? effectInfo : null
 			};
 		}
 		const resolvedEffect = resolveNxEffect(source);
@@ -500,25 +521,95 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		const requestedEffect = requestedInfo ? requestedInfo.name : null;
 		const out = { ...source };
 		for (const key of LEGACY_EFFECT_KEYS) delete out[key];
-		let effectName = resolvedEffect;
-		if (requestedInfo && requestedInfo.kind === "avatar" && out.attachment && isAutoAvatarAttachment(out.attachment)) {
-			// Avatar effect: the auto-attached picture would make
-			// this a non-plain send and nx would drop the effect
-			// — remove it so the (verified) effect animates.
-			delete out.attachment;
+		// v2.9.5 avatar effects on nx: composite an animated
+		// WebP and send it as the attachment (prepareNxAvatar
+		// in doSend). An explicit caller attachment wins and
+		// the effect is skipped; the old auto-attached avatar
+		// picture is dropped (the WebP replaces it).
+		let avatarEffect = null;
+		if (requestedInfo && requestedInfo.kind === "avatar") {
+			if (out.attachment && isAutoAvatarAttachment(out.attachment)) delete out.attachment;
+			if (!out.attachment && !out.sticker && !out.emoji && !out.location) {
+				avatarEffect = requestedInfo;
+			} else {
+				log.info("sendMessage", `[ZK Send] effect skipped (non-plain send) effect=${requestedInfo.name} (ZK Bot)`);
+			}
 		}
-		if (effectName && !isPlainTextSend(out)) {
+		let effectName = avatarEffect ? requestedInfo.name : resolvedEffect;
+		if (!avatarEffect && effectName && !isPlainTextSend(out)) {
 			log.info("sendMessage", `[ZK Send] effect skipped (non-plain send) effect=${effectName} (ZK Bot)`);
 			effectName = null;
 		}
-		if (effectName) out.effect = effectName;
+		if (!avatarEffect && effectName) out.effect = effectName;
 		else delete out.effect;
 		return {
 			out,
 			effectName,
 			requestedEffect,
-			wireId: effectName ? (NX_WIRE_IDS[effectName] ?? null) : null
+			wireId: !avatarEffect && effectName ? (NX_WIRE_IDS[effectName] ?? null) : null,
+			wire: avatarEffect ? "animated-webp" : null,
+			avatarEffect
 		};
+	}
+
+	// v2.9.5 (nx): composite the avatar-effect WebP and turn
+	// the outgoing form into an attachment send. On any
+	// compositing failure the form degrades to the verified
+	// text effect (NX_AVATAR_FALLBACK) so the message still
+	// animates. Returns the (possibly rewritten) send plan.
+	async function prepareNxAvatar(out, avatarEffect) {
+		const fallbackName = NX_AVATAR_FALLBACK[avatarEffect.name] || "CELEBRATION";
+		const textFallback = () => {
+			const fallbackOut = { ...out, effect: fallbackName };
+			if (!fallbackOut.body) fallbackOut.body = avatarEffect.emoji || "";
+			return {
+				out: fallbackOut,
+				effectName: fallbackName,
+				wireId: NX_WIRE_IDS[fallbackName] ?? null,
+				wire: null,
+				avatarEffect: null,
+				avatarFallback: true
+			};
+		};
+		try {
+			const builder =
+				(typeof deps.buildAvatarEffect === "function" && deps.buildAvatarEffect) ||
+				require("./src/zkAvatarEffect").buildAvatarEffectWebp;
+			const fetchAvatar =
+				(typeof deps.fetchAvatarBuffer === "function" && deps.fetchAvatarBuffer) ||
+				require("./src/zkAvatarEffect").fetchAvatarBuffer;
+			const userID = api.getCurrentUserID ? api.getCurrentUserID() : "";
+			const avatarBuffer = await fetchAvatar(userID, { fetchImpl: deps.fetchImpl });
+			const built = await builder({
+				effect: avatarEffect.name,
+				style: avatarEffect.style,
+				text: out.body == null ? "" : String(out.body),
+				avatarBuffer,
+				userID,
+				deps: { fetchImpl: deps.fetchImpl }
+			});
+			if (!built || !built.buffer) {
+				log.info("sendMessage", `[ZK Send] effect=${avatarEffect.name} wire=animated-webp FAILED — verified text fallback effect=${fallbackName} wireId=${NX_WIRE_IDS[fallbackName]} (ZK Bot)`);
+				return textFallback();
+			}
+			const avatarOut = { ...out, attachment: built.buffer };
+			delete avatarOut.effect;
+			// Real avatar effects carry an empty body (text is
+			// in the bubble); keep the full text as body only
+			// when the bubble had to truncate it.
+			avatarOut.body = built.truncated ? String(out.body || "") : "";
+			return {
+				out: avatarOut,
+				effectName: avatarEffect.name,
+				wireId: null,
+				wire: "animated-webp",
+				avatarEffect,
+				avatarFallback: false
+			};
+		} catch (_) {
+			log.info("sendMessage", `[ZK Send] effect=${avatarEffect.name} wire=animated-webp FAILED — verified text fallback effect=${fallbackName} wireId=${NX_WIRE_IDS[fallbackName]} (ZK Bot)`);
+			return textFallback();
+		}
 	}
 
 	// v2.3.7 send reliability: fca-nx's MQTT send waits 18s for an
@@ -564,10 +655,13 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		// numeric wire id sent, so a non-animating effect is
 		// diagnosable from logs alone (avatar ids 1000-1003 were
 		// invisible in logs when they silently failed live).
+		// v2.9.5: avatar sends log wire=animated-webp instead
+		// of a numeric id (none exists for avatar effects).
 		const requested = effectMeta && effectMeta.requestedEffect ? effectMeta.requestedEffect : null;
 		const wireId = effectMeta && effectMeta.wireId != null ? effectMeta.wireId : null;
+		const wire = effectMeta && effectMeta.wire ? effectMeta.wire : null;
 		const degraded = requested && effectName && requested.toLowerCase() !== String(effectName).toLowerCase();
-		log.info("sendMessage", `[ZK Send] via=${via} ms=${Date.now() - startedAt} effect=${effectName || "none"}${wireId != null ? ` wireId=${wireId}` : ""}${degraded ? ` requested=${requested}` : ""}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
+		log.info("sendMessage", `[ZK Send] via=${via} ms=${Date.now() - startedAt} effect=${effectName || "none"}${wire ? ` wire=${wire}` : ""}${wireId != null ? ` wireId=${wireId}` : ""}${degraded ? ` requested=${requested}` : ""}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
 	}
 
 	function finishResult(result, threadID) {
@@ -691,7 +785,17 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			}
 			try {
 				if (Buffer.isBuffer(item)) {
-					const filePath = path.join(os.tmpdir(), `zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bin`);
+					// v2.9.5: sniff magic bytes for the extension —
+					// fca-nx's upload keys the media type off the
+					// stream path, and a .bin avatar WebP would
+					// upload as a generic file instead of an image.
+					const ext =
+						item.length >= 12 && item.toString("ascii", 0, 4) === "RIFF" && item.toString("ascii", 8, 12) === "WEBP" ? ".webp"
+						: item.length >= 4 && item[0] === 0x89 && item.toString("ascii", 1, 4) === "PNG" ? ".png"
+						: item.length >= 3 && item[0] === 0xff && item[1] === 0xd8 ? ".jpg"
+						: item.length >= 4 && item.toString("ascii", 0, 4) === "GIF8" ? ".gif"
+						: ".bin";
+					const filePath = path.join(os.tmpdir(), `zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
 					await fs.promises.writeFile(filePath, item);
 					files.push(filePath);
 					tempFiles.push(filePath);
@@ -731,8 +835,20 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			err.zkErrorClass = "unknown";
 			throw err;
 		}
-		const { out, effectName, requestedEffect, wireId } = normalizeOutgoing(msg);
-		const effectMeta = { requestedEffect, wireId };
+		let { out, effectName, requestedEffect, wireId, wire, avatarEffect } = normalizeOutgoing(msg);
+		// v2.9.5 (nx): avatar effects composite their animated
+		// WebP up front and send as an attachment; compositing
+		// failure rewrites the plan to the verified text
+		// effect (prepareNxAvatar logs the fallback).
+		if (engineName === "nx" && avatarEffect) {
+			const plan = await prepareNxAvatar(out, avatarEffect);
+			out = plan.out;
+			effectName = plan.effectName;
+			wireId = plan.wireId;
+			wire = plan.wire;
+			avatarEffect = plan.avatarEffect;
+		}
+		const effectMeta = { requestedEffect, wireId, wire, avatarEffect };
 		if (out.attachment) {
 			const validation = zkErrors.validateAttachments(out.attachment);
 			if (!validation.ok) {
@@ -760,6 +876,38 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		}
 		try {
 			return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta);
+		} catch (err) {
+			// v2.9.5: the avatar WebP send failed end-to-end —
+			// one last attempt as the verified text effect so
+			// the reply still lands animated. Never on auth/
+			// checkpoint/rate-limit (fallbackHelps), and the
+			// attempts above already exhausted the HTTP route,
+			// so this cannot duplicate a landed message.
+			const classified = zkErrors.classifyError(err);
+			if (engineName === "nx" && effectMeta.avatarEffect && fallbackHelps(classified)) {
+				const fallbackName = NX_AVATAR_FALLBACK[effectMeta.avatarEffect.name] || "CELEBRATION";
+				const source = typeof msg === "string" ? { body: msg } : (msg && typeof msg === "object" ? msg : {});
+				const fallbackOut = stripEffectFields({ ...source });
+				delete fallbackOut.attachment;
+				fallbackOut.effect = fallbackName;
+				if (!fallbackOut.body) fallbackOut.body = effectMeta.avatarEffect.emoji || "";
+				const fallbackMeta = {
+					requestedEffect,
+					wireId: NX_WIRE_IDS[fallbackName] ?? null,
+					wire: null,
+					avatarEffect: null
+				};
+				log.warn("sendMessage", `Avatar WebP send failed [${classified.class}] — verified text fallback effect=${fallbackName} wireId=${fallbackMeta.wireId} (ZK Bot)`);
+				try {
+					const result = await rawSend.call(api, fallbackOut, threadID, null, replyToMessage, isSingleUser);
+					logSendResult("mqtt", startedAt, fallbackName, classified.class, fallbackMeta);
+					return finishResult(result, threadID);
+				} catch (fallbackErr) {
+					logSendResult("failed", startedAt, fallbackName, zkErrors.classifyError(fallbackErr).class, fallbackMeta);
+					throw fallbackErr;
+				}
+			}
+			throw err;
 		} finally {
 			cleanupNxTempFiles(nxTempFiles);
 		}
@@ -846,8 +994,20 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	// fallback — so they don't re-enter the 18s+25s MQTT ack chain.
 	api.zkSendHttp = async function (msg, threadID, replyToMessage, isSingleUser) {
 		const startedAt = Date.now();
-		const { out, effectName, requestedEffect, wireId } = normalizeOutgoing(msg);
-		const effectMeta = { requestedEffect, wireId };
+		let { out, effectName, requestedEffect, wireId, wire, avatarEffect } = normalizeOutgoing(msg);
+		// v2.9.5: a direct HTTP send of an avatar effect still
+		// composites the WebP (OldMessage carries it as an
+		// image attachment); only the text-effect fallback is
+		// MQTT-only and degrades to plain over HTTP.
+		if (engineName === "nx" && avatarEffect) {
+			const plan = await prepareNxAvatar(out, avatarEffect);
+			out = plan.out;
+			effectName = plan.effectName;
+			wireId = plan.wireId;
+			wire = plan.wire;
+			avatarEffect = plan.avatarEffect;
+		}
+		const effectMeta = { requestedEffect, wireId, wire, avatarEffect };
 		if (out.attachment) {
 			const validation = zkErrors.validateAttachments(out.attachment);
 			if (!validation.ok) {
@@ -1481,6 +1641,7 @@ module.exports = {
 	mapZkOptions,
 	resolveNxEffect,
 	NX_WIRE_IDS,
+	NX_AVATAR_FALLBACK,
 	resolveZkEffectId,
 	stripEffectFields,
 	mapListenSignal,
