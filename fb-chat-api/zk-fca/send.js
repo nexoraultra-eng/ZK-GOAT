@@ -701,6 +701,18 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     if (uploaded.length) payload.attachment_ids = uploaded.map((u) => u.id);
     const replyId = replyToMessage || msg.replyToMessage || msg.repliedToMessageId;
     if (replyId) payload.reply_to_message_id = String(replyId);
+    // v2.9.12 bump mirror: same bump reference carriers as
+    // the LS wire (see src/zkBump.js) on the MQTT payload.
+    if (msg.bump && msg.bump.messageID) {
+      const { buildBumpDataclass } = require("../src/zkBump");
+      payload.bumped_msg_id = String(msg.bump.messageID);
+      payload.bump_message_id = String(msg.bump.messageID);
+      payload.metadata_dataclass = JSON.stringify(buildBumpDataclass({
+        messageID: msg.bump.messageID,
+        originalSenderID: msg.bump.originalSenderID,
+        originalTimestampMs: msg.bump.originalTimestampMs
+      }));
+    }
     if (msg.mentionsList.length) payload.mentions = msg.mentionsList;
     const emojiSize = emojiSizeValue(msg);
     if (emojiSize) payload.emoji_size = emojiSize;
@@ -940,25 +952,46 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return dual(promise, cb);
   }
 
-  // v2.9.9 bump (ZK FCA): no verified native bump wire, so
-  // bump = quote re-send of the original text as a reply,
-  // which lands at the bottom of the chat like a bump. The
-  // command re-sends attachments itself when this throws.
-  async function bumpMessage(messageID, threadID, text, callback) {
+  // v2.9.12 bump (ZK FCA mirror): the send carries the same
+  // bump reference fields as the LS wire (src/zkBump.js) —
+  // bumped_msg_id / bump_message_id / bump dataclass on the
+  // MQTT payload, replying to the original so the result
+  // lands at the chat bottom either way. ZK FCA live MQTT
+  // is still unverified, so native rendering here is
+  // best-effort; the command re-sends attachments itself
+  // when this throws.
+  async function bumpMessage(messageID, threadID, text, opts, callback) {
     if (typeof text === "function") {
       callback = text;
       text = "";
+      opts = {};
     }
+    if (typeof opts === "function") {
+      callback = opts;
+      opts = {};
+    }
+    if (text && typeof text === "object") {
+      opts = text;
+      text = "";
+    }
+    opts = opts && typeof opts === "object" ? opts : {};
     const promise = (async () => {
       assertThreadID(threadID);
       if (!messageID) throw validationError("bumpMessage requires a messageID");
       const sent = await sendMessage(
-        { body: text ? String(text) : "⬆️" },
+        {
+          body: text ? String(text) : "⬆️",
+          bump: {
+            messageID: String(messageID),
+            originalSenderID: opts.originalSenderID,
+            originalTimestampMs: opts.originalTimestampMs
+          }
+        },
         threadID,
         null,
         String(messageID)
       );
-      return { ...sent, via: "zk-quote" };
+      return { ...sent, via: "zk-bump", nativeVerified: false };
     })();
     return dual(promise, callback);
   }

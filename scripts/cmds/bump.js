@@ -157,11 +157,21 @@ async function run(ctx, deps = {}) {
     markCooldown(senderID, now);
 
     // 1) Wire bump (Lightspeed) — engine surface thakle.
+    // Original sender + timestamp jay MessageKey-style
+    // reference hishebe (native bump wire er jonno lage).
     let bumped = false;
     let via = "fallback";
     if (api && typeof api.bumpMessage === "function") {
       try {
-        const result = await callApi(api.bumpMessage, api, [reply.messageID, event.threadID, bumpText]);
+        const result = await callApi(api.bumpMessage, api, [
+          reply.messageID,
+          event.threadID,
+          bumpText,
+          {
+            originalSenderID: reply.senderID,
+            originalTimestampMs: reply.timestamp
+          }
+        ]);
         bumped = Boolean(result && (result.messageID || result.ok));
         if (bumped) via = result.via || "wire";
       } catch (_) {
@@ -193,7 +203,7 @@ module.exports = {
   config: {
     name: "bump",
     aliases: ["b"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,

@@ -40,8 +40,8 @@ function makeCtx({ args = [], reply = null, senderID = "222", threadID = "999", 
       sent.push({ form, threadID: String(tid), replyTo });
       return { messageID: `mid.${sent.length}` };
     },
-    bumpMessage: async (messageID, tid, text) => {
-      bumpCalls.push({ messageID, threadID: String(tid), text });
+    bumpMessage: async (messageID, tid, text, opts) => {
+      bumpCalls.push({ messageID, threadID: String(tid), text, opts });
       return { messageID: "mid.bumped", via: "ls-bump" };
     },
     setMessageReaction: async (emoji, messageID) => {
@@ -95,7 +95,12 @@ test("reply → wire bump called with original ids and optional text", async () 
   });
   const result = await _test.run(ctx);
   assert.equal(bumpCalls.length, 1);
-  assert.deepEqual(bumpCalls[0], { messageID: "mid.old", threadID: "999", text: "dekho eta" });
+  assert.deepEqual(bumpCalls[0], {
+    messageID: "mid.old",
+    threadID: "999",
+    text: "dekho eta",
+    opts: { originalSenderID: "333", originalTimestampMs: undefined }
+  });
   assert.equal(sent.length, 0, "wire bump success needs no re-send");
   assert.equal(result.bumped, true);
   assert.equal(result.via, "ls-bump");

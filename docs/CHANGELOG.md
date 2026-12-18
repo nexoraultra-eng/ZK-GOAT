@@ -1,5 +1,40 @@
 # ZK Bot Changelog
 
+## v2.9.12 — Native bump wire (2026-12-18)
+
+- **Bump wire researched and rebuilt.** Findings: E2EE bump
+  is a dedicated Armadillo content type
+  (`BumpExistingMessage`, content field 11, carrying a
+  `MessageKey`); non-E2EE Lightspeed has **no public
+  capture** — mautrix-meta/meta-extra have no bump task
+  label, no bump `send_type`, and no bump column in
+  `LSInsertMessage`. The only FCA `bumpMessage`
+  implementations are neokex-lineage (not used) or
+  placeholders. New shared module `fb-chat-api/src/zkBump.js`
+  mirrors the E2EE semantics with LS conventions: label-46
+  payload carrying `bumped_msg_id` + `bump_message_id`, a
+  bump entry in `metadata_dataclass` (original id + sender
+  + timestamp, MessageKey-style), and `reply_metadata` so
+  the result still quotes the original at the chat bottom
+  if the server ignores the bump fields.
+- **Ack + fetch-back verification.** Success still requires
+  a messageID-bearing ack; the sent message is then fetched
+  back and scanned for server-stored bump markers
+  (`via: "ls-bump-native"`, `nativeVerified: true`) vs
+  ack-only proof (`via: "ls-bump"`). Verification failure
+  never fails the bump; ack failure still rejects so the
+  command's quote re-send fallback runs.
+- **ZK FCA mirror:** `bumpMessage` now puts the same bump
+  reference fields on its MQTT payload (`via: "zk-bump"`);
+  plain sends carry no bump fields. `_bump` passes the
+  original sender + timestamp through. **Native "X bumped
+  Y's message" rendering remains unverified live** — only
+  ZK Zihad's Messenger test can confirm it.
+- Tests: new `tests/zk-bump-v2912.test.js` (payload shape,
+  dataclass, marker detection, ack/fetch-back/failure
+  paths, ZK FCA MQTT fields); `tests/zk-bump.test.js`
+  updated for the opts argument.
+
 ## v2.9.11 — Landscape preview collages (2026-12-18)
 
 - **Collage geometry fixed for Messenger cropping.** The
