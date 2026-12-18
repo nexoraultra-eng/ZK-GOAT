@@ -5,7 +5,7 @@ const { errorBox } = require("./assets/zkBox.js");
 // ZK Bot v2.9.3 (audit fix): the emojiall scrape is time-boxed
 // (10s) so a slow/hung page cannot hang the command, and a small
 // local dataset covers common emoji when the scrape fails.
-const FETCH_TIMEOUT_MS = 10000;
+const FETCH_TIMEOUT_MS = 8000;
 
 async function fetchText(url, deps = {}) {
 	const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
@@ -36,6 +36,22 @@ async function fetchText(url, deps = {}) {
 	const axios = require("axios");
 	const res = await axios.get(url, { timeout: deps.timeoutMs ?? FETCH_TIMEOUT_MS, headers: { "User-Agent": ZK_UA } });
 	return String(res.data);
+}
+
+// API re-verify (2026-12-18): emojiall.com answered 200 and the
+// scrape parse still extracts meanings/images. Canvas.loadImage
+// has no deadline of its own, so image loads are time-boxed too.
+function loadImageWithTimeout(Canvas, url, ms = 8000) {
+	let timer;
+	const timeout = new Promise((_, reject) => {
+		timer = setTimeout(() => {
+			const err = new Error(`Emoji image load timeout (${Math.round(ms / 1000)}s)`);
+			err.code = "ZK_TIMEOUT";
+			reject(err);
+		}, ms);
+		if (timer && typeof timer.unref === "function") timer.unref();
+	});
+	return Promise.race([Canvas.loadImage(url), timeout]).finally(() => clearTimeout(timer));
 }
 
 // Local fallback meanings for very common emoji (used only when
@@ -213,14 +229,14 @@ module.exports = {
 			let imageLoaded;
 			const url = `https://www.emojiall.com/${String(el.url || "").replace(/^\//, "")}`;
 			try {
-				imageLoaded = await Canvas.loadImage(url);
+				imageLoaded = await loadImageWithTimeout(Canvas, url);
 				// https://www.emojiall.com/en/svg-to-png/openmoji-black/640/1F97A.png
 				// https://www.emojiall.com/images/svg/openmoji-black/1F97A.svg
 			}
 			catch (e) {
 				try {
 					const splitUrl = url.split("/");
-					imageLoaded = await Canvas.loadImage(`https://www.emojiall.com/images/svg/${splitUrl[splitUrl.length - 2]}/${splitUrl[splitUrl.length - 1].replace(".png", ".svg")}`);
+					imageLoaded = await loadImageWithTimeout(Canvas, `https://www.emojiall.com/images/svg/${splitUrl[splitUrl.length - 2]}/${splitUrl[splitUrl.length - 1].replace(".png", ".svg")}`);
 				}
 				catch (e) {
 					imageLoaded = null;
@@ -293,18 +309,33 @@ module.exports = {
 	_test: {
 		fetchText: (...args) => fetchText(...args),
 		getEmojiMeaning: (...args) => getEmojiMeaning(...args),
+		loadImageWithTimeout,
 		lookupLocalMeaning,
 		LOCAL_MEANINGS,
 		FETCH_TIMEOUT_MS
 	}
 };
 
+// v2.9.9 speed: per-emoji cache (meanings are static, 24h TTL)
+// and the meaning + images pages fetch in parallel.
+const EMOJI_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const emojiMeaningCache = new Map();
+
 async function getEmojiMeaning(emoji, lang, deps = {}) {
+	const now = deps.now || Date.now;
+	const cacheOn = deps.useCache === true || !deps.fetchImpl;
+	const cacheKey = `${lang}|${emoji}`;
+	if (cacheOn) {
+		const hit = emojiMeaningCache.get(cacheKey);
+		if (hit && hit.expiresAt > now()) return hit.result;
+	}
 	const url = `https://www.emojiall.com/${lang}/emoji/${encodeURI(emoji)}`;
 	const urlImages = `https://www.emojiall.com/${lang}/image/${encodeURI(emoji)}`;
 
-	const data = await fetchText(url, deps);
-	const dataImages = await fetchText(urlImages, deps);
+	const [data, dataImages] = await Promise.all([
+		fetchText(url, deps),
+		fetchText(urlImages, deps).catch(() => "")
+	]);
 
 	const $ = cheerio.load(data);
 
@@ -339,7 +370,7 @@ async function getEmojiMeaning(emoji, lang, deps = {}) {
 		});
 	});
 
-	return {
+	const result = {
 		meaning,
 		moreMeaning,
 		wikiText: wikiText || null,
@@ -348,6 +379,9 @@ async function getEmojiMeaning(emoji, lang, deps = {}) {
 		images: arr,
 		source: url
 	};
+	if (cacheOn && (meaning || arr.length))
+		emojiMeaningCache.set(cacheKey, { result, expiresAt: now() + EMOJI_CACHE_TTL_MS });
+	return result;
 }
 
 function wrapped(text, max, font, ctx) {

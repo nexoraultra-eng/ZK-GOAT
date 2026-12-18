@@ -5,8 +5,9 @@
 //  music sticker; _music -c <n> <song> lists matches
 //  with cover thumbnails — reply with a number to
 //  send that track. Uses ZK FCA api.searchMusic /
-//  api.sendMusicSticker (cover + preview fallback
-//  when the native sticker payload is unavailable).
+//  api.sendMusicSticker (native Lightspeed music sticker
+//  first; cover card + playable 30s preview fallback with
+//  a "▶️ preview" caption when native is unavailable).
 // ============================================
 
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
@@ -129,10 +130,17 @@ async function searchTracks(api, query, limit) {
   return { tracks, source: (result && result.source) || "itunes", rateLimited: Boolean(result && result.rateLimited) };
 }
 
-async function sendTrack({ api, message, event, track, guard }) {
+function trackCaption(track) {
   const lines = [`🎤 ${track.artist}`];
   if (track.album) lines.push(`💿 ${track.album}`);
-  const caption = simpleBox(track.title, lines, "🎵");
+  const dur = formatDuration(track.durationMs);
+  if (dur) lines.push(`⏱️ ${dur}`);
+  if (track.previewUrl) lines.push("▶️ preview (30s) — audio te tap kore shuno");
+  return simpleBox(track.title, lines, "🎵");
+}
+
+async function sendTrack({ api, message, event, track, guard }) {
+  const caption = trackCaption(track);
   // v2.9.2: the watchdog already put a visible reply out —
   // starting (or continuing) a send now would double-reply.
   const watchdogSent = () => Boolean(guard && guard.fired);
@@ -143,6 +151,7 @@ async function sendTrack({ api, message, event, track, guard }) {
     throw err;
   }
 
+  let nativeError = null;
   if (api && typeof api.sendMusicSticker === "function") {
     try {
       return await withTimeout(
@@ -153,17 +162,16 @@ async function sendTrack({ api, message, event, track, guard }) {
     } catch (err) {
       if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
       if (watchdogSent()) throw err;
-      // v2.9.1: sticker/fallback send failed — a plain caption
-      // reply still beats silence. Only if that also fails do
-      // we surface the original error for the error box.
-      try {
-        return await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
-      } catch (_) {
-        throw err;
-      }
+      // v2.9.8: native sticker + engine fallback both failed —
+      // do not settle for a bare caption yet. Fall through to
+      // the command-level cover + preview download send below
+      // so the user still gets a playable preview; the caption
+      // reply remains the last resort inside that path.
+      nativeError = err;
     }
   }
-  // Engine without the music surface: cover + preview send.
+  // Cover + preview send (engine without the music surface,
+  // or the native sticker path failed above).
   // v2.9.2: download to temp files and send read streams —
   // fca-nx silently drops URL-string attachments (the send
   // "succeeds" with nothing visible), which is exactly how
@@ -264,7 +272,7 @@ module.exports = {
   config: {
     name: "music",
     aliases: ["musicsticker", "ms"],
-    version: "1.1",
+    version: "1.2",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
@@ -414,7 +422,7 @@ module.exports = {
 
   // Exported for tests
   _test: {
-    parseArgs, formatDuration, trackLine, listBox, errorHint, searchTracks, sendTrack, registerListReply,
+    parseArgs, formatDuration, trackLine, trackCaption, listBox, errorHint, searchTracks, sendTrack, registerListReply,
     withTimeout, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, createReplyGuard,
     setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }
   }

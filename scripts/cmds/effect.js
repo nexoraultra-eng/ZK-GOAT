@@ -1,9 +1,8 @@
 // ============================================
 //  EFFECT.JS — Messenger send effects
 //  Author : ZK Zihad
-//  v2.8.0: 14 effects (text, seasonal, avatar),
-//  reaction feedback (⏳ → ✅/❌), avatar effects
-//  work without a message body.
+//  v2.9.7: text + seasonal effects only (avatar effects
+//  removed — simple + fast), reaction feedback (⏳ → ✅/❌).
 // ============================================
 
 const {
@@ -16,24 +15,24 @@ const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 const EFFECT_NAMES = EFFECT_LIST.map((e) => e.name);
 
-function effectListBox() {
+function effectListBox(note) {
   const byKind = (kind) => EFFECT_LIST.filter((e) => e.kind === kind);
   const line = (e) => `${e.emoji} ${e.name} — ${e.label}`;
+  const sections = [
+    { heading: "Text effects", lines: byKind("text").map(line) },
+    { heading: "Seasonal effects", lines: byKind("seasonal").map(line) },
+    {
+      lines: [
+        "Usage: _effect <effect> <message>",
+        "Example: _effect confetti Happy Birthday! 🎂"
+      ]
+    }
+  ];
+  if (note) sections.unshift({ lines: [note] });
   return zkBox({
     title: "Messenger Send Effects",
     icon: "✨",
-    sections: [
-      { heading: "Text effects", lines: byKind("text").map(line) },
-      { heading: "Seasonal effects", lines: byKind("seasonal").map(line) },
-      { heading: "Avatar effects", lines: byKind("avatar").map(line) },
-      {
-        lines: [
-          "Usage: _effect <effect> <message>",
-          "Avatar effects need no message: _effect avatar_love",
-          "Example: _effect confetti Happy Birthday! 🎂"
-        ]
-      }
-    ]
+    sections
   });
 }
 
@@ -41,22 +40,20 @@ module.exports = {
   config: {
     name: "effect",
     aliases: ["fx", "sendeffect"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
     description: {
-      en: "Send a message with a Messenger send effect: text, seasonal and avatar effects"
+      en: "Send a message with a Messenger text effect"
     },
     category: "fun",
     guide: {
       en: "{pn} <effect> <message>\n"
         + "Effects: love ❤️ | gift_wrap 🎁 | fire 🔥 | celebration 🎉 | magic ✨\n"
         + "Seasonal: halloween 🎃 | nom_nom_dash 🍬 | new_years 🎆 | valentines_day 💝 | anti_valentines 💔\n"
-        + "Avatar: avatar_love 😍 | avatar_anger 😡 | avatar_laugh 😂 | avatar_cry 😢\n"
         + "Example:\n"
         + "  {pn} confetti Happy Birthday!\n"
-        + "  {pn} avatar_love\n"
         + "  {pn} list — show all effects"
     }
   },
@@ -66,6 +63,12 @@ module.exports = {
 
     if (!effectName || effectName === "list" || effectName === "help") {
       return message.reply(effectListBox());
+    }
+
+    // v2.9.7: avatar effects removed — answer with the
+    // text-effect list plus a short note.
+    if (effectName.startsWith("avatar_")) {
+      return message.reply(effectListBox("Avatar effects ekhon nai (removed) — niche text effects gula use koro."));
     }
 
     const resolved = resolveEffect(effectName);
@@ -78,7 +81,7 @@ module.exports = {
     }
 
     const body = args.slice(1).join(" ").trim();
-    if (!body && resolved.kind !== "avatar") {
+    if (!body) {
       return message.reply(simpleBox("Send Effects", [
         `${resolved.emoji} ${resolved.label} effect diye message pathate likho:`,
         `_effect ${resolved.name} <tomar message>`

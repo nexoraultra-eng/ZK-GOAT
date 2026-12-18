@@ -31,8 +31,8 @@ module.exports = {
     }
   },
 
-  onStart: async function ({ args, message, event, commandName }) {
-    return handleRequest({ type: "video", args, message, event, commandName });
+  onStart: async function ({ args, message, event, commandName, api }) {
+    return handleRequest({ type: "video", args, message, event, commandName, api });
   },
 
   onReply: async function ({ event, message, Reply, api }) {

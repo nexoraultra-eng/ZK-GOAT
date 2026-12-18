@@ -110,6 +110,20 @@ function resolveRankInfo(allUser, userID, fallbackName) {
 	};
 }
 
+// Canvas.loadImage deadline (see avatar load in makeRankCard).
+function loadImageWithTimeout(url, ms = 15000) {
+	let timer;
+	const timeout = new Promise((_, reject) => {
+		timer = setTimeout(() => {
+			const err = new Error(`Image load timeout (${Math.round(ms / 1000)}s)`);
+			err.code = "ZK_TIMEOUT";
+			reject(err);
+		}, ms);
+		if (timer && typeof timer.unref === "function") timer.unref();
+	});
+	return Promise.race([Canvas.loadImage(url), timeout]).finally(() => clearTimeout(timer));
+}
+
 async function makeRankCard(userID, usersData, threadsData, threadID, deltaNext, api = global.GoatBot.fcaApi) {
 	const userData = await usersData.get(userID);
 	const exp = Number(userData?.exp) || 0;
@@ -727,11 +741,14 @@ class RankCard {
 		ctx.globalCompositeOperation = "source-over";
 		// ZK Bot v2.2: avatar URL comes from Facebook GraphQL (may fail or
 		// expire); never let a bad avatar crash the whole rank card.
+		// API re-verify (2026-12-18): DiceBear identicon answered 200;
+		// Canvas.loadImage has no deadline, so both loads are
+		// time-boxed (15s) before the drawn-initial fallback.
 		try {
-			centerImage(ctx, await Canvas.loadImage(avatar), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
+			centerImage(ctx, await loadImageWithTimeout(avatar), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
 		} catch (_) {
 			try {
-				centerImage(ctx, await Canvas.loadImage(`https://api.dicebear.com/9.x/identicon/png?seed=${encodeURIComponent(name || "ZK")}&size=256`), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
+				centerImage(ctx, await loadImageWithTimeout(`https://api.dicebear.com/9.x/identicon/png?seed=${encodeURIComponent(name || "ZK")}&size=256`), xyAvatar, xyAvatar, resizeAvatar, resizeAvatar);
 			} catch (_) {
 				ctx.fillStyle = "#8f7bff";
 				ctx.beginPath();

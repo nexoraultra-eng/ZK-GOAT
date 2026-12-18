@@ -2,37 +2,80 @@
 
 /**
  * ZK FCA — Messenger music search + music sticker send
- * Original code by ZK Zihad for ZK Bot (v2.8.0).
+ * Original code by ZK Zihad for ZK Bot (v2.8.0, deep-fixed v2.9.8).
+ *
+ * Wire-format facts this module is built on (researched
+ * 2026-12-18, facts only — all code here is original):
+ *   - Lightspeed sends are label-"46" tasks. The send payload
+ *     carries thread_id, otid (string), source, send_type,
+ *     sync_group, text, sticker_id, attachment_fbids,
+ *     reply_metadata, initiating_source, skip_url_preview_gen,
+ *     text_has_links and multitab_env (mautrix-meta's public
+ *     SendMessageTask shape; fca-nx's own MQTT send builds the
+ *     same payload).
+ *   - SendType: TEXT=1, STICKER=2, MEDIA=3, FORWARD=5,
+ *     EXTERNAL_MEDIA=7 (mautrix-meta table.SendType).
+ *   - A music sticker reaches clients as a server-built XMA
+ *     attachment (title/subtitle texts, preview image and a
+ *     playable audio URL); there is no music-specific send
+ *     field. The client asks for it with a STICKER send
+ *     (send_type 2 + sticker_id) or a MEDIA re-share
+ *     (send_type 3 + attachment_fbids) of the music content
+ *     id. fca-nx exposes api.lsTask for raw LS tasks and its
+ *     ack router understands the send_message_mqtt task type,
+ *     which yields the real messageID as proof of creation.
+ *   - Meta's audio-asset shape (Instagram Audio API docs):
+ *     audio_id, title, display_artist,
+ *     cover_artwork_thumbnail_uri, duration_in_ms. Facebook
+ *     music-search results are extracted against these keys
+ *     plus the older music_id/song_id spellings.
+ *   - No public Facebook GraphQL music-search doc_id exists,
+ *     so the FB search below is best-effort: a configurable
+ *     persisted doc (deps.musicSearchDocId /
+ *     ZK_MUSIC_SEARCH_DOC_ID) with generic result extraction
+ *     and a short timeout, then the iTunes fallback.
  *
  * searchMusic(query, { limit }):
- *   1. Best-effort Facebook GraphQL music search (the web
- *      music picker surface). Persisted-doc shapes change
- *      often, so results are extracted generically and any
- *      failure falls through instead of breaking the command.
+ *   1. Facebook GraphQL music search when a session GraphQL
+ *      surface exists (ZK FCA postGraphql, or the nx adapter's
+ *      httpPost shim). Bounded by FB_SEARCH_TIMEOUT_MS; any
+ *      failure except auth/checkpoint falls through.
  *   2. iTunes Search API fallback for track metadata
- *      (title/artist/album/duration/cover/preview).
- *   Resolves { tracks, source, rateLimited } — a Facebook
- *   rate limit is mapped to rateLimited:true while the
- *   iTunes fallback still answers.
+ *      (title/artist/album/duration/cover/30s preview).
+ *   Resolves { tracks, source, rateLimited }.
  *
- * sendMusicSticker(track, threadID, opts):
- *   - Tracks carrying an fbMusicId first attempt the native
- *     Messenger music-sticker payload (best effort; the
- *     exact live payload is unverified until deploy test).
- *   - Any native failure (or no fbMusicId) falls back to a
- *     cover image + preview audio attachment send, so the
- *     user always receives something musical.
+ * sendMusicSticker(track, threadID, opts) fallback chain —
+ * every step either lands something visible + playable or
+ * throws a classified error for the caller's error box:
+ *   1. Native LS sticker task (send_type 2 + sticker_id)
+ *      via deps.lsTask (nx: api.lsTask).
+ *   2. Native LS media re-share task (send_type 3 +
+ *      attachment_fbids) when step 1 hard-fails (skipped on
+ *      ack timeout — the sticker may already exist).
+ *   3. Sender sticker send (ZK: OldMessage HTTP sticker_id;
+ *      nx: sendMessage sticker path) on hard failures.
+ *   4. Cover card + 30s preview audio attachments with a
+ *      caption (title, artist, "▶️ preview").
+ *   5. Caption-only send when attachments fail.
  *
  * All errors are classified (zkErrorClass); Facebook rate
  * limits map to class "rate-limit" with code "RATE_LIMITED".
  */
 
 const zkErrors = require("../src/zkErrors");
-const { buildCommonForm } = require("./http");
 
-const SEND_URL = "https://www.facebook.com/messaging/send/";
 const ITUNES_URL = "https://itunes.apple.com/search";
 const MUSIC_FRIENDLY_NAME = "ZKMusicSearchQuery";
+const ITUNES_TIMEOUT_MS = 8000;
+const FB_SEARCH_TIMEOUT_MS = 4000;
+const LS_TASK_TIMEOUT_MS = 8000;
+// Lightspeed send-task constants (see header facts).
+const LS_SEND_LABEL = "46";
+const LS_SEND_TASK_ID = 400;
+const LS_SEND_VERSION_ID = "24804310205905615";
+const LS_SOURCE = 2097153;
+const SEND_TYPE_STICKER = 2;
+const SEND_TYPE_MEDIA = 3;
 
 function dual(promise, callback) {
   if (typeof callback === "function") {
@@ -72,22 +115,95 @@ function rateLimitedError(message) {
   return err;
 }
 
+function isSessionDead(err) {
+  return Boolean(err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint"));
+}
+
+function errorText(err) {
+  if (!err) return "";
+  return String(err.message || err.error || err || "");
+}
+
+function isTimeoutError(err) {
+  if (!err) return false;
+  if (err.code === "ZK_TIMEOUT") return true;
+  return /timed out|timeout/i.test(errorText(err));
+}
+
+function generateOtid() {
+  // 64-bit offline threading id as a string: millisecond
+  // timestamp in the high bits, random low bits.
+  const high = BigInt(Date.now()) << 22n;
+  const low = BigInt(Math.floor(Math.random() * 4194304));
+  return String(high | low);
+}
+
+function firstString(raw, keys) {
+  for (const key of keys) {
+    const value = raw[key];
+    if (value != null && String(value).trim() !== "") return String(value);
+  }
+  return "";
+}
+
+function imageUrlOf(value) {
+  if (!value) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "object") return String(value.uri || value.url || value.src || "");
+  return "";
+}
+
+function durationMsOf(raw) {
+  const direct = Number(raw.durationMs || raw.trackTimeMillis || raw.duration_ms || raw.duration_in_ms || raw.durationInMs || 0);
+  if (direct > 0) return direct;
+  const plain = Number(raw.duration || 0);
+  if (plain > 0) return plain > 10000 ? plain : plain * 1000;
+  return 0;
+}
+
+function fbMusicIdOf(raw) {
+  const id = firstString(raw, [
+    "fbMusicId", "music_id", "audio_id", "song_id", "songId", "audioId",
+    "media_content_fbid", "mediaContentFBID", "musicId"
+  ]);
+  return id || null;
+}
+
 function normalizeTrack(raw, source) {
   if (!raw || typeof raw !== "object") return null;
-  const title = raw.title || raw.trackName || raw.name || raw.song_title || "";
-  const artist = raw.artist || raw.artistName || raw.artist_name || raw.singer || "";
+  const title = firstString(raw, ["title", "trackName", "song_title", "track_title", "name"]);
+  const artist = firstString(raw, [
+    "artist", "artistName", "display_artist", "artist_name", "singer", "subtitle"
+  ]);
   if (!title && !artist) return null;
-  const coverRaw = raw.coverUrl || raw.artworkUrl600 || raw.artworkUrl100 || raw.cover || raw.image || "";
+  const fbMusicId = fbMusicIdOf(raw);
+  const coverRaw =
+    imageUrlOf(raw.coverUrl) ||
+    imageUrlOf(raw.cover_artwork_thumbnail_uri) ||
+    imageUrlOf(raw.artworkUrl600) ||
+    imageUrlOf(raw.artworkUrl100) ||
+    imageUrlOf(raw.cover_url) ||
+    imageUrlOf(raw.image_url) ||
+    imageUrlOf(raw.artwork_url) ||
+    imageUrlOf(raw.cover) ||
+    imageUrlOf(raw.image) ||
+    imageUrlOf(raw.thumbnail);
+  const startTimeRaw = Number(raw.startTime != null ? raw.startTime : raw.start_time);
   return {
-    id: String(raw.id || raw.trackId || raw.fbMusicId || raw.musicId || ""),
-    fbMusicId: raw.fbMusicId ? String(raw.fbMusicId) : null,
+    id: String(raw.id || raw.trackId || fbMusicId || ""),
+    fbMusicId,
+    songId: fbMusicId,
     title: String(title || "Unknown title"),
     artist: String(artist || "Unknown artist"),
-    album: String(raw.album || raw.collectionName || ""),
-    durationMs: Number(raw.durationMs || raw.trackTimeMillis || raw.duration_ms || 0) || 0,
+    album: String(raw.album || raw.collectionName || raw.album_title || raw.collection_name || ""),
+    durationMs: durationMsOf(raw),
     coverUrl: String(coverRaw || "").replace("100x100bb", "600x600bb"),
-    previewUrl: String(raw.previewUrl || raw.preview_url || raw.audioUrl || ""),
+    previewUrl: firstString(raw, [
+      "previewUrl", "preview_url", "web_30s_preview_download_url",
+      "preview_download_url", "playable_url", "audioUrl", "audio_url", "download_url"
+    ]),
     url: String(raw.url || raw.trackViewUrl || raw.link || ""),
+    startTime: Number.isFinite(startTimeRaw) && startTimeRaw > 0 ? startTimeRaw : 0,
     source: source || raw.source || "unknown"
   };
 }
@@ -106,6 +222,7 @@ function buildMusicCaption(track) {
   if (t.album) lines.push(`💿 ${t.album}`);
   const dur = formatDuration(t.durationMs);
   if (dur) lines.push(`⏱️ ${dur}`);
+  if (t.previewUrl) lines.push("▶️ preview (30s) — audio te tap kore shuno");
   // v2.8.9: no "ZK Bot • by ZK Zihad" footer in replies (ZK Zihad).
   return lines.join("\n");
 }
@@ -121,7 +238,72 @@ function buildMusicFallbackMessage(track) {
   return form;
 }
 
-const ITUNES_TIMEOUT_MS = 8000;
+/**
+ * Lightspeed label-46 send payload for a native music
+ * sticker. sendType STICKER (2) carries sticker_id; MEDIA
+ * (3) carries attachment_fbids. Shape mirrors the public
+ * SendMessageTask fields (see header).
+ */
+function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage } = {}) {
+  const t = normalizeTrack(track, track && track.source) || {};
+  const payload = {
+    thread_id: String(threadID),
+    otid: String(otid || generateOtid()),
+    source: LS_SOURCE,
+    send_type: sendType,
+    sync_group: 1,
+    text: null,
+    initiating_source: 0,
+    skip_url_preview_gen: 1,
+    text_has_links: 0,
+    multitab_env: 0,
+    metadata_dataclass: JSON.stringify({ media_accessibility_metadata: { alt_text: null } })
+  };
+  if (sendType === SEND_TYPE_STICKER) payload.sticker_id = String(t.fbMusicId);
+  if (sendType === SEND_TYPE_MEDIA) payload.attachment_fbids = [String(t.fbMusicId)];
+  if (replyToMessage) {
+    payload.reply_metadata = {
+      reply_source_id: String(replyToMessage),
+      reply_source_type: 1,
+      reply_type: 0
+    };
+  }
+  return payload;
+}
+
+/** Both native LS attempts, in order, as lsTask option bags. */
+function buildNativeMusicTasks(track, threadID, opts = {}) {
+  const kinds = [
+    { kind: "sticker", sendType: SEND_TYPE_STICKER },
+    { kind: "media", sendType: SEND_TYPE_MEDIA }
+  ];
+  return kinds.map(({ kind, sendType }) => {
+    const otid = generateOtid();
+    const payload = buildMusicLsPayload(track, threadID, {
+      sendType,
+      otid,
+      replyToMessage: opts.replyToMessage
+    });
+    return {
+      kind,
+      otid,
+      lsTaskOpts: {
+        // send_message_mqtt ack routing extracts the real
+        // messageID, so a resolved task proves the server
+        // created the message (a null extraction rejects).
+        taskType: "send_message_mqtt",
+        versionId: LS_SEND_VERSION_ID,
+        tasks: [{
+          label: LS_SEND_LABEL,
+          payload: JSON.stringify(payload),
+          queue_name: String(threadID),
+          task_id: LS_SEND_TASK_ID,
+          failure_count: null
+        }]
+      }
+    };
+  });
+}
 
 async function searchMusicItunes(query, { limit = 5, fetchImpl, timeoutMs = ITUNES_TIMEOUT_MS } = {}) {
   const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
@@ -174,30 +356,29 @@ async function searchMusicItunes(query, { limit = 5, fetchImpl, timeoutMs = ITUN
 
 function extractFbTracks(parsed, limit) {
   const tracks = [];
-  const seen = new WeakSet();
+  const seenKeys = new Set();
+  const seenNodes = new WeakSet();
   (function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 8 || tracks.length >= limit) return;
-    if (seen.has(node)) return;
-    seen.add(node);
+    if (!node || typeof node !== "object" || depth > 10 || tracks.length >= limit) return;
+    if (seenNodes.has(node)) return;
+    seenNodes.add(node);
     if (!Array.isArray(node)) {
-      const title = node.title || node.song_title || node.track_title;
-      const artist = node.artist || node.artist_name || node.singer;
-      const fbId = node.music_id || node.song_id || node.audio_id;
+      // Relay edges wrap the asset in { node: {...} } — the
+      // walk reaches the inner node on its own; a node counts
+      // as a track when it carries a title plus an artist or
+      // a Facebook music/audio id.
+      const fbId = fbMusicIdOf(node) || (node.id != null ? String(node.id) : null);
+      const title = firstString(node, ["title", "song_title", "track_title", "name"]);
+      const artist = firstString(node, ["display_artist", "artist", "artist_name", "singer", "subtitle"]);
       if (title && (artist || fbId)) {
-        const track = normalizeTrack(
-          {
-            id: fbId || node.id,
-            fbMusicId: fbId || null,
-            title,
-            artist,
-            album: node.album || node.album_title,
-            durationMs: node.duration_ms || node.durationMs,
-            coverUrl: node.cover_url || node.image_url || node.artwork_url,
-            previewUrl: node.preview_url || node.audio_url
-          },
-          "facebook"
-        );
-        if (track) tracks.push(track);
+        const track = normalizeTrack({ ...node, fbMusicId: fbId }, "facebook");
+        if (track) {
+          const key = track.fbMusicId || `${track.title}|${track.artist}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            tracks.push(track);
+          }
+        }
       }
     }
     const children = Array.isArray(node) ? node : Object.values(node);
@@ -206,8 +387,30 @@ function extractFbTracks(parsed, limit) {
   return tracks.slice(0, limit);
 }
 
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${ms}ms`);
+      err.zkErrorClass = "network";
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); }
+    );
+  });
+}
+
 function createMusic(session, http, graphql, sender, deps = {}) {
+  void session;
+  void http;
   const fetchImpl = deps.fetchImpl || null;
+  const lsTask = typeof deps.lsTask === "function" ? deps.lsTask : null;
+  const fbSearchTimeoutMs = Number(deps.fbSearchTimeoutMs) > 0
+    ? Number(deps.fbSearchTimeoutMs)
+    : FB_SEARCH_TIMEOUT_MS;
 
   async function searchMusicImpl(query, opts = {}) {
     const q = String(query || "").trim();
@@ -215,24 +418,28 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const limit = Math.min(Math.max(Number(opts.limit) || 5, 1), 25);
     let rateLimited = false;
 
-    // 1) Facebook GraphQL music search (best effort).
+    // 1) Facebook GraphQL music search (best effort, timed).
     if (graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly) {
       try {
-        const parsed = await graphql.postGraphql({
-          friendlyName: MUSIC_FRIENDLY_NAME,
-          docId: deps.musicSearchDocId || "",
-          variables: { query: q, count: limit },
-          query:
-            "query ZKMusicSearchQuery($query: String, $count: Int) { music_search(query: $query, count: $count) { results { music_id title artist album duration_ms cover_url preview_url } } }"
-        });
+        const parsed = await withTimeout(
+          graphql.postGraphql({
+            friendlyName: deps.musicSearchFriendlyName || MUSIC_FRIENDLY_NAME,
+            docId: deps.musicSearchDocId || "",
+            variables: { query: q, count: limit },
+            query:
+              "query ZKMusicSearchQuery($query: String, $count: Int) { music_search(query: $query, count: $count) { results { music_id audio_id song_id title display_artist artist album duration_ms duration_in_ms cover_url cover_artwork_thumbnail_uri preview_url } } }"
+          }),
+          fbSearchTimeoutMs,
+          "Facebook music search"
+        );
         const tracks = extractFbTracks(parsed, limit);
         if (tracks.length) return { tracks, source: "facebook", rateLimited: false };
       } catch (err) {
         if (isRateLimited(err)) rateLimited = true;
         // Session-dead verdicts are authoritative: do not mask
         // a dead session behind a public API answer.
-        if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
-        // otherwise fall through to iTunes
+        if (isSessionDead(err)) throw err;
+        // otherwise (incl. FB search timeout) fall through
       }
     }
 
@@ -254,49 +461,35 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     return dual(searchMusicImpl(query, opts || {}).catch((e) => { throw classifiedError(e); }), callback);
   }
 
-  async function sendNativeMusicSticker(track, threadID, opts) {
-    if (!http || typeof http.postForm !== "function") {
-      const err = new Error("HTTP layer unavailable for music sticker send");
-      err.zkErrorClass = "network";
-      throw err;
-    }
-    const offlineId = `${Date.now()}${Math.floor(Math.random() * 100000)}`;
-    const form = buildCommonForm(session, {
-      client: "mercury",
-      action_type: "ma-type:user-generated-message",
-      message_id: offlineId,
-      offline_threading_id: offlineId,
-      source: "source:chat:web",
-      body: "",
-      has_attachment: "false",
-      timestamp: String(Date.now()),
-      // Best-effort native music sticker payload (unverified
-      // live; any rejection degrades to the fallback send).
-      music_sticker_id: String(track.fbMusicId),
-      song_id: String(track.fbMusicId),
-      sticker_id: String(track.fbMusicId)
-    });
-    if (opts && opts.isSingleUser) form.other_user_fbid = String(threadID);
-    else form.thread_fbid = String(threadID);
-    if (opts && opts.replyToMessage) form.replied_to_message_id = String(opts.replyToMessage);
-    const res = await http.postForm(SEND_URL, form);
-    let parsed = null;
-    try {
-      parsed = typeof res.json === "function" ? res.json() : null;
-    } catch (_) {
-      parsed = null;
-    }
-    const fbError =
-      parsed && (parsed.error || parsed.errorSummary)
-        ? parsed.errorSummary || `Facebook error ${parsed.error}`
-        : null;
-    if (fbError || (res && res.status >= 400)) {
-      const err = new Error(fbError || `Music sticker send failed (HTTP ${res && res.status})`);
-      err.zkErrorClass = isRateLimited({ message: fbError }) ? "rate-limit" : "unknown";
-      if (err.zkErrorClass === "rate-limit") err.code = "RATE_LIMITED";
-      throw err;
-    }
-    return { threadID: String(threadID), messageID: offlineId, timestamp: Date.now(), via: "music-sticker" };
+  async function sendNativeLsTask(attempt, threadID) {
+    // fca-nx's own LS ack timeout is 15s; race it at 8s so
+    // native + fallback cannot stack past the command's
+    // visible-reply watchdog. A race timeout is handled like
+    // an ack timeout: skip further native attempts, land
+    // the fallback.
+    const ack = await withTimeout(lsTask(attempt.lsTaskOpts), LS_TASK_TIMEOUT_MS, "Music sticker LS task");
+    const messageID =
+      (ack && (ack.messageID || ack.messageId || ack.mid)) || attempt.otid;
+    return {
+      threadID: String(threadID),
+      messageID: String(messageID),
+      timestamp: Date.now(),
+      via: attempt.kind === "sticker" ? "music-sticker-ls" : "music-media-ls"
+    };
+  }
+
+  async function sendNativeSenderSticker(track, threadID, opts) {
+    const form = { sticker: String(track.fbMusicId), body: "" };
+    const reply = opts.replyToMessage || null;
+    // ZK FCA: OldMessage is the proven HTTP sticker_id path.
+    // nx shim: sendMessage's sticker path (LS + HTTP fallback
+    // inside fca-nx). Either way a rejection degrades to the
+    // cover + preview fallback below.
+    const send = typeof sender.OldMessage === "function"
+      ? () => sender.OldMessage(form, threadID, null, reply, opts.isSingleUser)
+      : () => sender.sendMessage(form, threadID, null, reply, opts.isSingleUser);
+    const result = await send();
+    return { ...result, via: "music-sticker" };
   }
 
   async function sendMusicStickerImpl(track, threadID, opts = {}) {
@@ -308,11 +501,34 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const tid = String(threadID);
 
     if (normalized.fbMusicId && !opts.forceFallback) {
-      try {
-        return await sendNativeMusicSticker(normalized, tid, opts);
-      } catch (err) {
-        if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
-        // fall through to cover + preview fallback
+      let nativeTimedOut = false;
+      // Native 1+2: Lightspeed tasks (nx api.lsTask).
+      if (lsTask) {
+        for (const attempt of buildNativeMusicTasks(normalized, tid, opts)) {
+          try {
+            return await sendNativeLsTask(attempt, tid);
+          } catch (err) {
+            if (isSessionDead(err)) throw err;
+            if (isRateLimited(err)) throw rateLimitedError(errorText(err) || undefined);
+            if (isTimeoutError(err)) {
+              // The sticker may already exist server-side —
+              // further native attempts could duplicate it.
+              nativeTimedOut = true;
+              break;
+            }
+            // hard failure: try the next native shape
+          }
+        }
+      }
+      // Native 3: sender sticker send.
+      if (!nativeTimedOut && sender && (typeof sender.sendMessage === "function" || typeof sender.OldMessage === "function")) {
+        try {
+          return await sendNativeSenderSticker(normalized, tid, opts);
+        } catch (err) {
+          if (isSessionDead(err)) throw err;
+          if (isRateLimited(err)) throw rateLimitedError(errorText(err) || undefined);
+          // fall through to cover + preview fallback
+        }
       }
     }
 
@@ -326,11 +542,11 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
       return { ...result, via: "fallback" };
     } catch (err) {
-      if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+      if (isSessionDead(err)) throw err;
       if (!form.attachment) throw err;
-      // v2.9.1: attachment send failed (bad cover/preview URL
-      // is the usual cause) — the caption alone must still go
-      // out so _music never ends in silence.
+      // Attachment send failed (bad cover/preview URL is the
+      // usual cause) — the caption alone must still go out so
+      // _music never ends in silence.
       const result = await sender.sendMessage(
         { body: form.body },
         tid,
@@ -362,8 +578,16 @@ module.exports = {
   formatDuration,
   buildMusicCaption,
   buildMusicFallbackMessage,
+  buildMusicLsPayload,
+  buildNativeMusicTasks,
   searchMusicItunes,
   extractFbTracks,
   isRateLimited,
-  ITUNES_TIMEOUT_MS
+  isTimeoutError,
+  ITUNES_TIMEOUT_MS,
+  FB_SEARCH_TIMEOUT_MS,
+  LS_TASK_TIMEOUT_MS,
+  LS_SEND_LABEL,
+  SEND_TYPE_STICKER,
+  SEND_TYPE_MEDIA
 };

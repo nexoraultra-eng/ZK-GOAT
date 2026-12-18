@@ -6,16 +6,22 @@
 //  Download flow (YouTube blocks datacenter IPs, so the resilient
 //  third-party sources run BEFORE anything that talks to YouTube
 //  directly from this host):
-//    1) RACE: Invidious + Cobalt + Piped concurrently (single-shot,
-//       tight clocks, first finished download wins, losers aborted)
+//    1) RACE: Invidious + Cobalt + Piped concurrently (tight
+//       clocks, first finished download wins, losers aborted);
+//       video also races ytdl (PO-token-free client rotation)
+//       and the MP4 API. Each racer walks its healthy instances
+//       in speed order, so one instance's 500 costs ~1s, not a
+//       full sequential-chain timeout. Search races the same
+//       sources in parallel with a 10-minute cache.
 //    2) Sequential fallback: Invidious -> Piped -> Cobalt (full
 //       multi-instance walks, fresh-URL retries)
 //    3) David Cyril API (ytmp3 / ytmp4)
 //    4) @distube/ytdl-core (multi player-client)
 //    5) MP4 backup (audio only, itself raced)
 //  Instances are ordered by measured speed; an instance that just
-//  failed is parked for 5 minutes. The music cover card renders in
-//  parallel with the download and is sent first when it wins.
+//  failed is parked for 5 minutes. fetchAndSend sends only the
+//  finished media with a one-line caption — no cover card and no
+//  progress box (the ⏳ → ✅/❌ reaction is the progress signal).
 //  Search and video-info use the same resilient sources first and
 //  only scrape youtube.com as the last resort.
 // ============================================
@@ -28,18 +34,32 @@ const { zkBox, simpleBox } = require("./zkBox.js");
 const API_BASE = "https://apis.davidcyril.name.ng";
 
 // Resilient source instances, live-verified from a datacenter VM on
-// 2026-12-18 (real video ID, Range download of the audio/video bytes):
-// - Piped: /search 200 with results and /streams 200 with a working
-//   muxed itag-18 proxy download (206 video/mp4). audioStreams were
-//   empty and some videos returned 500 SignInConfirmNotBot, so Piped
-//   audio falls through to Invidious when it has no audio stream.
-// - Invidious: /api/v1/videos + /api/v1/search 200, adaptive audio
-//   downloads 206 audio/mp4 (ftypdash bytes verified).
-// - Cobalt: keyless POST / returned tunnel URLs whose bytes verified
-//   as real MP3 (ID3 header) and MP4 (ftypisom).
+// 2026-12-18 (real video ID, Range download of the audio/video bytes).
+// v2.9.9 speed rework re-probed 18 Piped + 16 Invidious + 27 Cobalt
+// candidates (search + streams + real byte downloads):
+// - Piped: pipedapi.cmf.sh was fastest (search 1.3s) and the only
+//   one with audioStreams (5) plus 17 videoStreams; its muxed
+//   itag-18 and audio downloads verified 206 ftyp. private.coffee
+//   and ducks.party verified for muxed video (audioStreams empty,
+//   so their audio falls through to Invidious/Cobalt). The other
+//   15 candidates were dead (410/403/502/DNS) or shut down.
+// - Invidious: yt.chocolatemoo53.com search+audio verified (206
+//   ftypdash; no muxed formatStreams for the probe video, so its
+//   video path is weak — Piped/Cobalt carry video). darkness
+//   search intermittently 400s (DB pool). invidious.f5.si demoted
+//   last: search works but /videos returned zero formats after
+//   22s in re-verification — tight resolve timeouts + health
+//   parking bound its cost. nadeko (403), nerdvpn (401),
+//   tiekoetter (403) and the rest were unusable.
+// - Cobalt: only api.cobalt.liubquanti.click is keyless and alive
+//   (26 others dead/timeout/auth-required, incl. api.cobalt.tools
+//   which now demands a JWT). Its tunnel verified end-to-end:
+//   full 29.9MB MP4 in 14.4s and 3.4MB MP3 in 4.9s.
 // Instances that failed live checks (403/410/502/auth-required) are
 // intentionally not listed. Each list can be overridden with a
-// comma-separated env var when instances rotate.
+// comma-separated env var when instances rotate. Health ordering
+// (EWMA + 5-min cooldown) re-ranks these at runtime, which also
+// covers Singapore-datacenter differences from the VM probes.
 function envInstances(name, fallback) {
   const raw = String(process.env[name] || "").trim();
   if (!raw) return fallback;
@@ -48,13 +68,15 @@ function envInstances(name, fallback) {
 }
 
 const PIPED_INSTANCES = envInstances("ZK_PIPED_INSTANCES", [
+  "https://pipedapi.cmf.sh",
   "https://api.piped.private.coffee",
   "https://pipedapi.ducks.party"
 ]);
 const INVIDIOUS_INSTANCES = envInstances("ZK_INVIDIOUS_INSTANCES", [
   "https://yt.chocolatemoo53.com",
-  "https://invidious.darkness.services",
-  "https://invidious.f5.si"
+  "https://invidious.darkness.services"
+  // invidious.f5.si removed 2026-12-18: /videos returned 200 with zero
+  // formats after 22s in live probes — useless for downloads.
 ]);
 const COBALT_INSTANCES = envInstances("ZK_COBALT_INSTANCES", [
   "https://api.cobalt.liubquanti.click"
@@ -281,21 +303,24 @@ function recordInstanceResult(source, base, ok, ms, deps = {}) {
 // Node 18+ e global fetch ache — proxy/hosting environment e axios er cheye
 // beshi reliable. Node 16 hole axios fallback kaj korbe.
 
-async function httpGetText(url) {
-  if (typeof fetch === "function") {
-    const res = await fetch(url, { headers: { "User-Agent": UA } });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.text();
-  }
-  const res = await axios.get(url, { headers: { "User-Agent": UA }, timeout: 30000 });
-  return String(res.data);
-}
-
-async function httpGetJson(url) {
+async function httpGetText(url, timeoutMs = 10000) {
   if (typeof fetch === "function") {
     const res = await fetch(url, {
       headers: { "User-Agent": UA },
-      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  }
+  const res = await axios.get(url, { headers: { "User-Agent": UA }, timeout: timeoutMs });
+  return String(res.data);
+}
+
+async function httpGetJson(url, timeoutMs = 20000) {
+  if (typeof fetch === "function") {
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA },
+      signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
     });
     const text = await res.text();
     let data;
@@ -421,51 +446,75 @@ function parseInvidiousSearchItems(data, limit = 6, base = "") {
   return results;
 }
 
+// v2.9.9: search races instances in parallel instead of walking
+// them one by one. First instance with usable results wins; every
+// instance's outcome still feeds the health table. SEARCH_TIMEOUT_MS
+// caps each attempt so a hung instance cannot stall the list.
+const SEARCH_TIMEOUT_MS = 6000;
+
+// Race one source's instances: tryOne(base) resolves with results
+// or throws. Resolves with the first success; rejects with the
+// last error when every instance failed.
+function raceInstances(source, instances, tryOne, deps = {}) {
+  return new Promise((resolve, reject) => {
+    if (!instances.length) return reject(new Error(`${source} search failed`));
+    let failures = 0;
+    let lastErr;
+    let done = false;
+    instances.forEach((base) => {
+      const startedAt = Date.now();
+      Promise.resolve()
+        .then(() => tryOne(base))
+        .then((results) => {
+          recordInstanceResult(source, base, true, Date.now() - startedAt, deps);
+          if (done) return;
+          done = true;
+          resolve(results);
+        })
+        .catch((err) => {
+          recordInstanceResult(source, base, false, Date.now() - startedAt, deps);
+          lastErr = err;
+          failures++;
+          if (!done && failures === instances.length) {
+            done = true;
+            reject(lastErr || new Error(`${source} search failed`));
+          }
+        });
+    });
+  });
+}
+
 async function searchViaPiped(keyword, limit, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
-  let lastErr;
-  for (const base of instances) {
-    const startedAt = Date.now();
-    try {
-      const data = await getJson(`${base}/search?q=${encodeURIComponent(keyword)}&filter=videos`);
-      const results = parsePipedSearchItems(data, limit);
-      if (!results.length) throw new Error("No suitable format found");
-      recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
-      return results;
-    } catch (err) {
-      recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error("Piped search failed");
+  return raceInstances("piped", instances, async (base) => {
+    const data = await getJson(`${base}/search?q=${encodeURIComponent(keyword)}&filter=videos`, {
+      timeoutMs: deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS,
+      signal: deps.signal
+    });
+    const results = parsePipedSearchItems(data, limit);
+    if (!results.length) throw new Error("No suitable format found");
+    return results;
+  }, deps);
 }
 
 async function searchViaInvidious(keyword, limit, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
-  let lastErr;
-  for (const base of instances) {
-    const startedAt = Date.now();
-    try {
-      const data = await getJson(
-        `${base}/api/v1/search?q=${encodeURIComponent(keyword)}&type=video&fields=type,title,videoId,lengthSeconds,author,videoThumbnails`
-      );
-      const results = parseInvidiousSearchItems(data, limit, base);
-      if (!results.length) throw new Error("No suitable format found");
-      recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
-      return results;
-    } catch (err) {
-      recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error("Invidious search failed");
+  return raceInstances("invidious", instances, async (base) => {
+    const data = await getJson(
+      `${base}/api/v1/search?q=${encodeURIComponent(keyword)}&type=video&fields=type,title,videoId,lengthSeconds,author,videoThumbnails`,
+      { timeoutMs: deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, signal: deps.signal }
+    );
+    const results = parseInvidiousSearchItems(data, limit, base);
+    if (!results.length) throw new Error("No suitable format found");
+    return results;
+  }, deps);
 }
 
-async function searchYouTubeScrape(keyword, limit = 6) {
+async function searchYouTubeScrape(keyword, limit = 6, deps = {}) {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(keyword)}`;
-  const html = await httpGetText(url);
+  const html = await httpGetText(url, deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS);
   const marker = "ytInitialData = ";
   const start = html.indexOf(marker);
   if (start === -1) throw new Error("YouTube search failed");
@@ -499,23 +548,91 @@ async function searchYouTubeScrape(keyword, limit = 6) {
   return results;
 }
 
+// v2.9.9: 10-minute in-memory search cache. Repeat searches
+// (same song asked twice in a group, reply-choose retries) answer
+// instantly instead of re-racing the sources. Keyed by normalized
+// query + limit. Only successful non-empty results are cached,
+// and the cache is bypassed when test deps inject fake sources
+// (unless deps.useSearchCache is set) so unit tests stay isolated.
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const SEARCH_CACHE_MAX = 200;
+const searchCache = new Map();
+
+function searchCacheKey(keyword, limit) {
+  return `${String(keyword || "").trim().toLowerCase().replace(/\s+/g, " ")}|${limit}`;
+}
+
+function clearSearchCache() {
+  searchCache.clear();
+}
+
+function searchCacheEnabled(deps) {
+  if (deps.useSearchCache === true) return true;
+  if (deps.useSearchCache === false) return false;
+  return !(deps.pipedSearch || deps.invidiousSearch || deps.scrapeSearch || deps.fetchJson || deps.pipedInstances || deps.invidiousInstances);
+}
+
+// v2.9.9: Piped, Invidious and the youtube.com scrape race in
+// parallel — first non-empty result wins, so the list appears in
+// the time of the fastest source instead of the slowest chain.
+// Failures are collected in canonical order for the Banglish box.
 async function searchYouTube(keyword, limit = 6, deps = {}) {
-  const sources = [
-    { label: "Piped server", run: () => (deps.pipedSearch || searchViaPiped)(keyword, limit, deps) },
-    { label: "Invidious server", run: () => (deps.invidiousSearch || searchViaInvidious)(keyword, limit, deps) },
-    { label: "YouTube direct", run: () => (deps.scrapeSearch || searchYouTubeScrape)(keyword, limit) }
-  ];
-  const failures = [];
-  for (const source of sources) {
-    try {
-      const results = await source.run();
-      if (results?.length) return results;
-      failures.push({ label: source.label, reason: shortReason(new Error("No suitable format found")) });
-    } catch (err) {
-      failures.push({ label: source.label, reason: shortReason(err) });
-    }
+  const now = deps.now || Date.now;
+  const cacheOn = searchCacheEnabled(deps);
+  const key = searchCacheKey(keyword, limit);
+  if (cacheOn) {
+    const hit = searchCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.results;
+    if (hit) searchCache.delete(key);
   }
-  throw aggregateSourceError(failures, "Sob search source fail hoise");
+
+  const sources = [
+    { id: "piped", label: "Piped server", run: () => (deps.pipedSearch || searchViaPiped)(keyword, limit, deps) },
+    { id: "invidious", label: "Invidious server", run: () => (deps.invidiousSearch || searchViaInvidious)(keyword, limit, deps) },
+    { id: "scrape", label: "YouTube direct", run: () => (deps.scrapeSearch || searchYouTubeScrape)(keyword, limit, deps) }
+  ];
+
+  const results = await new Promise((resolve, reject) => {
+    const failureMap = new Map();
+    let settled = 0;
+    let done = false;
+    sources.forEach((source) => {
+      Promise.resolve()
+        .then(source.run)
+        .then((found) => {
+          if (done) return;
+          if (found?.length) {
+            done = true;
+            resolve(found);
+            return;
+          }
+          failureMap.set(source.id, { label: source.label, reason: shortReason(new Error("No suitable format found")) });
+          settled++;
+          if (settled === sources.length) {
+            done = true;
+            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "Sob search source fail hoise"));
+          }
+        })
+        .catch((err) => {
+          if (done) return;
+          failureMap.set(source.id, { label: source.label, reason: shortReason(err) });
+          settled++;
+          if (settled === sources.length) {
+            done = true;
+            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "Sob search source fail hoise"));
+          }
+        });
+    });
+  });
+
+  if (cacheOn && results.length) {
+    if (searchCache.size >= SEARCH_CACHE_MAX) {
+      const oldest = searchCache.keys().next().value;
+      searchCache.delete(oldest);
+    }
+    searchCache.set(key, { results, expiresAt: now() + SEARCH_CACHE_TTL_MS });
+  }
+  return results;
 }
 
 // ---------- download: resilient third-party sources ----------
@@ -562,12 +679,16 @@ async function downloadCandidate(url, dest, maxSize, deps = {}, opts = {}) {
   }
 }
 
-// Race caps (v2.9.4): a racer gets one resolve + one download, with
-// tight clocks so a slow source can never hold the song hostage.
-// The sequential fallback keeps the generous caps.
-const RACE_RESOLVE_TIMEOUT_MS = 10000;
+// Race caps (v2.9.4, tightened v2.9.9): a racer gets tight clocks
+// so a slow source can never hold the media hostage. Resolve
+// dropped 10s -> 6s (live probes: healthy instances answer
+// streams in 1-3s; 6s is generous). The total cap is type-aware:
+// a 720p video legitimately needs longer than a song, so video
+// racers get 60s while audio keeps 30s. The sequential fallback
+// keeps the generous caps.
+const RACE_RESOLVE_TIMEOUT_MS = 6000;
 const RACE_FIRST_BYTE_MS = 6000;
-const RACE_TOTAL_MS = 30000;
+const RACE_TOTAL_MS = { audio: 30000, video: 60000 };
 const RACE_STALL_MS = 8000;
 const RACE_STALL_MIN_BYTES = 256 * 1024;
 const FALLBACK_FIRST_BYTE_MS = 10000;
@@ -575,11 +696,16 @@ const FALLBACK_TOTAL_MS = { audio: 35000, video: 120000 };
 const FALLBACK_STALL_MS = 20000;
 const FALLBACK_STALL_MIN_BYTES = 128 * 1024;
 
-function raceOpts(deps = {}) {
+function raceOpts(type, deps = {}) {
+  // Back-compat: raceOpts(deps) with a single object argument.
+  if (type && typeof type === "object") {
+    deps = type;
+    type = "audio";
+  }
   return {
     signal: deps.signal,
     firstByteTimeoutMs: deps.firstByteTimeoutMs ?? RACE_FIRST_BYTE_MS,
-    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS,
+    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio,
     stallTimeoutMs: deps.stallTimeoutMs ?? RACE_STALL_MS,
     stallMinBytes: deps.stallMinBytes ?? RACE_STALL_MIN_BYTES
   };
@@ -627,7 +753,7 @@ async function downloadViaPiped(videoId, type, dest, deps = {}) {
   for (const base of instances) {
     const startedAt = Date.now();
     try {
-      const data = await getJson(`${base}/streams/${videoId}`, { signal: deps.signal });
+      const data = await getJson(`${base}/streams/${videoId}`, { signal: deps.signal, timeoutMs: deps.resolveTimeoutMs ?? 8000 });
       const candidates = pickPipedStreams(data, type);
       if (!candidates.length) throw new Error("No suitable format found");
       for (const candidate of candidates) {
@@ -652,29 +778,36 @@ async function downloadViaPiped(videoId, type, dest, deps = {}) {
   throw lastErr || new Error("Piped download failed");
 }
 
-// Single-shot Piped racer: fastest healthy instance, best candidate,
-// one attempt, tight clocks. The sequential downloadViaPiped above
-// remains the fallback with every instance/candidate.
+// Piped racer (v2.9.9): walk the healthy instances in speed
+// order with tight clocks — a 500/SignInConfirmNotBot from one
+// instance is answered in ~1s, so the next instance starts
+// almost immediately instead of waiting for the sequential
+// fallback. Best candidate only per instance; the sequential
+// downloadViaPiped remains the fallback with every candidate.
 async function racePiped(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
-  const base = instances[0];
+  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps).slice(0, 3);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
-  const startedAt = Date.now();
-  try {
-    const data = await getJson(`${base}/streams/${videoId}`, {
-      timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
-      signal: deps.signal
-    });
-    const candidates = pickPipedStreams(data, type);
-    if (!candidates.length) throw new Error("No suitable format found");
-    await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(deps));
-    recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
-    return { title: data.title || null, format: candidates[0].format, instance: base };
-  } catch (err) {
-    if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
-    throw err;
+  let lastErr;
+  for (const base of instances) {
+    if (deps.signal?.aborted) break;
+    const startedAt = Date.now();
+    try {
+      const data = await getJson(`${base}/streams/${videoId}`, {
+        timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+        signal: deps.signal
+      });
+      const candidates = pickPipedStreams(data, type);
+      if (!candidates.length) throw new Error("No suitable format found");
+      await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(type, deps));
+      recordInstanceResult("piped", base, true, Date.now() - startedAt, deps);
+      return { title: data.title || null, format: candidates[0].format, instance: base };
+    } catch (err) {
+      lastErr = err;
+      if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
+    }
   }
+  throw lastErr || new Error("Piped download failed");
 }
 
 // Ordered Invidious candidates. Audio: adaptiveFormats audio/mp4
@@ -699,7 +832,14 @@ function pickInvidiousFormats(data, type, videoId, base = "") {
       .slice(0, 2)
       .forEach((f) => candidates.push({ url: f.url, format: f.type || "video/mp4" }));
   }
-  if (base && videoId) {
+  // v2.9.9: only offer /latest_version when the instance
+  // actually returned formats. A zero-format response (the
+  // f5.si failure mode) means latest_version serves an HTML
+  // bot page — trying it wastes a download attempt per racer.
+  const hasAnyFormat =
+    (Array.isArray(data?.adaptiveFormats) && data.adaptiveFormats.length > 0) ||
+    (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
+  if (base && videoId && hasAnyFormat) {
     const itag = type === "audio" ? 140 : 18;
     candidates.push({ url: `${base}/latest_version?id=${videoId}&itag=${itag}`, format: type === "audio" ? "audio/mp4" : "video/mp4" });
   }
@@ -716,7 +856,7 @@ async function downloadViaInvidious(videoId, type, dest, deps = {}) {
     try {
       const data = await getJson(
         `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
-        { signal: deps.signal }
+        { signal: deps.signal, timeoutMs: deps.resolveTimeoutMs ?? 8000 }
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       if (!candidates.length) throw new Error("No suitable format found");
@@ -741,29 +881,34 @@ async function downloadViaInvidious(videoId, type, dest, deps = {}) {
   throw lastErr || new Error("Invidious download failed");
 }
 
-// Single-shot Invidious racer (fastest healthy instance, best
-// candidate, one attempt). Invidious was the strongest live source
-// (yt.chocolatemoo53.com first until health data says otherwise).
+// Invidious racer (v2.9.9): same multi-instance tight-clock walk
+// as racePiped. An instance answering 200 with zero formats (the
+// f5.si failure mode) fails its candidate check immediately and
+// the next instance starts; health parking keeps it last.
 async function raceInvidious(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
-  const base = instances[0];
+  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps).slice(0, 3);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
-  const startedAt = Date.now();
-  try {
-    const data = await getJson(
-      `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
-      { timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, signal: deps.signal }
-    );
-    const candidates = pickInvidiousFormats(data, type, videoId, base);
-    if (!candidates.length) throw new Error("No suitable format found");
-    await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(deps));
-    recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
-    return { title: data.title || null, format: candidates[0].format, instance: base };
-  } catch (err) {
-    if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
-    throw err;
+  let lastErr;
+  for (const base of instances) {
+    if (deps.signal?.aborted) break;
+    const startedAt = Date.now();
+    try {
+      const data = await getJson(
+        `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
+        { timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, signal: deps.signal }
+      );
+      const candidates = pickInvidiousFormats(data, type, videoId, base);
+      if (!candidates.length) throw new Error("No suitable format found");
+      await downloadCandidate(candidates[0].url, dest, maxSize, deps, raceOpts(type, deps));
+      recordInstanceResult("invidious", base, true, Date.now() - startedAt, deps);
+      return { title: data.title || null, format: candidates[0].format, instance: base };
+    } catch (err) {
+      lastErr = err;
+      if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
+    }
   }
+  throw lastErr || new Error("Invidious download failed");
 }
 
 // Cobalt: keyless instances only. POST / returns a short-lived tunnel
@@ -823,33 +968,39 @@ async function downloadViaCobalt(videoId, type, dest, deps = {}) {
   throw lastErr || new Error("Cobalt download failed");
 }
 
-// Cobalt racer: one POST + one tunnel download, plus exactly one
-// fresh-tunnel retry when the tunnel itself flakes (empty body or
+// Cobalt racer: one POST + one tunnel download per instance
+// (v2.9.9: walks instances in health order like the other
+// racers), plus exactly one fresh-tunnel retry on the first
+// instance when the tunnel itself flakes (empty body or
 // non-media bytes — observed live). The retry is bounded by the
-// same race clocks and never reuses the dead tunnel URL; all other
-// failures go straight to the sequential fallback.
+// same race clocks and never reuses the dead tunnel URL; all
+// other failures go straight to the sequential fallback.
 async function raceCobalt(videoId, type, dest, deps = {}) {
-  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
-  const base = instances[0];
-  const startedAt = Date.now();
+  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps).slice(0, 3);
   let lastErr;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const result = await cobaltOnce(base, videoId, type, dest, deps, {
-        resolveTimeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
-        downloadOpts: raceOpts(deps)
-      });
-      recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
-      return result;
-    } catch (err) {
-      lastErr = err;
-      const tunnelFlake = /empty|invalid media/i.test(String(err?.message || err));
-      if (attempt < 2 && tunnelFlake && !deps.signal?.aborted) continue;
-      break;
+  for (let i = 0; i < instances.length; i++) {
+    const base = instances[i];
+    if (deps.signal?.aborted) break;
+    const startedAt = Date.now();
+    const maxAttempts = i === 0 ? 2 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const result = await cobaltOnce(base, videoId, type, dest, deps, {
+          resolveTimeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+          downloadOpts: raceOpts(type, deps)
+        });
+        recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
+        return result;
+      } catch (err) {
+        lastErr = err;
+        const tunnelFlake = /empty|invalid media/i.test(String(err?.message || err));
+        if (attempt < maxAttempts && tunnelFlake && !deps.signal?.aborted) continue;
+        break;
+      }
     }
+    if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
   }
-  if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
-  throw lastErr;
+  throw lastErr || new Error("Cobalt download failed");
 }
 
 // ---------- video info (used by ytb -i and ytb downloads) ----------
@@ -974,64 +1125,85 @@ async function scrapeVideoInfo(videoId) {
   };
 }
 
-// Video info through the same resilient order as downloads: Piped ->
-// Invidious -> youtube.com scrape. This is what used to 429 raw in
-// _ytb when a user picked a search result.
+// Video info through the same resilient sources as downloads.
+// v2.9.9: Piped, Invidious and the scrape race in parallel
+// (instances race within each source too) with 6s clocks —
+// _ytb reply-choose used to wait for a sequential Piped walk
+// before the download could even start. First success wins;
+// failures keep canonical order for the Banglish box.
 async function getVideoInfo(videoId, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const failures = [];
+  const timeoutMs = deps.infoTimeoutMs ?? SEARCH_TIMEOUT_MS;
 
-  let pipedErr;
-  for (const base of deps.pipedInstances || PIPED_INSTANCES) {
-    try {
-      const data = await getJson(`${base}/streams/${videoId}`);
-      if (data?.title) return normalizePipedInfo(data, videoId);
-      throw new Error("Cannot get video info");
-    } catch (err) {
-      pipedErr = err;
-    }
-  }
-  failures.push({ label: "Piped server", reason: shortReason(pipedErr) });
+  const pipedInfo = () =>
+    raceInstances("piped", orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps), async (base) => {
+      const data = await getJson(`${base}/streams/${videoId}`, { timeoutMs, signal: deps.signal });
+      if (!data?.title) throw new Error("Cannot get video info");
+      return normalizePipedInfo(data, videoId);
+    }, deps);
 
-  let invidiousErr;
-  for (const base of deps.invidiousInstances || INVIDIOUS_INSTANCES) {
-    try {
-      const data = await getJson(`${base}/api/v1/videos/${videoId}`);
-      if (data?.title) return normalizeInvidiousInfo(data, videoId, base);
-      throw new Error("Cannot get video info");
-    } catch (err) {
-      invidiousErr = err;
-    }
-  }
-  failures.push({ label: "Invidious server", reason: shortReason(invidiousErr) });
-  try {
-    return await (deps.scrapeInfo || scrapeVideoInfo)(videoId);
-  } catch (err) {
-    failures.push({ label: "YouTube direct", reason: shortReason(err) });
-  }
-  throw aggregateSourceError(failures, "Sob info source fail hoise");
+  const invidiousInfo = () =>
+    raceInstances("invidious", orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps), async (base) => {
+      const data = await getJson(`${base}/api/v1/videos/${videoId}`, { timeoutMs, signal: deps.signal });
+      if (!data?.title) throw new Error("Cannot get video info");
+      return normalizeInvidiousInfo(data, videoId, base);
+    }, deps);
+
+  const sources = [
+    { id: "piped", label: "Piped server", run: deps.pipedInfo || pipedInfo },
+    { id: "invidious", label: "Invidious server", run: deps.invidiousInfo || invidiousInfo },
+    { id: "scrape", label: "YouTube direct", run: () => (deps.scrapeInfo || scrapeVideoInfo)(videoId) }
+  ];
+
+  return new Promise((resolve, reject) => {
+    const failureMap = new Map();
+    let settled = 0;
+    let done = false;
+    sources.forEach((source) => {
+      Promise.resolve()
+        .then(source.run)
+        .then((info) => {
+          if (done) return;
+          done = true;
+          resolve(info);
+        })
+        .catch((err) => {
+          if (done) return;
+          failureMap.set(source.id, { label: source.label, reason: shortReason(err) });
+          settled++;
+          if (settled === sources.length) {
+            done = true;
+            reject(aggregateSourceError(sources.map((s) => failureMap.get(s.id)), "Sob info source fail hoise"));
+          }
+        });
+    });
+  });
 }
 
 // ---------- download: API first ----------
 
-async function downloadViaApi(videoUrl, type) {
+async function downloadViaApi(videoUrl, type, opts = {}) {
   const endpoint = type === "audio" ? "ytmp3" : "ytmp4";
+  const maxAttempts = opts.attempts ?? 3;
   let lastErr;
   // API majhe majhe 404 dey "try again" bole — retry koro.
   // v2.2 audit: ytmp4 live-verified working; ytmp3 returned 404 on every
   // attempt during testing, so audio relies on the ytdl-core fallback and
   // then the ytmp4-as-video last resort in fetchAndSend.
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  // v2.9.9: the API racer passes attempts:1 (single resolve, race
+  // clocks); the sequential fallback keeps the 3-attempt walk.
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const data = await httpGetJson(
-        `${API_BASE}/download/${endpoint}?url=${encodeURIComponent(videoUrl)}`
+        `${API_BASE}/download/${endpoint}?url=${encodeURIComponent(videoUrl)}`,
+        opts.timeoutMs ?? 20000
       );
       const downloadUrl = findDownloadUrl(data, type);
       if (!downloadUrl) throw new Error("API did not return a download link");
       return { downloadUrl, title: findTitle(data) };
     } catch (err) {
       lastErr = err;
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 2000 * attempt));
+      if (attempt < maxAttempts) await new Promise((r) => setTimeout(r, 2000 * attempt));
     }
   }
   throw lastErr;
@@ -1189,15 +1361,24 @@ function pickYtdlFormats(formats, type) {
 
 // YouTube rate-limits (429) and bot-blocks datacenter IPs per client
 // surface, so a failed getInfo walks alternative player clients
-// before the ytdl source gives up: the combined set first, then each
-// client on its own (a single-client response sometimes carries
-// formats when the combined call was throttled).
+// before the ytdl source gives up. v2.9.9 order: PO-token-free
+// clients first (ANDROID_VR / TV / IOS / ANDROID / WEB_EMBEDDED —
+// these surfaces still return playable formats without a PO token
+// from datacenter IPs), single-client sets before the combined
+// set (a single-client response sometimes carries formats when
+// the combined call was throttled), plain WEB last (most likely
+// to demand a PO token / bot check). Note: the installed
+// @distube/ytdl-core build only implements WEB_EMBEDDED, TV,
+// IOS, ANDROID and WEB — ANDROID_VR is listed first so a library
+// update activates it without a code change; until then it is
+// ignored and TV carries that set.
 const YTDL_CLIENT_SETS = [
-  ["WEB_EMBEDDED", "IOS", "ANDROID", "TV"],
-  ["ANDROID"],
-  ["IOS"],
-  ["WEB_EMBEDDED"],
+  ["ANDROID_VR", "TV"],
   ["TV"],
+  ["IOS"],
+  ["ANDROID"],
+  ["WEB_EMBEDDED"],
+  ["ANDROID_VR", "TV", "IOS", "ANDROID", "WEB_EMBEDDED"],
   ["WEB"]
 ];
 
@@ -1348,12 +1529,65 @@ function raceSources(racers) {
   });
 }
 
+// ytdl racer (v2.9.9): PO-token-free client rotation with a
+// tight getInfo clock, then the best muxed/audio candidate under
+// race clocks. ytdl used to sit at the END of a sequential chain
+// (reached only after every other source burned its timeouts);
+// as a racer it either delivers early or fails early.
+async function raceYtdl(videoId, type, dest, deps = {}) {
+  const ytdl = deps.ytdlImpl || require("@distube/ytdl-core");
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const info = await fetchYtdlInfo(ytdl, videoId, {
+    ...deps,
+    infoTimeoutMs: deps.infoTimeoutMs ?? 8000
+  });
+  const candidates = pickYtdlFormats(info.formats, type);
+  if (!candidates.length) throw new Error("No suitable format found");
+  let lastErr;
+  for (const format of candidates.slice(0, 2)) {
+    if (deps.signal?.aborted) break;
+    const size = Number(format.contentLength || 0);
+    if (size && size > maxSize) {
+      lastErr = new Error(`File too large (${(size / 1048576).toFixed(1)}MB)`);
+      continue;
+    }
+    try {
+      await downloadCandidate(format.url, dest, maxSize, deps, raceOpts(type, deps));
+      return { title: info.videoDetails?.title || null, format: format.mimeType || null, instance: null };
+    } catch (err) {
+      lastErr = err;
+      if (/timeout|abort/i.test(String(err?.message || err))) break;
+    }
+  }
+  throw lastErr || new Error("No suitable format found");
+}
+
+// David Cyril API racer (v2.9.9): one resolve attempt (8s clock)
+// + race-clock download. The sequential tryApiSource keeps its
+// fresh-URL retry for the fallback.
+async function raceApi(videoId, type, dest, deps = {}) {
+  const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: 8000 }));
+  const apiResult = await resolveApi(videoUrl, type);
+  if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
+  await downloadCandidate(apiResult.downloadUrl, dest, maxSize, deps, raceOpts(type, deps));
+  return { title: apiResult.title || null, format: null, instance: null };
+}
+
 const RACER_IMPLS = {
   invidious: { label: "Invidious server", depKey: "invidiousDownload", impl: raceInvidious },
   cobalt: { label: "Cobalt server", depKey: "cobaltDownload", impl: raceCobalt },
-  piped: { label: "Piped server", depKey: "pipedDownload", impl: racePiped }
+  piped: { label: "Piped server", depKey: "pipedDownload", impl: racePiped },
+  ytdl: { label: "YouTube direct", depKey: "ytdlDownload", impl: raceYtdl },
+  api: { label: "Video server (MP4 API)", depKey: "apiDownload", impl: raceApi }
 };
+// Audio keeps the proven three-source race (Cobalt MP3 verified
+// live; the MP3 API 404s and ytdl audio adds little). Video —
+// the path that failed live — races ALL sources: the three
+// resilient sources plus ytdl (client rotation) and the MP4 API.
 const RACE_ORDER = ["invidious", "cobalt", "piped"];
+const RACE_ORDER_VIDEO = ["invidious", "cobalt", "piped", "ytdl", "api"];
 
 // One racer: download into its own temp file (losers can never
 // corrupt the winner's file), then move it onto dest only if this
@@ -1367,7 +1601,7 @@ async function runRacer(id, videoId, type, dest, deps, signal) {
     race: true,
     resolveTimeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
     firstByteTimeoutMs: deps.firstByteTimeoutMs ?? RACE_FIRST_BYTE_MS,
-    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS
+    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio
   };
   try {
     const r = await (deps[depKey] || impl)(videoId, type, raceDest, raceDeps);
@@ -1381,9 +1615,10 @@ async function runRacer(id, videoId, type, dest, deps, signal) {
 }
 
 async function raceThirdParty(videoId, type, dest, deps) {
-  const racers = RACE_ORDER.map((id) => ({
+  const order = type === "video" ? RACE_ORDER_VIDEO : RACE_ORDER;
+  const racers = order.map((id) => ({
     id,
-    label: RACER_IMPLS[id].label,
+    label: id === "api" && type === "audio" ? "Gaaner server (MP3 API)" : RACER_IMPLS[id].label,
     run: (signal) => runRacer(id, videoId, type, dest, deps, signal)
   }));
   const { winner, result, failures, timings } = await raceSources(racers);
@@ -1512,9 +1747,11 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
 
 // ---------- main flow ----------
 
-// Thumbnail for the cover card, fetched in parallel with the
-// download and hard-capped so a slow thumbnail can never delay the
-// song.
+// Thumbnail fetch for the cover-card helper below (buildCoverFile),
+// hard-capped so a slow thumbnail can never delay a caller.
+// _sing/_video no longer send cover cards; the helper stays in
+// place for cover-card callers (the _sticker cover flow renders
+// through zkFca.buildMusicCoverCard directly).
 async function fetchThumbBuffer(videoId, deps = {}) {
   if (deps.fetchThumb) return deps.fetchThumb(videoId);
   try {
@@ -1547,124 +1784,87 @@ async function buildCoverFile(videoId, coverTitle, deps, thumbPromise) {
   }
 }
 
-async function fetchAndSend({ type, videoId, title, message }, deps = {}) {
+// Short one-line caption for the media send: "🎵 <title> — <artist>"
+// when an artist/channel is known and not already part of the
+// title, else just the title. Upstream titles can carry newlines
+// and extra spaces — collapse them so the caption stays one line.
+function mediaCaption(type, title, artist) {
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const cleanTitle = clean(title) || "Unknown title";
+  const cleanArtist = clean(artist);
+  const icon = type === "audio" ? "🎵" : "🎬";
+  if (cleanArtist && !cleanTitle.toLowerCase().includes(cleanArtist.toLowerCase())) {
+    return `${icon} ${cleanTitle} — ${cleanArtist}`;
+  }
+  return `${icon} ${cleanTitle}`;
+}
+
+async function fetchAndSend({ type, videoId, title, channel, message, event, api }, deps = {}) {
   const isAudio = type === "audio";
   const ext = isAudio ? "mp3" : "mp4";
   const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.${ext}`);
-  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const download = deps.downloadWithSources || downloadWithSources;
 
-  // Immediate progress text (~instant), then the cover card as soon
-  // as it renders, then the audio — the user sees movement within
-  // ~2s instead of staring at silence until the file lands.
-  const waitMsg = await message.reply(simpleBox(
-    `Downloading ${isAudio ? "song" : "video"}`,
-    [...(title ? [`"${title}"`] : []), "🎵 Download hocche..."],
-    isAudio ? "🎵" : "🎬"
-  ));
-
-  let finalTitle = title || "Unknown title";
-  let sendPath = dest;
-  let audioAsVideo = false;
-  let coverPath = null;
-  let coverSent = false;
-  let downloadDone = false;
-  const unsendWait = () => {
-    if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
-  };
-
-  // Cover renders in parallel with the download. When the title is
-  // already known (search-picked flow) the finished card is sent
-  // immediately, before the audio arrives.
-  const thumbPromise = isAudio ? fetchThumbBuffer(videoId, deps) : Promise.resolve(null);
-  let coverPromise = Promise.resolve(null);
-  let coverSendPromise = null;
-  if (isAudio && title) {
-    coverPromise = buildCoverFile(videoId, title, deps, thumbPromise).then((cp) => {
-      coverPath = cp;
-      return cp;
-    });
-    coverSendPromise = coverPromise
-      .then(async (cp) => {
-        if (!cp || downloadDone) return;
-        await message.reply({
-          body: simpleBox(title, [`🔗 ${videoUrl}`, "🎵 Gaan ashtese..."], "🎵"),
-          attachment: fs.createReadStream(cp)
-        });
-        coverSent = true;
-        unsendWait();
-      })
-      .catch(() => {});
-  }
-
-  try {
-    const result = await download({ videoId, type, dest }, deps);
-    downloadDone = true;
-    if (result.title) finalTitle = result.title;
-    sendPath = result.sendPath;
-    audioAsVideo = result.audioAsVideo;
-    if (result.timing) {
-      console.log(
-        `[ZK Media] ${type} ${videoId} source=${result.source} totalMs=${result.timing.totalMs} raceMs=${result.timing.raceMs ?? "n/a"}`
-      );
-    }
-
-    const stat = await fs.stat(sendPath).catch(() => null);
-    if (!stat || stat.size === 0) throw new Error("Downloaded file is empty");
-
-    // If the cover-first send is in flight, let it land first so the
-    // chat order stays cover -> audio.
-    if (coverSendPromise) await coverSendPromise;
-
-    if (isAudio && !coverSent) {
-      // Cover lost the race (or the title only arrived with the
-      // download): give the parallel render a short grace window,
-      // then send cover+audio together — never block the song on a
-      // slow card.
-      const lateCover = title ? coverPromise : buildCoverFile(videoId, finalTitle, deps, thumbPromise);
-      coverPath = await Promise.race([
-        lateCover.catch(() => null),
-        new Promise((r) => setTimeout(() => r(null), 2000))
-      ]);
-      if (!coverPath) {
-        lateCover.then((cp) => cp && fs.remove(cp).catch(() => {})).catch(() => {});
-      }
-    }
-
-    const attachments = [];
-    if (coverPath && !coverSent) attachments.push(fs.createReadStream(coverPath));
-    attachments.push(fs.createReadStream(sendPath));
-
-    const form = {
-      body: simpleBox(finalTitle, [
-        `🔗 ${videoUrl}`,
-        ...(audioAsVideo ? ["⚠️ Audio download fail hoise, tai video hishebe pathalam."] : [])
-      ], isAudio ? "🎵" : "🎬"),
-      attachment: attachments.length === 1 ? attachments[0] : attachments
-    };
-    // Messenger send effect: music = magic sparkles, video = confetti
-    form.effect = isAudio ? "magic" : "confetti";
-    form.text_effect_id = isAudio ? "5" : "4";
-    form.text_effect_ids = [form.text_effect_id];
-
+  // User request (2026-12-18): no cover card, no progress box —
+  // _sing/_video send only the finished media with a short
+  // one-line caption. The ⏳ → ✅/❌ reaction on the user's
+  // message is the only progress signal while the download races.
+  let withReactionFeedback = deps.withReactionFeedback;
+  if (!withReactionFeedback) {
     try {
-      await message.reply(form);
-    } catch (sendErr) {
-      // Effect/attachment combo fail hole plain file pathao
-      await message.reply({
-        body: form.body,
-        attachment: fs.createReadStream(sendPath)
-      });
+      withReactionFeedback = require("./zkFca.js").withReactionFeedback;
+    } catch (_) {
+      // Reactions are cosmetic — feedback wiring must never break a send.
+      withReactionFeedback = async (_ctx, fn) => fn();
     }
-  } finally {
-    if (coverPath) await fs.remove(coverPath).catch(() => {});
-    await fs.remove(dest).catch(() => {});
-    if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
-    unsendWait();
   }
+
+  return withReactionFeedback({ message, api, event }, async () => {
+    let sendPath = dest;
+    try {
+      const result = await download({ videoId, type, dest }, deps);
+      const finalTitle = result.title || title || "Unknown title";
+      sendPath = result.sendPath;
+      const audioAsVideo = Boolean(result.audioAsVideo);
+      if (result.timing) {
+        console.log(
+          `[ZK Media] ${type} ${videoId} source=${result.source} totalMs=${result.timing.totalMs} raceMs=${result.timing.raceMs ?? "n/a"}`
+        );
+      }
+
+      const stat = await fs.stat(sendPath).catch(() => null);
+      if (!stat || stat.size === 0) throw new Error("Downloaded file is empty");
+
+      const caption =
+        mediaCaption(type, finalTitle, result.channel || channel) +
+        (audioAsVideo ? " (video hishebe pathalam)" : "");
+
+      const form = {
+        body: caption,
+        attachment: fs.createReadStream(sendPath)
+      };
+      // Messenger send effect: music = magic sparkles, video = confetti
+      form.effect = isAudio ? "magic" : "confetti";
+      form.text_effect_id = isAudio ? "5" : "4";
+      form.text_effect_ids = [form.text_effect_id];
+
+      try {
+        await message.reply(form);
+      } catch (sendErr) {
+        // Effect/attachment combo fail hole plain file pathao
+        await message.reply({
+          body: caption,
+          attachment: fs.createReadStream(sendPath)
+        });
+      }
+    } finally {
+      await fs.remove(dest).catch(() => {});
+      if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
+    }
+  });
 }
 
-async function handleRequest({ type, args, message, event, commandName }) {
+async function handleRequest({ type, args, message, event, commandName, api }) {
   const query = args.join(" ").trim();
   const isAudio = type === "audio";
   const cmdName = isAudio ? "sing" : "video";
@@ -1681,7 +1881,7 @@ async function handleRequest({ type, args, message, event, commandName }) {
     const videoId = extractVideoId(query);
     if (!videoId) return message.reply(simpleBox(isAudio ? "Sing" : "Video", ["Vul YouTube link. Sothik link dao."], "❌"));
     try {
-      return await fetchAndSend({ type, videoId, title: null, message });
+      return await fetchAndSend({ type, videoId, title: null, message, event, api });
     } catch (err) {
       return message.reply(downloadErrorBox(type, err));
     }
@@ -1713,15 +1913,23 @@ async function handleRequest({ type, args, message, event, commandName }) {
     ]
   });
 
+  // v2.9.9: thumbnails fetch in parallel with a hard 2.5s cap —
+  // the old sequential loop could add 6 slow round-trips before
+  // the result list appeared. A missing thumbnail never blocks
+  // the list; the text results are what the user acts on.
   const attachments = [];
   if (typeof global.utils?.getStreamFromURL === "function") {
-    for (const r of results) {
-      if (r.thumbnail) {
-        try {
-          attachments.push(await global.utils.getStreamFromURL(r.thumbnail));
-        } catch (_) {}
-      }
-    }
+    const capped = (p) =>
+      Promise.race([
+        Promise.resolve(p).catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 2500))
+      ]);
+    const streams = await Promise.all(
+      results.map((r) => (r.thumbnail ? capped(global.utils.getStreamFromURL(r.thumbnail)) : Promise.resolve(null)))
+    );
+    streams.forEach((s) => {
+      if (s) attachments.push(s);
+    });
   }
 
   const sent = await message.reply(
@@ -1753,7 +1961,7 @@ async function handleReply({ type, event, message, Reply, api }) {
 
   const picked = results[choice - 1];
   try {
-    await fetchAndSend({ type, videoId: picked.id, title: picked.title, message });
+    await fetchAndSend({ type, videoId: picked.id, title: picked.title, channel: picked.channel, message, event, api });
   } catch (err) {
     return message.reply(downloadErrorBox(type, err));
   }
@@ -1774,6 +1982,7 @@ module.exports = {
   handleRequest,
   handleReply,
   fetchAndSend,
+  mediaCaption,
   downloadViaApi,
   downloadToFile,
   downloadWithSources,
@@ -1784,8 +1993,17 @@ module.exports = {
   racePiped,
   raceInvidious,
   raceCobalt,
+  raceYtdl,
+  raceApi,
   raceSources,
   raceThirdParty,
+  raceInstances,
+  clearSearchCache,
+  searchCache,
+  SEARCH_TIMEOUT_MS,
+  SEARCH_CACHE_TTL_MS,
+  RACE_ORDER,
+  RACE_ORDER_VIDEO,
   orderInstances,
   recordInstanceResult,
   instanceHealth,

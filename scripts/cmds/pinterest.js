@@ -45,7 +45,19 @@ function buildSearchUrl(query, pageSize = 15) {
   };
 }
 
+// v2.9.9 speed: 10-minute search cache + 6s search timeout;
+// pin images download in parallel below.
+const PIN_CACHE_TTL_MS = 10 * 60 * 1000;
+const pinCache = new Map();
+
 async function searchPins(query, deps = {}) {
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.fetchImpl;
+  const key = String(query || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (cacheOn) {
+    const hit = pinCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.pins;
+  }
   const { sourceUrl, url } = buildSearchUrl(query);
   const data = await fetchJson(url, {
     headers: {
@@ -58,12 +70,14 @@ async function searchPins(query, deps = {}) {
       "X-Pinterest-Source-Url": sourceUrl,
       "X-Pinterest-PWS-Handler": "www/search/[scope].js"
     },
-    timeoutMs: 30000,
+    timeoutMs: deps.timeoutMs ?? 6000,
     label: "Pinterest search",
     fetchImpl: deps.fetchImpl
   });
   const results = data?.resource_response?.data?.results || [];
-  return results.filter((pin) => pin && pin.type === "pin" && pin.images);
+  const pins = results.filter((pin) => pin && pin.type === "pin" && pin.images);
+  if (cacheOn && pins.length) pinCache.set(key, { pins, expiresAt: now() + PIN_CACHE_TTL_MS });
+  return pins;
 }
 
 function pinImageUrl(pin) {
@@ -110,23 +124,29 @@ async function run(ctx, deps = {}) {
       return message.reply(simpleBox("Pinterest", [`"${query}" diye kono pin pawa jayni.`], "❌"));
     }
 
-    const sentPins = [];
-    for (const pin of pins) {
+    // v2.9.9: download pin images in parallel (was sequential).
+    const downloads = await Promise.all(pins.map(async (pin) => {
       const imageUrl = pinImageUrl(pin);
-      if (!imageUrl) continue;
+      if (!imageUrl) return null;
       try {
         const file = await fetchImageToTemp(imageUrl, {
           prefix: "pinterest",
           label: "Pinterest image download",
+          timeoutMs: deps.imageTimeoutMs ?? 10000,
           fetchImpl: deps.fetchImpl,
           headers: { Referer: "https://www.pinterest.com/" }
         });
-        files.push(file.path);
-        sentPins.push(pin);
+        return { pin, path: file.path };
       } catch (_) {
-        // Skip a bad image; other pins can still be sent.
+        return null; // Skip a bad image; other pins can still be sent.
       }
-    }
+    }));
+    const sentPins = [];
+    downloads.forEach((d) => {
+      if (!d) return;
+      files.push(d.path);
+      sentPins.push(d.pin);
+    });
 
     if (!files.length) {
       const links = pins.flatMap((pin, i) => [`${i + 1}. ${pinTitle(pin)}`, pinImageUrl(pin)]);

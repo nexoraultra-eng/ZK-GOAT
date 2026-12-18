@@ -14,11 +14,45 @@ const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 const MAX_LYRICS_CHARS = 3500;
 
-function withTimeout(promise, ms = 25000) {
+function withTimeout(promise, ms = 6000) {
   return Promise.race([
     promise,
     new Promise((_, reject) => setTimeout(() => reject(new Error("request timed out")), ms))
   ]);
+}
+
+// v2.9.9 speed: 10-minute search cache per query; the track
+// search and the free-text search now run in parallel (track
+// results preferred) instead of one after another.
+const LYRICS_CACHE_TTL_MS = 10 * 60 * 1000;
+const lyricsCache = new Map();
+
+async function searchLyrics(input, track, artist, deps = {}) {
+  const getJson = deps.httpGetJson || httpGetJson;
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.httpGetJson;
+  const key = String(input || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (cacheOn) {
+    const hit = lyricsCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.results;
+  }
+  const searchOpts = { timeoutMs: deps.timeoutMs ?? 6000 };
+  const [trackResults, qResults] = await Promise.allSettled([
+    withTimeout(getJson("https://lrclib.net/api/search", {
+      track_name: track,
+      ...(artist ? { artist_name: artist } : {})
+    }, searchOpts), searchOpts.timeoutMs),
+    withTimeout(getJson("https://lrclib.net/api/search", { q: input }, searchOpts), searchOpts.timeoutMs)
+  ]);
+  const trackList = trackResults.status === "fulfilled" && Array.isArray(trackResults.value) ? trackResults.value : [];
+  const qList = qResults.status === "fulfilled" && Array.isArray(qResults.value) ? qResults.value : [];
+  if (!trackList.length && !qList.length) {
+    const err = trackResults.status === "rejected" ? trackResults.reason : qResults.reason;
+    if (err) throw err;
+  }
+  const results = trackList.length ? trackList : qList;
+  if (cacheOn && results.length) lyricsCache.set(key, { results, expiresAt: now() + LYRICS_CACHE_TTL_MS });
+  return results;
 }
 
 function parseQuery(input) {
@@ -86,13 +120,7 @@ module.exports = {
     const { track, artist } = parseQuery(input);
 
     try {
-      let results = await withTimeout(httpGetJson("https://lrclib.net/api/search", {
-        track_name: track,
-        ...(artist ? { artist_name: artist } : {})
-      }));
-      if (!Array.isArray(results) || !results.length) {
-        results = await withTimeout(httpGetJson("https://lrclib.net/api/search", { q: input }));
-      }
+      const results = await searchLyrics(input, track, artist);
       if (!Array.isArray(results) || !results.length)
         return message.reply(simpleBox("Lyrics", [`"${input}" er lyrics khuje pawa jayni.`], "❌"));
 

@@ -1,5 +1,33 @@
 const fs = require("fs-extra");
 const nullAndUndefined = [undefined, null];
+
+// v2.9.9 speed rework: pacing context + instant ⏳ for slow
+// commands. runWithCommand marks which command is running so
+// the reply jitter can skip fast local commands; the ⏳ fires
+// the moment a slow command is accepted, before its work
+// starts. Both are cosmetic — never let them break dispatch.
+let zkAntiSuspend = null;
+try {
+	zkAntiSuspend = require("../login/zkAntiSuspend.js");
+} catch (_) { /* pacing is cosmetic; dispatch must not depend on it */ }
+
+function runCommandPaced(commandName, fn) {
+	if (zkAntiSuspend && typeof zkAntiSuspend.runWithCommand === "function")
+		return zkAntiSuspend.runWithCommand(commandName, fn);
+	return fn();
+}
+
+function fireProgressReaction(message, event, commandName) {
+	try {
+		if (!zkAntiSuspend || !zkAntiSuspend.isSlowCommand(commandName))
+			return;
+		if (message && typeof message.reaction === "function" && event && event.messageID) {
+			const p = message.reaction("⏳", event.messageID);
+			if (p && typeof p.catch === "function")
+				p.catch(() => {});
+		}
+	} catch (_) { /* cosmetic only */ }
+}
 // const { config } = global.GoatBot;
 // const { utils } = global;
 
@@ -338,13 +366,18 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 
 				createMessageSyntaxError(commandName);
 				const getText2 = createGetText2(langCode, `${process.cwd()}/languages/cmds/${langCode}.js`, prefix, command);
-				await command.onStart({
+				// v2.9.9: ⏳ the instant a slow command is accepted
+				// (fire-and-forget — work starts immediately), and
+				// mark the pacing context so fast commands skip
+				// the reply jitter.
+				fireProgressReaction(message, event, commandName);
+				await runCommandPaced(commandName, () => command.onStart({
 					...parameters,
 					args,
 					commandName,
 					getLang: getText2,
 					removeCommandNameFromBody
-				});
+				}));
 				timestamps[senderID] = dateNow;
 				log.info("CALL COMMAND", `${commandName} | ${userData.name} | ${senderID} | ${threadID} | ${args.join(" ")}`);
 			}
@@ -574,13 +607,16 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				createMessageSyntaxError(commandName);
 				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
 					return;
-				await command.onReply({
+				// v2.9.9: reply-choose on a download command starts
+				// work now — ⏳ immediately, jitter context set.
+				fireProgressReaction(message, event, commandName);
+				await runCommandPaced(commandName, () => command.onReply({
 					...parameters,
 					Reply,
 					args,
 					commandName,
 					getLang: getText2
-				});
+				}));
 				log.info("onReply", `${commandName} | ${userData.name} | ${senderID} | ${threadID} | ${args.join(" ")}`);
 			}
 			catch (err) {

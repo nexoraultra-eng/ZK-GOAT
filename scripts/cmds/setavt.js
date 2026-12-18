@@ -50,7 +50,13 @@ module.exports = {
 		let imageStream;
 		try {
 			if (typeof fetch === "function") {
-				const res = await fetch(imageURL, { headers: { "User-Agent": ZK_UA } });
+				// API re-verify (2026-12-18): user-supplied image URL;
+				// the fetch path now carries the same 30s deadline
+				// the axios fallback always had.
+				const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout
+					? AbortSignal.timeout(30000)
+					: undefined;
+				const res = await fetch(imageURL, { headers: { "User-Agent": ZK_UA }, signal });
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const contentType = res.headers.get("content-type") || "";
 				if (!contentType.includes("image"))

@@ -52,6 +52,73 @@ function fmtDay(iso) {
   return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
 }
 
+// API re-verify (2026-12-18): Open-Meteo geocoding + forecast both
+// answered 200 with the expected shape. The zkFca fetch path has
+// no socket timeout, so both calls are deadline-wrapped here —
+// a hung socket must never hang the command.
+function withTimeout(promise, ms = 20000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Weather server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// v2.9.9 speed: geocode results are cached per city for 24h
+// (coordinates never move) and forecasts for 10 minutes, so
+// repeat _weather calls in a group answer instantly. API
+// timeout tightened 20s -> 8s.
+const GEOCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const FORECAST_CACHE_TTL_MS = 10 * 60 * 1000;
+const geocodeCache = new Map();
+const forecastCache = new Map();
+
+function cacheKey(area) {
+  return String(area || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+async function fetchWeather(area, deps = {}) {
+  const getJson = deps.httpGetJson || httpGetJson;
+  const timeoutMs = deps.timeoutMs ?? 8000;
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.httpGetJson;
+  const key = cacheKey(area);
+
+  let place = null;
+  if (cacheOn) {
+    const hit = geocodeCache.get(key);
+    if (hit && hit.expiresAt > now()) place = hit.place;
+  }
+  if (!place) {
+    const geo = await withTimeout(getJson("https://geocoding-api.open-meteo.com/v1/search", {
+      name: area, count: 1, language: "en", format: "json"
+    }, { timeoutMs }), timeoutMs);
+    place = geo?.results?.[0] || null;
+    if (place && cacheOn) geocodeCache.set(key, { place, expiresAt: now() + GEOCODE_CACHE_TTL_MS });
+  }
+  if (!place) return { place: null, forecast: null };
+
+  if (cacheOn) {
+    const hit = forecastCache.get(key);
+    if (hit && hit.expiresAt > now()) return { place, forecast: hit.forecast };
+  }
+  const forecast = await withTimeout(getJson("https://api.open-meteo.com/v1/forecast", {
+    latitude: place.latitude,
+    longitude: place.longitude,
+    current: "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
+    daily: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max",
+    timezone: place.timezone || "auto",
+    forecast_days: 6
+  }, { timeoutMs }), timeoutMs);
+  if (cacheOn) forecastCache.set(key, { forecast, expiresAt: now() + FORECAST_CACHE_TTL_MS });
+  return { place, forecast };
+}
+
 module.exports = {
   config: {
     name: "weather",
@@ -73,20 +140,8 @@ module.exports = {
     if (!area) return message.reply("🌤️ Location er naam dao:\n/weather Dhaka");
 
     try {
-      const geo = await httpGetJson("https://geocoding-api.open-meteo.com/v1/search", {
-        name: area, count: 1, language: "en", format: "json"
-      });
-      const place = geo?.results?.[0];
+      const { place, forecast: fc } = await fetchWeather(area);
       if (!place) return message.reply(`❌ "${area}" location khuje pawa jayni. Sothik naam diye try koro.`);
-
-      const fc = await httpGetJson("https://api.open-meteo.com/v1/forecast", {
-        latitude: place.latitude,
-        longitude: place.longitude,
-        current: "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
-        daily: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max",
-        timezone: place.timezone || "auto",
-        forecast_days: 6
-      });
 
       const cur = fc.current;
       const daily = fc.daily;
@@ -113,5 +168,7 @@ module.exports = {
     } catch (err) {
       return message.reply(`❌ Weather ante parlam na: ${err.message || err}`);
     }
-  }
+  },
+
+  _test: { fetchWeather, withTimeout, codeInfo, geocodeCache, forecastCache }
 };

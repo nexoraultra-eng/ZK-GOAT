@@ -28,31 +28,13 @@
  *     candidate first and degrade to the fallback (then to
  *     a plain send) if Facebook rejects it, so a wrong
  *     candidate can never lose the message.
- *   - Avatar effects (avatar_love/anger/laugh/cry) have NO
- *     numeric wire id anywhere in public sources: fca-nx's
- *     1000-1003 are flagged unverified in its own source
- *     and produced no animation live. A real Messenger
- *     avatar effect is a transparent animated 400x400
- *     WebP attachment — the app composites the sender's
- *     avatar + animated decorations + a text bubble
- *     on-device and sends it with an empty body
- *     (community-captured send_type 9 / source 65556).
- *     ZK FCA therefore generates that WebP itself
- *     (fb-chat-api/src/zkAvatarEffect.js) and sends it as
- *     the attachment; the verified text effect in
- *     fallbackId is used ONLY if the true avatar send
- *     fails, never as the primary mapping.
+ *   - Avatar effects were removed in v2.9.7 (user decision:
+ *     keep sends simple and fast). avatar_* names no longer
+ *     resolve; callers send plain text instead.
  *
  * Usage: api.sendMessage({ body: "Hello", effect: "confetti" }, threadID)
  *        api.sendMessage({ body: "Hello", textEffect: 3 }, threadID)
  */
-
-// v2.9.5: a real avatar effect is an animated-WebP
-// attachment send (empty body), community-captured as
-// send_type 9 with source 65556 on the LS send task.
-// No numeric text_effect_id exists for avatar effects.
-const AVATAR_SEND_TYPE = 9;
-const AVATAR_SOURCE = 65556;
 
 const EFFECT_CATALOG = Object.freeze([
   { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, powerUpName: "LOVE", emoji: "❤️", label: "Hearts / Love" },
@@ -71,17 +53,6 @@ const EFFECT_CATALOG = Object.freeze([
   { name: "new_years", kind: "seasonal", id: "8", fallbackId: "3", verified: false, powerUpName: null, emoji: "🎆", label: "New Years" },
   { name: "valentines_day", kind: "seasonal", id: "9", fallbackId: "1", verified: false, powerUpName: null, emoji: "💝", label: "Valentines Day" },
   { name: "anti_valentines", kind: "seasonal", id: "10", fallbackId: "4", verified: false, powerUpName: null, emoji: "💔", label: "Anti Valentines" },
-  // Avatar: id stays null — there is no numeric wire id.
-  // mechanism "animated-webp": the FCA layer composites
-  // the bot avatar + style animation + text bubble into
-  // a transparent animated WebP (zkAvatarEffect.js) and
-  // sends it as an attachment (send_type 9 / source
-  // 65556 where the transport allows). fallbackId is the
-  // verified text effect used ONLY if that send fails.
-  { name: "avatar_love", kind: "avatar", id: null, fallbackId: "1", verified: false, mechanism: "animated-webp", style: "love", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😍", label: "Avatar Love" },
-  { name: "avatar_anger", kind: "avatar", id: null, fallbackId: "4", verified: false, mechanism: "animated-webp", style: "anger", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😡", label: "Avatar Anger" },
-  { name: "avatar_laugh", kind: "avatar", id: null, fallbackId: "3", verified: false, mechanism: "animated-webp", style: "laugh", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😂", label: "Avatar Laugh" },
-  { name: "avatar_cry", kind: "avatar", id: null, fallbackId: "3", verified: false, mechanism: "animated-webp", style: "cry", sendType: AVATAR_SEND_TYPE, source: AVATAR_SOURCE, emoji: "😢", label: "Avatar Cry" }
 ]);
 
 const EFFECT_ALIASES = Object.freeze({
@@ -205,8 +176,8 @@ function getTextEffectId(message) {
 function getEffectInfo(message) {
   if (!message || typeof message !== "object") return null;
   // Name-like properties win over id-like ones: a normalized
-  // message may carry both effect:"avatar_love" and a derived
-  // textEffectId:"1", and the name is the richer signal.
+  // message may carry both an effect name and a derived
+  // textEffectId, and the name is the richer signal.
   const nameProps = ["effect", "effectName", "effect_name", "text_effect_name"];
   for (const property of nameProps) {
     if (message[property] !== undefined && message[property] !== null) {
@@ -231,7 +202,7 @@ function getEffectInfo(message) {
  * come from the captured message_powerup_data enum
  * (love=1, giftwrap=2, celebration=3, fire=4). Returns
  * null for effects without a captured power-up entry
- * (magic, seasonal candidates, avatar effects) so send
+ * (magic, seasonal candidates) so send
  * paths only attach fields Messenger is known to read.
  */
 function getPowerUpFields(effect) {
@@ -255,8 +226,10 @@ function randomTextEffect(randomFn) {
   return randomFrom(EFFECT_CATALOG.filter((e) => e.kind === "text"), randomFn);
 }
 
-function randomAvatarEffect(randomFn) {
-  return randomFrom(EFFECT_CATALOG.filter((e) => e.kind === "avatar"), randomFn);
+// v2.9.7: avatar effects removed — kept as a null-returning
+// stub so older callers degrade to plain sends.
+function randomAvatarEffect() {
+  return null;
 }
 
 module.exports = {
@@ -264,8 +237,6 @@ module.exports = {
   TEXT_EFFECTS,
   EFFECT_CATALOG,
   EFFECT_ALIASES,
-  AVATAR_SEND_TYPE,
-  AVATAR_SOURCE,
   getTextEffectId,
   toTextEffectId,
   resolveEffectInfo,

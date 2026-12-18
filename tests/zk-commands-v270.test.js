@@ -570,7 +570,9 @@ test("meme: skips NSFW results and sends safe meme", async () => {
   };
   const message = fakeMessage();
   await meme._test.run({ event: EVENT, args: [], message }, { fetchImpl, cleanupDelayMs: 0 });
-  assert.equal(calls, 2);
+  // v2.9.9: candidates fetch concurrently (3 parallel gimme
+  // calls); the NSFW one is skipped, a safe one is sent.
+  assert.equal(calls, 3);
   assert.match(replyText(message), /Funny cat/);
   assert.match(replyText(message), /r\/memes/);
   assert.ok(message.replies[0].attachment);

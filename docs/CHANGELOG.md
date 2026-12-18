@@ -1,5 +1,93 @@
 # ZK Bot Changelog
 
+## v2.9.8 — _music deep fix: native Lightspeed music sticker + playable preview fallback (2026-12-18)
+
+- **Native music sticker send (nx):** tracks with a Facebook
+  music id now go out as a real Lightspeed label-46 task via
+  `api.lsTask` — `send_type: 2` with `sticker_id` first, then
+  a `send_type: 3` media re-share (`attachment_fbids`) on hard
+  failure. Ack routing uses `send_message_mqtt`, so success
+  carries the real messageID. An ack timeout skips further
+  native attempts (no duplicates) and lands the fallback.
+  ZK FCA sends the sticker through its proven HTTP
+  `sticker_id` path (OldMessage).
+- **Facebook music search on nx:** the adapter now runs the
+  shared music core with an `httpPost` GraphQL shim (4s cap,
+  generic extraction incl. Meta audio-asset shapes
+  `audio_id`/`display_artist`/`cover_artwork_thumbnail_uri`),
+  iTunes fallback unchanged. A persisted doc can be pinned
+  with `ZK_MUSIC_SEARCH_DOC_ID` (no public doc_id exists).
+- **Fallback is a proper music card:** cover image + 30s
+  preview audio attached together (both uploaded as streams
+  on nx) with a caption carrying title, artist, duration and
+  "▶️ preview". If the engine sticker path fails, the command
+  itself downloads and sends cover + preview before settling
+  for a caption-only reply; total failure still ends in the
+  Banglish error box. No silent path remains.
+- Research basis (facts only): mautrix-meta public
+  SendMessageTask/SendType shapes, fca-nx 7.7.0 `lsTask` +
+  send payload, Meta Instagram Audio API asset fields.
+  fca-nx's own `sendMusic` is only an audio alias (no native
+  card), which is why the LS task is built directly.
+- Tests: new `tests/zk-music-v298.test.js` (LS task shapes,
+  fallback chain, FB search timeout, nx wiring, command
+  preview fallback, error box); music tests in
+  `zk-effects-music.test.js` updated for the native chain.
+- **_sing / _video send only the finished media** with a short
+  one-line caption (🎵 <title> — <artist> / 🎬 <title> —
+  <channel>). The cover-card image and the "Gaan ashtese…"
+  progress box were removed; ⏳ → ✅/❌ reactions on the user's
+  message are the progress signal. Search list, reply-to-choose
+  flow, download racing/timeouts, send effects, and Banglish
+  error boxes are unchanged.
+- **Speed overhaul:** search races Piped + Invidious + scrape
+  in parallel (first result wins) with a 10-minute in-memory
+  search cache (repeat search ~0ms; first search ~3s live);
+  video downloads race all sources like audio, with more
+  Piped instances and ytdl client rotation (ANDROID_VR / TV /
+  IOS / ANDROID / WEB_EMBEDDED); `invidious.f5.si` dropped
+  (live probes: 200 with zero formats after 22s). Human jitter
+  dropped from 200–800ms to 0–150ms and skipped entirely for
+  fast local commands (uptime, prefix, help, ping, tid/uid,
+  botinfo, calc, joke, quote, admin commands); ⏳ reactions
+  are fire-and-forget. zkFca fetch helpers gained socket
+  timeouts (AbortSignal.timeout). Live VM check: 10MB video
+  downloaded in 14.7s.
+- **API re-verification fixes:** `_translate` Pollinations AI
+  fallback rebuilt (POST-first, transient-alias retry,
+  short-prompt last resort) after live 400s; Google/MyMemory
+  429s fall through fast. `_gpt`: every provider call
+  time-boxed; Pollinations retries alias/rate-limit errors and
+  tries a plain-prompt POST before the GET fallback
+  (openai-fast). `_weather`, `_avatar`, `_emojimix`, `_moon`,
+  `_texttoimage`, `_sticker`, `_update`, `_cmd`, `_event`,
+  `_setavt`, `_emojimean`, `_rank`: network/image loads
+  deadline-wrapped so a hung socket can't hang the command;
+  `_sticker` send failures now reply a Banglish error box.
+  Verified live OK: tiktok (challenge search), pinterest,
+  anisearch, lyrics, songinfo, appstore, namaz, quran, define,
+  currency, fact, meme, aniwallpaper, qr, wallpaper, hubble.
+  Tests: new `tests/zk-api-reverify.test.js` (23 tests).
+
+## v2.9.7 — Avatar effects removed (simple + fast)
+
+- **Avatar effects removed entirely** (ZK Zihad's decision): the animated-WebP
+  compositing path, LS send_type 9 avatar sends and avatar_* catalog entries
+  are gone. `avatar_*` names resolve to no effect and send plain; `_effect
+  avatar_*` replies with the text-effect list plus a short removed note.
+- **_uptime** sends its tree-box card plain (no effect, no compositing — fast),
+  keeping the ⏳ → ✅/❌ reaction feedback.
+- **prefix** replies are plain text (random text effect removed; NTKhang
+  credit kept).
+- **_effect** keeps only text + seasonal effects (love, gift_wrap,
+  celebration, fire, magic, halloween, nom_nom_dash, new_years,
+  valentines_day, anti_valentines) with the existing verified power-up ids
+  and seasonal fallbacks.
+- Music stickers, sing cover cards and all other commands unchanged.
+- Tests: avatar suites rewritten to pin plain-send behavior for avatar_*
+  names across zkFca, the nx/zk adapters and the ZK sender.
+
+
 All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
 
 ## v2.9.6 — true avatar presentation on nx: LS send_type 9 task (2026-12-18)

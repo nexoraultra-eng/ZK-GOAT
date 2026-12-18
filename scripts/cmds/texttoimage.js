@@ -12,21 +12,44 @@ const path = require("path");
 
 const OPENAI_KEY = process.env.OPENAI_API_KEY || "";
 
-async function generateImage(prompt) {
-	if (OPENAI_KEY) {
+// API re-verify (2026-12-18): Pollinations image answered 200
+// JPEG. The zkFca fetch path has no socket timeout, so both the
+// OpenAI call and the image download are deadline-wrapped — a
+// hung socket must never hang the command.
+function withTimeout(promise, ms, label = "Image server") {
+	let timer;
+	const timeout = new Promise((_, reject) => {
+		timer = setTimeout(() => {
+			const err = new Error(`${label} response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+			err.code = "ZK_TIMEOUT";
+			reject(err);
+		}, ms);
+		if (timer && typeof timer.unref === "function") timer.unref();
+	});
+	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function generateImage(prompt, deps = {}) {
+	const postJson = deps.httpPostJson || httpPostJson;
+	const getBuffer = deps.httpGetBuffer || httpGetBuffer;
+	const openaiKey = deps.openaiKey ?? OPENAI_KEY;
+	if (openaiKey) {
 		try {
-			const data = await httpPostJson(
+			const data = await withTimeout(postJson(
 				"https://api.openai.com/v1/images/generations",
 				{ model: "dall-e-3", prompt, n: 1, size: "1024x1024" },
-				{ Authorization: `Bearer ${OPENAI_KEY}` }
-			);
-			return await httpGetBuffer(data.data[0].url);
+				{ Authorization: `Bearer ${openaiKey}` },
+				{ timeoutMs: deps.postTimeoutMs ?? 60000 }
+			), deps.postTimeoutMs ?? 60000, "OpenAI image");
+			return await withTimeout(getBuffer(data.data[0].url, { timeoutMs: deps.bufferTimeoutMs ?? 20000 }), deps.bufferTimeoutMs ?? 20000, "Image download");
 		} catch (_) {
 			// fall through to the free provider
 		}
 	}
 	const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true`;
-	return await httpGetBuffer(url);
+	// Generation legitimately takes tens of seconds; 60s cap
+	// (was 90s) still leaves the free provider room to finish.
+	return await withTimeout(getBuffer(url, { timeoutMs: deps.bufferTimeoutMs ?? 60000 }), deps.bufferTimeoutMs ?? 60000, "Image banano");
 }
 
 module.exports = {
@@ -86,5 +109,7 @@ module.exports = {
 			await fs.remove(tmpPath).catch(() => {});
 			if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
 		}
-	}
+	},
+
+	_test: { generateImage, withTimeout }
 };

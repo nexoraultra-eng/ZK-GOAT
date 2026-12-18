@@ -48,7 +48,7 @@ async function getRates(base, deps = {}) {
   if (cached && now - cached.at < CACHE_TTL_MS) return cached.data;
 
   const data = await fetchJson(`https://open.er-api.com/v6/latest/${encodeURIComponent(base)}`, {
-    timeoutMs: 20000,
+    timeoutMs: deps.timeoutMs ?? 8000,
     label: "Currency API",
     fetchImpl: deps.fetchImpl
   });

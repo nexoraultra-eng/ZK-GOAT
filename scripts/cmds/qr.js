@@ -60,7 +60,7 @@ async function run(ctx, deps = {}) {
   try {
     const result = await fetchBuffer(qrUrl(text), {
       maxBytes: LIMITS.image,
-      timeoutMs: 30000,
+      timeoutMs: deps.timeoutMs ?? 8000,
       label: "QR API",
       fetchImpl: deps.fetchImpl
     });

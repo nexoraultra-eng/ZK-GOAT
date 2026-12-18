@@ -61,7 +61,7 @@ async function fetchVideoInfo(url, deps = {}) {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
     body: formBody({ url, hd: "1" }),
-    timeoutMs: 45000,
+    timeoutMs: deps.timeoutMs ?? 8000,
     label: "TikTok API",
     fetchImpl: deps.fetchImpl
   });
@@ -86,7 +86,7 @@ async function tikwmPost(pathName, params, deps = {}) {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
       body: formBody(params),
-      timeoutMs: deps.timeoutMs ?? 30000,
+      timeoutMs: deps.timeoutMs ?? 6000,
       label: "TikTok search",
       fetchImpl: deps.fetchImpl
     });
@@ -146,17 +146,35 @@ async function searchViaFeed(keyword, deps = {}) {
   return (data.data?.videos || []).map(normalizeSearchVideo);
 }
 
+// v2.9.9 speed: 10-minute search cache (TikWM free tier is
+// rate-limited, so repeat searches should not re-spend it).
+const TIKTOK_CACHE_TTL_MS = 10 * 60 * 1000;
+const tiktokSearchCache = new Map();
+
 async function searchVideos(keyword, deps = {}) {
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.fetchImpl;
+  const key = String(keyword || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (cacheOn) {
+    const hit = tiktokSearchCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.videos;
+  }
   let lastErr = null;
   try {
     const videos = await searchViaChallenge(keyword, deps);
-    if (videos.length) return videos;
+    if (videos.length) {
+      if (cacheOn) tiktokSearchCache.set(key, { videos, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
+      return videos;
+    }
   } catch (err) {
     lastErr = err;
   }
   try {
     const videos = await searchViaFeed(keyword, deps);
-    if (videos.length) return videos;
+    if (videos.length) {
+      if (cacheOn) tiktokSearchCache.set(key, { videos, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
+      return videos;
+    }
     if (lastErr) throw lastErr;
     return videos;
   } catch (err) {
@@ -234,7 +252,7 @@ async function runDownload(url, ctx, deps) {
   try {
     file = await downloadToTemp(chosen.url, {
       maxBytes: LIMITS.video,
-      timeoutMs: 180000,
+      timeoutMs: deps.downloadTimeoutMs ?? 90000,
       prefix: "tiktok",
       ext: ".mp4",
       label: "TikTok video download",

@@ -8,11 +8,41 @@ const zkMedia = require("./assets/zkMedia.js");
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 // Well-known Facebook sticker IDs (Messenger sticker packs)
+// API re-verify (2026-12-18): sticker IDs can only be confirmed
+// against a live Messenger session, which this audit does not
+// have. sendSticker (zkFca) already falls back to the emoji when
+// the sticker send itself fails; it rethrows only on
+// auth/checkpoint/rate-limit errors, so the send is wrapped here
+// too — every path replies instead of failing silently.
 const STICKER_PACKS = {
   music: { id: "369239263222822", emoji: "🎵", label: "Music / Like sticker" },
   like: { id: "369239263222822", emoji: "👍", label: "Like sticker" },
   heart: { id: "369239343222814", emoji: "❤️", label: "Heart sticker" }
 };
+
+async function sendStickerSafe({ api, message, event, pack }, deps = {}) {
+  const send = deps.sendSticker || sendSticker;
+  try {
+    return await send({ api, message, event, stickerId: pack.id, fallbackEmoji: pack.emoji });
+  } catch (err) {
+    return message.reply(simpleBox("Sticker", [
+      `Sticker pathate parlam na (${err?.message || err}).`,
+      `${pack.emoji} — session thik hole abar try koro.`
+    ], "❌"));
+  }
+}
+
+async function fetchThumbBuffer(videoId, deps = {}) {
+  const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+  if (!fetchFn) return null;
+  const thumbUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout
+    ? AbortSignal.timeout(deps.timeoutMs ?? 15000)
+    : undefined;
+  const res = await fetchFn(thumbUrl, { headers: { "User-Agent": "Mozilla/5.0" }, signal });
+  if (!res.ok) return null;
+  return Buffer.from(await res.arrayBuffer());
+}
 
 module.exports = {
   config: {
@@ -66,9 +96,7 @@ module.exports = {
 
         let thumbBuffer = null;
         try {
-          const thumbUrl = `https://i.ytimg.com/vi/${song.id}/hqdefault.jpg`;
-          const res = await fetch(thumbUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
-          if (res.ok) thumbBuffer = Buffer.from(await res.arrayBuffer());
+          thumbBuffer = await fetchThumbBuffer(song.id);
         } catch (_) {}
 
         const card = await buildMusicCoverCard({
@@ -129,10 +157,12 @@ module.exports = {
 
     const pack = STICKER_PACKS[sub];
     if (pack) {
-      await sendSticker({ api, message, event, stickerId: pack.id, fallbackEmoji: pack.emoji });
+      await sendStickerSafe({ api, message, event, pack });
       return;
     }
 
     return message.reply(simpleBox("Stickers", ["Ei sticker ta nai. List dekhte: /sticker list"], "❌"));
-  }
+  },
+
+  _test: { sendStickerSafe, fetchThumbBuffer, STICKER_PACKS }
 };

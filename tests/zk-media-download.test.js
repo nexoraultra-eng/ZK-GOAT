@@ -418,7 +418,7 @@ test("validateMediaFile: accepts ftyp/ID3, rejects HTML and empty", async () => 
 
 // ---------- ytdl player-client fallback ----------
 
-test("fetchYtdlInfo: 429 on combined clients falls to single-client sets", async () => {
+test("fetchYtdlInfo: PO-token-free clients first, 429 falls to single-client sets", async () => {
   const tried = [];
   const ytdl = {
     getInfo: async (id, opts) => {
@@ -430,7 +430,10 @@ test("fetchYtdlInfo: 429 on combined clients falls to single-client sets", async
   };
   const info = await zkMedia.fetchYtdlInfo(ytdl, "abc12345678", { sleep: async () => {} });
   assert.equal(info.videoDetails.title, "OK");
-  assert.deepEqual(tried, ["WEB_EMBEDDED+IOS+ANDROID+TV", "ANDROID", "IOS"]);
+  // v2.9.9: ANDROID_VR+TV leads (PO-token-free), then TV alone.
+  assert.deepEqual(tried, ["ANDROID_VR+TV", "TV"]);
+  assert.deepEqual(zkMedia.YTDL_CLIENT_SETS[0], ["ANDROID_VR", "TV"]);
+  assert.deepEqual(zkMedia.YTDL_CLIENT_SETS[zkMedia.YTDL_CLIENT_SETS.length - 1], ["WEB"]);
 });
 
 // ---------- resilient search + info ----------
@@ -599,7 +602,7 @@ test("ytb: search 429 path and download all-fail both reply with Banglish boxes"
   }
 });
 
-// ---------- v2.9.4: racing, instance health, cover-first ----------
+// ---------- v2.9.4: racing, instance health ----------
 
 test("race: winner aborts losers and losers' files are cleaned up", async () => {
   const aborted = { cobalt: false, piped: false };
@@ -675,7 +678,7 @@ test("race: all racers fail -> sequential fallback retries with full walks", asy
   }
 });
 
-test("race: racers receive tight clocks (10s resolve / 6s first byte / 30s total)", async () => {
+test("race: racers receive tight clocks (6s resolve / 6s first byte / 30s audio total)", async () => {
   const seen = {};
   const deps = {
     invidiousDownload: async (videoId, type, dest, d) => {
@@ -693,7 +696,7 @@ test("race: racers receive tight clocks (10s resolve / 6s first byte / 30s total
   try {
     await zkMedia.downloadWithSources({ videoId: "abc12345678", type: "audio", dest }, deps);
     assert.equal(seen.race, true);
-    assert.equal(seen.resolveTimeoutMs, 10000);
+    assert.equal(seen.resolveTimeoutMs, 6000);
     assert.equal(seen.firstByteTimeoutMs, 6000);
     assert.equal(seen.totalTimeoutMs, 30000);
   } finally {
@@ -777,72 +780,156 @@ test("downloadToFile: first-byte timeout aborts a hanging source fast", async ()
   }
 });
 
-test("fetchAndSend: cover card is sent before the audio finishes downloading", async () => {
-  const events = [];
-  const message = {
+// ---------- simplified sends: media only, one-line caption ----------
+// User request (2026-12-18): _sing/_video send ONLY the finished
+// media with a short one-line caption — no cover-card image, no
+// progress box. The ⏳ -> ✅/❌ reaction is the progress signal.
+
+function mediaMessage(events, reactions) {
+  return {
     reply: async (form) => {
-      const body = typeof form === "string" ? form : form.body;
-      events.push({ body, hasAttachment: Boolean(form.attachment), at: Date.now() });
+      events.push(form);
       return { messageID: `m${events.length}` };
+    },
+    reaction: async (emoji) => {
+      reactions.push(emoji);
     },
     unsend: async () => {}
   };
-  let downloadResolvedAt = null;
-  const deps = {
-    fetchThumb: async () => Buffer.alloc(8),
-    buildMusicCoverCard: async () => Buffer.from("fake-jpeg"),
-    downloadWithSources: async ({ dest }) => {
-      await new Promise((r) => setTimeout(r, 120));
-      fs.writeFileSync(dest, FTYP);
-      downloadResolvedAt = Date.now();
-      return { title: "Gaan", sendPath: dest, audioAsVideo: false, source: "invidious", timing: { totalMs: 120, raceMs: 120 } };
-    }
-  };
-  await zkMedia.fetchAndSend(
-    { type: "audio", videoId: "abc12345678", title: "Gaan", message },
-    deps
-  );
-  // 1) immediate progress text, 2) cover card, 3) audio.
-  assert.equal(events.length, 3);
-  assert.match(events[0].body, /Download hocche/);
-  assert.equal(events[0].hasAttachment, false);
-  assert.match(events[1].body, /Gaan ashtese/);
-  assert.equal(events[1].hasAttachment, true);
-  assert.ok(events[1].at < downloadResolvedAt, "cover must land before the download completes");
-  assert.equal(events[2].hasAttachment, true);
-  assert.ok(events[2].at >= downloadResolvedAt);
+}
+
+test("mediaCaption: one line, artist appended only when it adds information", () => {
+  assert.equal(zkMedia.mediaCaption("audio", "Gaan", "ZK Music"), "🎵 Gaan — ZK Music");
+  assert.equal(zkMedia.mediaCaption("audio", "Gaan", ""), "🎵 Gaan");
+  assert.equal(zkMedia.mediaCaption("audio", "Gaan", null), "🎵 Gaan");
+  assert.equal(zkMedia.mediaCaption("audio", "Gaan | ZK Music", "ZK Music"), "🎵 Gaan | ZK Music");
+  assert.equal(zkMedia.mediaCaption("audio", "Line one\nLine   two", "A"), "🎵 Line one Line two — A");
+  assert.equal(zkMedia.mediaCaption("audio", "", ""), "🎵 Unknown title");
+  assert.equal(zkMedia.mediaCaption("video", "Highlights", "Sports BD"), "🎬 Highlights — Sports BD");
 });
 
-test("fetchAndSend: slow cover never blocks the song (cover+audio together)", async () => {
+test("fetchAndSend audio: exactly one audio message, one-line caption, no cover/progress", async () => {
   const events = [];
-  const message = {
-    reply: async (form) => {
-      events.push({ body: typeof form === "string" ? form : form.body, attachment: form.attachment });
-      return { messageID: `m${events.length}` };
-    },
-    unsend: async () => {}
-  };
+  const reactions = [];
+  let coverCalls = 0;
+  let thumbCalls = 0;
   const deps = {
-    fetchThumb: async () => Buffer.alloc(8),
+    fetchThumb: async () => {
+      thumbCalls++;
+      return Buffer.alloc(8);
+    },
     buildMusicCoverCard: async () => {
-      await new Promise((r) => setTimeout(r, 60));
+      coverCalls++;
       return Buffer.from("fake-jpeg");
     },
     downloadWithSources: async ({ dest }) => {
-      fs.writeFileSync(dest, FTYP);
-      return { title: "Gaan", sendPath: dest, audioAsVideo: false, source: "cobalt", timing: { totalMs: 5, raceMs: 5 } };
+      await new Promise((r) => setTimeout(r, 30));
+      fs.writeFileSync(dest, MP3);
+      return { title: "Gaan", sendPath: dest, audioAsVideo: false, source: "invidious", timing: { totalMs: 30, raceMs: 30 } };
     }
   };
-  const startedAt = Date.now();
   await zkMedia.fetchAndSend(
-    { type: "audio", videoId: "abc12345678", title: "Gaan", message },
+    { type: "audio", videoId: "abc12345678", title: "Gaan", channel: "ZK Music", message: mediaMessage(events, reactions), event: { messageID: "u1" } },
     deps
   );
-  // Progress text, then ONE combined cover+audio message.
-  assert.equal(events.length, 2);
-  assert.ok(Array.isArray(events[1].attachment));
-  assert.equal(events[1].attachment.length, 2);
-  assert.ok(Date.now() - startedAt < 2000, "song must not wait on a slow card beyond the grace window");
+  assert.equal(events.length, 1, "exactly one message: the audio itself");
+  assert.ok(events[0].attachment && !Array.isArray(events[0].attachment), "single attachment, no cover image");
+  assert.equal(events[0].body, "🎵 Gaan — ZK Music");
+  assert.ok(!events[0].body.includes("\n"), "caption is one line");
+  assert.doesNotMatch(events[0].body, /Gaan ashtese|Download hocche/);
+  assert.equal(events[0].effect, "magic");
+  assert.equal(coverCalls, 0, "cover card is never rendered");
+  assert.equal(thumbCalls, 0, "thumbnail is never fetched");
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+});
+
+test("fetchAndSend audio (direct link): caption uses the downloaded title", async () => {
+  const events = [];
+  const reactions = [];
+  const deps = {
+    downloadWithSources: async ({ dest }) => {
+      fs.writeFileSync(dest, MP3);
+      return { title: "Direct Gaan", sendPath: dest, audioAsVideo: false, source: "cobalt", timing: { totalMs: 5, raceMs: 5 } };
+    }
+  };
+  await zkMedia.fetchAndSend(
+    { type: "audio", videoId: "abc12345678", title: null, message: mediaMessage(events, reactions), event: { messageID: "u1" } },
+    deps
+  );
+  assert.equal(events.length, 1);
+  assert.equal(events[0].body, "🎵 Direct Gaan");
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+});
+
+test("fetchAndSend video: exactly one video message with a one-line caption", async () => {
+  const events = [];
+  const reactions = [];
+  const deps = {
+    downloadWithSources: async ({ dest }) => {
+      fs.writeFileSync(dest, FTYP);
+      return { title: "Match Highlights", sendPath: dest, audioAsVideo: false, source: "piped", timing: { totalMs: 5, raceMs: 5 } };
+    }
+  };
+  await zkMedia.fetchAndSend(
+    { type: "video", videoId: "abc12345678", title: "Match Highlights", channel: "Sports BD", message: mediaMessage(events, reactions), event: { messageID: "u1" } },
+    deps
+  );
+  assert.equal(events.length, 1, "exactly one message: the video itself");
+  assert.ok(events[0].attachment && !Array.isArray(events[0].attachment));
+  assert.equal(events[0].body, "🎬 Match Highlights — Sports BD");
+  assert.ok(!events[0].body.includes("\n"), "caption is one line");
+  assert.doesNotMatch(events[0].body, /Download hocche|Gaan ashtese/);
+  assert.equal(events[0].effect, "confetti");
+  assert.deepEqual(reactions, ["⏳", "✅"]);
+});
+
+test("fetchAndSend audioAsVideo fallback: still one message, one-line caption", async () => {
+  const events = [];
+  const reactions = [];
+  const deps = {
+    downloadWithSources: async ({ dest }) => {
+      const mp4Dest = dest.replace(/\.[^.]+$/, ".mp4");
+      fs.writeFileSync(mp4Dest, FTYP);
+      return { title: "Gaan", sendPath: mp4Dest, audioAsVideo: true, source: "video-backup", timing: { totalMs: 5, raceMs: null } };
+    }
+  };
+  await zkMedia.fetchAndSend(
+    { type: "audio", videoId: "abc12345678", title: "Gaan", message: mediaMessage(events, reactions), event: { messageID: "u1" } },
+    deps
+  );
+  assert.equal(events.length, 1);
+  assert.equal(events[0].body, "🎵 Gaan (video hishebe pathalam)");
+  assert.ok(!events[0].body.includes("\n"), "caption is one line");
+});
+
+test("fetchAndSend: download failure sends nothing, reacts ❌, rethrows for the Banglish box", async () => {
+  const events = [];
+  const reactions = [];
+  const deps = {
+    downloadWithSources: async () => {
+      const err = new Error("Sob download source fail hoise");
+      err.failures = [
+        { label: "Piped server", reason: "server block koreche (403)" },
+        { label: "Invidious server", reason: "network somosya" }
+      ];
+      throw err;
+    }
+  };
+  let caught = null;
+  try {
+    await zkMedia.fetchAndSend(
+      { type: "audio", videoId: "abc12345678", title: "Gaan", message: mediaMessage(events, reactions), event: { messageID: "u1" } },
+      deps
+    );
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, "failure must rethrow so the caller sends the error box");
+  assert.equal(events.length, 0, "no progress/cover/media message on failure");
+  assert.deepEqual(reactions, ["⏳", "❌"]);
+  const box = zkMedia.downloadErrorBox("audio", caught);
+  assert.match(box, /Download fail hoise/);
+  assert.match(box, /Piped server/);
 });
 
 test("raceCobalt: empty tunnel gets one fresh-tunnel retry inside the race", async () => {

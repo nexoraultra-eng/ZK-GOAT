@@ -3,10 +3,12 @@ const zkMedia = require("./assets/zkMedia.js");
 const { getStreamFromURL, downloadFile, formatNumber } = global.utils;
 
 async function downloadWithFallback(videoId, type, dest, maxSize) {
-	// Shared resilient chain: Piped -> Invidious -> Cobalt -> David
-	// Cyril API -> multi-client ytdl. A failure in one source falls
-	// through to the next; the aggregate error names every source.
-	await zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
+	// Shared resilient chain: source race (video races every
+	// source incl. ytdl + MP4 API) -> sequential fallback. A
+	// failure in one source falls through to the next; the
+	// aggregate error names every source. Returns the chain
+	// result so the caller can use the resolved title.
+	return zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
 }
 
 // Every ytb failure goes through the shared Banglish error boxes
@@ -100,8 +102,18 @@ module.exports = {
 
 		if (urlYtb) {
 			try {
-				const infoVideo = await getVideoInfo(args[1]);
-				await handle({ type, infoVideo, message, downloadFile, getLang });
+				// v2.9.9 speed: downloads need only the video ID —
+				// start them immediately instead of waiting for a
+				// separate info round-trip. Only the info view
+				// still fetches full video info first.
+				if (type === "info") {
+					const infoVideo = await getVideoInfo(args[1]);
+					await handle({ type, infoVideo, message, downloadFile, getLang });
+				}
+				else {
+					const videoId = zkMedia.extractVideoId(args[1]);
+					await handle({ type, infoVideo: { videoId, title: null }, message, downloadFile, getLang });
+				}
 			} catch (err) {
 				return message.reply(errorBoxFor(type, err));
 			}
@@ -127,7 +139,12 @@ module.exports = {
 		const arrayID = [];
 
 		for (const info of result) {
-			thumbnails.push(getStreamFromURL(info.thumbnail).catch(() => null));
+			// v2.9.9: cap each thumbnail at 2.5s — a slow thumb
+			// host must not delay the result list.
+			thumbnails.push(Promise.race([
+				getStreamFromURL(info.thumbnail).catch(() => null),
+				new Promise(r => setTimeout(() => r(null), 2500))
+			]));
 			msg += `${i++}. ${info.title}\nTime: ${info.time}\nChannel: ${info.channel.name}\n\n`;
 		}
 
@@ -152,9 +169,18 @@ module.exports = {
 		if (!isNaN(choice) && choice >= 1 && choice <= result.length) {
 			try {
 				const infoChoice = result[choice - 1];
-				const infoVideo = await getVideoInfo(infoChoice.id);
 				api.unsendMessage(Reply.messageID);
-				await handle({ type, infoVideo, message, getLang });
+				// v2.9.9 speed: reply-choose starts the download
+				// immediately with the search result's title — the
+				// old flow waited for a full info fetch first.
+				// Only the info view needs that fetch.
+				if (type === "info") {
+					const infoVideo = await getVideoInfo(infoChoice.id);
+					await handle({ type, infoVideo, message, getLang });
+				}
+				else {
+					await handle({ type, infoVideo: { videoId: infoChoice.id, title: infoChoice.title }, message, getLang });
+				}
 			} catch (err) {
 				return message.reply(errorBoxFor(type, err));
 			}
@@ -170,22 +196,26 @@ async function handle({ type, infoVideo, message, getLang }) {
 	if (type == "video" || type == "audio") {
 		const isVideo = type == "video";
 		const MAX_SIZE = isVideo ? 83 * 1024 * 1024 : 26 * 1024 * 1024; // Messenger limits
-		const msgSend = await message.reply(getLang("downloading", getLang(isVideo ? "video" : "audio"), title));
+		// v2.9.9: fire the "downloading" note without awaiting it
+		// in front of the download — the race starts now, the
+		// note lands in parallel.
+		const msgSendPromise = Promise.resolve(message.reply(getLang("downloading", getLang(isVideo ? "video" : "audio"), title || ""))).catch(() => null);
 		const savePath = __dirname + `/tmp/${videoId}_${Date.now()}.${isVideo ? "mp4" : "mp3"}`;
 		try {
 			await fs.ensureDir(__dirname + "/tmp");
-			await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
+			const dlResult = await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
 			const stat = await fs.stat(savePath).catch(() => null);
 			if (!stat || stat.size == 0)
 				return message.reply(zkMedia.downloadErrorBox(type, new Error("Downloaded file is empty")));
 			await message.reply({
-				body: title,
+				body: dlResult?.title || title || "YouTube",
 				attachment: fs.createReadStream(savePath)
 			});
 		} catch (err) {
 			return message.reply(zkMedia.downloadErrorBox(type, err));
 		} finally {
 			await fs.remove(savePath).catch(() => {});
+			const msgSend = await msgSendPromise;
 			if (msgSend?.messageID) message.unsend(msgSend.messageID).catch(() => {});
 		}
 	}

@@ -101,7 +101,7 @@ module.exports = {
       const tmpPath = path.join(__dirname, "tmp", `hubble_${Date.now()}.jpg`);
       try {
         const { buffer } = await fetchBuffer(imageUrl, {
-          timeoutMs: 15000,
+          timeoutMs: 10000,
           maxBytes: LIMITS.image,
           label: "Hubble image"
         });

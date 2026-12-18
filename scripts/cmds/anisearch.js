@@ -21,15 +21,28 @@ const {
   safeErrorMessage
 } = require("./assets/zkWeb.js");
 
+// v2.9.9 speed: 10-minute search cache + 6s search timeout.
+const ANI_CACHE_TTL_MS = 10 * 60 * 1000;
+const aniCache = new Map();
+
 async function searchAnime(query, deps = {}) {
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.fetchImpl;
+  const key = String(query || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (cacheOn) {
+    const hit = aniCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.results;
+  }
   const data = await fetchJson("https://kitsu.io/api/edge/anime", {
     params: { "filter[text]": query, "page[limit]": "5" },
     headers: { Accept: "application/vnd.api+json" },
-    timeoutMs: 30000,
+    timeoutMs: deps.timeoutMs ?? 6000,
     label: "Anime API",
     fetchImpl: deps.fetchImpl
   });
-  return Array.isArray(data?.data) ? data.data : [];
+  const results = Array.isArray(data?.data) ? data.data : [];
+  if (cacheOn && results.length) aniCache.set(key, { results, expiresAt: now() + ANI_CACHE_TTL_MS });
+  return results;
 }
 
 function animeTitle(item) {
@@ -98,6 +111,7 @@ async function run(ctx, deps = {}) {
         file = await fetchImageToTemp(cover, {
           prefix: "anisearch",
           label: "Anime cover download",
+          timeoutMs: deps.imageTimeoutMs ?? 10000,
           fetchImpl: deps.fetchImpl
         });
         return await sendWithAttachments(message, body, file.path, {

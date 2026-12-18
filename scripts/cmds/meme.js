@@ -26,17 +26,21 @@ function isSafeMeme(meme) {
 }
 
 async function fetchMeme(deps = {}) {
-  let last = null;
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    const data = await fetchJson("https://meme-api.com/gimme", {
-      timeoutMs: 20000,
+  // v2.9.9 speed: fetch candidates concurrently (6s clocks)
+  // instead of up to 4 sequential 20s attempts; first SFW
+  // meme wins.
+  const attempts = [1, 2, 3].map(() =>
+    fetchJson("https://meme-api.com/gimme", {
+      timeoutMs: deps.timeoutMs ?? 6000,
       label: "Meme API",
       fetchImpl: deps.fetchImpl
-    });
-    last = data;
-    if (isSafeMeme(data)) return data;
-  }
-  throw new Error(last?.url ? "SFW meme pawa jayni, abar try koro" : "Meme pawa jayni");
+    }).catch(() => null)
+  );
+  const results = await Promise.all(attempts);
+  const safe = results.find((d) => isSafeMeme(d));
+  if (safe) return safe;
+  const anyUrl = results.some((d) => d?.url);
+  throw new Error(anyUrl ? "SFW meme pawa jayni, abar try koro" : "Meme pawa jayni");
 }
 
 function formatCaption(meme, noteLines = []) {
@@ -64,6 +68,7 @@ async function run(ctx, deps = {}) {
       file = await fetchImageToTemp(meme.url, {
         prefix: "meme",
         label: "Meme image download",
+        timeoutMs: deps.imageTimeoutMs ?? 10000,
         fetchImpl: deps.fetchImpl
       });
       return await sendWithAttachments(message, caption, file.path, {

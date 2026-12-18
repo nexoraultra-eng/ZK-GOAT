@@ -129,10 +129,10 @@ test("uptime: live report has runtime, system and bot sections (regex for dynami
 		usersData: { getAll: async () => [{}, {}, {}] },
 		threadsData: { getAll: async () => [{}, {}] }
 	});
-	// v2.8.0: the report goes out as an effect form ({ body, effect })
+	// v2.9.7: plain tree-box reply, no effect attached.
 	const reply = message.replies[0];
 	const text = typeof reply === "string" ? reply : reply.body;
-	assert.match(String(reply.effect || ""), /^avatar_/);
+	assert.equal(typeof reply === "object" ? reply.effect : undefined, undefined, "uptime sends no effect");
 	assert.match(text, /^┌───── ⏱️ UPTIME ⬤/);
 	assert.match(text, /│ \d+d \d+h \d+m \d+s/);
 	assert.match(text, /│ Days: \d+ \| Hours: \d+/);

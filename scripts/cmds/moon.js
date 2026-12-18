@@ -45,18 +45,38 @@ function parseDate(str) {
   return d;
 }
 
-async function fetchPhaseImage(phaseIndex) {
+// API re-verify (2026-12-18): lunaf.com phase PNG answered 200.
+// The zkFca fetch path has no socket timeout, so each download is
+// deadline-wrapped — a hung socket must never hang the command
+// (the local canvas fallback below covers total failure).
+function withTimeout(promise, ms = 20000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Moon image server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function fetchPhaseImage(phaseIndex, deps = {}) {
   const urls = [
     `https://lunaf.com/img/moon/h-phase-${phaseIndex}.png`,
     `https://lunaf.com/img/moon/h-phase-${(phaseIndex + 1) % 30}.png`
   ];
-  for (const url of urls) {
-    try {
-      const buffer = await httpGetBuffer(url);
-      if (buffer && buffer.length > 1000) return buffer;
-    } catch (_) {}
-  }
-  return null;
+  const getBuffer = deps.httpGetBuffer || httpGetBuffer;
+  // v2.9.9: race both phase URLs in parallel (8s clocks)
+  // instead of trying them one after another at 20s each.
+  const attempts = urls.map((url) =>
+    withTimeout(getBuffer(url, { timeoutMs: deps.timeoutMs ?? 8000 }), deps.timeoutMs ?? 8000)
+      .then((buffer) => (buffer && buffer.length > 1000 ? buffer : null))
+      .catch(() => null)
+  );
+  const results = await Promise.all(attempts);
+  return results.find(Boolean) || null;
 }
 
 // ZK Bot v2.2: local canvas fallback so /moon still sends an image if
@@ -192,5 +212,7 @@ module.exports = {
     } finally {
       await fs.remove(tmpPath).catch(() => {});
     }
-  }
+  },
+
+  _test: { fetchPhaseImage, withTimeout, moonPhase, parseDate }
 };

@@ -117,8 +117,9 @@ function randomTextEffect(randomFn) {
   return randomEffect("text", randomFn);
 }
 
-function randomAvatarEffect(randomFn) {
-  return randomEffect("avatar", randomFn);
+// v2.9.7: avatar effects removed — null stub for compat.
+function randomAvatarEffect() {
+  return null;
 }
 
 /**
@@ -142,14 +143,27 @@ async function setReactionSafe(message, api, event, emoji) {
   return false;
 }
 
+// v2.9.9 speed rework: reactions are fire-and-forget. The ⏳
+// must never delay the work it announces (a slow reaction call
+// used to sit in front of every download), and the ✅/❌ must
+// never delay the reply that follows. setReactionSafe already
+// swallows every failure, so dropping the awaits is safe; the
+// returned promise still settles in call order for tests that
+// flush microtasks.
+function fireReaction(message, api, event, emoji) {
+  const p = setReactionSafe(message, api, event, emoji);
+  if (p && typeof p.catch === "function") p.catch(() => {});
+  return p;
+}
+
 async function withReactionFeedback({ message, api, event }, fn) {
-  await setReactionSafe(message, api, event, "⏳");
+  fireReaction(message, api, event, "⏳");
   try {
     const result = await fn();
-    await setReactionSafe(message, api, event, "✅");
+    fireReaction(message, api, event, "✅");
     return result;
   } catch (err) {
-    await setReactionSafe(message, api, event, "❌");
+    fireReaction(message, api, event, "❌");
     throw err;
   }
 }
@@ -166,8 +180,8 @@ try {
   zkAntiSuspend = {
     humanJitterMs: () => 0,
     isHumanDelayEnabled: () => false,
-    HUMAN_JITTER_MIN_MS: 200,
-    HUMAN_JITTER_MAX_MS: 800
+    HUMAN_JITTER_MIN_MS: 0,
+    HUMAN_JITTER_MAX_MS: 150
   };
 }
 
@@ -185,52 +199,84 @@ function humanJitterMs(randomFn) {
 
 const UA = "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36";
 
-async function httpGetJson(url, params) {
+// v2.9.9: every fetch helper carries a hard socket timeout
+// (default 15s). Before this, a hung upstream socket could stall
+// a command forever — fetch has no built-in timeout. Callers may
+// pass { timeoutMs } (and a signal, which is combined with the
+// timeout so either one aborts).
+const HTTP_TIMEOUT_MS = 15000;
+
+function timeoutSignal(timeoutMs, callerSignal) {
+  const signals = [];
+  if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) signals.push(AbortSignal.timeout(timeoutMs));
+  if (callerSignal) signals.push(callerSignal);
+  if (!signals.length) return undefined;
+  if (signals.length === 1) return signals[0];
+  return typeof AbortSignal.any === "function" ? AbortSignal.any(signals) : signals[0];
+}
+
+async function httpGetJson(url, params, opts = {}) {
   const qs = params ? "?" + new URLSearchParams(params).toString() : "";
+  const timeoutMs = opts.timeoutMs ?? HTTP_TIMEOUT_MS;
   if (typeof fetch === "function") {
-    const res = await fetch(url + qs, { headers: { "User-Agent": UA } });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  }
-  const axios = require("axios");
-  const res = await axios.get(url, { params, timeout: 30000, headers: { "User-Agent": UA } });
-  return res.data;
-}
-
-async function httpGetBuffer(url) {
-  if (typeof fetch === "function") {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, redirect: "follow" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return Buffer.from(await res.arrayBuffer());
-  }
-  const axios = require("axios");
-  const res = await axios.get(url, { responseType: "arraybuffer", timeout: 60000, headers: { "User-Agent": UA } });
-  return Buffer.from(res.data);
-}
-
-async function httpGetText(url) {
-  if (typeof fetch === "function") {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, redirect: "follow" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.text();
-  }
-  const axios = require("axios");
-  const res = await axios.get(url, { timeout: 30000, headers: { "User-Agent": UA } });
-  return String(res.data);
-}
-
-async function httpPostJson(url, body, headers = {}) {
-  if (typeof fetch === "function") {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": UA, ...headers },
-      body: JSON.stringify(body)
+    const res = await fetch(url + qs, {
+      headers: { "User-Agent": UA, ...(opts.headers || {}) },
+      signal: timeoutSignal(timeoutMs, opts.signal)
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   }
   const axios = require("axios");
-  const res = await axios.post(url, body, { headers, timeout: 90000 });
+  const res = await axios.get(url, { params, timeout: timeoutMs, headers: { "User-Agent": UA } });
+  return res.data;
+}
+
+async function httpGetBuffer(url, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 30000;
+  if (typeof fetch === "function") {
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA, ...(opts.headers || {}) },
+      redirect: "follow",
+      signal: timeoutSignal(timeoutMs, opts.signal)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+  const axios = require("axios");
+  const res = await axios.get(url, { responseType: "arraybuffer", timeout: timeoutMs, headers: { "User-Agent": UA } });
+  return Buffer.from(res.data);
+}
+
+async function httpGetText(url, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? HTTP_TIMEOUT_MS;
+  if (typeof fetch === "function") {
+    const res = await fetch(url, {
+      headers: { "User-Agent": UA, ...(opts.headers || {}) },
+      redirect: "follow",
+      signal: timeoutSignal(timeoutMs, opts.signal)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  }
+  const axios = require("axios");
+  const res = await axios.get(url, { timeout: timeoutMs, headers: { "User-Agent": UA } });
+  return String(res.data);
+}
+
+async function httpPostJson(url, body, headers = {}, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 30000;
+  if (typeof fetch === "function") {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": UA, ...headers },
+      body: JSON.stringify(body),
+      signal: timeoutSignal(timeoutMs, opts.signal)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  }
+  const axios = require("axios");
+  const res = await axios.post(url, body, { headers, timeout: timeoutMs });
   return res.data;
 }
 
@@ -281,9 +327,11 @@ async function typingDelay(api, threadID, textLength = 0) {
   let endFn = null;
   try {
     endFn = await safeTyping(api, threadID);
-    // v2.4.0: length-based typing time + random human jitter
-    // (200-800ms) so replies never land on a fixed cadence.
-    const delay = Math.min(400 + Math.floor(textLength / 12) * 60, 2200) + humanJitterMs();
+    // v2.9.9 speed rework: typing pause shrunk from 400-2200ms
+    // (+200-800ms jitter) to 120-500ms (+0-150ms jitter, 0 for
+    // fast local commands). Still human-looking, no longer the
+    // slowest part of a reply.
+    const delay = Math.min(120 + Math.floor(textLength / 20) * 30, 500) + humanJitterMs();
     await sleep(delay);
   } catch (_) {
     // typingDelay must never throw into a command
@@ -345,37 +393,13 @@ async function sendWithEffect({ api, message, event, body, effect, attachment, e
   const form = { body };
   if (attachment) form.attachment = attachment;
   const effectOnAttachment = Boolean(resolved && attachment);
+  // v2.9.7: avatar effects removed. resolveEffect returns
+  // null for avatar_* names, so such sends fall through to
+  // a plain send below (defensive: no compositing, no ids).
   if (resolved && !attachment) {
     form.effect = resolved.name;
-    if (resolved.kind === "avatar") {
-      // v2.9.5 true avatar effects: no numeric wire id
-      // exists — the FCA layer composites an animated WebP
-      // (bot avatar + style animation + text bubble) and
-      // sends it as the attachment. On nx/zk this layer
-      // passes ONLY the effect name + body (the bubble
-      // text); attaching anything here would fight the
-      // FCA layer's own WebP. Only legacy/unknown engines
-      // (no adapter) keep the old degrade: bot avatar
-      // picture + the verified fallback text-effect id.
-      // Body may be empty — the emoji becomes bubble text.
-      if (engine !== "nx" && engine !== "zk") {
-        form.text_effect_id = resolved.id;
-        form.text_effect_ids = [resolved.id];
-        try {
-          const botID =
-            api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : "";
-          if (botID) {
-            form.attachment = `https://graph.facebook.com/${encodeURIComponent(String(botID))}/picture?type=large&width=720&height=720`;
-          }
-        } catch (_) {
-          /* avatar image is best-effort */
-        }
-      }
-      if (!form.body) form.body = resolved.emoji || "";
-    } else {
-      form.text_effect_id = resolved.id;
-      form.text_effect_ids = [resolved.id];
-    }
+    form.text_effect_id = resolved.id;
+    form.text_effect_ids = [resolved.id];
   }
 
   if (api && event?.threadID) await typingDelay(api, event.threadID, (body || "").length);
@@ -394,13 +418,8 @@ async function sendWithEffect({ api, message, event, body, effect, attachment, e
           body: followUpBody || resolved.emoji || body || "",
           effect: resolved.name
         };
-        // Avatar follow-ups carry the name only on nx/zk
-        // (the FCA layer composites the WebP); numeric ids
-        // are for text effects and the legacy degrade.
-        if (resolved.kind !== "avatar" || (engine !== "nx" && engine !== "zk")) {
-          followForm.text_effect_id = resolved.id;
-          followForm.text_effect_ids = [resolved.id];
-        }
+        followForm.text_effect_id = resolved.id;
+        followForm.text_effect_ids = [resolved.id];
         try {
           await sendForm(followForm);
         } catch (followErr) {
@@ -798,6 +817,7 @@ module.exports = {
   randomTextEffect,
   randomAvatarEffect,
   setReactionSafe,
+  fireReaction,
   withReactionFeedback,
   sleep,
   httpGetJson,

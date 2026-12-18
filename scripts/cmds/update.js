@@ -3,9 +3,16 @@ const execSync = require("child_process").execSync;
 const dirBootLogTemp = `${__dirname}/tmp/rebootUpdated.txt`;
 const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-async function fetchJson(url) {
-	if (typeof fetch === "function") {
-		const res = await fetch(url, { headers: { "User-Agent": ZK_UA } });
+// API re-verify (2026-12-18): GitHub raw + API answered 200 with
+// the expected shape. The fetch path now carries the same 20s
+// deadline the axios fallback always had.
+async function fetchJson(url, deps = {}) {
+	const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
+	if (fetchFn) {
+		const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout
+			? AbortSignal.timeout(deps.timeoutMs ?? 20000)
+			: undefined;
+		const res = await fetchFn(url, { headers: { "User-Agent": ZK_UA }, signal });
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		return await res.json();
 	}
@@ -187,6 +194,8 @@ module.exports = {
 		}
 	}
 };
+
+module.exports._test = { fetchJson, compareVersion };
 
 function compareVersion(version1, version2) {
 	const v1 = version1.split(".");

@@ -13,11 +13,28 @@ const STYLES = [
   "big-smile", "croodles", "dylan", "glass", "identicon"
 ];
 
-async function fetchAvatar(style, seed, bgColor) {
+// API re-verify (2026-12-18): DiceBear 9.x answered 200 PNG.
+// The zkFca fetch path has no socket timeout, so the download is
+// deadline-wrapped — a hung socket must never hang the command.
+function withTimeout(promise, ms = 30000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Avatar server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function fetchAvatar(style, seed, bgColor, deps = {}) {
   const params = new URLSearchParams({ seed, size: "512" });
   if (bgColor) params.set("backgroundColor", bgColor.replace(/^#/, ""));
   const url = `https://api.dicebear.com/9.x/${style}/png?${params.toString()}`;
-  return await httpGetBuffer(url);
+  const getBuffer = deps.httpGetBuffer || httpGetBuffer;
+  return await withTimeout(getBuffer(url, { timeoutMs: deps.timeoutMs ?? 8000 }), deps.timeoutMs ?? 8000);
 }
 
 async function addSignatureFrame(avatarBuffer, signature, bgText) {
@@ -149,5 +166,7 @@ module.exports = {
       await fs.remove(tmpPath).catch(() => {});
       if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});
     }
-  }
+  },
+
+  _test: { fetchAvatar, withTimeout, STYLES }
 };

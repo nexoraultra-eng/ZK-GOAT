@@ -13,13 +13,26 @@
 const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
 const { fetchJson, truncate, cleanText, safeErrorMessage } = require("./assets/zkWeb.js");
 
+// v2.9.9 speed: per-word cache (definitions don't change, 1h
+// TTL) + API timeout tightened 20s -> 8s.
+const DEFINE_CACHE_TTL_MS = 60 * 60 * 1000;
+const defineCache = new Map();
+
 async function lookupWord(word, deps = {}) {
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.fetchImpl;
+  const key = String(word || "").toLowerCase();
+  if (cacheOn) {
+    const hit = defineCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.entry;
+  }
   const data = await fetchJson(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`, {
-    timeoutMs: 20000,
+    timeoutMs: deps.timeoutMs ?? 8000,
     label: "Dictionary API",
     fetchImpl: deps.fetchImpl
   });
   if (!Array.isArray(data) || !data.length) throw new Error("Word er meaning pawa jayni");
+  if (cacheOn) defineCache.set(key, { entry: data[0], expiresAt: now() + DEFINE_CACHE_TTL_MS });
   return data[0];
 }
 

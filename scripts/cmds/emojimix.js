@@ -7,9 +7,26 @@ const path = require("path");
  * Source: Emoji Kitchen (Google) via emojik API — free, no key.
  */
 
-async function fetchMix(emoji1, emoji2) {
+// API re-verify (2026-12-18): emojik answered 200 PNG. The zkFca
+// fetch path has no socket timeout, so the download is
+// deadline-wrapped — a hung socket must never hang the command.
+function withTimeout(promise, ms = 30000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Emojimix server response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function fetchMix(emoji1, emoji2, deps = {}) {
   const url = `https://emojik.vercel.app/s/${encodeURIComponent(emoji1)}_${encodeURIComponent(emoji2)}?size=256`;
-  const buffer = await httpGetBuffer(url);
+  const getBuffer = deps.httpGetBuffer || httpGetBuffer;
+  const buffer = await withTimeout(getBuffer(url, { timeoutMs: deps.timeoutMs ?? 8000 }), deps.timeoutMs ?? 8000);
   if (!buffer || buffer.length < 100) return null;
   return buffer;
 }
@@ -37,10 +54,13 @@ module.exports = {
 
     const tmpFiles = [];
     try {
+      // v2.9.9: both mix directions fetch in parallel.
+      const [mix1, mix2] = await Promise.all([
+        fetchMix(emoji1, emoji2).catch(() => null),
+        fetchMix(emoji2, emoji1).catch(() => null)
+      ]);
       const buffers = [];
-      const mix1 = await fetchMix(emoji1, emoji2).catch(() => null);
       if (mix1) buffers.push(mix1);
-      const mix2 = await fetchMix(emoji2, emoji1).catch(() => null);
       if (mix2 && (!mix1 || !mix2.equals(mix1))) buffers.push(mix2);
 
       if (!buffers.length) {
@@ -65,5 +85,7 @@ module.exports = {
     } finally {
       for (const p of tmpFiles) await fs.remove(p).catch(() => {});
     }
-  }
+  },
+
+  _test: { fetchMix, withTimeout }
 };

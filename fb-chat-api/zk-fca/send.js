@@ -15,13 +15,9 @@
  * by id. Text effects go through ../src/zkTextEffects: the MQTT
  * and HTTP payloads carry text_effect_id plus the captured
  * power-up fields (power_up_style + metadata_dataclass.power_up)
- * for the verified ids 1-4. Avatar effects (v2.9.5) have no
- * numeric id — a real one is a transparent animated WebP
- * attachment composited on-device by Messenger, so ZK FCA
- * composites it locally (../src/zkAvatarEffect) and sends it
- * with send_type 9 / source 65556 on MQTT (attachment + empty
- * body on HTTP); the verified text effect is only a fallback
- * when the avatar send itself fails.
+ * for the verified ids 1-4. Avatar effects were removed in
+ * v2.9.7 (simple + fast): avatar_* names resolve to no
+ * effect and send plain.
  *
  * All public methods use the callback/promise duality: pass a
  * callback or await the returned promise.
@@ -31,7 +27,6 @@ const fs = require("fs");
 const path = require("path");
 const zkErrors = require("../src/zkErrors");
 const { getTextEffectId, getEffectInfo, getPowerUpFields, resolveEffectInfo } = require("../src/zkTextEffects");
-const zkAvatarEffect = require("../src/zkAvatarEffect");
 
 const SEND_URL = "https://www.facebook.com/messaging/send/";
 const UPLOAD_URL = "https://www.facebook.com/ajax/mercury/upload.php?__a=1";
@@ -417,14 +412,12 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       const validation = zkErrors.validateAttachments(attachments);
       if (!validation.ok) throw validationError(validation.error);
     }
-    const earlyEffectInfo = getEffectInfo(out);
     const hasContent =
       out.body.trim() !== "" ||
       attachments.length > 0 ||
       (out.sticker != null && String(out.sticker) !== "") ||
       (out.emoji != null && String(out.emoji) !== "") ||
       out.location != null ||
-      (earlyEffectInfo && earlyEffectInfo.kind === "avatar") ||
       (out.url != null && String(out.url) !== "");
     if (!hasContent) {
       throw validationError("Message should have a body, attachment, sticker or emoji");
@@ -432,19 +425,9 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     out.mentionsList = normalizeMentionsForSend(out, out.body);
     out.textEffectId = getTextEffectId(out);
     out.effectInfo = getEffectInfo(out);
-    // ZK v2.9.5 avatar effects: no numeric wire id exists —
-    // the send paths composite an animated WebP (bot avatar
-    // + style animation + text bubble) via zkAvatarEffect
-    // and send it as the attachment. An explicit attachment
-    // from the caller always wins (the effect then cannot
-    // apply and the attachment sends plain). The body is
-    // the bubble text; an empty body falls back to the
-    // style emoji so the bubble is never blank.
+    // v2.9.7: avatar effects removed — avatarEffect stays
+    // null; avatar_* names resolve to no effect (plain send).
     out.avatarEffect = null;
-    if (out.effectInfo && out.effectInfo.kind === "avatar" && !attachments.length) {
-      out.avatarEffect = { name: out.effectInfo.name, style: out.effectInfo.style };
-      if (!out.body) out.body = out.effectInfo.emoji || "";
-    }
     return out;
   }
 
@@ -663,59 +646,13 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     } catch (_) { /* logging must never break a send */ }
   }
 
-  function botUserID() {
-    try {
-      if (session && typeof session.getCurrentUserID === "function")
-        return String(session.getCurrentUserID() || "");
-    } catch (_) { /* fall through */ }
-    return session && session.userID ? String(session.userID) : "";
-  }
-
-  // Composite the avatar-effect WebP for a normalized message.
-  // Returns the builder result ({buffer, truncated, ...}) or
-  // null when compositing is unavailable/fails — send paths
-  // then use the verified text-effect fallback.
-  async function prepareAvatarWebp(msg) {
-    const builder =
-      (deps && typeof deps.buildAvatarEffect === "function" && deps.buildAvatarEffect) ||
-      zkAvatarEffect.buildAvatarEffectWebp;
-    const fetchAvatar =
-      (deps && typeof deps.fetchAvatarBuffer === "function" && deps.fetchAvatarBuffer) ||
-      zkAvatarEffect.fetchAvatarBuffer;
-    let avatarBuffer = null;
-    try {
-      avatarBuffer = await fetchAvatar(botUserID(), {
-        fetchImpl: (deps && deps.fetchImpl) || undefined
-      });
-    } catch (_) {
-      avatarBuffer = null;
-    }
-    try {
-      return await builder({
-        effect: msg.avatarEffect.name,
-        style: msg.avatarEffect.style,
-        text: msg.body,
-        avatarBuffer,
-        userID: botUserID(),
-        deps: { fetchImpl: (deps && deps.fetchImpl) || undefined }
-      });
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function avatarFallbackEffectId(msg) {
-    const info = (msg && msg.effectInfo) || resolveEffectInfo(msg && msg.avatarEffect && msg.avatarEffect.name);
-    return info && info.fallbackId ? String(info.fallbackId) : null;
-  }
-
   // Verified text-effect wire fields: text_effect_id plus the
   // captured power-up pair (numeric power_up_style and the
   // named metadata_dataclass.power_up.power_up_style) for
   // ids 1-4. Unverified candidates (magic/seasonal) keep
   // text_effect_id only — no invented power-up fields. The
   // power-up lookup keys off textEffectId (not effectInfo)
-  // so a seasonal/avatar fallback retry — whose effectInfo
+  // so a seasonal fallback retry — whose effectInfo
   // still names the candidate — gets the fallback's fields.
   function applyTextEffectToPayload(payload, msg) {
     if (!msg.textEffectId) return;
@@ -757,44 +694,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       send_type: 1,
       is_group_thread: isSingleUser !== true
     };
-    // v2.9.5 avatar effect: composite + upload the animated
-    // WebP and send it the way Messenger does (send_type 9,
-    // source 65556, empty body — the text lives in the
-    // bubble). If the bubble had to truncate, the full text
-    // stays as the body so nothing is lost. Compositing
-    // failure degrades to the verified text effect.
-    let avatarSent = false;
-    if (msg.avatarEffect) {
-      const built = await prepareAvatarWebp(msg);
-      if (built && built.buffer) {
-        const up = await uploadAttachmentImpl({
-          buffer: built.buffer,
-          filename: "zk-avatar-effect.webp",
-          contentType: "image/webp"
-        });
-        uploaded.push(up);
-        // Field names/types aligned with fca-nx's LS
-        // label-46 send task (v2.9.6 cross-check):
-        // numeric send_type/source, attachment_fbids as
-        // string ids, empty body unless truncated.
-        payload.send_type = 9;
-        payload.source = 65556;
-        payload.sync_group = 1;
-        payload.body = built.truncated ? msg.body : "";
-        payload.attachment_fbids = uploaded.map((u) => String(u.id));
-        avatarSent = true;
-        logEffectSend(
-          `[ZK Send] via=mqtt effect=${msg.avatarEffect.name} wire=animated-webp send_type=9 bytes=${built.buffer.length} truncated=${Boolean(built.truncated)} (ZK Bot)`
-        );
-      } else {
-        const fallbackId = avatarFallbackEffectId(msg);
-        logEffectSend(
-          `[ZK Send] via=mqtt effect=${msg.avatarEffect.name} wire=animated-webp FAILED — verified text fallback wireId=${fallbackId} (ZK Bot)`
-        );
-        if (fallbackId) msg = { ...msg, textEffectId: fallbackId, effectInfo: resolveEffectInfo(fallbackId) };
-      }
-    }
-    if (!avatarSent) applyTextEffectToPayload(payload, msg);
+    applyTextEffectToPayload(payload, msg);
     if (msg.sticker != null && String(msg.sticker) !== "") {
       payload.sticker_id = String(msg.sticker);
     }
@@ -846,35 +746,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
 
   async function sendViaHttp(msg, threadID, replyToMessage, isSingleUser) {
     const uploaded = await uploadAll(msg.attachment);
-    // v2.9.5 avatar effect over HTTP: same composited WebP
-    // as an image attachment with an empty body (full text
-    // kept as body only when the bubble truncated).
-    // Compositing failure degrades to the verified text
-    // effect below.
-    let avatarSent = false;
-    let formBody = msg.body;
-    if (msg.avatarEffect) {
-      const built = await prepareAvatarWebp(msg);
-      if (built && built.buffer) {
-        const up = await uploadAttachmentImpl({
-          buffer: built.buffer,
-          filename: "zk-avatar-effect.webp",
-          contentType: "image/webp"
-        });
-        uploaded.push(up);
-        formBody = built.truncated ? msg.body : "";
-        avatarSent = true;
-        logEffectSend(
-          `[ZK Send] via=http effect=${msg.avatarEffect.name} wire=animated-webp send_type=9 bytes=${built.buffer.length} truncated=${Boolean(built.truncated)} (ZK Bot)`
-        );
-      } else {
-        const fallbackId = avatarFallbackEffectId(msg);
-        logEffectSend(
-          `[ZK Send] via=http effect=${msg.avatarEffect.name} wire=animated-webp FAILED — verified text fallback wireId=${fallbackId} (ZK Bot)`
-        );
-        if (fallbackId) msg = { ...msg, textEffectId: fallbackId, effectInfo: resolveEffectInfo(fallbackId) };
-      }
-    }
+    const formBody = msg.body;
     const offlineId = generateOfflineThreadingId();
     const form = commonForm({
       client: "mercury",
@@ -889,12 +761,11 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     });
     if (isSingleUser === true) form.other_user_fbid = threadID;
     else form.thread_fbid = threadID;
-    if (avatarSent) form.send_type = "9";
 
     if (msg.sticker != null && String(msg.sticker) !== "") {
       form.sticker_id = String(msg.sticker);
     }
-    if (!avatarSent) applyTextEffectToForm(form, msg);
+    applyTextEffectToForm(form, msg);
     const replyId = replyToMessage || msg.replyToMessage || msg.repliedToMessageId;
     if (replyId) form.replied_to_message_id = String(replyId);
     const emojiSize = emojiSizeValue(msg);
@@ -941,7 +812,6 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       const cls = (err && err.zkErrorClass) || null;
       const retryable =
         info &&
-        info.kind !== "avatar" &&
         info.verified === false &&
         info.fallbackId &&
         String(info.fallbackId) !== String(normalized.textEffectId) &&
@@ -954,56 +824,17 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     }
   }
 
-  // ZK v2.9.5: if the true avatar send (WebP upload/publish)
-  // fails, retry ONCE as the verified text effect so the
-  // message still lands with an animation. Auth/checkpoint/
-  // rate-limit failures never retry, and neither does an ack
-  // timeout (the avatar message may already have landed —
-  // retrying would duplicate it).
-  async function withAvatarFallback(normalized, attempt) {
-    try {
-      return await attempt(normalized);
-    } catch (err) {
-      const cls = (err && err.zkErrorClass) || null;
-      const text = String((err && (err.error || err.message)) || err || "");
-      const ackTimeout = /ack/i.test(text) && /timed out|timeout/i.test(text);
-      const fallbackId = normalized && normalized.avatarEffect ? avatarFallbackEffectId(normalized) : null;
-      const retryable =
-        normalized &&
-        normalized.avatarEffect &&
-        fallbackId &&
-        !ackTimeout &&
-        cls !== "auth" &&
-        cls !== "checkpoint" &&
-        cls !== "rate-limit";
-      if (!retryable) throw err;
-      logEffectSend(
-        `[ZK Send] effect=${normalized.avatarEffect.name} wire=animated-webp send failed class=${cls || "unknown"} — verified text fallback wireId=${fallbackId} (ZK Bot)`
-      );
-      const retryMsg = {
-        ...normalized,
-        avatarEffect: null,
-        textEffectId: fallbackId,
-        effectInfo: resolveEffectInfo(fallbackId),
-        body: normalized.body || (normalized.effectInfo && normalized.effectInfo.emoji) || ""
-      };
-      return attempt(retryMsg);
-    }
-  }
-
   function sendMessage(msg, threadID, callback, replyToMessage, isSingleUser) {
     const promise = (async () => {
       const tid = assertThreadID(threadID);
       const normalized = normalizeMessage(msg);
-      return withAvatarFallback(normalized, (m) =>
-        withSeasonalFallback(m, async (mm) => {
-          const mqtt = mqttOf();
-          if (mqtt && mqttConnected(mqtt)) {
-            return sendViaMqtt(mm, tid, replyToMessage, isSingleUser);
-          }
-          return sendViaHttp(mm, tid, replyToMessage, isSingleUser);
-        })
-      );
+      return withSeasonalFallback(normalized, async (mm) => {
+        const mqtt = mqttOf();
+        if (mqtt && mqttConnected(mqtt)) {
+          return sendViaMqtt(mm, tid, replyToMessage, isSingleUser);
+        }
+        return sendViaHttp(mm, tid, replyToMessage, isSingleUser);
+      });
     })().catch((e) => { throw classifiedError(e); });
     return dual(promise, callback);
   }
@@ -1012,9 +843,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     const promise = (async () => {
       const tid = assertThreadID(threadID);
       const normalized = normalizeMessage(msg);
-      return withAvatarFallback(normalized, (m) =>
-        withSeasonalFallback(m, (mm) => sendViaHttp(mm, tid, replyToMessage, isSingleUser))
-      );
+      return withSeasonalFallback(normalized, (mm) => sendViaHttp(mm, tid, replyToMessage, isSingleUser));
     })().catch((e) => { throw classifiedError(e); });
     return dual(promise, callback);
   }

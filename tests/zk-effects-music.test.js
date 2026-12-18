@@ -38,11 +38,10 @@ const baseEvent = () => ({
 
 // ---------- effect catalog ----------
 
-test("effect catalog resolves all 14 v2.8.0 effects plus aliases", () => {
+test("effect catalog resolves text + seasonal effects plus aliases (avatar removed v2.9.7)", () => {
   const names = [
     "love", "gift_wrap", "fire", "celebration", "magic",
-    "halloween", "nom_nom_dash", "new_years", "valentines_day", "anti_valentines",
-    "avatar_love", "avatar_anger", "avatar_laugh", "avatar_cry"
+    "halloween", "nom_nom_dash", "new_years", "valentines_day", "anti_valentines"
   ];
   for (const name of names) {
     const info = zkTextEffects.resolveEffectInfo(name);
@@ -55,9 +54,13 @@ test("effect catalog resolves all 14 v2.8.0 effects plus aliases", () => {
   assert.equal(zkTextEffects.resolveEffectInfo("sparkles").name, "magic");
   assert.equal(zkTextEffects.resolveEffectInfo("nope"), null);
   assert.equal(zkTextEffects.resolveEffectInfo(""), null);
+  // v2.9.7: avatar effects removed from the catalog.
+  for (const name of ["avatar_love", "avatar_anger", "avatar_laugh", "avatar_cry"]) {
+    assert.equal(zkTextEffects.resolveEffectInfo(name), null, `${name} must not resolve`);
+  }
 });
 
-test("power-up ids 1-4 verified (celebration=3, fire=4); magic/seasonal unverified; avatar is WebP", () => {
+test("power-up ids 1-4 verified (celebration=3, fire=4); magic/seasonal unverified; avatar removed", () => {
   // v2.9.5: ids from the captured message_powerup_data enum
   // (mautrix/facebook) = Nexus-FCA's live-verified list.
   assert.equal(zkTextEffects.getTextEffectId({ effect: "love" }), "1");
@@ -70,17 +73,10 @@ test("power-up ids 1-4 verified (celebration=3, fire=4); magic/seasonal unverifi
   const seasonal = zkTextEffects.resolveEffectInfo("halloween");
   assert.equal(seasonal.verified, false);
   assert.equal(seasonal.fallbackId, "4", "halloween degrades to fire=4");
-  const avatar = zkTextEffects.resolveEffectInfo("avatar_love");
-  assert.equal(avatar.kind, "avatar");
-  assert.equal(avatar.id, null, "no numeric avatar wire id exists");
-  assert.equal(avatar.mechanism, "animated-webp");
-  assert.equal(avatar.sendType, 9);
-  assert.equal(avatar.source, 65556);
-  assert.equal(avatar.style, "love");
-  // getTextEffectId still surfaces the verified fallback id
-  // (used ONLY when the true avatar send fails).
-  assert.equal(zkTextEffects.getTextEffectId({ effect: "avatar_love" }), "1");
-  assert.equal(zkTextEffects.getTextEffectId({ effect: "avatar_anger" }), "4");
+  // v2.9.7: avatar effects removed — no id, no resolution.
+  assert.equal(zkTextEffects.resolveEffectInfo("avatar_love"), null);
+  assert.equal(zkTextEffects.getTextEffectId({ effect: "avatar_love" }), null);
+  assert.equal(zkTextEffects.getTextEffectId({ effect: "avatar_anger" }), null);
   assert.equal(zkTextEffects.getTextEffectId({ effect: "unknown-effect" }), null);
   assert.equal(zkTextEffects.getTextEffectId({ body: "hi" }), null);
   // Power-up wire fields exist only for captured ids 1-4.
@@ -94,12 +90,13 @@ test("power-up ids 1-4 verified (celebration=3, fire=4); magic/seasonal unverifi
   assert.equal(zkTextEffects.getPowerUpFields("avatar_laugh"), null);
 });
 
-test("random effect helpers stay in their pools", () => {
+test("random effect helpers stay in their pools; avatar helpers return null (v2.9.7)", () => {
   assert.equal(zkTextEffects.randomTextEffect(() => 0).kind, "text");
-  assert.equal(zkTextEffects.randomAvatarEffect(() => 0).kind, "avatar");
-  assert.equal(zkFca.randomAvatarEffect(() => 0.99).kind, "avatar");
-  assert.equal(zkFca.resolveEffect("avatar_cry").kind, "avatar");
-  assert.equal(zkFca.EFFECT_LIST.length, 14);
+  assert.equal(zkTextEffects.randomAvatarEffect(() => 0), null);
+  assert.equal(zkFca.randomAvatarEffect(() => 0.99), null);
+  assert.equal(zkFca.resolveEffect("avatar_cry"), null);
+  assert.equal(zkFca.EFFECT_LIST.length, 10);
+  assert.ok(zkFca.EFFECT_LIST.every((e) => e.kind !== "avatar"), "no avatar entries in the list");
 });
 
 test("withReactionFeedback sets hourglass then check, cross on failure", async () => {
@@ -119,7 +116,7 @@ test("withReactionFeedback sets hourglass then check, cross on failure", async (
   assert.deepEqual(reactions, ["⏳", "❌"]);
 });
 
-test("sendWithEffect avatar on legacy/unknown engine degrades to avatar image + fallback id", async () => {
+test("sendWithEffect with an avatar effect name sends plain (v2.9.7 defensive)", async () => {
   const captured = [];
   const message = mockMessage(captured, []);
   const api = { getCurrentUserID: () => "4242" };
@@ -127,13 +124,14 @@ test("sendWithEffect avatar on legacy/unknown engine degrades to avatar image + 
     api,
     message,
     event: baseEvent(),
-    body: "",
+    body: "hahaha",
     effect: "avatar_laugh"
   });
   assert.equal(captured.length, 1);
-  assert.equal(captured[0].effect, "avatar_laugh");
-  assert.match(String(captured[0].attachment), /graph\.facebook\.com\/4242\/picture/);
-  assert.equal(captured[0].body, "😂");
+  assert.equal(captured[0].effect, undefined, "avatar effects removed: plain send");
+  assert.equal(captured[0].attachment, undefined, "no avatar picture attached");
+  assert.equal(captured[0].text_effect_id, undefined);
+  assert.equal(captured[0].body, "hahaha");
 });
 
 // ---------- ZK FCA sender: seasonal fallback + avatar shape ----------
@@ -175,7 +173,7 @@ test("ZK sender retries unverified seasonal effect with fallback id", async () =
   assert.equal(forms[1].metadata_dataclass, JSON.stringify({ power_up: { power_up_style: "FIRE" } }));
 });
 
-test("ZK sender avatar effect uploads composited WebP with send_type 9, no text effect id (v2.9.5)", async () => {
+test("ZK sender avatar effect name sends plain, no upload (v2.9.7)", async () => {
   const forms = [];
   const uploads = [];
   const http = {
@@ -188,46 +186,13 @@ test("ZK sender avatar effect uploads composited WebP with send_type 9, no text 
       return { status: 200, body: JSON.stringify({ payload: { message_id: "mid.2" } }) };
     }
   };
-  const logs = [];
-  const sender = createSender(fakeSession(), http, null, () => null, {
-    log: { info: (...a) => logs.push(a.join(" ")) },
-    fetchAvatarBuffer: async () => null,
-    buildAvatarEffect: async ({ effect }) => ({
-      buffer: Buffer.from("RIFF....WEBP-fake"),
-      truncated: false,
-      effect
-    })
-  });
+  const sender = createSender(fakeSession(), http, null, () => null, {});
   const result = await sender.sendMessage({ body: "love you", effect: "avatar_love" }, "t1");
   assert.equal(result.messageID, "mid.2");
-  assert.equal(uploads.length, 1);
-  assert.equal(uploads[0].filename, "zk-avatar-effect.webp");
-  assert.equal(uploads[0].contentType, "image/webp");
-  assert.equal(forms[0]["image_ids[0]"], "img9");
-  assert.equal(forms[0].send_type, "9");
-  assert.equal(forms[0].body, "", "empty body: text lives in the bubble");
-  assert.equal(forms[0].text_effect_id, undefined, "avatar effects have no numeric wire id");
-  assert.ok(logs.some((l) => l.includes("effect=avatar_love") && l.includes("wire=animated-webp") && l.includes("send_type=9")));
-});
-
-test("ZK sender avatar compositing failure falls back to verified text effect (v2.9.5)", async () => {
-  const forms = [];
-  const http = {
-    postForm: async (url, form) => {
-      forms.push({ ...form });
-      return { status: 200, body: JSON.stringify({ payload: { message_id: "mid.2b" } }) };
-    }
-  };
-  const sender = createSender(fakeSession(), http, null, () => null, {
-    log: { info: () => {} },
-    fetchAvatarBuffer: async () => null,
-    buildAvatarEffect: async () => null
-  });
-  const result = await sender.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "t1");
-  assert.equal(result.messageID, "mid.2b");
-  assert.equal(forms[0].text_effect_id, "3", "avatar_laugh fallback is celebration=3");
-  assert.equal(forms[0].power_up_style, "3");
-  assert.equal(forms[0].body, "hahaha");
+  assert.equal(uploads.length, 0, "no WebP compositing/upload for removed avatar effects");
+  assert.equal(forms[0].body, "love you");
+  assert.equal(forms[0].text_effect_id, undefined);
+  assert.equal(forms[0].send_type, undefined);
 });
 
 test("ZK sender unknown effect sends plain, never fails", async () => {
@@ -261,46 +226,31 @@ function fakeRawApi(captured) {
   };
 }
 
-test("zkEngine zk: avatar effect keeps name only, no numeric id (v2.9.5)", async () => {
+test("zkEngine zk: avatar effect name sends plain (v2.9.7)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   zkEngine.adaptApi(api, {}, "zk");
   await api.sendMessage({ body: "hi", effect: "avatar_anger" }, "t1");
-  assert.equal(captured[0].effect, "avatar_anger");
-  assert.equal(captured[0].text_effect_id, undefined, "ZK FCA composites the WebP; no wire id exists");
+  assert.equal(captured[0].effect, undefined, "avatar effects removed: no effect name rides along");
+  assert.equal(captured[0].text_effect_id, undefined);
   assert.equal(captured[0].text_effect_ids, undefined);
+  assert.equal(captured[0].body, "hi");
 });
 
-test("zkEngine nx: avatar routes to WebP attachment, seasonal degrades, magic plain (v2.9.5)", async () => {
+test("zkEngine nx: avatar name sends plain, seasonal degrades, magic plain (v2.9.7)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  zkEngine.adaptApi(api, {
-    buildAvatarEffect: async ({ effect }) => ({
-      buffer: Buffer.concat([Buffer.from("RIFF", "ascii"), Buffer.from([8, 0, 0, 0]), Buffer.from("WEBP-fake", "ascii")]),
-      truncated: false,
-      effect
-    }),
-    fetchAvatarBuffer: async () => null
-  }, "nx");
-  // fca-nx's AVATAR_* wire ids 1000-1003 are unverified and did
-  // not animate live — avatar effects send the composited
-  // animated WebP as the attachment instead.
+  zkEngine.adaptApi(api, {}, "nx");
   await api.sendMessage({ body: "hi", effect: "avatar_love" }, "t1");
-  assert.equal(captured[0].effect, undefined);
-  assert.ok(captured[0].attachment && typeof captured[0].attachment.pipe === "function", "WebP stream attached");
-  captured[0].attachment.resume();
-  assert.equal(captured[0].body, "");
+  assert.equal(captured[0].effect, undefined, "avatar effects removed: plain send");
+  assert.equal(captured[0].attachment, undefined, "no composited WebP attachment");
+  assert.equal(captured[0].body, "hi");
   await api.sendMessage({ body: "hi", effect: "halloween" }, "t1");
   assert.equal(captured[1].effect, "FIRE");
   await api.sendMessage({ body: "hi", effect: "magic" }, "t1");
   assert.equal(captured[2].effect, undefined);
   assert.deepEqual(zkEngine.NX_WIRE_IDS, { LOVE: 1, GIFT_WRAP: 2, CELEBRATION: 3, FIRE: 4 });
-  assert.deepEqual(zkEngine.NX_AVATAR_FALLBACK, {
-    avatar_love: "LOVE",
-    avatar_anger: "FIRE",
-    avatar_laugh: "CELEBRATION",
-    avatar_cry: "CELEBRATION"
-  });
+  assert.equal(zkEngine.NX_AVATAR_FALLBACK, undefined, "avatar fallback map removed");
 });
 
 // ---------- music engine ----------
@@ -369,36 +319,43 @@ test("sendMusicSticker falls back to cover + preview when native send fails", as
   const sender = {
     sendMessage: async (form, threadID) => {
       sent.push({ form, threadID });
+      if (form.sticker) throw new Error("native sticker rejected");
       return { messageID: "fb1", threadID };
     }
   };
-  const http = {
-    postForm: async () => {
-      throw new Error("native sticker rejected");
-    }
-  };
-  const music = musicEngine.createMusic(fakeSession(), http, null, sender, {});
+  const music = musicEngine.createMusic(fakeSession(), null, null, sender, {});
   const result = await music.sendMusicSticker(
     { fbMusicId: "fb9", title: "FB Song", artist: "FB Artist", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
     "t1"
   );
   assert.equal(result.via, "fallback");
-  assert.deepEqual(sent[0].form.attachment, ["https://img.example/c.jpg", "https://audio.example/p.m4a"]);
-  assert.match(sent[0].form.body, /FB Song/);
+  assert.equal(sent[0].form.sticker, "fb9", "native sticker attempted first");
+  assert.deepEqual(sent[1].form.attachment, ["https://img.example/c.jpg", "https://audio.example/p.m4a"]);
+  assert.match(sent[1].form.body, /FB Song/);
+  assert.match(sent[1].form.body, /FB Artist/);
+  assert.match(sent[1].form.body, /▶️ preview/);
 });
 
 test("sendMusicSticker native success reports music-sticker via", async () => {
-  const http = {
-    postForm: async () => ({ status: 200, json: () => ({ payload: {} }) })
+  const sent = [];
+  const sender = {
+    OldMessage: async (form, threadID) => {
+      sent.push({ form, threadID });
+      return { messageID: "st1", threadID };
+    },
+    sendMessage: async () => {
+      throw new Error("fallback must not run after native success");
+    }
   };
-  const music = musicEngine.createMusic(fakeSession(), http, null, null, {});
+  const music = musicEngine.createMusic(fakeSession(), null, null, sender, {});
   const result = await music.sendMusicSticker({ fbMusicId: "fb9", title: "S", artist: "A" }, "t1");
   assert.equal(result.via, "music-sticker");
+  assert.equal(sent[0].form.sticker, "fb9");
 });
 
 // ---------- commands ----------
 
-test("effect command list shows every effect; avatar works without body", async () => {
+test("effect command list shows text effects only; avatar_* gets list + removed note", async () => {
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -407,18 +364,22 @@ test("effect command list shows every effect; avatar works without body", async 
   const listText = String(captured[0]);
   for (const name of effectCmd._test.EFFECT_NAMES) assert.ok(listText.includes(name), `list missing ${name}`);
 
+  assert.ok(!listText.includes("avatar_love"), "list has no avatar entries");
+  assert.ok(!listText.includes("Avatar effects"), "list has no avatar section");
+
   captured.length = 0;
   reactions.length = 0;
   await effectCmd.onStart({ args: ["avatar_love"], message, event: baseEvent(), api });
-  assert.equal(captured[0].effect, "avatar_love");
-  assert.deepEqual(reactions, ["⏳", "✅"]);
+  assert.match(String(captured[0]), /Avatar effects ekhon nai/, "avatar_* replies with the removed note");
+  assert.match(String(captured[0]), /love/, "reply still lists the text effects");
+  assert.equal(captured[0].effect, undefined, "no effect send for avatar_*");
 
   captured.length = 0;
   await effectCmd.onStart({ args: ["bogus", "hi"], message, event: baseEvent(), api });
   assert.match(String(captured[0]), /kono effect nai/);
 });
 
-test("uptime replies with a random avatar effect + reaction feedback", async () => {
+test("uptime replies plain (no effect) + reaction feedback", async () => {
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -431,14 +392,14 @@ test("uptime replies with a random avatar effect + reaction feedback", async () 
     threadsData: { getAll: async () => [{}] }
   });
   assert.equal(captured.length, 1);
-  assert.match(String(captured[0].effect), /^avatar_/);
-  assert.match(String(captured[0].body), /^┌───── ⏱️ UPTIME ⬤/);
-  assert.match(String(captured[0].body), /│ 👥 Users: 2/);
-  assert.match(String(captured[0].body), /│ 💬 Threads: 1/);
+  assert.equal(typeof captured[0] === "object" ? captured[0].effect : undefined, undefined, "uptime sends no effect");
+  assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /^┌───── ⏱️ UPTIME ⬤/);
+  assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /│ 👥 Users: 2/);
+  assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /│ 💬 Threads: 1/);
   assert.deepEqual(reactions, ["⏳", "✅"]);
 });
 
-test("prefix replies use a random text effect; NTKhang author kept", async () => {
+test("prefix replies are plain text; NTKhang author kept", async () => {
   assert.equal(prefixCmd.config.author, "NTKhang");
   const captured = [];
   const message = mockMessage(captured, []);
@@ -449,8 +410,8 @@ test("prefix replies use a random text effect; NTKhang author kept", async () =>
   const onChat = await prefixCmd.onChat({ event: { ...baseEvent(), body: "prefix" }, message, getLang, api });
   await onChat();
   assert.equal(captured.length, 1);
-  assert.ok(["love", "gift_wrap", "fire", "celebration", "magic"].includes(captured[0].effect));
-  assert.match(String(captured[0].body), /myPrefix/);
+  assert.equal(typeof captured[0] === "object" ? captured[0].effect : undefined, undefined, "prefix replies carry no effect");
+  assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /myPrefix/);
 });
 
 test("music command: best match sends sticker with reaction feedback", async () => {
@@ -537,23 +498,31 @@ test("music command: hung search times out into an error reply, never silence (v
 });
 
 test("music command: failed sticker send falls back to caption reply (v2.9.1)", async () => {
-  const captured = [];
-  const reactions = [];
-  const message = mockMessage(captured, reactions);
-  const api = {
-    searchMusic: async () => ({
-      tracks: [{ id: "1", title: "Mehbooba", artist: "Singer", coverUrl: "https://x/c.jpg", previewUrl: "" }],
-      source: "itunes"
-    }),
-    sendMusicSticker: async () => {
-      const err = new Error("attachment upload failed");
-      err.zkErrorClass = "network";
-      throw err;
-    }
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("offline");
   };
-  await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-  assert.ok(captured.length >= 1, "caption reply sent");
-  assert.match(String(captured[0]), /Mehbooba/);
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    const api = {
+      searchMusic: async () => ({
+        tracks: [{ id: "1", title: "Mehbooba", artist: "Singer", coverUrl: "https://x/c.jpg", previewUrl: "" }],
+        source: "itunes"
+      }),
+      sendMusicSticker: async () => {
+        const err = new Error("attachment upload failed");
+        err.zkErrorClass = "network";
+        throw err;
+      }
+    };
+    await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
+    assert.ok(captured.length >= 1, "caption reply sent");
+    assert.match(String(captured[0]), /Mehbooba/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("music command: search failure still replies when the error box send fails once (v2.9.1)", async () => {

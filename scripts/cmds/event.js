@@ -10,9 +10,14 @@ function getDomain(url) {
 }
 
 // ZK Bot v2.2: fetch-first code download (axios fallback for old Node).
+// API re-verify (2026-12-18): the fetch path now carries the same
+// 30s deadline the axios fallback always had.
 async function fetchCodeText(url) {
 	if (typeof fetch === "function") {
-		const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" } });
+		const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout
+			? AbortSignal.timeout(30000)
+			: undefined;
+		const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" }, signal });
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		return await res.text();
 	}

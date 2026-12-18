@@ -521,7 +521,7 @@ test("hubble: resolveImage times out instead of stalling", async () => {
 test("hubble: network steps are time-boxed via zkWeb (source)", () => {
   const src = fs.readFileSync(path.join(FORK, "scripts/cmds/hubble.js"), "utf8");
   assert.ok(src.includes("timeoutMs: deps.timeoutMs ?? 8000"), "page fetch capped at 8s");
-  assert.ok(src.includes("timeoutMs: 15000"), "image download capped at 15s");
+  assert.ok(src.includes("timeoutMs: 10000"), "image download capped at 10s (v2.9.9 speed)");
   assert.ok(!src.includes("httpGetBuffer"), "old uncapped helpers gone");
   assert.ok(src.includes("Local fallback"), "text-only fallback kept");
 });

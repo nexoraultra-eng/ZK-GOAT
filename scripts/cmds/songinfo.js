@@ -14,11 +14,36 @@ const path = require("path");
 const { httpGetJson, httpGetBuffer } = require("./assets/zkFca.js");
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
-function withTimeout(promise, ms = 25000) {
+function withTimeout(promise, ms = 6000) {
   return Promise.race([
     promise,
     new Promise((_, reject) => setTimeout(() => reject(new Error("request timed out")), ms))
   ]);
+}
+
+// v2.9.9 speed: 10-minute search cache per query; cover art
+// fetch capped at 5s so a slow artwork host never delays the
+// info reply (text-only fallback already exists).
+const SONGINFO_CACHE_TTL_MS = 10 * 60 * 1000;
+const songinfoCache = new Map();
+
+async function searchSong(query, deps = {}) {
+  const getJson = deps.httpGetJson || httpGetJson;
+  const now = deps.now || Date.now;
+  const cacheOn = deps.useCache === true || !deps.httpGetJson;
+  const key = String(query || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (cacheOn) {
+    const hit = songinfoCache.get(key);
+    if (hit && hit.expiresAt > now()) return hit.data;
+  }
+  const data = await withTimeout(getJson("https://itunes.apple.com/search", {
+    term: query,
+    media: "music",
+    entity: "song",
+    limit: 5
+  }, { timeoutMs: deps.timeoutMs ?? 6000 }), deps.timeoutMs ?? 6000);
+  if (cacheOn) songinfoCache.set(key, { data, expiresAt: now() + SONGINFO_CACHE_TTL_MS });
+  return data;
 }
 
 function fmtDuration(ms) {
@@ -62,12 +87,7 @@ module.exports = {
     if (!query) return message.reply(simpleBox("Song Info", ["Gaan er naam dao:", "/songinfo Tumi Robe Nirobe"], "🎧"));
 
     try {
-      const data = await withTimeout(httpGetJson("https://itunes.apple.com/search", {
-        term: query,
-        media: "music",
-        entity: "song",
-        limit: 5
-      }));
+      const data = await searchSong(query);
       const results = (data?.results || []).filter((r) => r.kind === "song" || r.wrapperType === "track");
       if (!results.length) return message.reply(simpleBox("Song Info", [`"${query}" diye kono gaan khuje pawa jayni.`], "❌"));
 
@@ -97,7 +117,7 @@ module.exports = {
       const artUrl = bigArtwork(song.artworkUrl100);
       if (artUrl) {
         try {
-          const buffer = await withTimeout(httpGetBuffer(artUrl), 20000);
+          const buffer = await withTimeout(httpGetBuffer(artUrl, { timeoutMs: 5000 }), 5000);
           const tmpDir = path.join(__dirname, "tmp");
           await fs.ensureDir(tmpDir);
           const tmpPath = path.join(tmpDir, `songinfo-${Date.now()}.jpg`);

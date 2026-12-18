@@ -30,7 +30,7 @@ function parseCategory(args = []) {
 async function fetchAnimeImage(category, deps = {}) {
   const data = await fetchJson(`https://nekos.best/api/v2/${encodeURIComponent(category)}`, {
     headers: { "User-Agent": APP_UA, Accept: "application/json" },
-    timeoutMs: 20000,
+    timeoutMs: deps.timeoutMs ?? 8000,
     label: "Anime image API",
     fetchImpl: deps.fetchImpl
   });
@@ -76,6 +76,7 @@ async function run(ctx, deps = {}) {
       file = await fetchImageToTemp(result.url, {
         prefix: "aniwallpaper",
         label: "Anime image download",
+        timeoutMs: deps.imageTimeoutMs ?? 10000,
         fetchImpl: deps.fetchImpl,
         headers: { "User-Agent": APP_UA }
       });

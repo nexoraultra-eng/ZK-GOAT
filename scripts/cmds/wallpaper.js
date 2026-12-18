@@ -52,6 +52,7 @@ async function run(ctx, deps = {}) {
     file = await fetchImageToTemp(wallpaperUrl(seed), {
       prefix: "wallpaper",
       label: "Wallpaper download",
+      timeoutMs: deps.imageTimeoutMs ?? 15000,
       fetchImpl: deps.fetchImpl
     });
     return await sendWithAttachments(message, formatCaption(seed, file.finalUrl), file.path, {

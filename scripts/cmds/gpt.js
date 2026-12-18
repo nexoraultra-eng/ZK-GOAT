@@ -18,41 +18,87 @@ if (!global.temp.zkGptHistory) global.temp.zkGptHistory = {};
 const using = global.temp.zkGptUsing;
 const history = global.temp.zkGptHistory;
 
-async function chatCompletion(messages) {
-  // 1) Google Gemini (free key from aistudio.google.com) — most reliable free option
-  if (GEMINI_KEY) {
-    try {
+// API re-verify (2026-12-18): the zkFca fetch-path helpers carry
+// no socket timeout, so every provider call is wrapped in a hard
+// deadline here — a hung AI socket must never hang the command.
+// Pollinations' anonymous tier (only model: openai-fast) also
+// intermittently answers HTTP 400 "Invalid model or alias" and
+// HTTP 402 at its 1-reply/45s free limit, then works again, so
+// transient failures retry once before the next provider runs.
+function withTimeout(promise, ms, label = "AI service") {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} response dite deri koreche (timeout ${Math.round(ms / 1000)}s)`);
+      err.code = "ZK_TIMEOUT";
+      reject(err);
+    }, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function sleepMs(ms, deps = {}) {
+  if (typeof deps.sleep === "function") return deps.sleep(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientAiError(err) {
+  const msg = String(err?.message || err || "");
+  return /HTTP\s+(400|402|408|429|5\d\d)|Invalid model or alias|Free limit|rate limit|timed?\s*out|timeout|fetch failed|network|socket/i.test(msg);
+}
+
+async function chatCompletion(messages, deps = {}) {
+  const postJson = deps.httpPostJson || httpPostJson;
+  const getText = deps.httpGetText || httpGetText;
+  const geminiKey = deps.geminiKey ?? GEMINI_KEY;
+  const openaiKey = deps.openaiKey ?? OPENAI_KEY;
+  const postTimeoutMs = deps.postTimeoutMs ?? 25000;
+  const getTimeoutMs = deps.getTimeoutMs ?? 20000;
+
+  // v2.9.9 speed: keyed providers race in parallel when both
+  // keys are set (first answer wins); with one key it is a
+  // single call. Timeouts tightened 40s -> 25s.
+  const keyedAttempts = [];
+  if (geminiKey) {
+    keyedAttempts.push(async () => {
       const systemText = messages.filter((m) => m.role === "system").map((m) => m.content).join(" ");
       const contents = messages
         .filter((m) => m.role !== "system")
         .map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
-      const data = await httpPostJson(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_KEY}`,
+      const data = await withTimeout(postJson(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
         {
           contents,
           ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
           generationConfig: { maxOutputTokens: 700 }
-        }
-      );
+        },
+        {},
+        { timeoutMs: postTimeoutMs }
+      ), postTimeoutMs, "Gemini");
       const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("");
-      if (text) return text;
-    } catch (_) {
-      // fall through to next provider
-    }
+      if (!text) throw new Error("Empty AI response");
+      return text;
+    });
   }
-
-  // 2) OpenAI (if key set)
-  if (OPENAI_KEY) {
-    try {
-      const data = await httpPostJson(
+  if (openaiKey) {
+    keyedAttempts.push(async () => {
+      const data = await withTimeout(postJson(
         "https://api.openai.com/v1/chat/completions",
         { model: "gpt-4o-mini", messages, max_tokens: 700 },
-        { Authorization: `Bearer ${OPENAI_KEY}` }
-      );
-      return data.choices[0].message.content;
-    } catch (_) {
-      // fall through to free provider
-    }
+        { Authorization: `Bearer ${openaiKey}` },
+        { timeoutMs: postTimeoutMs }
+      ), postTimeoutMs, "OpenAI");
+      const text = data?.choices?.[0]?.message?.content;
+      if (!text) throw new Error("Empty AI response");
+      return text;
+    });
+  }
+  if (keyedAttempts.length) {
+    const outcomes = await Promise.allSettled(keyedAttempts.map((fn) => fn()));
+    const winner = outcomes.find((o) => o.status === "fulfilled");
+    if (winner) return winner.value;
+    // fall through to free provider
   }
   // Pollinations free tier: system role majhe majhe model alias error dey,
   // tai system prompt ta first user message e merge kore pathao.
@@ -64,50 +110,98 @@ async function chatCompletion(messages) {
   }
   let lastErr;
   for (const model of ["openai-fast", "openai"]) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const data = await withTimeout(
+          postJson("https://text.pollinations.ai/openai", { model, messages: chatMessages }, {}, { timeoutMs: postTimeoutMs }),
+          postTimeoutMs, "Pollinations"
+        );
+        const content = data?.choices?.[0]?.message?.content;
+        if (content) return content;
+        throw new Error("Empty AI response");
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2 && isTransientAiError(err)) {
+          await sleepMs(deps.retryDelayMs ?? 2000, deps);
+          continue;
+        }
+        break;
+      }
+    }
+    await sleepMs(deps.retryDelayMs ?? 1500, deps);
+  }
+  // ZK Bot v2.2: Pollinations POST /openai model aliases intermittently
+  // return HTTP 400 "Invalid model or alias" (live-tested), and the
+  // anonymous tier rate-limits to ~1 reply/45s per network. The simple
+  // GET endpoint stays as the final free fallback (with one retry);
+  // its only anonymous model is openai-fast (live /models check
+  // 2026-12-18), so the GET fallback asks for it explicitly.
+  // For busy groups set GEMINI_API_KEY (free) — it is tried first above.
+  // Plain prompt = the user's own last words (pre-merge), so the
+  // plain-POST/GET fallbacks never carry the system text.
+  const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+  const prompt = lastUser.slice(0, 1500);
+  // API re-verify (2026-12-18): live matrix showed short plain user
+  // prompts answering 200 while the system-merged prompt hit the
+  // broken "classic" alias route (400) — so one plain POST with
+  // only the user's words runs before the GET fallback.
+  for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const data = await httpPostJson("https://text.pollinations.ai/openai", { model, messages: chatMessages });
+      const data = await withTimeout(
+        postJson("https://text.pollinations.ai/openai", {
+          model: "openai-fast",
+          messages: [{ role: "user", content: prompt }]
+        }, {}, { timeoutMs: postTimeoutMs }),
+        postTimeoutMs, "Pollinations"
+      );
       const content = data?.choices?.[0]?.message?.content;
       if (content) return content;
       throw new Error("Empty AI response");
     } catch (err) {
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 3000));
+      if (attempt < 2 && isTransientAiError(err)) {
+        await sleepMs(deps.retryDelayMs ?? 2000, deps);
+        continue;
+      }
+      break;
     }
   }
-  // ZK Bot v2.2: Pollinations POST /openai model aliases intermittently
-  // return HTTP 400 "Invalid model or alias" (live-tested), and the
-  // anonymous tier rate-limits to ~1 reply/45s per network. The simple
-  // GET endpoint with an explicit model stayed most reliable, so use it
-  // as the final free fallback (with one retry). For busy groups set
-  // GEMINI_API_KEY (free) — it is tried first above.
-  const lastUser = [...chatMessages].reverse().find((m) => m.role === "user")?.content || "";
-  const prompt = lastUser.slice(0, 1500);
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const text = await httpGetText(`https://text.pollinations.ai/${encodeURIComponent(prompt)}?model=openai`);
+      const text = await withTimeout(
+        getText(pollinationsGetUrl(prompt), { timeoutMs: getTimeoutMs }),
+        getTimeoutMs, "Pollinations"
+      );
       if (text && text.trim() && !/Free limit reached/i.test(text)) return text.trim();
       throw new Error("AI rate limit, ektu pore try koro");
     } catch (err) {
       lastErr = err;
-      if (attempt < 2) await new Promise((r) => setTimeout(r, 5000));
+      if (attempt < 2) await sleepMs(deps.retryDelayMs ?? 2500, deps);
     }
   }
   throw lastErr || new Error("AI service busy, ektu pore try koro");
 }
 
-async function generateImage(prompt) {
-  if (OPENAI_KEY) {
+function pollinationsGetUrl(prompt) {
+  return `https://text.pollinations.ai/${encodeURIComponent(prompt)}?model=openai-fast`;
+}
+
+async function generateImage(prompt, deps = {}) {
+  const postJson = deps.httpPostJson || httpPostJson;
+  const getBuffer = deps.httpGetBuffer || httpGetBuffer;
+  const openaiKey = deps.openaiKey ?? OPENAI_KEY;
+  if (openaiKey) {
     try {
-      const data = await httpPostJson(
+      const data = await withTimeout(postJson(
         "https://api.openai.com/v1/images/generations",
         { model: "dall-e-3", prompt, n: 1, size: "1024x1024" },
-        { Authorization: `Bearer ${OPENAI_KEY}` }
-      );
-      return await httpGetBuffer(data.data[0].url);
+        { Authorization: `Bearer ${openaiKey}` }
+      ), deps.postTimeoutMs ?? 60000, "OpenAI image");
+      return await withTimeout(getBuffer(data.data[0].url, { timeoutMs: deps.bufferTimeoutMs ?? 20000 }), deps.bufferTimeoutMs ?? 20000, "Image download");
     } catch (_) {}
   }
   const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&nologo=true`;
-  return await httpGetBuffer(url);
+  return await withTimeout(getBuffer(url, { timeoutMs: deps.bufferTimeoutMs ?? 60000 }), deps.bufferTimeoutMs ?? 60000, "Image banano");
 }
 
 module.exports = {
@@ -196,5 +290,7 @@ module.exports = {
     } finally {
       using[senderID] = false;
     }
-  }
+  },
+
+  _test: { chatCompletion, generateImage, pollinationsGetUrl, withTimeout, isTransientAiError }
 };

@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK Bot v2.4.0 — anti-suspension pacing helpers (by ZK Zihad).
+ * ZK Bot — anti-suspension pacing helpers (by ZK Zihad).
  *
  * Live context (2026-12-18): Facebook killed the bot session
  * mid-run (login_blocked, checkpoint on the credential path) after
@@ -16,17 +16,75 @@
  *     instead of hourly (each restart is a fresh getSeqId probe
  *     against Facebook)
  *
+ * Speed rework (v2.9.9): the user asked for SPEED first. The
+ * default jitter dropped from 200-800ms to 0-150ms, and fast
+ * local commands (uptime, prefix, help, ping, tid, uid, botinfo,
+ * admin/owner commands, calc, joke, quote, fact-local) skip the
+ * jitter entirely so they reply in ~1s. The handler marks the
+ * running command through an AsyncLocalStorage context
+ * (runWithCommand), so concurrent commands in different threads
+ * never leak each other's pacing. The ⏳ progress reaction for
+ * slow commands also fires from the handler the moment the
+ * command is accepted (see SLOW_COMMANDS / isSlowCommand).
+ *
  * Config (all optional, defaults in code — config.json does not
  * need editing):
  *   config.antiSuspend.humanDelay     false disables the jitter
+ *   config.antiSuspend.jitterMinMs    jitter floor override (ms)
+ *   config.antiSuspend.jitterMaxMs    jitter ceiling override (ms)
+ *   config.antiSuspend.fastCommands   extra command names that
+ *                                     skip the jitter entirely
  *   config.antiSuspend.mqttRestartMs  explicit MQTT restart
  *                                     interval override (ms)
  */
 
-const HUMAN_JITTER_MIN_MS = 200;
-const HUMAN_JITTER_MAX_MS = 800;
+const { AsyncLocalStorage } = require("async_hooks");
+
+const HUMAN_JITTER_MIN_MS = 0;
+const HUMAN_JITTER_MAX_MS = 150;
 const MQTT_RESTART_FLOOR_MS = 6 * 60 * 60 * 1000; // 6 hours
 const MQTT_RESTART_MIN_OVERRIDE_MS = 30 * 60 * 1000; // sanity floor for explicit override
+
+// Fast local commands: answered from memory/config, no network
+// wait. Jitter on these only makes the bot feel broken, so they
+// skip it entirely (v2.9.9 speed rework).
+const FAST_COMMANDS = new Set([
+	"uptime", "prefix", "help", "ping", "tid", "uid", "botinfo",
+	"admin", "owner", "calc", "joke", "quote", "fact",
+	"adminonly", "restart", "eval", "shell", "cmd", "pending",
+	"guard", "bump", "noprefix", "setprefix", "threadinfo",
+	"userinfo", "count", "rank", "top", "balance", "daily"
+]);
+
+// Slow commands: network/download work that can take seconds.
+// The handler fires the ⏳ reaction for these the moment the
+// command is accepted, so the user sees progress instantly
+// instead of waiting for the command's own feedback wiring.
+const SLOW_COMMANDS = new Set([
+	"sing", "song", "mp3", "video", "ytv", "mp4", "vid", "ytb",
+	"music", "weather", "define", "currency", "lyrics", "songinfo",
+	"pinterest", "anisearch", "tiktok", "translate", "gpt", "meme",
+	"wallpaper", "aniwallpaper", "qr", "emojimix", "avatar",
+	"hubble", "moon", "texttoimage", "appstore", "emojimean",
+	"sticker", "namaz", "quran", "anisearch", "image", "imagine"
+]);
+
+const commandContext = new AsyncLocalStorage();
+
+/**
+ * Run `fn` with `commandName` as the pacing context. The handler
+ * wraps command.onStart/onReply in this so humanJitterMs() knows
+ * which command is replying, even with concurrent commands.
+ */
+function runWithCommand(commandName, fn) {
+	return commandContext.run({ commandName: String(commandName || "").toLowerCase() }, fn);
+}
+
+/** Command name of the current pacing context, or null. */
+function currentCommand() {
+	const store = commandContext.getStore();
+	return store && store.commandName ? store.commandName : null;
+}
 
 function antiSuspendConfig(config) {
 	const cfg = config && typeof config === "object" ? config.antiSuspend : null;
@@ -38,17 +96,43 @@ function isHumanDelayEnabled(config) {
 	return antiSuspendConfig(config).humanDelay !== false;
 }
 
+function isFastCommand(commandName, config) {
+	const name = String(commandName || "").toLowerCase();
+	if (!name)
+		return false;
+	if (FAST_COMMANDS.has(name))
+		return true;
+	const extra = antiSuspendConfig(config).fastCommands;
+	return Array.isArray(extra) && extra.some((c) => String(c).toLowerCase() === name);
+}
+
+function isSlowCommand(commandName) {
+	return SLOW_COMMANDS.has(String(commandName || "").toLowerCase());
+}
+
 /**
- * Random jitter in [200, 800] ms. `randomFn` is injectable for
- * tests; returns 0 when human delay is disabled in config.
+ * Random jitter in [0, 150] ms by default (config-overridable).
+ * Returns 0 when human delay is disabled, and 0 for fast local
+ * commands so they reply immediately. `commandName` may be passed
+ * explicitly; otherwise the AsyncLocalStorage context set by the
+ * handler (runWithCommand) is used. `randomFn` is injectable for
+ * tests.
  */
-function humanJitterMs(config, randomFn) {
+function humanJitterMs(config, randomFn, commandName) {
 	if (!isHumanDelayEnabled(config))
 		return 0;
+	const name = commandName !== undefined ? commandName : currentCommand();
+	if (isFastCommand(name, config))
+		return 0;
+	const cfg = antiSuspendConfig(config);
+	const minCfg = Number(cfg.jitterMinMs);
+	const maxCfg = Number(cfg.jitterMaxMs);
+	const min = Number.isFinite(minCfg) && minCfg >= 0 ? minCfg : HUMAN_JITTER_MIN_MS;
+	const max = Number.isFinite(maxCfg) && maxCfg >= min ? maxCfg : HUMAN_JITTER_MAX_MS;
 	const rand = typeof randomFn === "function" ? randomFn : Math.random;
-	const span = HUMAN_JITTER_MAX_MS - HUMAN_JITTER_MIN_MS;
-	const value = HUMAN_JITTER_MIN_MS + Math.floor(rand() * (span + 1));
-	return Math.min(HUMAN_JITTER_MAX_MS, Math.max(HUMAN_JITTER_MIN_MS, value));
+	const span = max - min;
+	const value = min + Math.floor(rand() * (span + 1));
+	return Math.min(max, Math.max(min, value));
 }
 
 /**
@@ -89,6 +173,12 @@ module.exports = {
 	isHumanDelayEnabled,
 	humanJitterMs,
 	effectiveMqttRestartMs,
+	runWithCommand,
+	currentCommand,
+	isFastCommand,
+	isSlowCommand,
+	FAST_COMMANDS,
+	SLOW_COMMANDS,
 	HUMAN_JITTER_MIN_MS,
 	HUMAN_JITTER_MAX_MS,
 	MQTT_RESTART_FLOOR_MS,

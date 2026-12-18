@@ -5,8 +5,12 @@ const { errorBox } = require("./assets/zkBox.js");
 // ZK Bot v2.9.3 (audit fix): every network call is time-boxed so a
 // hung socket can never hang the command. Google/MyMemory often
 // 429 from datacenter IPs, so failures must fall through fast to
-// the Pollinations GET fallback, and every path must reply.
-const FETCH_TIMEOUT_MS = 9000;
+// the Pollinations AI fallback, and every path must reply.
+// API re-verify (2026-12-18): Google gtx answered 200 from the VM
+// but 429s from datacenter IPs; MyMemory's per-IP free quota was
+// exhausted (429); Pollinations' alias routing intermittently
+// 400s, so its POST fallback retries once before the GET fallback.
+const FETCH_TIMEOUT_MS = 6000;
 
 async function timedFetch(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, fetchImpl) {
 	const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
@@ -185,44 +189,112 @@ async function fetchJson(url, deps = {}) {
 	return res.data;
 }
 
+// v2.9.9 speed: 1-hour cache per text+language (group members
+// often translate the same message), and Google + MyMemory race
+// in parallel with 6s clocks instead of Google-retry-then-
+// MyMemory sequentially.
+const TRANSLATE_CACHE_TTL_MS = 60 * 60 * 1000;
+const translateCache = new Map();
+
 async function translate(text, langCode, deps = {}) {
-	// ZK Bot v2.2: Google gtx endpoint with browser UA + retry (it can
-	// rate-limit shared hosting IPs with HTTP 429), MyMemory as fallback.
-	// v2.9.3 audit fix: all calls time-boxed (9s); Google gets one
-	// quick retry only, so a 429/quota wall falls through fast to
-	// the Pollinations GET fallback instead of stalling the command.
-	let lastErr;
-	for (let attempt = 1; attempt <= 2; attempt++) {
-		try {
-			const data = await fetchJson(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(langCode)}&dt=t&q=${encodeURIComponent(text)}`, deps);
-			const translated = data?.[0]?.map(item => item?.[0] || "").join('');
-			if (!translated) throw new Error("Empty translation");
-			return { text: translated, lang: data[2] || "auto" };
-		} catch (err) {
-			lastErr = err;
-			if (attempt < 2)
-				await new Promise(r => setTimeout(r, 800));
-		}
+	const now = deps.now || Date.now;
+	const cacheOn = deps.useCache === true || !deps.fetchImpl;
+	const cacheKey = `${langCode}|${String(text || "").trim()}`;
+	if (cacheOn) {
+		const hit = translateCache.get(cacheKey);
+		if (hit && hit.expiresAt > now()) return hit.result;
 	}
-	try {
+	const remember = (result) => {
+		if (cacheOn) translateCache.set(cacheKey, { result, expiresAt: now() + TRANSLATE_CACHE_TTL_MS });
+		return result;
+	};
+
+	// ZK Bot v2.2: Google gtx endpoint with browser UA (it can
+	// rate-limit shared hosting IPs with HTTP 429), MyMemory as
+	// fallback. v2.9.9: both race; first success wins.
+	let lastErr;
+	const googleTry = async () => {
+		const data = await fetchJson(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(langCode)}&dt=t&q=${encodeURIComponent(text)}`, deps);
+		const translated = data?.[0]?.map(item => item?.[0] || "").join('');
+		if (!translated) throw new Error("Empty translation");
+		return { text: translated, lang: data[2] || "auto" };
+	};
+	const myMemoryTry = async () => {
 		const data = await fetchJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=autodetect|${encodeURIComponent(langCode)}`, deps);
 		const translated = data?.responseData?.translatedText;
 		if (translated && !/MYMEMORY WARNING/i.test(translated))
 			return { text: translated, lang: "auto" };
-	} catch (err) {
-		lastErr = err;
+		throw new Error("Empty translation");
+	};
+	const raced = await Promise.allSettled([googleTry(), myMemoryTry()]);
+	for (const outcome of raced) {
+		if (outcome.status === "fulfilled") return remember(outcome.value);
+		lastErr = outcome.reason;
 	}
-	// Last resort: free AI translation via Pollinations GET (time-boxed).
+	// Last resort: free AI translation via Pollinations (time-boxed).
+	// Live-verified 2026-12-18: the anonymous tier's model-alias
+	// routing intermittently answers HTTP 400 "Invalid model or
+	// alias" (and HTTP 402 at its 1-reply/45s free limit), then
+	// works again minutes later — so POST /openai runs first with
+	// one patient retry on those transient replies, and the simple
+	// GET endpoint stays as the final fallback.
 	const aiPrompt = `Translate the following text to language code "${langCode}". Reply with only the translation, nothing else:\n${text.slice(0, 800)}`;
 	const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
 	if (!fetchFn)
 		throw lastErr || new Error("Translate service busy");
-	const res = await timedFetch(`https://text.pollinations.ai/${encodeURIComponent(aiPrompt)}?model=openai`, { headers: { "User-Agent": ZK_UA } }, deps.timeoutMs ?? FETCH_TIMEOUT_MS, deps.fetchImpl);
-	if (!res.ok) throw lastErr || new Error(`HTTP ${res.status}`);
-	const aiText = (await res.text()).trim();
-	if (!aiText || /Free limit reached/i.test(aiText))
+	const aiTimeoutMs = deps.aiTimeoutMs ?? 20000;
+	for (let attempt = 1; attempt <= 2; attempt++) {
+		try {
+			const res = await timedFetch("https://text.pollinations.ai/openai", {
+				method: "POST",
+				headers: { "User-Agent": ZK_UA, "Content-Type": "application/json" },
+				body: JSON.stringify({ model: "openai-fast", messages: [{ role: "user", content: aiPrompt }] })
+			}, aiTimeoutMs, deps.fetchImpl);
+			if (res.ok) {
+				const data = await res.json().catch(() => null);
+				const aiText = String(data?.choices?.[0]?.message?.content || "").trim();
+				if (aiText && !/Free limit reached/i.test(aiText))
+					return remember({ text: aiText, lang: "auto" });
+				throw new Error("Empty AI translation");
+			}
+			const bodyText = await res.text().catch(() => "");
+			const transient = res.status === 400 || res.status === 402 || res.status === 429 || res.status >= 500;
+			if (attempt < 2 && transient) {
+				await sleepMs(deps.aiRetryDelayMs ?? 4000, deps);
+				continue;
+			}
+			throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 80)}` : ""}`);
+		} catch (err) {
+			lastErr = err;
+			if (attempt < 2 && err?.code !== "ZK_TIMEOUT") {
+				await sleepMs(deps.aiRetryDelayMs ?? 4000, deps);
+				continue;
+			}
+			break;
+		}
+	}
+	const res = await timedFetch(`https://text.pollinations.ai/${encodeURIComponent(aiPrompt)}?model=openai-fast`, { headers: { "User-Agent": ZK_UA } }, aiTimeoutMs, deps.fetchImpl);
+	if (res.ok) {
+		const aiText = (await res.text()).trim();
+		if (aiText && !/Free limit reached/i.test(aiText))
+			return remember({ text: aiText, lang: "auto" });
+	}
+	// API re-verify (2026-12-18): short plain prompts reached the
+	// working Pollinations backend while longer instruction prompts
+	// hit its broken alias route — one short-prompt GET is the
+	// final attempt before the error box.
+	const shortPrompt = `Translate to ${langCode}: ${text.slice(0, 500)}`;
+	const shortRes = await timedFetch(`https://text.pollinations.ai/${encodeURIComponent(shortPrompt)}?model=openai-fast`, { headers: { "User-Agent": ZK_UA } }, aiTimeoutMs, deps.fetchImpl);
+	if (!shortRes.ok) throw lastErr || new Error(`HTTP ${shortRes.status}`);
+	const shortText = (await shortRes.text()).trim();
+	if (!shortText || /Free limit reached/i.test(shortText))
 		throw lastErr || new Error("Translate service busy");
-	return { text: aiText, lang: "auto" };
+	return remember({ text: shortText, lang: "auto" });
+}
+
+function sleepMs(ms, deps = {}) {
+	if (typeof deps.sleep === "function") return deps.sleep(ms);
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function translateAndSendMessage(content, langCodeTrans, message, getLang, deps = {}) {
@@ -237,4 +309,4 @@ async function translateAndSendMessage(content, langCodeTrans, message, getLang,
 	}
 }
 
-module.exports._test = { timedFetch, fetchJson, translate, translateAndSendMessage, FETCH_TIMEOUT_MS };
+module.exports._test = { timedFetch, fetchJson, translate, translateAndSendMessage, sleepMs, FETCH_TIMEOUT_MS };

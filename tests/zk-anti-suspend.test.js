@@ -412,14 +412,22 @@ test("status tracker exposes credential pause only while active", () => {
 
 // ---------- pacing: jitter + MQTT restart floor ----------
 
-test("humanJitterMs stays within 200-800ms and honours the disable switch", () => {
-	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0), 200);
-	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.999999), 800);
-	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.5), 500);
+test("humanJitterMs stays within 0-150ms and honours the disable switch", () => {
+	// v2.9.9 speed rework: default jitter dropped 200-800 -> 0-150.
+	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0), 0);
+	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.999999), 150);
+	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.5), 75);
 	for (let i = 0; i < 200; i++) {
 		const v = zkAntiSuspend.humanJitterMs({});
-		assert.ok(v >= 200 && v <= 800, `jitter ${v} in bounds`);
+		assert.ok(v >= 0 && v <= 150, `jitter ${v} in bounds`);
 	}
+	// Fast local commands skip the jitter entirely.
+	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.999999, "uptime"), 0);
+	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.999999, "ping"), 0);
+	assert.equal(zkAntiSuspend.humanJitterMs({}, () => 0.999999, "sing"), 150);
+	// Config bounds override.
+	assert.equal(zkAntiSuspend.humanJitterMs({ antiSuspend: { jitterMinMs: 100, jitterMaxMs: 200 } }, () => 0), 100);
+	assert.equal(zkAntiSuspend.humanJitterMs({ antiSuspend: { jitterMinMs: 100, jitterMaxMs: 200 } }, () => 0.999999), 200);
 	assert.equal(zkAntiSuspend.humanJitterMs({ antiSuspend: { humanDelay: false } }), 0);
 	assert.equal(zkAntiSuspend.isHumanDelayEnabled({}), true);
 	assert.equal(zkAntiSuspend.isHumanDelayEnabled({ antiSuspend: "note string" }), true);
@@ -428,7 +436,8 @@ test("humanJitterMs stays within 200-800ms and honours the disable switch", () =
 
 test("zkFca typingDelay resolves and humanJitterMs respects config", async () => {
 	global.GoatBot.config.antiSuspend = {};
-	assert.ok(zkFca.humanJitterMs(() => 0) >= 200);
+	assert.equal(zkFca.humanJitterMs(() => 0), 0);
+	assert.equal(zkFca.humanJitterMs(() => 0.999999), 150);
 	let typingEnded = false;
 	const api = {
 		sendTypingIndicator: () => () => { typingEnded = true; }
@@ -450,18 +459,20 @@ test("utils message.reply applies human jitter before sending", async () => {
 	};
 	const event = { threadID: "t1", messageID: "orig1" };
 
-	global.GoatBot.config.antiSuspend = {};
+	// v2.9.9: default jitter is 0-150ms; pin the bounds so the
+	// applied delay is deterministic for this timing assertion.
+	global.GoatBot.config.antiSuspend = { jitterMinMs: 120, jitterMaxMs: 120 };
 	const startEnabled = Date.now();
 	await utils.message(api, event).reply("hello");
 	const enabledElapsed = sent[0].at - startEnabled;
-	assert.ok(enabledElapsed >= 190, `jitter applied (${enabledElapsed}ms)`);
+	assert.ok(enabledElapsed >= 110, `jitter applied (${enabledElapsed}ms)`);
 	assert.equal(sent[0].messageID, "orig1");
 
 	global.GoatBot.config.antiSuspend = { humanDelay: false };
 	const startDisabled = Date.now();
 	await utils.message(api, event).reply("hello again");
 	const disabledElapsed = sent[1].at - startDisabled;
-	assert.ok(disabledElapsed < 190, `no jitter when disabled (${disabledElapsed}ms)`);
+	assert.ok(disabledElapsed < 110, `no jitter when disabled (${disabledElapsed}ms)`);
 	global.GoatBot.config.antiSuspend = {};
 });
 
