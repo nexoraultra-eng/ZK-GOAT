@@ -1,5 +1,53 @@
 # ZK Bot Changelog
 
+## v2.9.13 — Whitelist + angry-react unsend (2026-12-18)
+
+- **New `_wl` whitelist command** (author ZK Zihad, alias
+  `whitelist`, category config): `_wl on` turns on a
+  bot-wide whitelist — only admins can use the bot (bot
+  admins from `config.adminBot` = role 2, thread admins =
+  role 1); non-admin command attempts are silently ignored
+  (no reply, no command-not-found notice). `_wl off`
+  (default) lets everyone use the bot again. `_wl` shows
+  the status. Changing the mode requires an admin; the
+  command itself is role 0 so anyone can view the status
+  while the whitelist is off.
+- **Gate in `handlerEvents.js`:** the whitelist check runs
+  before command execution in `onStart` (after command
+  resolution, so unknown commands stay silent too), and
+  also gates `onReply`, registered `onReaction` flows,
+  `onChat` (incl. bare-word triggers like "prefix") and
+  `onFirstChat`. Event commands (welcome etc.) are not
+  gated. Admins always pass, so `_wl off` can never lock
+  admins out.
+- **Persistence:** state lives in the existing globalData
+  store (key `zkWhitelist`, `{enabled, updatedBy,
+  updatedAt}` — JSON/SQLite/Mongo per database config, so
+  it survives restarts/redeploys like other bot data). The
+  gate reads it synchronously from `global.db.allGlobalData`
+  (loaded at boot) via new `bot/handler/zkWhitelist.js`;
+  toggles write through `globalData.set` and take effect
+  immediately.
+- **Angry-react unsend (admins only):** an admin 😡
+  reaction on one of the bot's own messages unsends it
+  (new `bot/handler/zkAngryUnsend.js`, wired at the top of
+  `onReaction`). Non-admin 😡 reactions do nothing, and
+  other people's messages are never touched. Bot-ownership
+  is proven by a sent-message registry (the handler wraps
+  `message.reply`/`message.send` to remember sent
+  messageIDs) or `api.getMessage` sender check; unproven
+  ownership never unsends. Repeat 😡 reactions dedupe.
+  Angry = 😡 / numeric reactionID 5.
+- **`_unsend` verified role 0** — everyone can reply to a
+  bot message and unsend it (unchanged behavior; the
+  angry-react path above is the admin-only shortcut).
+- `wl` + `unsend` added to the fast-command list (no
+  reply jitter, no ⏳). Tests: 21 new in
+  `tests/zk-wl-v2913.test.js` (gate matrix, persistence,
+  command toggle rules, handler integration for
+  onStart/onReply/onChat + `_wl off` reopen, angry unsend
+  paths, unsend role).
+
 ## v2.9.12 — Native bump wire (2026-12-18)
 
 - **Bump wire researched and rebuilt.** Findings: E2EE bump

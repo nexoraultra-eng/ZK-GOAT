@@ -28,6 +28,19 @@ function fireProgressReaction(message, event, commandName) {
 		}
 	} catch (_) { /* cosmetic only */ }
 }
+
+// v2.9.13: whitelist gate + angry-react unsend. Both are
+// local modules; if one ever fails to load, dispatch must
+// keep working (gate open, no angry unsend) rather than die.
+let zkWhitelist = { shouldBlock: () => false };
+try {
+	zkWhitelist = require("./zkWhitelist.js");
+} catch (_) { /* whitelist unavailable -> gate stays open */ }
+
+let zkAngryUnsend = { trackMessage: () => {}, handleAngryUnsend: async () => false };
+try {
+	zkAngryUnsend = require("./zkAngryUnsend.js");
+} catch (_) { /* angry unsend unavailable -> reactions flow as before */ }
 // const { config } = global.GoatBot;
 // const { utils } = global;
 
@@ -242,6 +255,11 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		};
 		const langCode = threadData.data.lang || config.language || "en";
 
+		// v2.9.13: remember the bot's own sent messageIDs so an
+		// admin 😡 reaction can prove bot-ownership even on
+		// engines without getMessage (see zkAngryUnsend.js).
+		try { zkAngryUnsend.trackMessage(message); } catch (_) { /* tracking only */ }
+
 		function createMessageSyntaxError(commandName) {
 			message.SyntaxError = async function () {
 				return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "commandSyntaxError", prefix, commandName));
@@ -287,6 +305,12 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// ————————————— SET COMMAND NAME ————————————— //
 			if (command)
 				commandName = command.config.name;
+			// ————— v2.9.13 WHITELIST GATE ————— //
+			// WL on + non-admin: silently ignore the attempt
+			// (no reply, no command-not-found notice). Admins
+			// (role >= 1) pass, so _wl off always works for them.
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			// ——————— FUNCTION REMOVE COMMAND NAME ———————— //
 			function removeCommandNameFromBody(body_, prefix_, commandName_) {
 				if (arguments.length) {
@@ -394,6 +418,11 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function onChat() {
+			// v2.9.13 whitelist: non-admins get no command
+			// handling at all (incl. bare-word triggers like
+			// "prefix") while WL is on.
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			const allOnChat = GoatBot.onChat || [];
 			const args = body ? body.split(/ +/) : [];
 			for (const key of allOnChat) {
@@ -508,6 +537,8 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function onFirstChat() {
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			const allOnFirstChat = GoatBot.onFirstChat || [];
 			const args = body ? body.split(/ +/) : [];
 
@@ -571,6 +602,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			const Reply = onReply.get(event.messageReply.messageID);
 			if (!Reply)
 				return;
+			// v2.9.13 whitelist: reply-choose flows are command
+			// use too — silently drop non-admin replies.
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			Reply.delete = () => onReply.delete(messageID);
 			const commandName = Reply.commandName;
 			if (!commandName) {
@@ -632,6 +667,20 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function onReaction() {
+			// v2.9.13: admin 😡 on a bot message -> unsend it.
+			// Runs before the registered-reaction flow and is
+			// admin-only inside the helper, so it is safe under
+			// the whitelist too (admins pass the gate anyway).
+			try {
+				const botID = api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : null;
+				const unsent = await zkAngryUnsend.handleAngryUnsend({ event, role, api, message, botID });
+				if (unsent)
+					return;
+			} catch (_) { /* never break reaction dispatch */ }
+			// v2.9.13 whitelist: registered reaction flows
+			// (e.g. prefix react-to-confirm) are command use.
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			const { onReaction } = GoatBot;
 			const Reaction = onReaction.get(messageID);
 			if (!Reaction)
