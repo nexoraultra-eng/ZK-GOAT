@@ -19,18 +19,23 @@ const { fetchBuffer, writeBufferToTemp, cleanupFiles } = require("./zkWeb.js");
 const zkHeavy = require("../../../bot/handler/zkHeavy.js");
 
 // v2.9.15 memory guard (Render 512MB OOM 2026-12-18):
-// smaller cells, tighter thumbnail cap, batched fetches,
-// buffers released right after each cell is drawn, and
-// renders serialized through the shared heavy-job queue
-// so a collage never stacks on an ffmpeg mux.
-const CELL_W = 256;
-const CELL_H = 256;
+// tighter thumbnail cap, batched fetches, buffers
+// released right after each cell is drawn, and renders
+// serialized through the shared heavy-job queue so a
+// collage never stacks on an ffmpeg mux.
+// v2.9.17 clarity restore: 256px cells + JPEG q0.75 read
+// as blurry in Messenger previews. Back to 320px cells
+// (1648x664 canvas) with q0.88 encoding — the heavy
+// queue + 800KB thumb cap keep memory bounded.
+const CELL_W = 320;
+const CELL_H = 320;
 const GAP = 8;
 const PAD = 8;
-const BADGE_R = 24;
-const BADGE_INSET = 8;
-const PLAY_R = 20;
-const PLAY_INSET = 8;
+const BADGE_R = 28;
+const BADGE_INSET = 10;
+const PLAY_R = 24;
+const PLAY_INSET = 10;
+const JPEG_QUALITY = 0.88;
 const BADGE_FILL = "#c1121f";
 const MAX_THUMB_BYTES = 800 * 1024;
 const THUMB_BATCH_SIZE = 3;
@@ -65,7 +70,7 @@ async function fetchThumbsBatched(items, deps = {}) {
 /**
  * Pure grid layout: LANDSCAPE grid so Messenger's image
  * preview does not crop the collage. 10 items = 5 cols x
- * 2 rows (~1328x536 with 256px cells); 4+ items use
+ * 2 rows (1648x664 with 320px cells); 4+ items use
  * ceil(n/2) cols x 2 rows; 1-3 items stay a single row.
  * Number badges sit fully inside each cell (inset from
  * the top-left corner) and play badges fully inside the
@@ -260,7 +265,7 @@ async function buildNumberedCollage(items, deps = {}) {
 
       await yieldToLoop();
       const buffer = await new Promise((resolve, reject) => {
-        canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.75 });
+        canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: JPEG_QUALITY });
       });
       // Encode succeeded: thumbnail buffers are no longer
       // needed — release them before returning.
@@ -373,6 +378,7 @@ async function sendBodyWithPreview(message, body, files, deps = {}) {
 module.exports = {
   CELL_W,
   CELL_H,
+  JPEG_QUALITY,
   BADGE_R,
   BADGE_INSET,
   PLAY_R,

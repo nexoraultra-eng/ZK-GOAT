@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.17 — Pinterest image clarity (2026-12-18)
+
+- Chosen-pin image: candidates sorted by declared pixel area (largest variant first, derived /originals/ + /1200x/ rewrites included); the download's actual decoded dimensions are verified and the largest actual rendition is kept if the CDN serves a smaller one than declared. Raw bytes are sent with no re-encode.
+- Preview collage clarity restore: 320px cells (1648x664), number badges r28/inset 10, play badges r24/inset 10, JPEG quality 0.88 (was 256px/q0.75 from the v2.9.15 memory guard; heavy queue + 800KB thumb cap unchanged).
+- Collage thumbnails now use the 736x CDN variant (was 474x) so center-cropped square cells stay sharp.
+- Live-verified: spiderman pin sent at 1440x2580 (794KB, 1.2s); collage 1648x664, 10/10 drawn.
+
+
 ## v2.9.16 — Daily message counter `_msgcount`, old `_count` removed (2026-12-18)
 
 - **New `_msgcount` command (aliases `_mgc`, `_msgs`,

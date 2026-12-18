@@ -205,42 +205,92 @@ async function searchPins(query, deps = {}) {
 }
 
 /**
- * Chosen-pin image candidates, best quality first: the
- * original upload (orig/originals), then the largest
- * sized variants. The collage keeps using 474x previews;
- * only the sent picture goes full quality (v2.9.15).
+ * Chosen-pin image candidates, largest first (v2.9.17).
+ * Live probe (2026-12-18): `orig` is normally the true
+ * original (e.g. 1440x2580 vs 736x at 736x1318), but the
+ * declared width/height of every variant is in the pin
+ * JSON, so candidates are sorted by declared pixel area
+ * instead of a fixed key order — whichever variant truly
+ * carries the most pixels goes first. Derived rewrites
+ * (/originals/ and /1200x/ from a sized URL) are added
+ * for pins whose JSON omits `orig`. The sent picture is
+ * the raw downloaded bytes (no re-encode anywhere in
+ * the send path), so clarity is decided purely by which
+ * variant we fetch.
  */
 function pinImageCandidates(pin) {
   const images = pin?.images || {};
-  const out = [];
-  const push = (u) => { if (u && !out.includes(u)) out.push(u); };
-  push(images.orig?.url);
-  const sized = images["1200x"]?.url || images["736x"]?.url || images["564x"]?.url || images["474x"]?.url || "";
-  if (sized) push(sized.replace(/\/(736x|474x|236x|564x|1200x)\//i, "/originals/"));
-  push(images["1200x"]?.url);
-  push(images["736x"]?.url);
-  push(images["564x"]?.url);
-  push(images["474x"]?.url);
-  push(images["236x"]?.url);
-  return out;
+  const entries = [];
+  const seen = new Set();
+  const push = (url, width, height) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    entries.push({ url, area: (Number(width) || 0) * (Number(height) || 0) });
+  };
+  for (const variant of Object.values(images)) {
+    if (variant?.url) push(variant.url, variant.width, variant.height);
+  }
+  const sized = images["1200x"]?.url || images["736x"]?.url || images["564x"]?.url || images["474x"]?.url || images["236x"]?.url || "";
+  if (sized) {
+    const origArea = (Number(images.orig?.width) || 0) * (Number(images.orig?.height) || 0);
+    // Derived rewrites rank with the original's area when
+    // an orig exists (so they never outrank the real
+    // original), else at the 1200x tier so the full upload
+    // is tried before smaller sized variants.
+    const rewriteSide = images.orig?.url ? Math.sqrt(origArea) : 1200;
+    push(sized.replace(/\/(1200x|736x|564x|474x|236x|170x)\//i, "/originals/"), rewriteSide, rewriteSide);
+    push(sized.replace(/\/(736x|564x|474x|236x|170x)\//i, "/1200x/"), rewriteSide, rewriteSide);
+  }
+  // Tie-break when declared sizes are missing/equal:
+  // originals > 1200x > 736x > 564x > 474x > 236x.
+  const rank = (url) => {
+    const m = String(url).match(/\/(originals|orig|1200x|736x|564x|474x|236x|170x)\//i);
+    return { originals: 7, orig: 7, "1200x": 6, "736x": 5, "564x": 4, "474x": 3, "236x": 2, "170x": 1 }[(m?.[1] || "").toLowerCase()] || 0;
+  };
+  entries.sort((a, b) => (b.area - a.area) || (rank(b.url) - rank(a.url)));
+  return entries.map((e) => e.url);
+}
+
+/** Declared max width across a pin's image variants. */
+function pinImageMaxWidth(pin) {
+  const images = pin?.images || {};
+  return Object.values(images).reduce((max, v) => Math.max(max, Number(v?.width) || 0), 0);
+}
+
+/** Decode pixel dimensions of an image buffer (null if undecodable). */
+async function imageDimensions(buffer, deps = {}) {
+  try {
+    const Canvas = deps.canvasImpl !== undefined ? deps.canvasImpl : require("canvas");
+    if (!Canvas?.loadImage) return null;
+    const img = await Canvas.loadImage(buffer);
+    return img?.width ? { width: img.width, height: img.height } : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function pinImageUrl(pin) {
   return pinImageCandidates(pin)[0] || "";
 }
 
-/** Pinterest CDN size segment swap: orig/736x → 474x (fast preview). */
+/** Pinterest CDN size segment swap: orig/1200x → 736x (sharp preview). */
 function downscalePinCdnUrl(url) {
   if (!url) return "";
-  return String(url).replace(/\/(orig|originals|736x|474x|236x|564x|1200x)\//i, "/474x/");
+  return String(url).replace(/\/(orig|originals|1200x|736x|564x|474x|236x|170x)\//i, "/736x/");
 }
 
-/** Small preview thumbnail for the numbered collage. */
+/**
+ * Preview thumbnail for the numbered collage (v2.9.17):
+ * 736x source for a 320px cell — a 474x portrait thumb
+ * center-cropped to a square cell loses sharpness, which
+ * read as "blurry" in the preview. 736x stays well under
+ * the 800KB thumbnail cap.
+ */
 function pinThumbUrl(pin) {
   const images = pin?.images || {};
-  const direct = images["474x"]?.url || images["236x"]?.url || "";
+  const direct = images["736x"]?.url || images["474x"]?.url || images["236x"]?.url || "";
   if (direct) return direct;
-  const big = images["736x"]?.url || images.orig?.url || images["564x"]?.url || "";
+  const big = images.orig?.url || images["1200x"]?.url || images["564x"]?.url || "";
   return downscalePinCdnUrl(big);
 }
 
@@ -302,21 +352,41 @@ function formatList(query, pins, { mode = "image", page = 1, hasNext = false } =
 async function sendPinImage(message, pin, deps = {}) {
   const candidates = pinImageCandidates(pin);
   if (!candidates.length) throw new Error("pin has no image URL");
+  // Fetch the largest declared variant; verify the ACTUAL
+  // decoded size — if the CDN quietly served a smaller
+  // rendition than declared, try the next candidate and
+  // keep whichever download truly has the most pixels
+  // (v2.9.17; raw bytes are sent, never re-encoded).
+  const declaredMaxWidth = pinImageMaxWidth(pin);
   let file = null;
+  let bestArea = -1;
   let lastErr = null;
   for (const imageUrl of candidates) {
+    let candidate = null;
     try {
-      file = await fetchImageToTemp(imageUrl, {
+      candidate = await fetchImageToTemp(imageUrl, {
         prefix: "pinterest",
         label: "Pinterest image download",
         timeoutMs: deps.imageTimeoutMs ?? 10000,
         fetchImpl: deps.fetchImpl,
         headers: { Referer: "https://www.pinterest.com/" }
       });
-      break;
     } catch (err) {
       lastErr = err; // e.g. derived /originals/ 404 -> next size down
+      continue;
     }
+    const dims = await imageDimensions(candidate.buffer, deps);
+    const area = dims ? dims.width * dims.height : candidate.size || 0;
+    if (!file || area > bestArea) {
+      if (file) await cleanupFiles([file.path], 0).catch(() => {});
+      file = candidate;
+      bestArea = area;
+    } else {
+      await cleanupFiles([candidate.path], 0).catch(() => {});
+    }
+    // Good enough: actual width matches the declared best
+    // (within rounding), no need to fetch smaller variants.
+    if (!dims || !declaredMaxWidth || dims.width >= declaredMaxWidth * 0.95) break;
   }
   if (!file) throw lastErr || new Error("pin has no image URL");
   const caption = zkBox({
@@ -850,7 +920,7 @@ module.exports = {
   },
 
   _test: {
-    parseArgs, buildSearchUrl, searchPins, searchPage, pinImageUrl, pinImageCandidates, pinThumbUrl, pinPosterUrl, estimateMp4MB, pageCache,
+    parseArgs, buildSearchUrl, searchPins, searchPage, pinImageUrl, pinImageCandidates, pinImageMaxWidth, imageDimensions, pinThumbUrl, pinPosterUrl, estimateMp4MB, pageCache,
     downscalePinCdnUrl, pinTitle,
     pinVideoInfo, isVideoPin, formatCaption, formatList, downloadPinVideo,
     sendPinImage, sendPinVideo, sendList, run, handleReply, parseHlsPlaylist, downloadHlsSegments, PAGE_SIZE

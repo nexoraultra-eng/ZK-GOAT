@@ -281,3 +281,64 @@ test("pinterest: search page cache serves repeat searches without refetch", asyn
   assert.equal(calls, 1, "second search came from cache");
   pinterest._test.pageCache.clear();
 });
+
+test("pinterest v2.9.17: candidates sorted by declared pixel area, largest first", () => {
+  const pin = {
+    images: {
+      "474x": { url: "https://i.pinimg.com/474x/a.jpg", width: 474, height: 849 },
+      orig: { url: "https://i.pinimg.com/originals/a.jpg", width: 1440, height: 2580 },
+      "736x": { url: "https://i.pinimg.com/736x/a.jpg", width: 736, height: 1318 }
+    }
+  };
+  const c = pinterest._test.pinImageCandidates(pin);
+  assert.equal(c[0], "https://i.pinimg.com/originals/a.jpg");
+  assert.equal(c[1], "https://i.pinimg.com/1200x/a.jpg", "derived 1200x rewrite ranks above 736x");
+  assert.equal(c[2], "https://i.pinimg.com/736x/a.jpg");
+  assert.equal(pinterest._test.pinImageMaxWidth(pin), 1440);
+  // A variant declaring more pixels than orig wins.
+  const odd = {
+    images: {
+      orig: { url: "https://i.pinimg.com/originals/b.jpg", width: 576, height: 604 },
+      "1200x": { url: "https://i.pinimg.com/1200x/b.jpg", width: 1200, height: 1258 }
+    }
+  };
+  assert.equal(pinterest._test.pinImageCandidates(odd)[0], "https://i.pinimg.com/1200x/b.jpg");
+});
+
+test("pinterest v2.9.17: sendPinImage keeps the largest ACTUAL download", async () => {
+  const { createCanvas } = require("canvas");
+  const mk = (w, h, color) => {
+    const cv = createCanvas(w, h);
+    const ctx = cv.getContext("2d");
+    ctx.fillStyle = color; ctx.fillRect(0, 0, w, h);
+    return cv.toBuffer("image/jpeg", { quality: 0.9 });
+  };
+  const small = mk(200, 200, "#aa0000");
+  const big = mk(800, 800, "#00aa00");
+  // orig declares 800 but CDN serves the small rendition;
+  // the 736x candidate actually carries the big image.
+  const pin = {
+    title: "T",
+    images: {
+      orig: { url: "https://i.pinimg.com/originals/t.jpg", width: 800, height: 800 },
+      "736x": { url: "https://i.pinimg.com/736x/t.jpg", width: 736, height: 736 }
+    }
+  };
+  const fetchImpl = async (url) => {
+    const buf = String(url).includes("originals") ? small : big;
+    return {
+      ok: true, status: 200, url: String(url),
+      headers: { get: (n) => (String(n).toLowerCase() === "content-type" ? "image/jpeg" : null) },
+      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+    };
+  };
+  let sentAttachment = null;
+  const message = { reply: async (arg) => { sentAttachment = arg?.attachment; return { messageID: "m1" }; } };
+  await pinterest._test.sendPinImage(message, pin, { fetchImpl, cleanupDelayMs: 0 });
+  assert.ok(sentAttachment, "attachment sent");
+  const chunks = [];
+  for await (const ch of sentAttachment) chunks.push(ch);
+  const sentBuf = Buffer.concat(chunks);
+  const dims = await pinterest._test.imageDimensions(sentBuf);
+  assert.equal(dims.width, 800, "largest actual rendition sent, not the downscaled orig");
+});

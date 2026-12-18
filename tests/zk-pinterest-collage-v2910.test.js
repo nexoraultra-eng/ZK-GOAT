@@ -95,8 +95,8 @@ test("collage: layout is a LANDSCAPE 5x2 grid for 10 items with badges fully ins
   const layout = zkCollage.layoutCollage(10);
   assert.equal(layout.cols, 5);
   assert.equal(layout.rows, 2);
-  assert.equal(layout.width, 1328); // 8*2 + 256*5 + 8*4 (v2.9.15 memory guard)
-  assert.equal(layout.height, 536); // 8*2 + 256*2 + 8
+  assert.equal(layout.width, 1648); // 8*2 + 320*5 + 8*4 (v2.9.17 clarity restore)
+  assert.equal(layout.height, 664); // 8*2 + 320*2 + 8
   assert.ok(layout.width > layout.height, "landscape: width exceeds height so Messenger preview does not crop");
   assert.equal(layout.cells.length, 10);
   assert.equal(layout.cells[0].number, 1);
@@ -105,10 +105,10 @@ test("collage: layout is a LANDSCAPE 5x2 grid for 10 items with badges fully ins
   assert.equal(layout.cells[4].y, layout.cells[0].y, "fifth cell is still row 1");
   assert.ok(layout.cells[5].y > layout.cells[0].y, "sixth cell starts row 2");
   assert.equal(layout.cells[5].x, layout.cells[0].x, "sixth cell wraps to column 1");
-  assert.equal(layout.cells[0].badge.r, 24);
-  assert.equal(layout.cells[0].badge.inset, 8);
-  assert.equal(layout.cellW, 256);
-  assert.equal(layout.cellH, 256);
+  assert.equal(layout.cells[0].badge.r, 28);
+  assert.equal(layout.cells[0].badge.inset, 10);
+  assert.equal(layout.cellW, 320);
+  assert.equal(layout.cellH, 320);
 
   // Every badge (esp. 1 and 2, previously cropped) lies
   // fully inside its cell and fully inside the canvas.
@@ -124,8 +124,8 @@ test("collage: layout is a LANDSCAPE 5x2 grid for 10 items with badges fully ins
     assert.ok(p.x - p.r >= cell.x && p.y - p.r >= cell.y, `play badge ${cell.number} inside cell`);
     assert.ok(p.x + p.r <= cell.x + cell.w && p.y + p.r <= cell.y + cell.h, `play badge ${cell.number} inside cell`);
   }
-  assert.equal(layout.cells[0].badge.x - layout.cells[0].badge.r, layout.cells[0].x + 8, "badge 1 inset 8px from cell left");
-  assert.equal(layout.cells[1].badge.x - layout.cells[1].badge.r, layout.cells[1].x + 8, "badge 2 inset 8px from cell left");
+  assert.equal(layout.cells[0].badge.x - layout.cells[0].badge.r, layout.cells[0].x + 10, "badge 1 inset 10px from cell left");
+  assert.equal(layout.cells[1].badge.x - layout.cells[1].badge.r, layout.cells[1].x + 10, "badge 2 inset 10px from cell left");
 
   assert.equal(zkCollage.layoutCollage(1).cols, 1);
   assert.equal(zkCollage.layoutCollage(1).rows, 1);
@@ -149,16 +149,16 @@ test("collage: builds JPEG from fixture thumbnails with number badges drawn", as
   assert.equal(collage.reason, "ok");
   assert.equal(collage.drawn, 10);
   assert.equal(collage.placeholders, 0);
-  assert.equal(collage.width, 1328);
-  assert.equal(collage.height, 536);
+  assert.equal(collage.width, 1648);
+  assert.equal(collage.height, 664);
   assert.ok(collage.width > collage.height, "rendered collage is landscape");
   assert.equal(collage.buffer[0], 0xff, "JPEG magic");
   assert.equal(collage.buffer[1], 0xd8, "JPEG magic");
 
   const cell = collage.cells[0];
   const imgInfo = await pixelAt(collage.buffer, cell.badge.x, cell.badge.y - cell.badge.r + 6);
-  assert.equal(imgInfo.width, 1328);
-  assert.equal(imgInfo.height, 536);
+  assert.equal(imgInfo.width, 1648);
+  assert.equal(imgInfo.height, 664);
   // Top inner part of the badge circle is the red badge fill
   // (the white digit does not reach there).
   assert.ok(imgInfo.r > 130 && imgInfo.g < 90 && imgInfo.b < 90, `badge 1 pixel red-ish, got ${JSON.stringify(imgInfo)}`);
@@ -202,9 +202,9 @@ test("collage: video cells get a play badge", async () => {
   ]);
   assert.equal(collage.drawn, 1);
   const cell = collage.cells[0];
-  assert.equal(cell.play.r, 20);
-  assert.equal(cell.play.x + cell.play.r, cell.x + cell.w - 8, "play badge inset 8px from cell right");
-  assert.equal(cell.play.y + cell.play.r, cell.y + cell.h - 8, "play badge inset 8px from cell bottom");
+  assert.equal(cell.play.r, 24);
+  assert.equal(cell.play.x + cell.play.r, cell.x + cell.w - 10, "play badge inset 10px from cell right");
+  assert.equal(cell.play.y + cell.play.r, cell.y + cell.h - 10, "play badge inset 10px from cell bottom");
   // Top inner part of the play-badge circle (bottom-right):
   // translucent black over yellow reads much darker than yellow.
   const px = await pixelAt(collage.buffer, cell.play.x, cell.play.y - cell.play.r + 6);
@@ -277,31 +277,31 @@ test("sendBodyWithPreview: combined send, then split fallback on failure", async
 
 // ---------- pinterest thumbnail/poster selection ----------
 
-test("pinterest: thumbnail URL prefers 474x and downscales CDN variants", () => {
+test("pinterest: thumbnail URL prefers 736x (sharp preview) and downscales CDN variants", () => {
   const { pinThumbUrl, pinPosterUrl, downscalePinCdnUrl } = pinterest._test;
   assert.equal(
     pinThumbUrl({ images: { "474x": { url: "https://i.pinimg.com/474x/a.jpg" }, "736x": { url: "https://i.pinimg.com/736x/a.jpg" } } }),
-    "https://i.pinimg.com/474x/a.jpg"
+    "https://i.pinimg.com/736x/a.jpg"
   );
   assert.equal(
     pinThumbUrl({ images: { "736x": { url: "https://i.pinimg.com/736x/ab/cd/a.jpg" } } }),
-    "https://i.pinimg.com/474x/ab/cd/a.jpg"
+    "https://i.pinimg.com/736x/ab/cd/a.jpg"
   );
   assert.equal(
     pinThumbUrl({ images: { orig: { url: "https://i.pinimg.com/originals/ab/cd/a.jpg" } } }),
-    "https://i.pinimg.com/474x/ab/cd/a.jpg"
+    "https://i.pinimg.com/736x/ab/cd/a.jpg"
   );
-  assert.equal(downscalePinCdnUrl("https://i.pinimg.com/236x/a.jpg"), "https://i.pinimg.com/474x/a.jpg");
+  assert.equal(downscalePinCdnUrl("https://i.pinimg.com/originals/a.jpg"), "https://i.pinimg.com/736x/a.jpg");
   assert.equal(pinThumbUrl({}), "");
 
   // Poster: pin image wins; rendition thumbnail is the fallback.
   assert.equal(
     pinPosterUrl({ images: { "736x": { url: "https://i.pinimg.com/736x/p.jpg" } }, videos: { video_list: {} } }),
-    "https://i.pinimg.com/474x/p.jpg"
+    "https://i.pinimg.com/736x/p.jpg"
   );
   assert.equal(
     pinPosterUrl({ videos: { video_list: { V_720P: { url: "https://v.pinimg.com/v.mp4", thumbnail: "https://i.pinimg.com/736x/cover.jpg" } } } }),
-    "https://i.pinimg.com/474x/cover.jpg"
+    "https://i.pinimg.com/736x/cover.jpg"
   );
   assert.equal(pinPosterUrl({ videos: { video_list: { V_720P: { url: "https://v.pinimg.com/v.mp4" } } } }), "");
 });
