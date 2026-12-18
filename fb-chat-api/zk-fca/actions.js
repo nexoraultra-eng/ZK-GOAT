@@ -1,0 +1,553 @@
+"use strict";
+
+/**
+ * ZK FCA engine (original, by ZK Zihad) — thread/message actions.
+ *
+ * Every action is a Mercury-style form POST through the Part A http
+ * layer, with the callback/promise duality GoatBot expects. IDs are
+ * validated up front, Facebook error payloads are classified through
+ * ../src/zkErrors, and session-dead classes mark the shared session
+ * state so the session guard can react. No credential material is
+ * ever logged or embedded in errors.
+ *
+ * Endpoints are best-effort protocol facts; where Facebook has no
+ * stable web endpoint (markAsDelivered, changeAvatar,
+ * changeAdminStatus, createNewGroup) the closest Mercury form is
+ * used and failures surface as classified errors rather than being
+ * swallowed.
+ */
+
+const zkErrors = require("../src/zkErrors");
+
+const BASE = "https://www.facebook.com";
+
+function validationError(message) {
+  const err = new Error(message);
+  err.zkErrorClass = "validation";
+  return err;
+}
+
+function classifiedError(err) {
+  if (err && typeof err === "object" && !err.zkErrorClass) {
+    try {
+      err.zkErrorClass = zkErrors.classifyError(err).class;
+    } catch (_) {
+      /* frozen error object */
+    }
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")
+  ) {
+    zkErrors.setSessionState("dead", err.zkErrorClass);
+  }
+  return err;
+}
+
+function dual(promise, callback) {
+  if (typeof callback === "function") {
+    promise.then((v) => callback(null, v), (e) => callback(e));
+  }
+  return promise;
+}
+
+function createActions(session, http, graphql, sendHelpers) {
+  // graphql is part of the factory contract; these actions are
+  // Mercury form posts and do not need it today.
+  void graphql;
+
+  let senderCache = null;
+  function uploadAttachment(attachment) {
+    if (sendHelpers && typeof sendHelpers.uploadAttachment === "function") {
+      return sendHelpers.uploadAttachment(attachment);
+    }
+    if (!senderCache) {
+      senderCache = require("./send").createSender(session, http, graphql, () => null);
+    }
+    return senderCache.uploadAttachment(attachment);
+  }
+
+  // ---------- Part A http compatibility ----------
+
+  // Session-shaped keys that must never leak into a form body if a
+  // builder is called with the wrong argument convention.
+  const SESSION_FORM_KEYS = [
+    "jar", "options", "deps", "setOptions", "getAppState", "getCurrentUserID",
+    "keyNames", "syncIdentityFromJar", "requestCounter", "userID", "iUserID",
+    "clientID", "sessionId", "mqttEndpoint", "region", "irisSeqId",
+    "fbDtsg", "lsd", "spinR", "spinT"
+  ];
+
+  function commonForm(extra) {
+    const fields = extra || {};
+    let form = null;
+    const builder =
+      (http && typeof http.buildCommonForm === "function" && http.buildCommonForm) || null;
+    if (builder) {
+      try {
+        // Part A's client exposes a session-bound buildCommonForm(extra);
+        // the module-level builder is buildCommonForm(session, extra).
+        form = builder.length >= 2 ? builder(session, {}) : builder({});
+        if (!form || typeof form !== "object") form = null;
+      } catch (_) {
+        form = null;
+      }
+    }
+    if (!form) {
+      try {
+        const httpModule = require("./http");
+        if (typeof httpModule.buildCommonForm === "function") {
+          form = httpModule.buildCommonForm(session, {});
+        }
+      } catch (_) {
+        /* fall through to the local builder */
+      }
+    }
+    if (!form || typeof form !== "object") {
+      const userID =
+        session && typeof session.getCurrentUserID === "function"
+          ? session.getCurrentUserID()
+          : (session && session.userID) || "";
+      form = {
+        __user: userID || "",
+        __a: "1",
+        fb_dtsg: (session && session.fbDtsg) || "",
+        lsd: (session && session.lsd) || "",
+        __spin_r: (session && session.spinR) || "",
+        __spin_b: "trunk",
+        __spin_t: String(Math.floor(Date.now() / 1000))
+      };
+      if (form.fb_dtsg) {
+        let sum = 0;
+        const dtsg = String(form.fb_dtsg);
+        for (let i = 0; i < dtsg.length; i++) sum += dtsg.charCodeAt(i);
+        form.jazoest = `2${sum}`;
+      }
+    }
+    const out = { ...form };
+    for (const key of SESSION_FORM_KEYS) delete out[key];
+    return { ...out, ...fields };
+  }
+
+  function parseResponseJson(text) {
+    if (http && typeof http.parseFacebookJson === "function") {
+      return http.parseFacebookJson(text);
+    }
+    try {
+      const httpModule = require("./http");
+      if (typeof httpModule.parseFacebookJson === "function") {
+        return httpModule.parseFacebookJson(text);
+      }
+    } catch (_) {
+      /* local parse below */
+    }
+    let body = String(text || "").trim();
+    while (body.startsWith("for(;;);")) body = body.slice("for(;;);".length).trim();
+    if (!body) return null;
+    return JSON.parse(body);
+  }
+
+  function fbErrorFrom(parsed) {
+    if (!parsed || typeof parsed !== "object") return null;
+    const candidates = [parsed, parsed.payload].filter(
+      (c) => c && typeof c === "object"
+    );
+    for (const c of candidates) {
+      const code = c.error != null ? Number(c.error) : null;
+      if (code != null && Number.isFinite(code) && code !== 0) {
+        const err = new Error(
+          c.errorDescription || c.errorSummary || c.error_description || `Facebook error ${code}`
+        );
+        err.code = code;
+        err.error = code;
+        return classifiedError(err);
+      }
+      if (Array.isArray(c.errors) && c.errors.length) {
+        const first = c.errors[0] || {};
+        const err = new Error(first.message || first.summary || "Facebook returned an error");
+        if (first.code != null) err.code = first.code;
+        return classifiedError(err);
+      }
+      if (typeof c.errorSummary === "string" && c.errorSummary) {
+        return classifiedError(new Error(c.errorSummary));
+      }
+    }
+    return null;
+  }
+
+  function normalizeHttpResponse(res) {
+    if (res == null) return null;
+    if (typeof res === "string") {
+      let parsed = null;
+      try {
+        parsed = parseResponseJson(res);
+      } catch (_) {
+        parsed = null;
+      }
+      const fbErr = fbErrorFrom(parsed);
+      if (fbErr) throw fbErr;
+      return parsed;
+    }
+    const status =
+      typeof res.status === "number"
+        ? res.status
+        : typeof res.statusCode === "number"
+          ? res.statusCode
+          : null;
+    let parsed = null;
+    if (typeof res.json === "function") {
+      try {
+        parsed = res.json();
+      } catch (_) {
+        parsed = null;
+      }
+    } else if (res.json && typeof res.json === "object") {
+      parsed = res.json;
+    } else if (res.data && typeof res.data === "object") {
+      parsed = res.data;
+    } else {
+      const text =
+        typeof res.body === "string"
+          ? res.body
+          : typeof res.text === "string"
+            ? res.text
+            : Buffer.isBuffer(res.body)
+              ? res.body.toString("utf8")
+              : "";
+      if (text) {
+        try {
+          parsed = parseResponseJson(text);
+        } catch (_) {
+          parsed = null;
+        }
+      }
+    }
+    const fbErr = fbErrorFrom(parsed);
+    if (fbErr) throw fbErr;
+    if (status != null && status >= 400) {
+      const err = new Error(`HTTP ${status} from Facebook endpoint`);
+      err.statusCode = status;
+      throw classifiedError(err);
+    }
+    return parsed;
+  }
+
+  async function postForm(url, form) {
+    if (!http || typeof http.postForm !== "function") {
+      const err = new Error("HTTP layer unavailable (postForm missing)");
+      err.zkErrorClass = "network";
+      throw err;
+    }
+    try {
+      const res = await http.postForm(url, form);
+      return normalizeHttpResponse(res);
+    } catch (err) {
+      throw classifiedError(err);
+    }
+  }
+
+  // ---------- validation helpers ----------
+
+  function assertId(value, name) {
+    if (value == null || String(value).trim() === "") {
+      throw validationError(`Please pass a valid ${name}`);
+    }
+    return String(value);
+  }
+
+  function run(impl, callback) {
+    return dual(
+      Promise.resolve()
+        .then(impl)
+        .catch((e) => { throw classifiedError(e); }),
+      callback
+    );
+  }
+
+  // ---------- message actions ----------
+
+  function setMessageReaction(emoji, messageID, callback, forceCustom) {
+    return run(async () => {
+      const mid = assertId(messageID, "messageID");
+      const reaction = emoji == null ? "" : String(emoji);
+      const form = commonForm({
+        message_id: mid,
+        reaction,
+        action_type: reaction ? "ma-type:add-reaction" : "ma-type:remove-reaction"
+      });
+      if (forceCustom) form.force_custom = "true";
+      await postForm(`${BASE}/messaging/reaction/`, form);
+    }, callback);
+  }
+
+  function unsendMessage(messageID, callback) {
+    return run(async () => {
+      const mid = assertId(messageID, "messageID");
+      await postForm(
+        `${BASE}/messaging/unsend_message/`,
+        commonForm({ message_id: mid })
+      );
+    }, callback);
+  }
+
+  // ---------- read state ----------
+
+  function markAsRead(threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      await postForm(
+        `${BASE}/ajax/mercury/change_read_status.php`,
+        commonForm({
+          "thread_ids[0]": tid,
+          last_read_timestamp: String(Date.now())
+        })
+      );
+    }, callback);
+  }
+
+  function markAsSeen(threadID, callback) {
+    return markAsRead(threadID, callback);
+  }
+
+  function markAsDelivered(threadID, messageID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const form = commonForm({
+        "thread_ids[0]": tid,
+        last_delivered_timestamp: String(Date.now())
+      });
+      if (messageID != null && String(messageID) !== "") {
+        form.message_id = String(messageID);
+        form["message_ids[0]"] = String(messageID);
+      }
+      await postForm(`${BASE}/ajax/mercury/change_read_status.php`, form);
+    }, callback);
+  }
+
+  function markAsReadAll(callback) {
+    return run(async () => {
+      await postForm(
+        `${BASE}/ajax/mercury/mark_read.php`,
+        commonForm({ last_read_timestamp: String(Date.now()) })
+      );
+    }, callback);
+  }
+
+  // ---------- thread membership & requests ----------
+
+  function handleMessageRequest(threadID, accept, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      await postForm(
+        `${BASE}/ajax/mercury/change_folder.php`,
+        commonForm({
+          "thread_ids[0]": tid,
+          folder: accept ? "inbox" : "archived",
+          source: "message_requests"
+        })
+      );
+    }, callback);
+  }
+
+  function addUserToGroup(userID, threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const ids = (Array.isArray(userID) ? userID : [userID]).map((id) =>
+        assertId(id, "userID")
+      );
+      const form = commonForm({ thread_fbid: tid });
+      ids.forEach((id, i) => {
+        form[`participant_ids[${i}]`] = id;
+      });
+      await postForm(`${BASE}/ajax/mercury/add_participants.php`, form);
+    }, callback);
+  }
+
+  function removeUserFromGroup(userID, threadID, callback) {
+    return run(async () => {
+      const uid = assertId(userID, "userID");
+      const tid = assertId(threadID, "threadID");
+      await postForm(
+        `${BASE}/ajax/mercury/remove_participant.php`,
+        commonForm({ thread_fbid: tid, participant_id: uid })
+      );
+    }, callback);
+  }
+
+  function changeAdminStatus(threadID, userID, admin, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const uid = assertId(userID, "userID");
+      await postForm(
+        `${BASE}/messaging/change_admin_status/`,
+        commonForm({
+          thread_fbid: tid,
+          participant_id: uid,
+          admin: admin ? "true" : "false"
+        })
+      );
+    }, callback);
+  }
+
+  function findThreadId(parsed, depth) {
+    if (!parsed || typeof parsed !== "object" || (depth || 0) > 6) return "";
+    const direct =
+      parsed.thread_fbid || parsed.thread_id || parsed.threadId || parsed.threadID;
+    if (direct) return String(direct);
+    for (const key of Object.keys(parsed)) {
+      const found = findThreadId(parsed[key], (depth || 0) + 1);
+      if (found) return found;
+    }
+    return "";
+  }
+
+  function createNewGroup(participantIDs, title, callback) {
+    let cb = callback;
+    let groupTitle = title;
+    if (typeof title === "function") {
+      cb = title;
+      groupTitle = "";
+    }
+    return run(async () => {
+      const ids = (Array.isArray(participantIDs) ? participantIDs : [participantIDs]).map(
+        (id) => assertId(id, "participantID")
+      );
+      if (!ids.length) throw validationError("Please pass at least one participantID");
+      const form = commonForm({});
+      ids.forEach((id, i) => {
+        form[`participant_ids[${i}]`] = id;
+      });
+      if (groupTitle) form.title = String(groupTitle);
+      const parsed = await postForm(`${BASE}/messaging/create_group/`, form);
+      const threadID = findThreadId(parsed, 0);
+      if (!threadID) {
+        const err = new Error("Create group failed: no thread id in Facebook response");
+        err.zkErrorClass = "unknown";
+        throw err;
+      }
+      return threadID;
+    }, cb);
+  }
+
+  // ---------- thread appearance ----------
+
+  function changeNickname(nickname, threadID, userID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const uid = assertId(userID, "userID");
+      await postForm(
+        `${BASE}/messaging/set_thread_nickname/`,
+        commonForm({
+          thread_fbid: tid,
+          participant_id: uid,
+          nickname: nickname == null ? "" : String(nickname)
+        })
+      );
+    }, callback);
+  }
+
+  function setTitle(title, threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      await postForm(
+        `${BASE}/messaging/set_thread_title/`,
+        commonForm({ thread_fbid: tid, title: title == null ? "" : String(title) })
+      );
+    }, callback);
+  }
+
+  function changeThreadColor(color, threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const value = assertId(color, "color");
+      await postForm(
+        `${BASE}/messaging/set_thread_color/`,
+        commonForm({ thread_fbid: tid, color: value, theme_id: value })
+      );
+    }, callback);
+  }
+
+  function changeThreadEmoji(emoji, threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const value = emoji == null ? "" : String(emoji);
+      await postForm(
+        `${BASE}/messaging/set_thread_emoji/`,
+        commonForm({ thread_fbid: tid, emoji: value, thread_icon: value })
+      );
+    }, callback);
+  }
+
+  function changeGroupImage(stream, threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      if (stream == null) throw validationError("Please pass an image stream");
+      const uploaded = await uploadAttachment(stream);
+      const imageID = uploaded && (uploaded.id || uploaded.ID);
+      if (!imageID) {
+        const err = new Error("Group image upload failed: no image id returned");
+        err.zkErrorClass = "unknown";
+        throw err;
+      }
+      await postForm(
+        `${BASE}/messaging/set_thread_image/`,
+        commonForm({ thread_fbid: tid, image_id: String(imageID) })
+      );
+    }, callback);
+  }
+
+  function changeAvatar(stream, caption, expiration, callback) {
+    let cb = callback;
+    let cap = caption;
+    let exp = expiration;
+    if (typeof caption === "function") {
+      cb = caption;
+      cap = "";
+      exp = null;
+    } else if (typeof expiration === "function") {
+      cb = expiration;
+      exp = null;
+    }
+    return run(async () => {
+      if (stream == null) throw validationError("Please pass an image stream");
+      const uploaded = await uploadAttachment(stream);
+      const imageID = uploaded && (uploaded.id || uploaded.ID);
+      if (!imageID) {
+        const err = new Error("Avatar upload failed: no image id returned");
+        err.zkErrorClass = "unknown";
+        throw err;
+      }
+      const form = commonForm({
+        image_id: String(imageID),
+        caption: cap == null ? "" : String(cap)
+      });
+      if (exp != null && String(exp) !== "") form.expiration_time = String(exp);
+      await postForm(`${BASE}/profile/picture/upload/`, form);
+    }, cb);
+  }
+
+  return {
+    setMessageReaction,
+    unsendMessage,
+    markAsRead,
+    markAsDelivered,
+    markAsSeen,
+    markAsReadAll,
+    handleMessageRequest,
+    addUserToGroup,
+    removeUserFromGroup,
+    changeNickname,
+    setTitle,
+    changeThreadColor,
+    changeThreadEmoji,
+    changeGroupImage,
+    changeAvatar,
+    changeAdminStatus,
+    createNewGroup
+  };
+}
+
+module.exports = {
+  createActions
+};

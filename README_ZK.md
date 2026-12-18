@@ -46,6 +46,8 @@ Dead API gula replace kore free/no-key API bosano hoise:
 
 v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine.js` adapter; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti nx te chole, magic plain jay. Details: **CHANGELOG_v2.3.5.md**
 
+**v2.5.0 — ZK FCA (nijer engine):** `fb-chat-api/zk-fca/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). Ekhon opt-in: `ZK_FCA_ENGINE=zk` dile cholbe; default ekhono nx, karon ZK engine er live Messenger test baki. Live test pass korle default zk hobe. Load fail hole fallback: zk → nx → legacy. Details: **CHANGELOG_v2.5.0.md**
+
 ---
 
 ## 📋 Command list (custom)
@@ -164,6 +166,8 @@ bot/login/zkSessionStore.js     — atomic session save + backup preference (v2.
 bot/login/zkSessionStatus.js    — /uptime session status (online/checkpoint/recovery) (v2.4.0)
 bot/login/zkAntiSuspend.js      — reply jitter + MQTT restart floor helpers (v2.4.0)
 fb-chat-api/src/zkTextEffects.js — ZK FCA effect support
+fb-chat-api/zk-fca/             — ZK FCA original engine (v2.5.0): session/http/login/graphql/info/events/mqtt/send/actions/index
+fb-chat-api/zkEngine.js        — engine adapter (nx default, zk opt-in, legacy rollback; load-failure fallback zk → nx → legacy)
 Dockerfile / railway.json / render.yaml — Railway + Render hosting
 .replit / replit.nix — Replit hosting (Node 20 + canvas library)
 docker-compose.yml / ecosystem.config.js / deploy/zk-bot.service — VPS hosting

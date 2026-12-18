@@ -1,0 +1,345 @@
+"use strict";
+
+/**
+ * ZK FCA engine — GraphQL transport (original ZK code, Part A)
+ *
+ * POSTs persisted GraphQL documents to Facebook's web GraphQL
+ * endpoint with the session's common form fields, unwraps the
+ * response, extracts GraphQL errors recursively, and classifies
+ * failures through zkErrors. Also owns getSeqID, the Lightspeed
+ * sequence probe the listener and thread list are built on.
+ *
+ * SECURITY: error messages are redacted and truncated; raw response
+ * bodies and token values never appear in thrown errors.
+ */
+
+const { createHttpClient, buildCommonForm, parseFacebookJson } = require("./http");
+
+let zkErrors = null;
+try {
+	zkErrors = require("../src/zkErrors");
+} catch (_) {
+	zkErrors = null;
+}
+let zkForensics = null;
+try {
+	zkForensics = require("../src/zkForensics");
+} catch (_) {
+	zkForensics = null;
+}
+
+const GRAPHQL_URL = "https://www.facebook.com/api/graphql/";
+const SEQ_DOC_ID = "3336396659757871";
+const SEQ_FRIENDLY_NAME = "LSPlatformGraphQLLightspeedRequestQuery";
+const SEQ_KEYS = [
+	"sync_sequence_id", "syncSequenceId", "seq_id", "seqId",
+	"sequence_id", "iris_seq_id", "initial_titan_sequence_id"
+];
+
+function redact(value) {
+	let text = String(value == null ? "" : value);
+	if (zkErrors && typeof zkErrors.redactSecrets === "function") text = zkErrors.redactSecrets(text);
+	return text.replace(/https?:\/\/\S+/gi, "[url]").replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+function classify(err) {
+	if (zkErrors && typeof zkErrors.classifyError === "function") {
+		try {
+			return zkErrors.classifyError(err);
+		} catch (_) {
+			/* fall through */
+		}
+	}
+	return { class: "unknown", message: "Unexpected error", code: null, statusCode: null };
+}
+
+function makeError(message, zkErrorClass, details = {}) {
+	const err = new Error(redact(message));
+	err.name = zkErrorClass === "checkpoint" ? "CHECKPOINT" : zkErrorClass === "auth" ? "NOT_LOGGED_IN" : "ZkGraphqlError";
+	err.error = err.message;
+	err.zkErrorClass = zkErrorClass || "unknown";
+	err.zkSessionDead = err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint";
+	err.code = details.code != null ? details.code : null;
+	err.statusCode = details.statusCode != null ? details.statusCode : null;
+	err.status = err.statusCode;
+	if (details.fbErrors) err.fbErrors = details.fbErrors;
+	return err;
+}
+
+/**
+ * Depth-first search for the first value stored under any of `keys`
+ * (checked in the given order at each node). Cycle-safe.
+ */
+function findFirstValue(root, keys) {
+	const keyList = Array.isArray(keys) ? keys : [keys];
+	const seen = new WeakSet();
+	function walk(node) {
+		if (node == null || typeof node !== "object") return undefined;
+		if (seen.has(node)) return undefined;
+		seen.add(node);
+		if (!Array.isArray(node)) {
+			for (const key of keyList) {
+				if (Object.prototype.hasOwnProperty.call(node, key) && node[key] != null && node[key] !== "") {
+					return node[key];
+				}
+			}
+		}
+		const children = Array.isArray(node) ? node : Object.values(node);
+		for (const child of children) {
+			const found = walk(child);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	return walk(root);
+}
+
+function findAllValues(root, keys, limit) {
+	const keyList = Array.isArray(keys) ? keys : [keys];
+	const out = [];
+	const seen = new WeakSet();
+	(function walk(node) {
+		if (node == null || typeof node !== "object" || out.length >= (limit || 100)) return;
+		if (seen.has(node)) return;
+		seen.add(node);
+		if (!Array.isArray(node)) {
+			for (const key of keyList) {
+				if (Object.prototype.hasOwnProperty.call(node, key) && node[key] != null) out.push(node[key]);
+			}
+		}
+		const children = Array.isArray(node) ? node : Object.values(node);
+		for (const child of children) walk(child);
+	})(root);
+	return out;
+}
+
+function numericCodeOf(errorObj) {
+	if (!errorObj || typeof errorObj !== "object") return null;
+	const candidates = [
+		errorObj.code,
+		errorObj.error_code,
+		errorObj.errorCode,
+		errorObj.extensions && errorObj.extensions.code,
+		errorObj.extensions && errorObj.extensions.error_code
+	];
+	for (const c of candidates) {
+		if (typeof c === "number" && Number.isFinite(c)) return c;
+		if (typeof c === "string" && /^\d+$/.test(c.trim())) return Number(c.trim());
+	}
+	return null;
+}
+
+/** Recursively collect GraphQL error entries from a parsed payload. */
+function extractErrors(parsed) {
+	const errors = [];
+	const seen = new WeakSet();
+	(function walk(node, depth) {
+		if (node == null || depth > 8 || errors.length >= 10) return;
+		if (Array.isArray(node)) {
+			for (const item of node) walk(item, depth + 1);
+			return;
+		}
+		if (typeof node !== "object") return;
+		if (seen.has(node)) return;
+		seen.add(node);
+		if (Array.isArray(node.errors)) {
+			for (const e of node.errors) {
+				if (e && typeof e === "object") {
+					errors.push({
+						message: redact(e.message || e.summary || e.error_summary || e.description || "GraphQL error"),
+						code: numericCodeOf(e),
+						summary: e.summary ? redact(e.summary) : null
+					});
+				} else if (e) {
+					errors.push({ message: redact(e), code: null, summary: null });
+				}
+			}
+		}
+		// legacy payload style: {error: 1357004, errorSummary: "..."}
+		const legacyCode = typeof node.error === "number" ? node.error
+			: (typeof node.error === "string" && /^\d+$/.test(node.error) ? Number(node.error) : null);
+		if (legacyCode != null && legacyCode !== 0) {
+			errors.push({
+				message: redact(node.errorSummary || node.error_summary || node.errorDescription || node.error_description || `Facebook error ${legacyCode}`),
+				code: legacyCode,
+				summary: null
+			});
+		} else if (node.error && typeof node.error === "object" && (node.error.message || node.error.code)) {
+			errors.push({
+				message: redact(node.error.message || "GraphQL error"),
+				code: numericCodeOf(node.error),
+				summary: null
+			});
+		}
+		if (node.error_summary && !errors.length) {
+			errors.push({ message: redact(node.error_summary), code: numericCodeOf(node), summary: null });
+		}
+		for (const value of Object.values(node)) walk(value, depth + 1);
+	})(parsed, 0);
+	return errors;
+}
+
+function errorFromGraphqlErrors(errors, statusCode) {
+	const first = errors[0] || {};
+	const classified = classify({
+		error: first.code != null ? first.code : first.message,
+		message: errors.map((e) => e.message).join(" "),
+		code: first.code,
+		statusCode
+	});
+	// keep the specific (redacted) FB message for non-session classes;
+	// session classes get the canonical zkErrors wording
+	const message = (classified.class === "auth" || classified.class === "checkpoint" || classified.class === "rate-limit")
+		? classified.message
+		: (first.message || classified.message);
+	return makeError(message, classified.class, {
+		code: first.code != null ? first.code : classified.code,
+		statusCode: statusCode != null ? statusCode : classified.statusCode,
+		fbErrors: errors
+	});
+}
+
+function htmlFailureClass(text, status) {
+	let checkpoint = false;
+	let loginForm = false;
+	if (zkForensics && typeof zkForensics.collectPageMarkers === "function") {
+		try {
+			const markers = zkForensics.collectPageMarkers(text);
+			checkpoint = Boolean(markers.checkpoint || markers.confirmIdentity);
+			loginForm = Boolean(markers.loginForm);
+		} catch (_) {
+			/* fall through */
+		}
+	}
+	if (!checkpoint && !loginForm) {
+		const lower = String(text || "").toLowerCase();
+		checkpoint = /checkpoint|confirm your identity|verify your identity|suspicious|security check/.test(lower);
+		loginForm = /login_form|name=["']pass["']/.test(lower);
+	}
+	if (checkpoint) return "checkpoint";
+	if (loginForm || status === 401) return "auth";
+	if (status === 429) return "rate-limit";
+	if (status >= 500) return "network";
+	return null;
+}
+
+function createGraphql(session, http, deps = {}) {
+	const client = http || (session && session.http) || createHttpClient(session, deps);
+	const graphqlUrl = deps.graphqlUrl || GRAPHQL_URL;
+
+	async function postGraphqlOnce({ docId, variables, friendlyName, form, query }) {
+		const fields = buildCommonForm(session, {
+			...(form || {}),
+			variables: typeof variables === "string" ? variables : JSON.stringify(variables || {}),
+			fb_api_req_friendly_name: friendlyName || "",
+			fb_api_caller_class: "RelayModern",
+			server_timestamps: "true",
+			lsd: (session && session.lsd) || ""
+		});
+		if (docId != null && docId !== "") fields.doc_id = String(docId);
+		if (query) fields.query = query;
+		let res;
+		try {
+			res = await client.postForm(graphqlUrl, fields, {
+				headers: friendlyName ? { "X-FB-Friendly-Name": friendlyName } : {}
+			});
+		} catch (err) {
+			if (err && err.zkErrorClass) throw err;
+			const classified = classify(err);
+			throw makeError(classified.message, classified.class, {
+				code: classified.code,
+				statusCode: classified.statusCode
+			});
+		}
+		let parsed;
+		try {
+			parsed = typeof res.json === "function" ? res.json() : parseFacebookJson(res.text);
+		} catch (_) {
+			const failureClass = htmlFailureClass(res.text, res.status);
+			if (failureClass === "checkpoint") throw makeError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status });
+			if (failureClass === "auth") throw makeError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status });
+			if (failureClass === "rate-limit") throw makeError("Facebook rate limit / temporary block — backing off", "rate-limit", { statusCode: res.status });
+			if (failureClass === "network") throw makeError(`GraphQL server error (HTTP ${res.status})`, "network", { statusCode: res.status });
+			throw makeError(`GraphQL returned a non-JSON response (HTTP ${res.status})`, "unknown", { statusCode: res.status });
+		}
+		const errors = extractErrors(parsed);
+		if (errors.length) throw errorFromGraphqlErrors(errors, res.status);
+		if (res.status >= 400) {
+			const failureClass = htmlFailureClass(res.text, res.status) || (res.status === 401 ? "auth" : res.status >= 500 ? "network" : "unknown");
+			const classified = classify({ statusCode: res.status });
+			throw makeError(
+				failureClass === "unknown" ? `GraphQL request failed (HTTP ${res.status})` : classified.message,
+				failureClass,
+				{ statusCode: res.status }
+			);
+		}
+		return parsed;
+	}
+
+	/**
+	 * POST a persisted GraphQL document. One transparent retry after
+	 * an fb_dtsg refresh when Facebook reports a token mismatch.
+	 */
+	async function postGraphql(opts = {}) {
+		const docId = opts.docId != null ? opts.docId : opts.doc_id;
+		try {
+			return await postGraphqlOnce({ ...opts, docId });
+		} catch (err) {
+			const text = `${(err && err.message) || ""} ${err && err.fbErrors ? err.fbErrors.map((e) => e.message).join(" ") : ""}`;
+			const dtsgStale = /dtsg|csrf|token mismatch|invalid.*token/i.test(text)
+				&& err.zkErrorClass !== "checkpoint";
+			if (!dtsgStale || !session) throw err;
+			try {
+				const { refreshFbDtsg } = require("./login");
+				await refreshFbDtsg(session, client);
+			} catch (_) {
+				throw err; // surface the original GraphQL failure
+			}
+			return postGraphqlOnce({ ...opts, docId });
+		}
+	}
+
+	async function getSeqIDWithRaw(opts = {}) {
+		// tolerate getSeqID(session) callers from sibling ZK modules
+		const sessionLike = opts && typeof opts === "object" && (opts.jar || opts.userID != null && opts.options);
+		const args = typeof opts === "number" ? { limit: opts } : (sessionLike ? {} : (opts || {}));
+		const limit = args.limit != null ? args.limit : 1;
+		const tags = args.tags || ["INBOX", "PENDING", "OTHER"];
+		const before = args.before != null ? args.before : null;
+		const parsed = await postGraphql({
+			docId: SEQ_DOC_ID,
+			friendlyName: SEQ_FRIENDLY_NAME,
+			variables: {
+				limit,
+				tags,
+				before,
+				includeDeliveryReceipts: true,
+				includeSeqID: true
+			}
+		});
+		const seq = findFirstValue(parsed, SEQ_KEYS);
+		const seqId = seq == null ? null : String(seq);
+		if (seqId && session) session.irisSeqId = seqId;
+		return { seqId, raw: parsed, data: parsed };
+	}
+
+	async function getSeqID(opts = {}) {
+		const { seqId } = await getSeqIDWithRaw(opts);
+		if (seqId == null) {
+			throw makeError("Sequence ID not found in GraphQL response", "unknown", { code: "SEQ_NOT_FOUND" });
+		}
+		return seqId;
+	}
+
+	return { postGraphql, getSeqID, getSeqIDWithRaw, session, http: client };
+}
+
+module.exports = {
+	createGraphql,
+	findFirstValue,
+	findAllValues,
+	extractErrors,
+	GRAPHQL_URL,
+	SEQ_DOC_ID,
+	SEQ_KEYS
+};

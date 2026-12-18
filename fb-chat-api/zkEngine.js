@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA engine adapter (by ZK Zihad, v2.3.5)
+ * ZK FCA engine adapter (by ZK Zihad, v2.3.5; ZK engine v2.5.0)
  *
  * The bundled legacy fb-chat-api is aging: on Render its login
  * handshake succeeds but Facebook refuses the session for messaging
@@ -10,7 +10,13 @@
  * the maintained fork whose login/session/MQTT flows track current
  * Facebook behaviour, so v2.3.5 swaps the login+listen engine to
  * fca-nx behind this adapter while preserving the exact api.*
- * surface GoatBot commands and bot/login/login.js already use:
+ * surface GoatBot commands and bot/login/login.js already use.
+ * v2.5.0 adds ZK FCA (fb-chat-api/zk-fca), ZK Zihad's original
+ * appstate/GraphQL/MQTT engine, behind the same adapter. ZK is
+ * opt-in (ZK_FCA_ENGINE=zk) until it is live-proven; nx stays the
+ * default and the load-failure fallback chain is zk -> nx ->
+ * legacy. Login/auth failures never fall through to another
+ * engine (extra login attempts deepen checkpoints).
  *
  *   - login({ appState }, options, callback) — same signature;
  *     credential fallback stays in login.js (it produces an
@@ -42,10 +48,10 @@
  *     api.httpPostFormData aliased to fca-nx postFormData;
  *     api.stopListening/stopListeningAsync always present
  *
- * Engine selection: ZK_FCA_ENGINE=legacy|nx (default nx). If the
- * fca-nx package fails to load on a host (native module issue), the
- * adapter logs a sanitised summary and falls back to the legacy
- * engine instead of crashing. fca-nx's own auto-update, credential
+ * Engine selection: ZK_FCA_ENGINE=zk|nx|legacy (default nx). If
+ * the requested engine fails to load on a host, the adapter logs a
+ * sanitised summary and falls back zk -> nx -> legacy instead of
+ * crashing. fca-nx's own auto-update, credential
  * auto-login, remote control and E2EE are disabled via
  * fca-config.json — session recovery remains owned by
  * bot/login/zkRecovery.js (autoReconnect is forced off unless
@@ -104,9 +110,31 @@ const LEGACY_EFFECT_KEYS = [
 function normalizeEngineName(value) {
 	if (value == null || String(value).trim() === "") return "nx";
 	const v = String(value).trim().toLowerCase();
+	if (["zk", "zk-fca", "zkfca", "own", "custom"].includes(v)) return "zk";
 	if (["nx", "fca-nx", "fcanx", "new"].includes(v)) return "nx";
-	if (["legacy", "old", "classic", "zk"].includes(v)) return "legacy";
+	if (["legacy", "old", "classic"].includes(v)) return "legacy";
 	return "legacy";
+}
+
+const ZK_EFFECT_BY_NX_NAME = {
+	LOVE: "1",
+	GIFT_WRAP: "2",
+	FIRE: "3",
+	CELEBRATION: "4"
+};
+
+function resolveZkEffectId(msg) {
+	if (!msg || typeof msg !== "object") return null;
+	if (typeof msg.effect === "string" && ZK_EFFECT_BY_NX_NAME[msg.effect.trim().toUpperCase()])
+		return ZK_EFFECT_BY_NX_NAME[msg.effect.trim().toUpperCase()];
+	return getTextEffectId(msg);
+}
+
+function stripEffectFields(out) {
+	const plain = { ...out };
+	delete plain.effect;
+	for (const key of LEGACY_EFFECT_KEYS) delete plain[key];
+	return plain;
 }
 
 function resolveNxEffect(msg) {
@@ -193,6 +221,25 @@ function mapNxOptions(options, env = process.env) {
 	return out;
 }
 
+function mapZkOptions(options, env = process.env) {
+	const src = options && typeof options === "object" ? options : {};
+	const out = {};
+	for (const key of [
+		"online", "selfListen", "selfListenEvent", "listenEvents", "listenTyping",
+		"updatePresence", "forceLogin", "autoMarkDelivery", "autoMarkRead", "emitReady"
+	]) {
+		if (typeof src[key] === "boolean") out[key] = src[key];
+	}
+	if (typeof src.userAgent === "string" && src.userAgent) out.userAgent = src.userAgent;
+	if (typeof src.proxy === "string" && src.proxy) out.proxy = src.proxy;
+	if (typeof src.logLevel === "string" && src.logLevel) out.logLevel = src.logLevel;
+	if (src.pageID != null && String(src.pageID) !== "") out.pageID = String(src.pageID);
+	// ZK recovery owns re-login backoff on every engine.
+	out.autoReconnect = env && env.ZK_FCA_AUTO_RECONNECT === "1" ? Boolean(src.autoReconnect) : false;
+	out.emitReady = true;
+	return out;
+}
+
 function sessionDeadError(reason, detail) {
 	let cls;
 	if (reason === "verification_required" || reason === "login_blocked") cls = "checkpoint";
@@ -208,7 +255,7 @@ function sessionDeadError(reason, detail) {
 	};
 }
 
-function classifyNxLoginError(err) {
+function classifyEngineLoginError(err) {
 	const classified = zkErrors.classifyError(err);
 	const summary = zkForensics.summarizeError(err);
 	const safe = new Error(classified.message || "Facebook login failed");
@@ -229,9 +276,9 @@ function classifyNxLoginError(err) {
  * bot/login/login.js consumes. Returns { kind, error, event } with
  * kind: healthy | session-dead | stop | error | event.
  */
-function mapListenSignal(err, event) {
+function mapListenSignal(err, event, engine = "nx") {
 	if ((err && err.type === "ready") || (event && event.type === "ready"))
-		return { kind: "healthy", error: null, event: { type: "zk_listen_healthy", engine: "nx" } };
+		return { kind: "healthy", error: null, event: { type: "zk_listen_healthy", engine } };
 	if (err && err.type === "account_inactive")
 		return { kind: "session-dead", error: sessionDeadError(err.reason, err.error), event: null };
 	if (event && event.type === "account_inactive")
@@ -269,7 +316,8 @@ function fallbackHelps(classified) {
 		&& classified.class !== "rate-limit";
 }
 
-function adaptApi(api, deps = {}) {
+function adaptApi(api, deps = {}, engine = "nx") {
+	const engineName = ["zk", "nx"].includes(engine) ? engine : "nx";
 	const env = deps.env || process.env;
 	const log = deps.log || require("npmlog");
 	const verifyTimeoutMs = deps.verifyTimeoutMs || 60000;
@@ -308,7 +356,7 @@ function adaptApi(api, deps = {}) {
 		pendingEvents: []
 	};
 
-	api.zkEngine = "nx";
+	api.zkEngine = engineName;
 
 	if (!api.httpPostFormData && typeof api.postFormData === "function")
 		api.httpPostFormData = api.postFormData;
@@ -328,7 +376,7 @@ function adaptApi(api, deps = {}) {
 	};
 
 	api.setOptions = function (options) {
-		if (rawSetOptions) rawSetOptions(mapNxOptions(options, env));
+		if (rawSetOptions) rawSetOptions(engineName === "zk" ? mapZkOptions(options, env) : mapNxOptions(options, env));
 	};
 
 	api.sendTypingIndicator = function (threadID, callback) {
@@ -359,6 +407,17 @@ function adaptApi(api, deps = {}) {
 
 	function normalizeOutgoing(msg) {
 		const source = typeof msg === "string" ? { body: msg } : (msg && typeof msg === "object" ? msg : { body: msg });
+		if (engineName === "zk") {
+			// ZK FCA speaks numeric Messenger effect ids natively,
+			// including magic/sparkles (5), which fca-nx lacks.
+			const effectId = resolveZkEffectId(source);
+			const out = stripEffectFields(source);
+			if (effectId) {
+				out.text_effect_id = effectId;
+				out.text_effect_ids = [effectId];
+			}
+			return { out, effectName: effectId ? `zk-effect-${effectId}` : null, effectId };
+		}
 		const effectName = resolveNxEffect(source);
 		const out = { ...source };
 		for (const key of LEGACY_EFFECT_KEYS) delete out[key];
@@ -418,7 +477,7 @@ function adaptApi(api, deps = {}) {
 	async function doSend(msg, threadID, replyToMessage, isSingleUser) {
 		const startedAt = Date.now();
 		if (!rawSend && !httpAvailable()) {
-			const err = new Error("fca-nx sendMessage is unavailable");
+			const err = new Error(`${engineName} sendMessage is unavailable`);
 			err.zkErrorClass = "unknown";
 			throw err;
 		}
@@ -435,8 +494,7 @@ function adaptApi(api, deps = {}) {
 		// time out — go straight to HTTP (effects are MQTT-only,
 		// so the HTTP send is plain; the user still gets a reply).
 		if (mqttKnownDisconnected() && httpAvailable()) {
-			const plain = { ...out };
-			delete plain.effect;
+			const plain = stripEffectFields(out);
 			try {
 				const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 				logSendResult("http", startedAt, effectName, "mqtt-disconnected");
@@ -462,8 +520,7 @@ function adaptApi(api, deps = {}) {
 			// failure — never a second trip through the MQTT chain.
 			if ((isAckTimeout(err) || classified.class === "network") && fallbackHelps(classified) && httpAvailable()) {
 				log.warn("sendMessage", `MQTT send failed [${classified.class}] — one HTTP fallback attempt (ZK Bot)`);
-				const plain = { ...out };
-				delete plain.effect;
+				const plain = stripEffectFields(out);
 				try {
 					const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 					logSendResult("http", startedAt, effectName, classified.class);
@@ -476,8 +533,7 @@ function adaptApi(api, deps = {}) {
 			}
 			if (effectName && fallbackHelps(classified)) {
 				log.warn("sendMessage", `Effect send failed [${classified.class}] — falling back to plain send (ZK Bot)`);
-				const plain = { ...out };
-				delete plain.effect;
+				const plain = stripEffectFields(out);
 				try {
 					const result = httpAvailable()
 						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
@@ -491,7 +547,7 @@ function adaptApi(api, deps = {}) {
 			}
 			if (out.sticker && out.body && fallbackHelps(classified)) {
 				log.warn("sendMessage", `Sticker send failed [${classified.class}] — falling back to plain body (ZK Bot)`);
-				const plain = { ...out };
+				const plain = stripEffectFields(out);
 				delete plain.sticker;
 				try {
 					const result = httpAvailable()
@@ -528,8 +584,7 @@ function adaptApi(api, deps = {}) {
 			err.zkErrorClass = "unknown";
 			throw err;
 		}
-		const plain = { ...out };
-		delete plain.effect;
+		const plain = stripEffectFields(out);
 		try {
 			const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 			logSendResult("http", startedAt, effectName, null);
@@ -643,12 +698,12 @@ function adaptApi(api, deps = {}) {
 		clearWatchdog();
 		listenLog(`healthy gen=${gen} via=${via}`);
 		if (typeof state.activeCallback === "function")
-			state.activeCallback(null, { type: "zk_listen_healthy", engine: "nx" });
+			state.activeCallback(null, { type: "zk_listen_healthy", engine: engineName });
 	}
 
 	function deliver(gen, err, event) {
 		if (gen !== state.gen || state.stopped || typeof state.activeCallback !== "function") return;
-		const mapped = mapListenSignal(err, event);
+		const mapped = mapListenSignal(err, event, engineName);
 		if (mapped.kind === "healthy") {
 			markHealthy(gen, "ready");
 			return;
@@ -705,7 +760,7 @@ function adaptApi(api, deps = {}) {
 				markHealthy(gen, "watchdog-connected");
 				return;
 			}
-			log.warn("listenMqtt", "fca-nx listener did not become healthy in time — signalling stop_listen for re-listen/recovery (ZK Bot)");
+			log.warn("listenMqtt", `${engineName} listener did not become healthy in time — signalling stop_listen for re-listen/recovery (ZK Bot)`);
 			if (typeof state.activeCallback === "function")
 				state.activeCallback({ type: "stop_listen", error: "Connection refused: Server unavailable", zkErrorClass: "network" }, null);
 		}, listenWatchdogMs);
@@ -745,9 +800,13 @@ function adaptApi(api, deps = {}) {
 			}, 30000);
 			if (cap && typeof cap.unref === "function") cap.unref();
 			try {
-				if (typeof rawEmitter.stopListening === "function")
-					rawEmitter.stopListening(done);
-				else if (typeof rawStopFn === "function")
+				if (typeof rawEmitter.stopListening === "function") {
+					const maybePromise = rawEmitter.stopListening(done);
+					if (maybePromise && typeof maybePromise.then === "function")
+						maybePromise.then(done, done);
+				} else if (typeof rawEmitter.stopListeningAsync === "function") {
+					rawEmitter.stopListeningAsync().then(done, done);
+				} else if (typeof rawStopFn === "function")
 					rawStopFn(done);
 				else if (typeof api.stopListenMqtt === "function")
 					api.stopListenMqtt(done);
@@ -791,7 +850,7 @@ function adaptApi(api, deps = {}) {
 			state.pendingEvents = [];
 			setImmediate(() => {
 				if (state.stopped || state.activeCallback !== callback) return;
-				callback(null, { type: "zk_listen_healthy", engine: "nx" });
+				callback(null, { type: "zk_listen_healthy", engine: engineName });
 				for (const event of buffered) callback(null, event);
 			});
 			return emitter;
@@ -812,7 +871,7 @@ function adaptApi(api, deps = {}) {
 				await rawStop(state.rawGen);
 			if (gen !== state.gen || state.stopped) return;
 			if (!rawListen) {
-				deliver(gen, new Error("fca-nx listenMqtt is unavailable"), null);
+				deliver(gen, new Error(`${engineName} listenMqtt is unavailable`), null);
 				return;
 			}
 			try {
@@ -845,7 +904,7 @@ function adaptApi(api, deps = {}) {
 				// Already listening healthily: adoptable by the main
 				// listen call, no stop/start needed.
 				state.probeHeld = true;
-				resolve({ seqId: null, engine: "nx", verifiedVia: "mqtt" });
+				resolve({ seqId: null, engine: engineName, verifiedVia: "mqtt" });
 				return;
 			}
 			let settled = false;
@@ -868,7 +927,7 @@ function adaptApi(api, deps = {}) {
 				}
 			};
 			const timer = setTimeout(() => {
-				const err = new Error("Messaging session verification timed out (fca-nx listener did not become healthy)");
+				const err = new Error(`Messaging session verification timed out (${engineName} listener did not become healthy)`);
 				err.zkErrorClass = "network";
 				err.zkSessionDead = false;
 				finish(err);
@@ -885,7 +944,7 @@ function adaptApi(api, deps = {}) {
 				}
 				if (event && event.type === "zk_listen_healthy") {
 					zkErrors.setSessionState("live", null);
-					finish(null, { seqId: null, engine: "nx", verifiedVia: "mqtt" });
+					finish(null, { seqId: null, engine: engineName, verifiedVia: "mqtt" });
 				}
 			});
 		});
@@ -898,7 +957,7 @@ function adaptApi(api, deps = {}) {
 
 	api.zkGetEngineState = function () {
 		return {
-			engine: "nx",
+			engine: engineName,
 			healthy: state.healthy,
 			deadNotified: state.deadNotified,
 			listening: Boolean(state.activeEmitter && !state.stopped),
@@ -918,6 +977,9 @@ function createEngineLogin(legacyLogin, deps = {}) {
 	const loadNxLogin = typeof deps.loadNxLogin === "function"
 		? deps.loadNxLogin
 		: () => require("fca-nx");
+	const loadZkLogin = typeof deps.loadZkLogin === "function"
+		? deps.loadZkLogin
+		: () => require("./zk-fca");
 
 	return function engineLogin(credentials, options, callback) {
 		if (typeof options === "function") {
@@ -932,50 +994,88 @@ function createEngineLogin(legacyLogin, deps = {}) {
 		}
 		const engine = normalizeEngineName(env.ZK_FCA_ENGINE);
 		log.info("zkEngine", `FCA engine: ${engine} (ZK_FCA_ENGINE=${env.ZK_FCA_ENGINE || "default"}) (ZK Bot)`);
-		if (engine === "legacy") {
-			const legacyResult = legacyLogin(credentials, options, callback);
+
+		const callLegacy = () => {
+			// Legacy keeps its own built-in lifecycle; tag the engine
+			// name for status reporting without adapting the surface.
+			const taggedCallback = (err, api) => {
+				if (!err && api && typeof api === "object") api.zkEngine = "legacy";
+				return callback(err, api);
+			};
+			const legacyResult = legacyLogin(credentials, options, taggedCallback);
 			return returnPromise || legacyResult;
-		}
-		let nxModule;
-		try {
-			nxModule = loadNxLogin();
-		} catch (loadErr) {
-			const summary = zkForensics.summarizeError(loadErr);
-			log.error("zkEngine", `fca-nx failed to load [${summary.errorClass}] ${summary.errorName}: ${summary.errorMessage} — falling back to legacy engine (ZK Bot)`);
-			const legacyResult = legacyLogin(credentials, options, callback);
-			return returnPromise || legacyResult;
-		}
-		const nxLogin = (nxModule && (nxModule.login || nxModule.default)) || nxModule;
-		if (typeof nxLogin !== "function") {
-			log.error("zkEngine", "fca-nx module has no login function — falling back to legacy engine (ZK Bot)");
-			const legacyResult = legacyLogin(credentials, options, callback);
-			return returnPromise || legacyResult;
-		}
+		};
+		if (engine === "legacy") return callLegacy();
+
 		const src = credentials && typeof credentials === "object" ? credentials : {};
-		const nxCredentials = {};
-		if (src.appState != null) nxCredentials.appState = normalizeAppState(src.appState);
-		else if (src.Cookie) nxCredentials.Cookie = src.Cookie;
+		const engineCredentials = {};
+		if (src.appState != null) engineCredentials.appState = normalizeAppState(src.appState);
+		else if (src.Cookie) engineCredentials.Cookie = src.Cookie;
 		else if (src.email && src.password) {
-			nxCredentials.email = src.email;
-			nxCredentials.password = src.password;
+			engineCredentials.email = src.email;
+			engineCredentials.password = src.password;
 		}
-		const keyNames = Array.isArray(nxCredentials.appState)
-			? nxCredentials.appState.map((c) => c.key).filter(Boolean)
+		const keyNames = Array.isArray(engineCredentials.appState)
+			? engineCredentials.appState.map((c) => c.key).filter(Boolean)
 			: [];
-		log.info("zkEngine", `fca-nx login with appstate keys: ${keyNames.join(", ") || "(none)"} (values not logged) (ZK Bot)`);
-		nxLogin(nxCredentials, mapNxOptions(options, env), (err, api) => {
-			if (err) return callback(classifyNxLoginError(err));
+
+		const loginWith = (engineName, loginFn) => {
+			log.info("zkEngine", `${engineName} login with appstate keys: ${keyNames.join(", ") || "(none)"} (values not logged) (ZK Bot)`);
+			const mappedOptions = engineName === "zk" ? mapZkOptions(options, env) : mapNxOptions(options, env);
+			let settled = false;
+			const done = (err, api) => {
+				if (settled) return;
+				settled = true;
+				if (err) return callback(classifyEngineLoginError(err));
+				try {
+					adaptApi(api, deps, engineName);
+				} catch (adaptErr) {
+					const summary = zkForensics.summarizeError(adaptErr);
+					log.error("zkEngine", `${engineName} adapter failed [${summary.errorClass}] ${summary.errorName}: ${summary.errorMessage} (ZK Bot)`);
+					return callback(classifyEngineLoginError(adaptErr));
+				}
+				log.info("zkEngine", `${engineName} login OK — adapter active (ZK Bot)`);
+				return callback(null, api);
+			};
 			try {
-				adaptApi(api, deps);
-			} catch (adaptErr) {
-				const summary = zkForensics.summarizeError(adaptErr);
-				log.error("zkEngine", `fca-nx adapter failed [${summary.errorClass}] ${summary.errorName}: ${summary.errorMessage} (ZK Bot)`);
-				return callback(classifyNxLoginError(adaptErr));
+				const maybePromise = loginFn(engineCredentials, mappedOptions, done);
+				if (maybePromise && typeof maybePromise.then === "function")
+					maybePromise.then((api) => done(null, api), (err) => done(err));
+			} catch (err) {
+				done(err);
 			}
-			log.info("zkEngine", "fca-nx login OK — adapter active (ZK Bot)");
-			return callback(null, api);
-		});
-		return returnPromise;
+			return returnPromise;
+		};
+
+		const loadEngine = (engineName, loader) => {
+			let mod;
+			try {
+				mod = loader();
+			} catch (loadErr) {
+				const summary = zkForensics.summarizeError(loadErr);
+				log.error("zkEngine", `${engineName} failed to load [${summary.errorClass}] ${summary.errorName}: ${summary.errorMessage} (ZK Bot)`);
+				return null;
+			}
+			const loginFn = (mod && (mod.login || mod.default)) || mod;
+			if (typeof loginFn !== "function") {
+				log.error("zkEngine", `${engineName} module has no login function (ZK Bot)`);
+				return null;
+			}
+			return loginFn;
+		};
+
+		if (engine === "zk") {
+			const zkLogin = loadEngine("zk", loadZkLogin);
+			if (zkLogin) return loginWith("zk", zkLogin);
+			log.error("zkEngine", "ZK FCA unavailable — falling back to nx engine (ZK Bot)");
+		}
+
+		const nxLogin = loadEngine("nx", loadNxLogin);
+		if (!nxLogin) {
+			log.error("zkEngine", "fca-nx unavailable — falling back to legacy engine (ZK Bot)");
+			return callLegacy();
+		}
+		return loginWith("nx", nxLogin);
 	};
 }
 
@@ -986,9 +1086,13 @@ module.exports = {
 	normalizeAppState,
 	normalizeGetAppState,
 	mapNxOptions,
+	mapZkOptions,
 	resolveNxEffect,
+	resolveZkEffectId,
+	stripEffectFields,
 	mapListenSignal,
-	classifyNxLoginError,
+	classifyEngineLoginError,
+	classifyNxLoginError: classifyEngineLoginError,
 	sessionDeadError,
 	// v2.3.7 send reliability (exported for tests)
 	isAckTimeout: (err) => /timeout waiting for ack|mqtt sendmessage timed out|ack timeout|mqtt response timeout/i.test(String((err && (err.error || err.message)) || err || ""))
