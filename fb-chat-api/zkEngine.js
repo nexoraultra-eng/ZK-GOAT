@@ -1029,6 +1029,18 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				}
 			};
 			const timer = setTimeout(() => {
+				// v2.8.9: same connected-socket rule at timeout —
+				// a live MQTT connection verifies the session even
+				// if the ready signal is slow.
+				let connected = false;
+				try {
+					connected = typeof api.isMqttConnected === "function" && api.isMqttConnected() === true;
+				} catch (_) { connected = false; }
+				if (connected) {
+					zkErrors.setSessionState("live", null);
+					finish(null, { seqId: null, engine: engineName, verifiedVia: "mqtt-connected" });
+					return;
+				}
 				const err = new Error(`Messaging session verification timed out (${engineName} listener did not become healthy)`);
 				err.zkErrorClass = "network";
 				err.zkSessionDead = false;
@@ -1038,6 +1050,23 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			zkListenMqtt((err, event) => {
 				if (err) {
 					const cls = err.zkErrorClass || zkErrors.classifyError(err).class;
+					// v2.8.9: a network-class probe error must never
+					// kill a session whose MQTT socket is actually
+					// connected (same rule as the listen watchdog):
+					// fca-nx knows its own socket state, and a
+					// connected client proves the session was
+					// accepted. Auth/checkpoint still reject.
+					if (cls === "network") {
+						let connected = false;
+						try {
+							connected = typeof api.isMqttConnected === "function" && api.isMqttConnected() === true;
+						} catch (_) { connected = false; }
+						if (connected) {
+							zkErrors.setSessionState("live", null);
+							finish(null, { seqId: null, engine: engineName, verifiedVia: "mqtt-connected" });
+							return;
+						}
+					}
 					const wrapped = new Error(err.error || err.message || "Session verification failed");
 					wrapped.zkErrorClass = cls;
 					wrapped.zkSessionDead = cls === "auth" || cls === "checkpoint";

@@ -75,7 +75,12 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 			const pathCommand = path.normalize(fullPathModules + "/" + file);
 			try {
 				// ————————————————— CHECK PACKAGE ————————————————— //
-				const contentFile = readFileSync(pathCommand, "utf8");
+				// v2.8.9: `let` — envGlobal/envConfig handling below
+				// reuses this copy instead of re-reading the file
+				// from disk (and only writes back when the content
+				// actually changes; boot used to rewrite command
+				// files on every start).
+				let contentFile = readFileSync(pathCommand, "utf8");
 				let allPackage = contentFile.match(regExpCheckPackage);
 				if (allPackage) {
 					allPackage = allPackage.map(p => p.match(/[`'"]([^`'"]+)[`'"]/)[1])
@@ -168,8 +173,13 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 							configCommands.envGlobal[i] = envGlobal[i];
 						}
 						else {
-							const readCommand = readFileSync(pathCommand, "utf-8").replace(envGlobal[i], configCommands.envGlobal[i]);
-							writeFileSync(pathCommand, readCommand);
+							// v2.8.9: reuse the in-memory copy; write only on change.
+							const replaced = contentFile.replace(envGlobal[i], configCommands.envGlobal[i]);
+							if (replaced !== contentFile) {
+								contentFile = replaced;
+								writeFileSync(pathCommand, contentFile);
+								global.temp.contentScripts[folderModules][file] = contentFile;
+							}
 						}
 					}
 				}
@@ -185,8 +195,13 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 						if (!configCommands[typeEnvCommand][commandName][key])
 							configCommands[typeEnvCommand][commandName][key] = value;
 						else {
-							const readCommand = readFileSync(pathCommand, "utf-8").replace(value, configCommands[typeEnvCommand][commandName][key]);
-							writeFileSync(pathCommand, readCommand);
+							// v2.8.9: reuse the in-memory copy; write only on change.
+							const replaced = contentFile.replace(value, configCommands[typeEnvCommand][commandName][key]);
+							if (replaced !== contentFile) {
+								contentFile = replaced;
+								writeFileSync(pathCommand, contentFile);
+								global.temp.contentScripts[folderModules][file] = contentFile;
+							}
 						}
 					}
 				}
@@ -225,9 +240,15 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 					error
 				});
 			}
-			loading.info('LOADED', `${colors.green(`${commandLoadSuccess}`)}${commandError.length ? `, ${colors.red(`${commandError.length}`)}` : ''}`);
+			// v2.8.9: per-file progress line only on a TTY; hosted
+			// logs (Render) get one summary per folder instead of
+			// ~100 rewritten progress lines.
+			if (process.stdout.isTTY)
+				loading.info('LOADED', `${colors.green(`${commandLoadSuccess}`)}${commandError.length ? `, ${colors.red(`${commandError.length}`)}` : ''}`);
 		}
 		console.log("\r");
+		if (!process.stdout.isTTY)
+			log.info("LOADED", `${commandLoadSuccess} ${text} loaded${commandError.length ? `, ${commandError.length} failed` : ""} (ZK Bot)`);
 		if (commandError.length > 0) {
 			log.err("LOADED", getText('loadScripts', 'loadScriptsError', colors.yellow(text)));
 			for (const item of commandError)

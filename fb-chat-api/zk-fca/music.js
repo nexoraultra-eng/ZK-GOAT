@@ -106,7 +106,7 @@ function buildMusicCaption(track) {
   if (t.album) lines.push(`💿 ${t.album}`);
   const dur = formatDuration(t.durationMs);
   if (dur) lines.push(`⏱️ ${dur}`);
-  lines.push("ZK Bot • by ZK Zihad");
+  // v2.8.9: no "ZK Bot • by ZK Zihad" footer in replies (ZK Zihad).
   return lines.join("\n");
 }
 

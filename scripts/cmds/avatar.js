@@ -70,9 +70,7 @@ async function addSignatureFrame(avatarBuffer, signature, bgText) {
     ctx.textAlign = "center";
     ctx.fillText((signature || "ZK Bot").slice(0, 24), W / 2, y + size + 85);
 
-    ctx.fillStyle = "rgba(255,255,255,0.75)";
-    ctx.font = "26px sans-serif";
-    ctx.fillText("ZK Bot • by ZK Zihad", W / 2, H - 35);
+    // v2.8.9: no footer branding text on avatar cards (ZK Zihad).
 
     // v2.3.7: async JPEG encode — the old synchronous PNG encode
     // of a 720x860 canvas blocked the event loop long enough to

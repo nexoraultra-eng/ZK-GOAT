@@ -48,6 +48,28 @@ const { quietMsFromEnv } = require("./zkCheckpointQuiet.js");
 const CHECKPOINT_QUIET_MS = quietMsFromEnv();
 const MAX_ATTEMPTS_PER_HOUR = 4;
 const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
+// v2.8.9: plain re-listen (stop_listen transport failures) also
+// backs off gently. Live 2026-12-18: the ZK FCA test churned
+// listener generations 1-40+ at a fixed 30s cadence — every
+// re-listen is a fresh getSeqID + MQTT connect against Facebook,
+// so a flagged account gets hammered. Ladder 30s -> 2m -> 5m ->
+// 15m (cap), reset on a healthy listen; after
+// MAX_RELISTEN_ATTEMPTS consecutive stops without a healthy
+// listen, escalate to the re-login recovery above instead of
+// re-listening forever.
+const RELISTEN_DELAYS_MS = Object.freeze([30 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000]);
+const MAX_RELISTEN_ATTEMPTS = 5;
+
+/** Delay before re-listen attempt N (0-based consecutive stops). */
+function nextRelistenDelayMs(consecutiveStops) {
+	const n = Number.isFinite(consecutiveStops) && consecutiveStops > 0 ? Math.floor(consecutiveStops) : 0;
+	return RELISTEN_DELAYS_MS[Math.min(n, RELISTEN_DELAYS_MS.length - 1)];
+}
+
+/** True when consecutive re-listens should escalate to re-login recovery. */
+function shouldEscalateRelisten(consecutiveStops) {
+	return Number.isFinite(consecutiveStops) && consecutiveStops > MAX_RELISTEN_ATTEMPTS;
+}
 
 function isNetworkClass(errorClass) {
 	return errorClass === "network";
@@ -226,5 +248,9 @@ module.exports = {
 	NETWORK_RECOVERY_DELAYS_MS: NETWORK_DELAYS_MS,
 	CHECKPOINT_QUIET_MS,
 	MAX_ATTEMPTS_PER_HOUR,
-	ATTEMPT_WINDOW_MS
+	ATTEMPT_WINDOW_MS,
+	RELISTEN_DELAYS_MS,
+	MAX_RELISTEN_ATTEMPTS,
+	nextRelistenDelayMs,
+	shouldEscalateRelisten
 };

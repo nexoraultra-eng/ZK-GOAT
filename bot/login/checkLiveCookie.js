@@ -40,9 +40,14 @@ const VALID_MARKERS = [
 ];
 
 // Markers for checkpoint / identity-confirmation flows.
+// v2.8.9: the bare substring "checkpoint" is NOT a marker —
+// ordinary logged-in Facebook HTML contains it in script data,
+// and matching it caused the same false-positive class as the
+// v2.8.4 ZK FCA login bug (healthy sessions classified as
+// checkpointed). Only checkpoint URLs and identity-confirmation
+// phrasing count.
 const CHECKPOINT_MARKERS = [
 	"/checkpoint/",
-	"checkpoint",
 	"confirm your identity",
 	"confirm it's you",
 	"confirm it&#039;s you",
@@ -86,11 +91,11 @@ function classifyCookieResponse(input = {}) {
 		location.includes("/checkpoint") ||
 		includesAny(body, CHECKPOINT_MARKERS)
 	) {
-		return { status: "checkpoint", detail: "Facebook is asking for identity confirmation (checkpoint)" };
+		return { status: "checkpoint", detail: "Facebook is asking for identity confirmation (checkpoint)", conclusive: true };
 	}
 
 	if (includesAny(body, VALID_MARKERS)) {
-		return { status: "valid", detail: "logged-in markers found on mbasic settings page" };
+		return { status: "valid", detail: "logged-in markers found on mbasic settings page", conclusive: true };
 	}
 
 	if (
@@ -98,16 +103,19 @@ function classifyCookieResponse(input = {}) {
 		location.includes("/login") ||
 		includesAny(body, LOGGED_OUT_MARKERS)
 	) {
-		return { status: "logged-out", detail: "Facebook returned the login form (session not accepted)" };
+		return { status: "logged-out", detail: "Facebook returned the login form (session not accepted)", conclusive: true };
 	}
 
+	// Everything below is inconclusive: datacenter IPs routinely
+	// get HTTP 400 / odd markup from mbasic for healthy sessions,
+	// so callers must not treat it as session-death evidence.
 	if (statusCode >= 300 && statusCode < 400) {
-		return { status: "unknown", detail: `unexpected redirect (HTTP ${statusCode})` };
+		return { status: "unknown", detail: `unexpected redirect (HTTP ${statusCode})`, conclusive: false };
 	}
 	if (statusCode && statusCode !== 200) {
-		return { status: "unknown", detail: `unexpected HTTP ${statusCode} from mbasic` };
+		return { status: "unknown", detail: `unexpected HTTP ${statusCode} from mbasic`, conclusive: false };
 	}
-	return { status: "unknown", detail: "no recognizable logged-in, checkpoint, or login markers" };
+	return { status: "unknown", detail: "no recognizable logged-in, checkpoint, or login markers", conclusive: false };
 }
 
 function timeoutSignal(ms) {
@@ -120,10 +128,10 @@ function timeoutSignal(ms) {
 
 async function checkLiveCookie(cookie, userAgent) {
 	if (!cookie || typeof cookie !== "string" || !cookie.includes("=")) {
-		return { status: "unknown", detail: "no cookie string provided", httpStatus: null, finalUrl: null };
+		return { status: "unknown", detail: "no cookie string provided", conclusive: false, httpStatus: null, finalUrl: null };
 	}
 	if (typeof fetch !== "function") {
-		return { status: "unknown", detail: "global fetch unavailable (Node < 18)", httpStatus: null, finalUrl: null };
+		return { status: "unknown", detail: "global fetch unavailable (Node < 18)", conclusive: false, httpStatus: null, finalUrl: null };
 	}
 
 	const headers = {
@@ -158,7 +166,7 @@ async function checkLiveCookie(cookie, userAgent) {
 					return { ...redirectVerdict, httpStatus: res.status, finalUrl: url };
 				}
 				if (!location || hop === MAX_REDIRECTS) {
-					return { status: "unknown", detail: `redirect chain ended (HTTP ${res.status})`, httpStatus: res.status, finalUrl: url };
+					return { status: "unknown", detail: `redirect chain ended (HTTP ${res.status})`, conclusive: false, httpStatus: res.status, finalUrl: url };
 				}
 				url = new URL(location, url).toString();
 				continue;
@@ -168,12 +176,12 @@ async function checkLiveCookie(cookie, userAgent) {
 			const verdict = classifyCookieResponse({ statusCode: res.status, url, body });
 			return { ...verdict, httpStatus: res.status, finalUrl: url };
 		}
-		return { status: "unknown", detail: "too many redirects", httpStatus: null, finalUrl: url };
+		return { status: "unknown", detail: "too many redirects", conclusive: false, httpStatus: null, finalUrl: url };
 	} catch (err) {
 		const detail = err && err.name === "AbortError"
 			? `pre-check timed out after ${TIMEOUT_MS / 1000}s`
 			: `pre-check network error: ${(err && err.message) || err}`;
-		return { status: "unknown", detail, httpStatus: null, finalUrl: url };
+		return { status: "unknown", detail, conclusive: false, httpStatus: null, finalUrl: url };
 	}
 }
 

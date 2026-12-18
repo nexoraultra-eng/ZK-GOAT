@@ -80,7 +80,25 @@ module.exports = {
       const bangla = editions.find((e) => e.edition?.identifier === "bn.bengali") || editions[1];
       if (!arabic?.text || !bangla?.text)
         return message.reply(simpleBox("Quran", ["Ayah pawa jayni. Abar try koro."], "❌"));
-      return message.reply(formatAyah(arabic, bangla));
+      const full = formatAyah(arabic, bangla);
+      // v2.8.9: the longest ayahs (Arabic + Bangla) can exceed a
+      // safe single-message length. Split into two messages
+      // instead of truncating scripture.
+      const MAX_SINGLE_MESSAGE_CHARS = 3500;
+      if (full.length <= MAX_SINGLE_MESSAGE_CHARS)
+        return message.reply(full);
+      const surah = arabic.surah || {};
+      const ref = `${surah.number}:${arabic.numberInSurah}`;
+      await message.reply(zkBox({
+        title: `Surah ${surah.englishName || ""} (${surah.name || ""}) — Ayah ${ref}`,
+        icon: "📖",
+        sections: [{ lines: [arabic.text] }]
+      }));
+      return message.reply(zkBox({
+        title: `Ayah ${ref} — Bangla`,
+        icon: "📖",
+        sections: [{ lines: [`🇧🇩 ${bangla.text}`] }]
+      }));
     } catch (err) {
       return message.reply(simpleBox("Quran", [`Quran ayah ante parlam na: ${err.message || err}`], "❌"));
     }

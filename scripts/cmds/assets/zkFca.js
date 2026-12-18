@@ -630,10 +630,8 @@ async function renderMusicCoverCard({ title, channel, duration, thumbnailBuffer 
       ctx.fill();
     }
 
-    // Footer branding
-    ctx.fillStyle = "rgba(255,255,255,0.85)";
-    ctx.font = `bold ${px(24)}px sans-serif`;
-    ctx.fillText("ZK Bot • by ZK Zihad", textX, H - px(45));
+    // v2.8.9: no footer branding text on cover cards (ZK Zihad
+    // asked to drop "ZK Bot • by ZK Zihad" from command replies).
 
     // Async encode (callback form) so health checks and MQTT acks
     // are never queued behind a synchronous JPEG encode.
@@ -732,11 +730,11 @@ async function backupAppState(api, options = {}) {
 async function checkSessionLive(api) {
   try {
     if (!api || typeof api.getAppState !== "function") {
-      return { live: false, reason: "no api", class: "auth" };
+      return { live: false, reason: "no api", class: "auth", conclusive: true };
     }
     const appState = api.getAppState();
     if (!Array.isArray(appState) || !appState.length) {
-      return { live: false, reason: "empty appState", class: "auth" };
+      return { live: false, reason: "empty appState", class: "auth", conclusive: true };
     }
     const cookie = appState.map((c) => `${c.key}=${c.value}`).join("; ");
     const checkLiveCookie = require(path.join(__dirname, "..", "..", "..", "bot", "login", "checkLiveCookie.js"));
@@ -744,29 +742,40 @@ async function checkSessionLive(api) {
     const probe = await checkLiveCookie(cookie, ua);
     if (probe.status === "valid") {
       zkErrors.setSessionState("live", null);
-      return { live: true, reason: "cookie valid", class: null };
+      return { live: true, reason: "cookie valid", class: null, conclusive: true };
     }
     if (probe.status === "checkpoint") {
-      return { live: false, reason: "checkpoint detected (cookie pre-check)", class: "checkpoint" };
+      return { live: false, reason: "checkpoint detected (cookie pre-check)", class: "checkpoint", conclusive: true };
     }
     if (probe.status === "unknown") {
-      // Inconclusive probe (network/odd markup) — not proof the
-      // session died, so report it as network to avoid false alerts.
-      return { live: false, reason: `session check inconclusive: ${probe.detail}`, class: "network" };
+      // Inconclusive probe (network/odd markup — mbasic answers
+      // datacenter IPs with HTTP 400s even for healthy sessions).
+      // v2.8.9: this is NOT failure evidence. If the FCA layer
+      // itself reports a live session (MQTT healthy / sends
+      // succeeding), that outweighs the mbasic probe entirely;
+      // otherwise report inconclusive so callers neither count
+      // it toward session-death nor warn repeatedly.
+      const shared = zkErrors.getSessionState();
+      if (shared.state === "live") {
+        return { live: true, reason: `FCA session live (cookie probe inconclusive: ${probe.detail})`, class: null, conclusive: false };
+      }
+      return { live: false, reason: `session check inconclusive: ${probe.detail}`, class: "network", conclusive: false };
     }
     const shared = zkErrors.getSessionState();
     const cls = shared.state === "dead" && shared.errorClass === "checkpoint" ? "checkpoint" : "auth";
     return {
       live: false,
       reason: cls === "checkpoint" ? "checkpoint detected by FCA layer" : "cookie invalid or logged out",
-      class: cls
+      class: cls,
+      conclusive: true
     };
   } catch (err) {
     const classified = classifyError(err);
     return {
       live: false,
       reason: classified.class === "network" ? "session check failed (network)" : "check failed",
-      class: classified.class === "network" ? "network" : classified.class
+      class: classified.class === "network" ? "network" : classified.class,
+      conclusive: classified.class === "auth" || classified.class === "checkpoint"
     };
   }
 }

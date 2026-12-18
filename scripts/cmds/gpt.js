@@ -179,7 +179,14 @@ module.exports = {
       if (history[senderID].length > maxHistory * 2) {
         history[senderID] = history[senderID].slice(-maxHistory * 2);
       }
-      await message.reply(`🤖 ${answer}`);
+      // v2.8.9: cap the reply length — very long AI answers can
+      // exceed Messenger/FCA send limits and fail silently.
+      const MAX_ANSWER_CHARS = 3500;
+      const text = String(answer || "");
+      const capped = text.length > MAX_ANSWER_CHARS
+        ? `${text.slice(0, MAX_ANSWER_CHARS).replace(/\s+\S*$/, "")}\n…(answer lomba bole ekhane kata hoyeche)`
+        : text;
+      await message.reply(`🤖 ${capped}`);
     } catch (err) {
       history[senderID].pop();
       await message.reply(

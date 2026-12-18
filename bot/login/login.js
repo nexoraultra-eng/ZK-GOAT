@@ -47,7 +47,7 @@ const { writeFileSync, readFileSync, existsSync, watch } = require("fs-extra");
 const handlerWhenListenHasError = require("./handlerWhenListenHasError.js");
 const checkLiveCookie = require("./checkLiveCookie.js");
 const zkErrors = require("../../fb-chat-api/src/zkErrors.js");
-const { createSessionRecovery } = require("./zkRecovery.js");
+const { createSessionRecovery, nextRelistenDelayMs, shouldEscalateRelisten, MAX_RELISTEN_ATTEMPTS } = require("./zkRecovery.js");
 const { createCredentialFallback, hasCredentials } = require("./zkCredentialFallback.js");
 const { createSessionStatusTracker } = require("./zkSessionStatus.js");
 const zkSessionStore = require("./zkSessionStore.js");
@@ -1459,6 +1459,10 @@ async function startBot(loginWithEmail) {
 			// ——————————————————————————————————————————————————— //
 			const { restartListenMqtt } = global.GoatBot.config;
 			let intervalCheckLiveCookieAndRelogin = false;
+			// v2.8.9: consecutive stop_listen count driving the
+			// gentle re-listen backoff (30s -> 2m -> 5m -> 15m);
+			// reset whenever an event proves the listener healthy.
+			let relistenAttempts = 0;
 			// —————————————————— CALLBACK LISTEN —————————————————— //
 			async function callBackListen(error, event) {
 				if (error) {
@@ -1516,12 +1520,28 @@ async function startBot(loginWithEmail) {
 						// FCA stopped listening after a transport failure
 						// while the cookie itself checked live — a plain
 						// re-listen (not a full re-login) is the right
-						// recovery; single pending timer, 30s delay.
-						zkSessionStatus.setRecovery({ sessionState: "re-listen", errorClass: "network", nextRetryAtMs: Date.now() + 30000 });
+						// recovery; single pending timer. v2.8.9: the
+						// delay backs off gently (30s -> 2m -> 5m ->
+						// 15m cap, reset on healthy) instead of a fixed
+						// 30s churn — live ZK FCA test generations
+						// 1-40+ each fired a fresh getSeqID + MQTT
+						// connect every 30s against a flagged account.
+						// After MAX_RELISTEN_ATTEMPTS consecutive stops
+						// with no healthy listen, escalate to the
+						// re-login recovery (its own gentle ladder).
+						relistenAttempts += 1;
 						global.responseUptimeCurrent = responseUptimeError;
+						if (shouldEscalateRelisten(relistenAttempts)) {
+							log.warn("LISTEN_MQTT", `Listener stopped ${relistenAttempts} times without a healthy listen — escalating to re-login recovery instead of more re-listens. (ZK Bot)`);
+							relistenAttempts = 0;
+							setSessionDeadStatus("network");
+							return;
+						}
+						const relistenDelayMs = nextRelistenDelayMs(relistenAttempts - 1);
+						zkSessionStatus.setRecovery({ sessionState: "re-listen", errorClass: "network", nextRetryAtMs: Date.now() + relistenDelayMs });
 						if (!intervalCheckLiveCookieAndRelogin) {
 							intervalCheckLiveCookieAndRelogin = true;
-							log.warn("LISTEN_MQTT", "Listener stopped (server unavailable) — restarting listening in 30s. (ZK Bot)");
+							log.warn("LISTEN_MQTT", `Listener stopped (server unavailable) — restarting listening in ${Math.round(relistenDelayMs / 1000)}s (re-listen ${relistenAttempts}/${MAX_RELISTEN_ATTEMPTS}, backoff 30s/2m/5m/15m). (ZK Bot)`);
 							setTimeout(async () => {
 								intervalCheckLiveCookieAndRelogin = false;
 								try {
@@ -1530,9 +1550,10 @@ async function startBot(loginWithEmail) {
 								}
 								catch (relistenErr) {
 									log.err("LISTEN_MQTT", "Re-listen failed — escalating to re-login recovery", relistenErr);
+									relistenAttempts = 0;
 									setSessionDeadStatus("network");
 								}
-							}, 30000);
+							}, relistenDelayMs);
 						}
 						return;
 					}
@@ -1545,6 +1566,9 @@ async function startBot(loginWithEmail) {
 					}
 				}
 				setSessionOnline();
+				// v2.8.9: any delivered event proves the listener
+				// healthy — reset the re-listen backoff ladder.
+				relistenAttempts = 0;
 				// ZK Bot v2.3.1: FCA healthy-listen signal (MQTT connected
 				// after a successful getSeqId probe) — close any recovery
 				// episode and reset the re-login backoff.

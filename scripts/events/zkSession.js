@@ -45,6 +45,11 @@ function createGuard(deps = {}) {
   let timer = null;
   let stopped = false;
   let consecutiveFailures = 0;
+  // v2.8.9: inconclusive probes (mbasic HTTP 400 / network from
+  // datacenter IPs) are tracked separately — they never count
+  // toward session-death and are logged once per streak.
+  let inconclusiveStreak = 0;
+  let inconclusiveLogged = false;
   let dead = false;
   let lastAlertAt = 0;
   let lastCheckAt = 0;
@@ -105,6 +110,8 @@ function createGuard(deps = {}) {
       if (effective.live) {
         const wasDead = dead;
         consecutiveFailures = 0;
+        inconclusiveStreak = 0;
+        inconclusiveLogged = false;
         dead = false;
         if (wasDead) log("[zkSession] session live again — back to 30-minute checks");
         try {
@@ -118,6 +125,24 @@ function createGuard(deps = {}) {
         } catch (_) {}
         return { live: true, dead: false, alerted: false, nextDelayMs: LIVE_CHECK_MS };
       }
+
+      // v2.8.9: an inconclusive probe (network/unknown — the
+      // normal mbasic answer to datacenter IPs) is not failure
+      // evidence: do not count it toward session-death, do not
+      // flip status, and log it once per streak instead of a
+      // "probe failed (1/2)" warning every cycle. Only
+      // conclusive auth/checkpoint results move the dead logic.
+      const inconclusive = effective.conclusive === false || (effective.conclusive === undefined && effective.class === "network");
+      if (inconclusive) {
+        inconclusiveStreak++;
+        if (!inconclusiveLogged) {
+          inconclusiveLogged = true;
+          log(`[zkSession] session probe inconclusive [${effective.class || "network"}] — not counted as failure; FCA/MQTT state decides (further inconclusive probes stay quiet)`);
+        }
+        return { live: false, dead, alerted: false, inconclusive: true, nextDelayMs: dead ? DEAD_CHECK_MS : LIVE_CHECK_MS };
+      }
+      inconclusiveStreak = 0;
+      inconclusiveLogged = false;
 
       consecutiveFailures++;
       const checkpointNow = effective.class === "checkpoint";
@@ -188,6 +213,7 @@ function createGuard(deps = {}) {
   function getState() {
     return {
       consecutiveFailures,
+      inconclusiveStreak,
       dead,
       lastAlertAt,
       lastCheckAt,

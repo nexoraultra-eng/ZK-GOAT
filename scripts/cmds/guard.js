@@ -83,7 +83,7 @@ module.exports = {
     const trackerStatus = global.zkSessionStatusTracker?.getStatus?.() || {};
     const statusLines = [
       { label: "Bot ID", value: String(botID) },
-      { label: "Cookie session", value: `${session.live ? "✅ Live (valid)" : "⚠️ Problem hote pare"} — ${session.reason}` },
+      { label: "Cookie session", value: `${session.live ? "✅ Live (valid)" : session.conclusive === false ? "ℹ️ Check inconclusive (network) — session dead bola jay na" : "⚠️ Problem hote pare"} — ${session.reason}` },
       { label: "Account status", value: String(accountStatus) }
     ];
     if (trackerStatus.retryInSeconds != null) {

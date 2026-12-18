@@ -11,8 +11,6 @@
  *   │ Running for: 0d 0h 10m
  *   ├───── SYSTEM ⬡
  *   │ Node: v20.20.2
- *   ├─────────⬡
- *   │ » ZK Bot • by ZK Zihad
  *   └──────────⬤
  *
  * The first section opens with ┌───── TITLE ⬤, later sections

@@ -299,6 +299,34 @@ test("zkVerifyMessagingSession resolves on healthy, rejects auth, times out netw
 			(err) => err.zkErrorClass === "network" && err.zkSessionDead === false
 		);
 	}
+	// v2.8.9: a network-class probe error with a CONNECTED MQTT
+	// socket verifies instead of rejecting — the probe must
+	// never kill a healthy nx session.
+	{
+		const nxApi = makeFakeNxApi({ isMqttConnected: () => true });
+		const { engineLogin } = makeEngine({ nxApi, env: {} });
+		const api = await new Promise((resolve, reject) => {
+			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+		});
+		const verifyPromise = api.zkVerifyMessagingSession();
+		await tick(5);
+		nxApi._listenCallback({ error: "Connection refused: Server unavailable", zkErrorClass: "network" }, null);
+		const result = await verifyPromise;
+		assert.equal(result.verifiedVia, "mqtt-connected");
+		assert.equal(nxApi._stopped, false, "connected listener is kept, not stopped");
+		await api.stopListeningAsync();
+	}
+	// v2.8.9: probe timeout with a connected socket also verifies.
+	{
+		const nxApi = makeFakeNxApi({ isMqttConnected: () => true });
+		const { engineLogin } = makeEngine({ nxApi, env: {}, verifyTimeoutMs: 40 });
+		const api = await new Promise((resolve, reject) => {
+			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+		});
+		const result = await api.zkVerifyMessagingSession();
+		assert.equal(result.verifiedVia, "mqtt-connected");
+		await api.stopListeningAsync();
+	}
 });
 
 /* ---------------- sendMessage ---------------- */

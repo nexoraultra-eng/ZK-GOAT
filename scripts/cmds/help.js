@@ -33,23 +33,40 @@ module.exports = {
 				categories[cat].push(name);
 			}
 
-			let msg = "";
 			let total = 0;
 			const catNames = Object.keys(categories).sort();
 
-			catNames.forEach((cat, index) => {
+			// v2.8.9: build one block per category, then pack blocks
+			// into messages of at most ~3500 chars so the list stays
+			// sendable as the command count grows (200-300 target).
+			const blocks = catNames.map((cat) => {
 				const list = categories[cat].sort();
 				total += list.length;
-
-				msg += index === 0 ? `┌───── ${cat} ⬤\n` : `├───── ${cat} ⬡\n`;
-				for (const name of list) msg += `│ ${name}\n`;
+				return { cat, lines: list.map((name) => `│ ${name}\n`) };
 			});
+			const footer = `├─────────⬡\n│ » Currently, the bot has ${total} commands that can be used\n└──────────⬤`;
+			const MAX_CHARS = 3500;
+			const chunks = [];
+			let current = "";
+			for (const block of blocks) {
+				const header = current === "" && chunks.length === 0
+					? `┌───── ${block.cat} ⬤\n`
+					: `├───── ${block.cat} ⬡\n`;
+				const blockText = header + block.lines.join("");
+				if (current && (current + blockText + footer).length > MAX_CHARS) {
+					chunks.push(current + `└──────────⬤`);
+					current = `┌───── ${block.cat} ⬤\n` + block.lines.join("");
+				}
+				else {
+					current += blockText;
+				}
+			}
+			chunks.push(current + footer);
 
-			msg += `├─────────⬡\n`;
-			msg += `│ » Currently, the bot has ${total} commands that can be used\n`;
-			msg += `└──────────⬤`;
-
-			return message.reply(msg);
+			let last;
+			for (const chunk of chunks)
+				last = await message.reply(chunk);
+			return last;
 		}
 
 		// ===== নির্দিষ্ট কমান্ডের ডিটেইলস =====
