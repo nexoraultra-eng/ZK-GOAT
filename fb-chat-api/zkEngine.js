@@ -604,11 +604,129 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				wireId: null,
 				wire: "animated-webp",
 				avatarEffect,
-				avatarFallback: false
+				avatarFallback: false,
+				// v2.9.6: the raw WebP + truncation flag ride
+				// along so doSend can try the true LS avatar
+				// task (send_type 9) before the attachment
+				// send that renders as a GIF/image message.
+				avatarBuffer: built.buffer,
+				avatarTruncated: Boolean(built.truncated),
+				avatarBody: String(out.body || "")
 			};
 		} catch (_) {
 			log.info("sendMessage", `[ZK Send] effect=${avatarEffect.name} wire=animated-webp FAILED — verified text fallback effect=${fallbackName} wireId=${NX_WIRE_IDS[fallbackName]} (ZK Bot)`);
 			return textFallback();
+		}
+	}
+
+	// v2.9.6 true avatar effects on nx. v2.9.5 sent the
+	// composited WebP as a normal attachment (send_type 3),
+	// so Messenger rendered a GIF/image message instead of
+	// the bubble-less avatar presentation. fca-nx exposes
+	// the raw Lightspeed publisher as api.lsTask (auto-loaded
+	// from src/api/socket/lsTask.js; declared in index.d.ts):
+	// it owns the /ls_req envelope, ack routing via
+	// getTaskResponseData and the 15s ack timeout over the
+	// SAME MQTT connection — no second session. We publish
+	// a label-46 send task shaped exactly like fca-nx's own
+	// sendViaMqtt payload, with the community-captured
+	// avatar fields send_type:9 / source:65556 and the
+	// uploaded WebP in attachment_fbids (api.uploadAttachment
+	// is likewise auto-loaded). taskType
+	// "send_message_mqtt" makes the ack extractor return
+	// {threadID, messageID}. Any failure falls back to the
+	// v2.9.5 attachment send, then the verified text effect.
+	let nxLsTaskSeq = 400000 + Math.floor(Math.random() * 100000);
+
+	function nxLsAvailable() {
+		return typeof api.lsTask === "function" && typeof api.uploadAttachment === "function" && !mqttKnownDisconnected();
+	}
+
+	function nxOfflineThreadingId() {
+		// Same construction as fca-nx utils.generateOfflineThreadingID:
+		// millisecond timestamp shifted by 22 bits of randomness.
+		const value = Math.floor(Math.random() * 4294967295);
+		const bits = ("0000000000000000000000" + value.toString(2)).slice(-22);
+		return (BigInt(Date.now()) << 22n | BigInt(parseInt(bits, 2))).toString();
+	}
+
+	function buildNxAvatarLsTask(plan, threadID, replyToMessage, fbid) {
+		const payload0 = {
+			thread_id: String(threadID),
+			otid: nxOfflineThreadingId(),
+			source: 65556,
+			send_type: 9,
+			sync_group: 1,
+			mark_thread_read: 0,
+			text: plan.avatarTruncated ? plan.avatarBody : null,
+			initiating_source: 0,
+			skip_url_preview_gen: 1,
+			text_has_links: 0,
+			multitab_env: 0,
+			metadata_dataclass: JSON.stringify({ media_accessibility_metadata: { alt_text: null } }),
+			attachment_fbids: [String(fbid)]
+		};
+		if (replyToMessage) {
+			payload0.reply_metadata = {
+				reply_source_id: replyToMessage,
+				reply_source_type: 1,
+				reply_type: 0
+			};
+		}
+		return {
+			label: "46",
+			payload: JSON.stringify(payload0),
+			queue_name: String(threadID),
+			task_id: ++nxLsTaskSeq,
+			failure_count: null
+		};
+	}
+
+	function extractUploadFbid(ids) {
+		if (!Array.isArray(ids)) return null;
+		for (const u of ids) {
+			if (!u) continue;
+			if (typeof u === "string" || typeof u === "number") return String(u);
+			const fbid = u.image_id || u.gif_id || u.video_id || u.audio_id || u.file_id || u.fbid || u.id;
+			if (fbid) return String(fbid);
+			const firstKey = Object.keys(u).find((k) => u[k] && /^\d+$/.test(String(u[k])));
+			if (firstKey) return String(u[firstKey]);
+		}
+		return null;
+	}
+
+	async function sendNxAvatarLs(plan, threadID, replyToMessage) {
+		const tmpFile = path.join(os.tmpdir(), `zk-avatar-${Date.now()}-${Math.floor(Math.random() * 1e6)}.webp`);
+		try {
+			await fs.promises.writeFile(tmpFile, plan.avatarBuffer);
+			const stream = fs.createReadStream(tmpFile);
+			// Wait for the fd to open before handing the stream
+			// over, so the finally-unlink can never race the
+			// lazy open into an ENOENT.
+			await new Promise((resolve, reject) => {
+				stream.once("open", resolve);
+				stream.once("error", reject);
+			});
+			const ids = await api.uploadAttachment([stream]);
+			const fbid = extractUploadFbid(ids);
+			if (!fbid) {
+				const err = new Error("avatar WebP upload returned no fbid");
+				err.zkErrorClass = "network";
+				throw err;
+			}
+			const task = buildNxAvatarLsTask(plan, threadID, replyToMessage, fbid);
+			log.info("sendMessage", `[ZK Send] effect=${plan.avatarEffect.name} wire=ls-avatar send_type=9 (ZK Bot)`);
+			const ack = await api.lsTask({
+				taskType: "send_message_mqtt",
+				versionId: "24804310205905615",
+				tasks: [task]
+			});
+			return {
+				threadID: (ack && ack.threadID) || String(threadID),
+				messageID: (ack && ack.messageID) || null
+			};
+		} finally {
+			fs.promises.unlink(tmpFile).catch(() => {});
 		}
 	}
 
@@ -840,6 +958,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		// WebP up front and send as an attachment; compositing
 		// failure rewrites the plan to the verified text
 		// effect (prepareNxAvatar logs the fallback).
+		let avatarPlan = null;
 		if (engineName === "nx" && avatarEffect) {
 			const plan = await prepareNxAvatar(out, avatarEffect);
 			out = plan.out;
@@ -847,6 +966,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			wireId = plan.wireId;
 			wire = plan.wire;
 			avatarEffect = plan.avatarEffect;
+			avatarPlan = plan;
 		}
 		const effectMeta = { requestedEffect, wireId, wire, avatarEffect };
 		if (out.attachment) {
@@ -855,6 +975,24 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				const err = new Error(validation.error);
 				err.zkErrorClass = "validation";
 				throw err;
+			}
+		}
+		// v2.9.6: true avatar presentation first — publish
+		// the LS send_type 9 task over nx's own MQTT
+		// connection. Only a failure here drops to the
+		// attachment send below (which renders as a
+		// GIF/image message), and that path's own failure
+		// still ends in the verified text effect.
+		if (engineName === "nx" && avatarPlan && avatarPlan.avatarBuffer && nxLsAvailable()) {
+			try {
+				const lsResult = await sendNxAvatarLs(avatarPlan, threadID, replyToMessage);
+				logSendResult("mqtt", startedAt, effectName, null, { ...effectMeta, wire: "ls-avatar" });
+				return finishResult(lsResult, threadID);
+			} catch (lsErr) {
+				const lsClassified = zkErrors.classifyError(lsErr);
+				log.warn("sendMessage", `[ZK Send] effect=${effectName} wire=ls-avatar FAILED [${lsClassified.class}] — attachment fallback (ZK Bot)`);
+				if (lsClassified.class === "auth" || lsClassified.class === "checkpoint")
+					zkErrors.setSessionState("dead", lsClassified.class);
 			}
 		}
 		// v2.9.2: on nx, URL/Buffer/path attachments become temp

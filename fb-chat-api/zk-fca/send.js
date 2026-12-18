@@ -773,10 +773,15 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
           contentType: "image/webp"
         });
         uploaded.push(up);
+        // Field names/types aligned with fca-nx's LS
+        // label-46 send task (v2.9.6 cross-check):
+        // numeric send_type/source, attachment_fbids as
+        // string ids, empty body unless truncated.
         payload.send_type = 9;
         payload.source = 65556;
+        payload.sync_group = 1;
         payload.body = built.truncated ? msg.body : "";
-        payload.attachment_fbids = uploaded.map((u) => u.id);
+        payload.attachment_fbids = uploaded.map((u) => String(u.id));
         avatarSent = true;
         logEffectSend(
           `[ZK Send] via=mqtt effect=${msg.avatarEffect.name} wire=animated-webp send_type=9 bytes=${built.buffer.length} truncated=${Boolean(built.truncated)} (ZK Bot)`

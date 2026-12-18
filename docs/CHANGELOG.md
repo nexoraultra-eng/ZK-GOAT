@@ -2,6 +2,28 @@
 
 All ZK Bot version notes, newest first. (Consolidated from per-version files in v2.9.0.)
 
+## v2.9.6 — true avatar presentation on nx: LS send_type 9 task (2026-12-18)
+
+- **Avatar effects no longer render as GIF/image messages on
+  the nx engine.** v2.9.5 sent the composited WebP as a normal
+  attachment (send_type 3). The nx adapter now publishes the
+  real Lightspeed avatar task over fca-nx's own MQTT
+  connection via its exposed raw publisher `api.lsTask`
+  (auto-loaded from `src/api/socket/lsTask.js`): upload the
+  WebP with `api.uploadAttachment`, then a label-46 task
+  shaped exactly like fca-nx's own send payload with
+  `send_type: 9`, `source: 65556`, `attachment_fbids`, and
+  empty text (full text only when the bubble truncated).
+  Ack routing uses taskType `send_message_mqtt`, so the
+  result carries the real messageID. No second session.
+- **Fallbacks preserved:** LS failure → v2.9.5 attachment
+  send → verified text effect. Log line:
+  `effect=avatar_laugh wire=ls-avatar send_type=9`.
+- **ZK FCA cross-check:** its MQTT avatar payload already
+  carried numeric send_type/source; `attachment_fbids` are
+  now string ids and `sync_group: 1` added, matching the
+  LS label-46 field types.
+
 ## v2.9.5 — true avatar effects: composited animated WebP + power-up text effects (2026-12-18)
 
 - **Avatar effects are real now.** Research (fca-nx source,

@@ -344,6 +344,90 @@ test("nx adapter: zkSendHttp carries the avatar WebP as attachment", async () =>
   assert.equal(sent.msg.effect, undefined);
 });
 
+// ---------- nx LS avatar task (v2.9.6) ----------
+
+function fakeNxLsApi(behavior = {}) {
+  const api = fakeNxApi(behavior);
+  api._lsTasks = [];
+  api._uploads = [];
+  api.uploadAttachment = async (streams) => {
+    api._uploads.push(streams);
+    for (const s of streams) s.resume();
+    if (behavior.failUpload) throw new Error("upload down");
+    return [{ image_id: "998877" }];
+  };
+  api.lsTask = async (opts) => {
+    api._lsTasks.push(opts);
+    if (behavior.failLs) throw { error: "Lightspeed task ack timed out." };
+    return { type: "send_message_mqtt", threadID: "t1", messageID: "mid.ls" };
+  };
+  return api;
+}
+
+test("nx LS avatar: publishes send_type 9 task with uploaded fbid, no attachment send", async () => {
+  const api = fakeNxLsApi();
+  const logs = [];
+  zkEngine.adaptApi(api, nxDeps({ log: { info: (...a) => logs.push(a.join(" ")), warn: () => {}, error: () => {} } }), "nx");
+  const result = await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "t1");
+  assert.equal(result.messageID, "mid.ls");
+  assert.equal(api._sent.length, 0, "attachment send not used when LS succeeds");
+  assert.equal(api._lsTasks.length, 1);
+  const opts = api._lsTasks[0];
+  assert.equal(opts.taskType, "send_message_mqtt");
+  assert.equal(opts.tasks.length, 1);
+  const task = opts.tasks[0];
+  assert.equal(task.label, "46");
+  assert.equal(task.queue_name, "t1");
+  assert.equal(task.failure_count, null);
+  assert.ok(Number.isInteger(task.task_id) && task.task_id > 400);
+  const payload = JSON.parse(task.payload);
+  assert.equal(payload.send_type, 9);
+  assert.equal(payload.source, 65556);
+  assert.equal(payload.thread_id, "t1");
+  assert.equal(payload.text, null, "empty body: text lives in the bubble");
+  assert.deepEqual(payload.attachment_fbids, ["998877"]);
+  assert.equal(payload.sync_group, 1);
+  assert.ok(payload.otid, "otid present");
+  assert.ok(logs.some((l) => l.includes("effect=avatar_laugh") && l.includes("wire=ls-avatar") && l.includes("send_type=9")));
+});
+
+test("nx LS avatar: truncated bubble keeps full text in LS payload", async () => {
+  const api = fakeNxLsApi();
+  zkEngine.adaptApi(api, nxDeps({ buildAvatarEffect: stubBuilder(true) }), "nx");
+  await api.sendMessage({ body: "long uptime card", effect: "avatar_cry" }, "t1");
+  const payload = JSON.parse(api._lsTasks[0].tasks[0].payload);
+  assert.equal(payload.text, "long uptime card");
+  assert.equal(payload.send_type, 9);
+});
+
+test("nx LS avatar: LS failure falls back to attachment send", async () => {
+  const api = fakeNxLsApi({ failLs: true });
+  zkEngine.adaptApi(api, nxDeps(), "nx");
+  const result = await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "t1");
+  assert.equal(result.messageID, "mid.nx", "attachment send lands after LS failure");
+  assert.equal(api._lsTasks.length, 1);
+  assert.ok(api._sent[0].msg.attachment && typeof api._sent[0].msg.attachment.pipe === "function");
+  api._sent[0].msg.attachment.resume();
+});
+
+test("nx LS avatar: upload failure falls back to attachment send", async () => {
+  const api = fakeNxLsApi({ failUpload: true });
+  zkEngine.adaptApi(api, nxDeps(), "nx");
+  const result = await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "t1");
+  assert.equal(result.messageID, "mid.nx");
+  assert.equal(api._lsTasks.length, 0, "no LS task without an fbid");
+});
+
+test("nx LS avatar: LS + attachment failure ends in verified text effect", async () => {
+  const api = fakeNxLsApi({ failLs: true, failAttachment: true, failHttp: true });
+  zkEngine.adaptApi(api, nxDeps(), "nx");
+  const result = await api.sendMessage({ body: "hahaha", effect: "avatar_laugh" }, "t1");
+  assert.equal(result.messageID, "mid.nx");
+  const last = api._sent[api._sent.length - 1];
+  assert.equal(last.msg.effect, "CELEBRATION");
+  assert.equal(last.msg.attachment, undefined);
+});
+
 test("nx adapter: avatar with explicit attachment sends attachment plain", async () => {
   const api = fakeNxApi();
   zkEngine.adaptApi(api, nxDeps({
