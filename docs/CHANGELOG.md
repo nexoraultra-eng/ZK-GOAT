@@ -1,5 +1,29 @@
 # ZK Bot Changelog
 
+## v2.9.16 — Daily message counter `_msgcount`, old `_count` removed (2026-12-18)
+
+- **New `_msgcount` command (aliases `_mgc`, `_msgs`,
+  `_today`, author ZK Zihad)** — ZK Zihad's daily group
+  message counter with a simple tree-box design and
+  English-only texts. Every group message is counted per
+  member for the current day (bot timezone Asia/Dhaka)
+  in `data.msgCountDaily`; writes run through a
+  per-thread lock queue so concurrent messages never lose
+  a count, and the bot's own messages are skipped.
+  Counts reset at midnight (timer armed in `onLoad`;
+  a stale date is also treated as a fresh day). Views:
+  own/tagged/replied user's count + rank + group total,
+  `top` (top 10 with 🥇🥈🥉), `all` (every active
+  member), and bot-admin-only `groups` / `topall`
+  (totals across all groups). Header shows the date and
+  the reset countdown.
+- **Old `_count` command removed** (`scripts/cmds/
+  count.js` deleted; needs a GitHub `delete_file` on
+  push). Its all-time `members.count` increments stop;
+  `_msgcount` is the daily counter that replaces it.
+  `msgcount` takes `count`'s place in the fast-command
+  list (no jitter/⏳).
+
 ## v2.9.15 — English-only replies, angry-react unsend fix, Pinterest speed/quality, memory guard (2026-12-18)
 
 - **English-only sweep:** every command reply text is now

@@ -53,7 +53,7 @@ const FAST_COMMANDS = new Set([
 	"admin", "owner", "calc", "joke", "quote", "fact",
 	"adminonly", "restart", "eval", "shell", "cmd", "pending",
 	"guard", "bump", "noprefix", "setprefix", "threadinfo",
-	"userinfo", "count", "rank", "top", "balance", "daily",
+	"userinfo", "msgcount", "rank", "top", "balance", "daily",
 	"wl", "unsend"
 ]);
 
