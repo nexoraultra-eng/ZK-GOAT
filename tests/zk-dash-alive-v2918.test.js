@@ -1,0 +1,78 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const ping = require("../scripts/cmds/ping.js");
+const { onChat, seenRecently, threadCoolingDown, seenDash, lastReplyByThread, ONCE_GUARD_MS, THREAD_COOLDOWN_MS } = ping._test;
+
+function makeMessage() {
+  const replies = [];
+  return {
+    replies,
+    reply: async (body) => { replies.push(body); return { messageID: "reply-1" }; }
+  };
+}
+
+async function runChat(event) {
+  const message = makeMessage();
+  const result = await onChat({ event, message });
+  if (typeof result === "function") await result();
+  return message.replies;
+}
+
+test("exact '-' gets the online reply", async () => {
+  const replies = await runChat({ body: "-", messageID: "m1", threadID: "t1" });
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
+test("'-' with surrounding spaces still counts (trimmed)", async () => {
+  const replies = await runChat({ body: "  -  ", messageID: "m2", threadID: "t2" });
+  assert.deepEqual(replies, ["✅ ZK Bot is online"]);
+});
+
+test("'- hello' and other text get no reply", async () => {
+  for (const [i, body] of ["- hello", "hello -", "--", "", "ping"].entries()) {
+    const replies = await runChat({ body, messageID: `mx${i}`, threadID: `tx${i}` });
+    assert.deepEqual(replies, [], `body=${JSON.stringify(body)}`);
+  }
+});
+
+test("missing body gets no reply", async () => {
+  assert.deepEqual(await runChat({ messageID: "m3", threadID: "t3" }), []);
+  assert.deepEqual(await runChat(null), []);
+});
+
+test("same messageID delivered twice replies once (30s dedupe)", async () => {
+  const first = await runChat({ body: "-", messageID: "dup1", threadID: "td1" });
+  const second = await runChat({ body: "-", messageID: "dup1", threadID: "td1" });
+  assert.equal(first.length, 1);
+  assert.equal(second.length, 0);
+});
+
+test("per-thread 10s cooldown: second '-' in same thread is skipped, other thread replies", async () => {
+  const a = await runChat({ body: "-", messageID: "c1", threadID: "tc1" });
+  const b = await runChat({ body: "-", messageID: "c2", threadID: "tc1" });
+  const c = await runChat({ body: "-", messageID: "c3", threadID: "tc2" });
+  assert.equal(a.length, 1);
+  assert.equal(b.length, 0);
+  assert.equal(c.length, 1);
+});
+
+test("guard helpers expire after their windows", () => {
+  const t0 = 1_000_000;
+  assert.equal(seenRecently("g1", t0), false);
+  assert.equal(seenRecently("g1", t0 + 1000), true);
+  assert.equal(seenRecently("g1", t0 + ONCE_GUARD_MS + 1), false);
+
+  assert.equal(threadCoolingDown("gt1", t0), false);
+  assert.equal(threadCoolingDown("gt1", t0 + 1000), true);
+  assert.equal(threadCoolingDown("gt1", t0 + THREAD_COOLDOWN_MS + 1), false);
+});
+
+test("_ping command config is unchanged", () => {
+  assert.equal(ping.config.name, "ping");
+  assert.deepEqual(ping.config.aliases, ["speed"]);
+  assert.equal(typeof ping.onStart, "function");
+  assert.equal(typeof ping.onChat, "function");
+});
