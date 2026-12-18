@@ -236,7 +236,9 @@ test("login: checkpoint and auth pages classify correctly", async () => {
 
 test("login: messages-page fallback supplies fb_dtsg", async () => {
 	const { api, calls } = await loginZk({
-		"www.facebook.com/": (url) => url.endsWith("facebook.com/")
+		// ZK v2.8.4: /me is tried before home; both serve a
+		// tokenless page here so /messages/ supplies the token
+		"www.facebook.com/": (url) => (url.endsWith("facebook.com/") || new URL(url).pathname === "/me")
 			? { status: 200, headers: headers(), text: async () => `<html><div>Log out</div></html>` }
 			: null
 	});

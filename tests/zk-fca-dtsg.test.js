@@ -90,7 +90,10 @@ test("dtsg: classifyHomepage has no shallow hasCUser ok", () => {
 	// c_user present but page has neither markers nor token → unknown, not ok
 	assert.equal(classifyHomepage(BARE_PAGE, 200, "https://www.facebook.com/", session.jar), "unknown");
 	assert.equal(classifyHomepage(TOKEN_PAGE, 200, "https://www.facebook.com/", session.jar), "ok");
-	assert.equal(classifyHomepage(MARKERS_NO_TOKEN_PAGE, 200, "https://www.facebook.com/", session.jar), "ok");
+	// ZK v2.8.4: weak markers ("Log out"/"Notifications") without a
+	// token or identity payload no longer prove ok — the hunt moves
+	// to the next surface instead of declaring a tokenless session.
+	assert.equal(classifyHomepage(MARKERS_NO_TOKEN_PAGE, 200, "https://www.facebook.com/", session.jar), "unknown");
 	assert.equal(classifyHomepage(LOGIN_PAGE, 200, "https://www.facebook.com/login", session.jar), "auth");
 	assert.equal(classifyHomepage(CHECKPOINT_PAGE, 200, "https://www.facebook.com/checkpoint/", session.jar), "checkpoint");
 });
@@ -108,8 +111,11 @@ test("dtsg: login fails auth when no dtsg and no session markers anywhere", asyn
 	assert.ok(calls.some((c) => c.url.includes("/me")));
 	assert.ok(calls.some((c) => c.url.includes("m.facebook.com")));
 	assert.ok(calls.some((c) => c.url.includes("/ajax/dtsg/")));
-	// token surfaces go out with a desktop UA
-	assert.ok(calls.every((c) => /Windows NT/.test(c.headers["User-Agent"] || "")));
+	// ZK v2.8.4: www token surfaces go out with a desktop UA; the
+	// mobile surface gets a mobile UA (a desktop UA on
+	// m.facebook.com is a shape no real browser sends)
+	assert.ok(calls.filter((c) => c.url.includes("www.facebook.com")).every((c) => /Windows NT/.test(c.headers["User-Agent"] || "")));
+	assert.ok(calls.filter((c) => c.url.includes("m.facebook.com")).every((c) => /Android/.test(c.headers["User-Agent"] || "")));
 });
 
 test("dtsg: login fails unknown when markers exist but no token anywhere", async () => {

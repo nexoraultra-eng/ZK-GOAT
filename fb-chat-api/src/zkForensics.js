@@ -159,12 +159,40 @@ function collectPageMarkers(html) {
 		text.includes("log out") ||
 		text.includes("/logout") ||
 		text.includes("notifications");
+	// ZK v2.8.4: strong logged-in evidence — identity payloads only
+	// a real logged-in page carries. The weak loggedInMarkers above
+	// ("notifications", "log out") also appear on interstitials.
+	const strongLoggedIn =
+		/"USER_ID"\s*:\s*"[1-9]\d*"/.test(body) ||
+		/CurrentUserInitialData/.test(body);
+	// ZK v2.8.4: strong checkpoint evidence. The bare substring
+	// "checkpoint" (flags.checkpoint) appears inside ordinary
+	// logged-in home HTML script data, so it must never decide a
+	// checkpoint verdict alone — live v2.8.3 classified a session
+	// fca-nx logged in with as checkpoint (markers=
+	// loggedIn+checkpoint, title="Facebook") and never extracted
+	// fb_dtsg. Strong evidence = identity-confirmation content, a
+	// checkpoint form/title, or an account-locked/suspended notice.
+	const title = extractTitle(body);
+	const checkpointStrong =
+		flags.confirmIdentity ||
+		/<form[^>]+action=["'][^"']*\/checkpoint\//i.test(body) ||
+		/id=["']checkpoint/i.test(body) ||
+		/name=["']checkpoint/i.test(body) ||
+		/checkpoint|confirm your identity|security check/i.test(title) ||
+		text.includes("account has been locked") ||
+		text.includes("account locked") ||
+		text.includes("account suspended") ||
+		text.includes("account disabled") ||
+		text.includes("we need to confirm");
 	return {
 		...flags,
 		loginForm,
 		loggedInMarkers,
+		strongLoggedIn,
+		checkpointStrong,
 		dtsgFound: DTSG_PRESENT.test(body),
-		title: extractTitle(body)
+		title
 	};
 }
 

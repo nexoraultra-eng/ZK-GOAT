@@ -1065,6 +1065,20 @@ async function startBot(loginWithEmail) {
 		await handleLoginUnavailable(err);
 		return;
 	}
+	// ZK Bot v2.8.4: log in with the FULL cookie set the user
+	// exported (dbln, presence, wd, dpr, fbl_st, wl_cbv, ...),
+	// not only the 5-key storage subset. The fuller set matches
+	// what the exporting browser sends and gives Facebook the
+	// same trust signals; persistence + the quiet-mode
+	// fingerprint keep using the filtered subset so stored
+	// state stays minimal and stable across this change.
+	const fullAppState = (() => {
+		const byKey = new Map();
+		for (const item of appState) {
+			if (item && item.key) byKey.set(item.key, item);
+		}
+		return [...byKey.values()];
+	})();
 	appState = filterKeysAppState(appState);
 	persistFbstate(appState);
 	// v2.8.2 checkpoint quiet mode: if this exact cookie was
@@ -1730,7 +1744,7 @@ async function startBot(loginWithEmail) {
 			}
 			require('../autoUptime.js');
 		});
-	})(appState);
+	})(fullAppState);
 
 	if (global.GoatBot.config.autoReloginWhenChangeAccount) {
 		setTimeout(function () {

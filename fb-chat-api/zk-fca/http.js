@@ -468,15 +468,46 @@ function createHttpClient(session, deps = {}) {
 				try {
 					host = new URL(currentUrl).host;
 				} catch (_) { /* host stays empty; transport will fail loudly */ }
-				if (!hasHeader(headers, "content-type")) headers["Content-Type"] = "application/x-www-form-urlencoded";
-				if (!hasHeader(headers, "referer")) headers.Referer = "https://www.facebook.com/";
+				// ZK v2.8.4: header profiles. "navigation" reproduces a
+				// browser page navigation (what a user opening
+				// facebook.com sends); "xhr" reproduces a same-origin
+				// fetch/XHR. The default (no profile) keeps the proven
+				// legacy XHR shape for GraphQL/form POSTs. Sending the
+				// legacy form shape (Content-Type + Origin, no Accept)
+				// on a page GET is not a shape any browser produces.
+				const profile = opts.profile;
+				if (profile === "navigation") {
+					if (!hasHeader(headers, "accept")) headers.Accept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+					if (!hasHeader(headers, "accept-language")) headers["Accept-Language"] = "en-US,en;q=0.9";
+					if (!hasHeader(headers, "upgrade-insecure-requests")) headers["Upgrade-Insecure-Requests"] = "1";
+					if (!hasHeader(headers, "sec-fetch-dest")) headers["sec-fetch-dest"] = "document";
+					if (!hasHeader(headers, "sec-fetch-mode")) headers["sec-fetch-mode"] = "navigate";
+					if (!hasHeader(headers, "sec-fetch-site")) headers["sec-fetch-site"] = redirects > 0 ? "same-origin" : "none";
+					if (!hasHeader(headers, "sec-fetch-user")) headers["sec-fetch-user"] = "?1";
+					// a navigation GET carries no Content-Type and no Origin
+					delete headers["Content-Type"];
+					delete headers["content-type"];
+					delete headers.Origin;
+					delete headers.origin;
+				} else if (profile === "xhr") {
+					if (!hasHeader(headers, "accept")) headers.Accept = "*/*";
+					if (!hasHeader(headers, "accept-language")) headers["Accept-Language"] = "en-US,en;q=0.9";
+					if (!hasHeader(headers, "sec-fetch-dest")) headers["sec-fetch-dest"] = "empty";
+					if (!hasHeader(headers, "sec-fetch-mode")) headers["sec-fetch-mode"] = "cors";
+					if (!hasHeader(headers, "sec-fetch-site")) headers["sec-fetch-site"] = "same-origin";
+					if (!hasHeader(headers, "referer")) headers.Referer = "https://www.facebook.com/";
+					if (!hasHeader(headers, "origin")) headers.Origin = "https://www.facebook.com";
+				} else {
+					if (!hasHeader(headers, "content-type")) headers["Content-Type"] = "application/x-www-form-urlencoded";
+					if (!hasHeader(headers, "referer")) headers.Referer = "https://www.facebook.com/";
+					if (!hasHeader(headers, "origin")) headers.Origin = "https://www.facebook.com";
+					if (!hasHeader(headers, "sec-fetch-site")) headers["sec-fetch-site"] = "same-origin";
+				}
 				if (host && !hasHeader(headers, "host")) headers.Host = host;
-				if (!hasHeader(headers, "origin")) headers.Origin = "https://www.facebook.com";
 				if (!hasHeader(headers, "user-agent")) {
 					headers["User-Agent"] = (session && session.options && session.options.userAgent) || "Mozilla/5.0";
 				}
 				if (!hasHeader(headers, "connection")) headers.Connection = "keep-alive";
-				if (!hasHeader(headers, "sec-fetch-site")) headers["sec-fetch-site"] = "same-origin";
 				if (!hasHeader(headers, "accept-encoding")) headers["Accept-Encoding"] = "gzip, deflate";
 				if (session && session.region && !hasHeader(headers, "x-msgr-region")) {
 					headers["X-MSGR-Region"] = session.region;

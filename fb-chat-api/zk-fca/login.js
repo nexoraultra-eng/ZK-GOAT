@@ -43,6 +43,11 @@ const AJAX_DTSG_URL = "https://www.facebook.com/ajax/dtsg/?__a=1";
 const DESKTOP_UA =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+// ZK v2.8.4: the mobile surface gets a mobile UA — a desktop UA on
+// m.facebook.com is a shape no real browser sends.
+const MOBILE_UA =
+	"Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 " +
+	"(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 function unescapeFbValue(value) {
 	if (value == null) return null;
@@ -220,16 +225,33 @@ function pageMarkers(html) {
 	}
 	const body = String(html || "");
 	const text = body.toLowerCase();
+	const strongLoggedIn = /"USER_ID"\s*:\s*"[1-9]\d*"/.test(body)
+		|| /CurrentUserInitialData/.test(body);
+	const confirmIdentity = text.includes("confirm your identity") || text.includes("verify your identity");
+	const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(body);
+	const title = titleMatch ? titleMatch[1].replace(/<[^>]*>/g, " ") : "";
 	return {
 		checkpoint: CHECKPOINT_MARKERS.some((m) => text.includes(m)),
-		confirmIdentity: text.includes("confirm your identity") || text.includes("verify your identity"),
+		// ZK v2.8.4: strong checkpoint evidence only (see zkForensics
+		// collectPageMarkers) — a bare "checkpoint" substring inside
+		// logged-in script data is not a checkpoint verdict.
+		checkpointStrong: confirmIdentity
+			|| /<form[^>]+action=["'][^"']*\/checkpoint\//i.test(body)
+			|| /id=["']checkpoint/i.test(body)
+			|| /name=["']checkpoint/i.test(body)
+			|| /checkpoint|confirm your identity|security check/i.test(title)
+			|| text.includes("account has been locked")
+			|| text.includes("account locked")
+			|| text.includes("account suspended")
+			|| text.includes("account disabled")
+			|| text.includes("we need to confirm"),
+		confirmIdentity,
 		suspicious: text.includes("suspicious"),
 		loginForm: /id=["']login_form["']/i.test(body)
 			|| /<form[^>]+action=["'][^"']*\/login\//i.test(body)
 			|| (/name=["']pass["']/i.test(body) && /name=["']email["']/i.test(body)),
-		loggedInMarkers: /"USER_ID"\s*:\s*"[1-9]\d*"/.test(body)
-			|| /CurrentUserInitialData/.test(body)
-			|| text.includes("/logout"),
+		loggedInMarkers: strongLoggedIn || text.includes("/logout"),
+		strongLoggedIn,
 		dtsgFound: Boolean(extractFbDtsg(body))
 	};
 }
@@ -246,25 +268,39 @@ function pageMarkers(html) {
  * markers nor a login form is "unknown" — the caller tries the next
  * token surface instead of declaring success or death.
  */
-function classifyHomepage(html, status, finalUrl, jar) {
+function classifyHomepage(html, status, finalUrl, jar, opts = {}) {
 	const body = String(html || "");
 	const url = String(finalUrl || "");
 	const markers = pageMarkers(body);
 	const hasCUser = jar && typeof jar.has === "function" ? jar.has("c_user") : null;
+	// ZK v2.8.4: actual fb_dtsg extraction (opts.dtsgExtracted from
+	// the probe, or the marker scan) is positive logged-in evidence
+	// and outranks weak checkpoint substrings. Live v2.8.3: the www
+	// home HTML of a session fca-nx logged in with contained the
+	// bare substring "checkpoint" in script data; the old order
+	// (checkpoint before ok, tokens applied only on ok) classified
+	// it checkpoint and never extracted the token.
+	const dtsgExtracted = opts.dtsgExtracted != null ? Boolean(opts.dtsgExtracted) : markers.dtsgFound;
+	const strongLoggedIn = Boolean(markers.strongLoggedIn);
+	const checkpointUrl = /\/checkpoint\//i.test(url);
+	const checkpointStrong = checkpointUrl || Boolean(markers.checkpointStrong);
 	if (status != null && (status >= 500 || status === 429 || status === 0)) {
-		if (markers.checkpoint || markers.confirmIdentity) return "checkpoint";
+		if (checkpointStrong) return "checkpoint";
 		return "network";
 	}
-	if (/\/checkpoint\//i.test(url) || markers.checkpoint || markers.confirmIdentity || markers.suspicious) {
-		return "checkpoint";
-	}
+	if (checkpointStrong) return "checkpoint";
 	if (markers.loginForm) return "auth";
 	// a redirect landing on a /login URL is a rejected session even
 	// when the form markup variant escapes the loginForm markers
 	if (/\/login(\/|$|\?)/i.test(url)) return "auth";
 	if (status === 401) return "auth";
 	if (hasCUser === false) return "auth";
-	if (markers.loggedInMarkers || markers.dtsgFound) return "ok";
+	if (dtsgExtracted || strongLoggedIn) return "ok";
+	// weak checkpoint evidence (bare "checkpoint"/"suspicious"
+	// substrings) decides only when the page carries no token and
+	// no strong logged-in identity payload
+	if (markers.checkpoint || markers.confirmIdentity || markers.suspicious) return "checkpoint";
+	if (markers.loggedInMarkers) return "unknown";
 	return "unknown";
 }
 
@@ -383,40 +419,56 @@ async function probeSurface(session, http, surface, deps) {
 	const diag = makeDiagLogger(deps);
 	let res;
 	try {
-		res = await http.get(surface.url, { headers: { "User-Agent": DESKTOP_UA } });
+		// ZK v2.8.4: page fetches use the browser-navigation header
+		// profile (Accept: text/html, sec-fetch-mode: navigate, no
+		// form Content-Type/Origin on a GET) — the legacy XHR shape
+		// is not what a browser navigation looks like.
+		res = await http.get(surface.url, {
+			profile: "navigation",
+			headers: { "User-Agent": surface.userAgent || DESKTOP_UA }
+		});
 	} catch (err) {
 		const classified = asClassified(err, "network");
 		diag(`dtsg surface=${surface.name} ok=no class=${classified.zkErrorClass} error=${classified.message}`);
 		return { surface, error: classified, classification: "network", markers: null, dtsgFound: false };
 	}
 	const markers = pageMarkers(res.text);
-	const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar);
+	// ZK v2.8.4: extract fb_dtsg BEFORE the verdict. The old flow
+	// classified first and applied tokens only on ok/unknown, so a
+	// false-positive checkpoint verdict hid a perfectly good token
+	// (live v2.8.3: dtsgFound=no logged for a session fca-nx used).
+	const extracted = extractFbDtsgWithPattern(res.text);
+	const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar, {
+		dtsgExtracted: Boolean(extracted.token)
+	});
 	let dtsgPattern = null;
 	if (classification === "ok" || classification === "unknown") {
-		const before = session.fbDtsg;
 		applyPageTokens(session, res.text);
-		if (session.fbDtsg && session.fbDtsg !== before) dtsgPattern = session.dtsgPattern;
-		else if (session.fbDtsg) dtsgPattern = session.dtsgPattern;
+		dtsgPattern = session.dtsgPattern;
 	}
 	const markerFlags = [
 		markers.loggedInMarkers ? "loggedIn" : null,
 		markers.loginForm ? "loginForm" : null,
+		markers.checkpointStrong ? "checkpointStrong" : null,
 		(markers.checkpoint || markers.confirmIdentity) ? "checkpoint" : null
 	].filter(Boolean).join("+") || "none";
 	diag(
 		`dtsg surface=${surface.name} status=${res.status} path=${pathnameOf(res.finalUrl)} ` +
-		`class=${classification} dtsgFound=${session.fbDtsg ? "yes" : "no"} pattern=${dtsgPattern || "none"} ` +
+		`class=${classification} dtsgFound=${extracted.token ? "yes" : "no"} pattern=${dtsgPattern || extracted.pattern || "none"} ` +
 		`markers=${markerFlags} title="${pageTitle(res.text)}"`
 	);
 	return { surface, res, classification, markers, dtsgFound: Boolean(session.fbDtsg) };
 }
 
 function tokenSurfaces(deps) {
+	// ZK v2.8.4: least-challenging surfaces first — /me (a light
+	// redirect to the profile) and /messages/ establish the session
+	// before the heavy www home page is asked for tokens.
 	return [
-		{ name: "home", url: deps.homepageUrl || HOMEPAGE_URL },
-		{ name: "messages", url: deps.messagesUrl || MESSAGES_URL },
 		{ name: "me", url: deps.meUrl || ME_URL },
-		{ name: "mobile", url: deps.mobileUrl || MOBILE_URL }
+		{ name: "messages", url: deps.messagesUrl || MESSAGES_URL },
+		{ name: "home", url: deps.homepageUrl || HOMEPAGE_URL },
+		{ name: "mobile", url: deps.mobileUrl || MOBILE_URL, userAgent: MOBILE_UA }
 	];
 }
 
@@ -429,14 +481,16 @@ async function fetchAjaxDtsg(session, http, deps) {
 	const url = deps.ajaxDtsgUrl || AJAX_DTSG_URL;
 	let res;
 	try {
-		res = await http.get(url, { headers: { "User-Agent": DESKTOP_UA } });
+		res = await http.get(url, { profile: "xhr", headers: { "User-Agent": DESKTOP_UA } });
 	} catch (err) {
 		const classified = asClassified(err, "network");
 		diag(`dtsg surface=ajax ok=no class=${classified.zkErrorClass} error=${classified.message}`);
 		return false;
 	}
 	const markers = pageMarkers(res.text);
-	const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar);
+	const classification = classifyHomepage(res.text, res.status, res.finalUrl, session.jar, {
+		dtsgExtracted: Boolean(extractFbDtsg(res.text))
+	});
 	let token = null;
 	let pattern = null;
 	// JSON payload first: {"payload":{"token":"..."}} shapes
@@ -495,6 +549,7 @@ async function fetchAjaxDtsg(session, http, deps) {
 async function huntFbDtsg(session, http, deps) {
 	let sawLoggedInMarkers = false;
 	let lastNetworkError = null;
+	let checkpointVerdict = null;
 	for (const surface of tokenSurfaces(deps)) {
 		const probe = await probeSurface(session, http, surface, deps);
 		if (probe.error) {
@@ -503,7 +558,13 @@ async function huntFbDtsg(session, http, deps) {
 		}
 		if (probe.markers && probe.markers.loggedInMarkers) sawLoggedInMarkers = true;
 		if (probe.classification === "checkpoint") {
-			throw classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: probe.res.status });
+			// ZK v2.8.4: a checkpoint verdict on ONE surface no
+			// longer aborts the hunt — an interstitial variant on a
+			// single surface must not hide tokens another surface
+			// serves. The verdict is remembered and thrown only if
+			// no surface (and not /ajax/dtsg/) yields a token.
+			checkpointVerdict = classifiedError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: probe.res.status });
+			continue;
 		}
 		if (probe.classification === "auth" || !session.jar.has("c_user")) {
 			throw classifiedError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: probe.res.status });
@@ -517,6 +578,7 @@ async function huntFbDtsg(session, http, deps) {
 	if (await fetchAjaxDtsg(session, http, deps)) {
 		return { found: true, sawLoggedInMarkers: true, lastNetworkError };
 	}
+	if (checkpointVerdict && !session.fbDtsg) throw checkpointVerdict;
 	return { found: Boolean(session.fbDtsg), sawLoggedInMarkers, lastNetworkError };
 }
 
@@ -643,5 +705,8 @@ module.exports = {
 	ME_URL,
 	MOBILE_URL,
 	AJAX_DTSG_URL,
-	DESKTOP_UA
+	DESKTOP_UA,
+	MOBILE_UA,
+	tokenSurfaces,
+	probeSurface
 };

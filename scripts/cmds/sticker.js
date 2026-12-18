@@ -17,7 +17,7 @@ const STICKER_PACKS = {
 module.exports = {
   config: {
     name: "sticker",
-    aliases: ["stk", "musicsticker"],
+    aliases: ["stk"],
     version: "1.0",
     author: "ZK Zihad",
     countDown: 5,
