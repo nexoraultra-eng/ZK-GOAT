@@ -1,5 +1,57 @@
 # ZK Bot Changelog
 
+## v2.9.10 — Pinterest/TikTok preview collages (2026-12-18)
+
+- **Pinterest lists now show the pictures.** The numbered
+  list of 10 arrives with a preview collage image: a
+  2-column × 5-row grid (400×400 cells, 824×2048 JPEG)
+  where each cell shows that pin's thumbnail with a big
+  red number badge matching the list, so the user can see
+  which number to reply with. Thumbnails come from the
+  Pinterest CDN 474x variant (orig/736x URLs are rewritten
+  to 474x for speed), fetched in parallel with 6s timeouts;
+  a failed thumbnail becomes a "No preview" placeholder
+  cell with its number badge intact.
+- **Video mode posters:** `_pinterest -v` collages use the
+  video pins' poster images (pin image first, rendition
+  thumbnail/cover fields as fallback) with a play badge on
+  each cell; replying with a number still downloads the
+  video. Video pins inside an image list get posters +
+  play badges too.
+- **"next" pages carry their own collage** for that page's
+  10 results. The list text (titles) and the reply-number
+  flow are unchanged.
+- **Send fallbacks:** the collage rides with the list text
+  in one message; if the combined send fails, the collage
+  is sent first and the list second, and the reply session
+  is registered on both messages (replying to either
+  works; both are unsent when the user picks). If canvas
+  is unavailable, the thumbnails go out as separate
+  attachments; if no thumbnail decodes, the plain text
+  list is sent exactly as before.
+- **TikTok search lists get the same treatment** via the
+  shared helper (`scripts/cmds/assets/zkCollage.js`):
+  TikWM cover images become a numbered collage with play
+  badges on every search page, including "next" pages.
+  Coverless results stay text-only.
+- Renders are serialized through a 1-deep queue and yield
+  to the event loop between phases (same pattern as the
+  music cover card), so collage building cannot starve
+  health checks or MQTT acks.
+- **_prefix card redesigned** to ZK Zihad's new version:
+  "╭───「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎" with small-caps
+  "🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx" / "🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx" lines.
+  Card behavior (bare "prefix", react-to-confirm set,
+  `-g`, reset) is unchanged; the exact-string card test
+  in `tests/zk-prefix-v299.test.js` now pins the new
+  design.
+- Tests: new `tests/zk-pinterest-collage-v2910.test.js`
+  (12 tests: grid dimensions, badge/play-badge pixels on
+  real canvas-rendered fixture thumbnails, placeholder
+  cells, CDN downscaling, poster selection, combined and
+  split send shapes, next-page and -v collages, plain-list
+  degradation, TikTok cover collage).
+
 ## v2.9.9 — Video download fix, Pinterest list/video, bump rework, command cleanup (2026-12-18)
 
 - **Video download root causes (live-probed):** Piped no longer

@@ -36,10 +36,10 @@ function threadPrefix(threadID, utilsImpl) {
 
 function prefixCard(threadID, utilsImpl) {
   return [
-    "╭─「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
-    `│ 🪩 Global : ${globalPrefix()}`,
-    `│ 🪄 Group  : ${threadPrefix(threadID, utilsImpl)}`,
-    "╰─────────────"
+    "╭───「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
+    `│ 🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : ${globalPrefix()}`,
+    `│ 🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : ${threadPrefix(threadID, utilsImpl)}`,
+    "╰───────────────"
   ].join("\n");
 }
 

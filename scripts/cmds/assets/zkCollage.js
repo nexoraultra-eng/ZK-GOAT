@@ -1,0 +1,347 @@
+"use strict";
+
+/**
+ * zkCollage.js — ZK Bot numbered preview collages
+ * Author : ZK Zihad
+ *
+ * Builds one grid image from a list of thumbnails so a
+ * numbered search list (Pinterest, TikTok) can show the
+ * actual pictures next to the titles. Every cell carries
+ * a big number badge matching the list, so the user can
+ * see which number to reply with. Video cells also get a
+ * play badge. Failed thumbnails become placeholder cells;
+ * if canvas is unavailable the caller falls back to
+ * sending the thumbnails as separate attachments.
+ */
+
+const fs = require("fs-extra");
+const { fetchBuffer, writeBufferToTemp, cleanupFiles } = require("./zkWeb.js");
+
+const CELL_W = 400;
+const CELL_H = 400;
+const GAP = 8;
+const PAD = 8;
+const BADGE_R = 38;
+const BADGE_FILL = "#c1121f";
+const MAX_THUMB_BYTES = 3 * 1024 * 1024;
+const DEFAULT_THUMB_TIMEOUT_MS = 6000;
+
+const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+// Serialize renders through a 1-deep queue (same approach as
+// the music cover card in zkFca.js) so parallel commands
+// cannot stack canvas surfaces on a small host.
+let renderQueue = Promise.resolve();
+function enqueueRender(fn) {
+  const run = () => fn();
+  renderQueue = renderQueue.then(run, run);
+  return renderQueue;
+}
+
+/**
+ * Pure grid layout: 2 columns for lists (big, readable
+ * thumbnails on a phone), single row for 1-3 items.
+ * Returns canvas size plus per-cell geometry and badge
+ * centers, so tests can pin dimensions without rendering.
+ */
+function layoutCollage(count, options = {}) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const cellW = options.cellW || CELL_W;
+  const cellH = options.cellH || CELL_H;
+  const gap = options.gap ?? GAP;
+  const pad = options.pad ?? PAD;
+  const cols = options.cols || (n <= 1 ? 1 : n <= 3 ? n : 2);
+  const rows = n ? Math.ceil(n / cols) : 0;
+  const width = pad * 2 + cols * cellW + Math.max(0, cols - 1) * gap;
+  const height = rows ? pad * 2 + rows * cellH + Math.max(0, rows - 1) * gap : pad * 2;
+  const cells = [];
+  for (let i = 0; i < n; i++) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = pad + col * (cellW + gap);
+    const y = pad + row * (cellH + gap);
+    cells.push({
+      index: i,
+      number: i + 1,
+      x,
+      y,
+      w: cellW,
+      h: cellH,
+      badge: { x: x + BADGE_R + 10, y: y + BADGE_R + 10, r: BADGE_R }
+    });
+  }
+  return { count: n, cols, rows, width, height, cellW, cellH, gap, pad, cells };
+}
+
+function extFromBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return ".jpg";
+  if (buffer[0] === 0x89 && buffer[1] === 0x50) return ".png";
+  if (buffer[0] === 0xff && buffer[1] === 0xd8) return ".jpg";
+  if (buffer[0] === 0x47 && buffer[1] === 0x49) return ".gif";
+  if (buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") return ".webp";
+  return ".jpg";
+}
+
+async function fetchThumbBuffer(url, deps = {}) {
+  if (!url) return null;
+  try {
+    const result = await fetchBuffer(url, {
+      maxBytes: deps.thumbMaxBytes ?? MAX_THUMB_BYTES,
+      timeoutMs: deps.thumbTimeoutMs ?? DEFAULT_THUMB_TIMEOUT_MS,
+      fetchImpl: deps.fetchImpl,
+      label: "Preview thumbnail",
+      headers: deps.thumbHeaders || {}
+    });
+    return result.buffer?.length ? result.buffer : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function loadCanvas(deps = {}) {
+  if (deps.canvasImpl !== undefined) return deps.canvasImpl;
+  try {
+    return require("canvas");
+  } catch (_) {
+    return null;
+  }
+}
+
+function drawCover(ctx, img, x, y, w, h) {
+  const iw = img.width || w;
+  const ih = img.height || h;
+  const scale = Math.max(w / iw, h / ih);
+  const sw = w / scale;
+  const sh = h / scale;
+  const sx = Math.max(0, (iw - sw) / 2);
+  const sy = Math.max(0, (ih - sh) / 2);
+  ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
+}
+
+function drawPlaceholder(ctx, cell) {
+  ctx.fillStyle = "#262a38";
+  ctx.fillRect(cell.x, cell.y, cell.w, cell.h);
+  ctx.fillStyle = "#8b93a7";
+  ctx.font = "bold 120px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("?", cell.x + cell.w / 2, cell.y + cell.h / 2 - 30);
+  ctx.font = "28px sans-serif";
+  ctx.fillText("No preview", cell.x + cell.w / 2, cell.y + cell.h / 2 + 60);
+}
+
+function drawNumberBadge(ctx, cell, number) {
+  const { x, y, r } = cell.badge;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = BADGE_FILL;
+  ctx.fill();
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `bold ${number >= 10 ? 38 : 44}px sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(String(number), x, y + 2);
+}
+
+function drawPlayBadge(ctx, cell) {
+  const cx = cell.x + cell.w - 46;
+  const cy = cell.y + cell.h - 46;
+  const r = 30;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(0,0,0,0.65)";
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(cx - 9, cy - 13);
+  ctx.lineTo(cx - 9, cy + 13);
+  ctx.lineTo(cx + 14, cy);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/**
+ * Build the collage JPEG for items = [{ url?, buffer?,
+ * number?, video? }]. Thumbnails are fetched in parallel
+ * (per-item failures become placeholder cells). Returns
+ * { buffer, width, height, cols, rows, cells, drawn,
+ * placeholders, fetched, reason } — buffer is null when
+ * canvas is unavailable or encoding fails.
+ */
+async function buildNumberedCollage(items, deps = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const layout = layoutCollage(list.length, deps);
+  const withBuffers = await Promise.all(list.map(async (item, i) => ({
+    ...item,
+    number: item?.number ?? i + 1,
+    buffer: item?.buffer || (await fetchThumbBuffer(item?.url, deps))
+  })));
+  const fetched = withBuffers.filter((item) => item.buffer).length;
+  const base = { ...layout, fetched, buffers: withBuffers.map((item) => item.buffer || null) };
+
+  const Canvas = loadCanvas(deps);
+  if (!Canvas) {
+    return { ...base, buffer: null, drawn: 0, placeholders: list.length, reason: "canvas-unavailable" };
+  }
+
+  return enqueueRender(async () => {
+    let canvas = null;
+    try {
+      await yieldToLoop();
+      canvas = Canvas.createCanvas(layout.width, layout.height);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#11131a";
+      ctx.fillRect(0, 0, layout.width, layout.height);
+
+      let drawn = 0;
+      let placeholders = 0;
+      for (let i = 0; i < withBuffers.length; i++) {
+        const item = withBuffers[i];
+        const cell = layout.cells[i];
+        let ok = false;
+        if (item.buffer) {
+          try {
+            const img = await Canvas.loadImage(item.buffer);
+            drawCover(ctx, img, cell.x, cell.y, cell.w, cell.h);
+            ok = true;
+          } catch (_) {
+            ok = false;
+          }
+        }
+        if (ok) drawn++;
+        else {
+          drawPlaceholder(ctx, cell);
+          placeholders++;
+        }
+        if (item.video) drawPlayBadge(ctx, cell);
+        drawNumberBadge(ctx, cell, item.number);
+        if (i % 4 === 3) await yieldToLoop();
+      }
+
+      await yieldToLoop();
+      const buffer = await new Promise((resolve, reject) => {
+        canvas.toBuffer((err, buf) => (err ? reject(err) : resolve(buf)), "image/jpeg", { quality: 0.82 });
+      });
+      return {
+        ...base,
+        buffer,
+        drawn,
+        placeholders,
+        reason: drawn > 0 ? "ok" : "no-images"
+      };
+    } catch (_) {
+      return { ...base, buffer: null, drawn: 0, placeholders: list.length, reason: "encode-failed" };
+    } finally {
+      canvas = null;
+    }
+  });
+}
+
+/**
+ * Resolve preview files for a list: the collage when it
+ * renders with at least one real thumbnail; otherwise the
+ * raw thumbnails as separate attachments when canvas is
+ * the only problem; otherwise no files (plain text list).
+ * deps.buildCollage can inject a builder (tests).
+ */
+async function buildPreviewFiles(items, deps = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return { files: [], kind: "none", fetched: 0, drawn: 0 };
+  const withBuffers = await Promise.all(list.map(async (item, i) => ({
+    ...item,
+    number: item?.number ?? i + 1,
+    buffer: item?.buffer || (await fetchThumbBuffer(item?.url, deps))
+  })));
+  const fetched = withBuffers.filter((item) => item.buffer).length;
+  if (!fetched) return { files: [], kind: "none", fetched: 0, drawn: 0 };
+
+  const collage = deps.buildCollage
+    ? await deps.buildCollage(withBuffers, deps)
+    : await buildNumberedCollage(withBuffers, deps);
+
+  if (collage?.buffer && collage.drawn > 0) {
+    const file = await writeBufferToTemp(collage.buffer, {
+      prefix: deps.prefix || "zkpreview",
+      ext: ".jpg"
+    });
+    return { files: [file], kind: "collage", fetched, drawn: collage.drawn, collage };
+  }
+
+  if (collage?.reason === "canvas-unavailable" || collage?.reason === "encode-failed") {
+    const files = [];
+    for (const item of withBuffers) {
+      if (!item.buffer) continue;
+      files.push(await writeBufferToTemp(item.buffer, {
+        prefix: deps.prefix || "zkpreview",
+        ext: extFromBuffer(item.buffer)
+      }));
+    }
+    if (files.length) return { files, kind: "thumbs", fetched, drawn: 0, collage };
+  }
+
+  return { files: [], kind: "none", fetched, drawn: collage?.drawn || 0, collage };
+}
+
+function streamFor(files) {
+  return files.length === 1 ? fs.createReadStream(files[0]) : files.map((f) => fs.createReadStream(f));
+}
+
+/**
+ * Send list body + preview files as one message when
+ * possible. If the combined send fails, send the preview
+ * alone and then the body (both message IDs are returned
+ * so the caller can register the reply session on each).
+ * Files are cleaned up after all attempts.
+ */
+async function sendBodyWithPreview(message, body, files, deps = {}) {
+  const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+  const messageIDs = [];
+  try {
+    if (!list.length) {
+      const sent = await message.reply(body);
+      if (sent?.messageID) messageIDs.push(sent.messageID);
+      return { sent, messageIDs, mode: "text" };
+    }
+    try {
+      const sent = await message.reply({ body, attachment: streamFor(list) });
+      if (sent?.messageID) messageIDs.push(sent.messageID);
+      return { sent, messageIDs, mode: "combined" };
+    } catch (_) {
+      let attSent = null;
+      try {
+        attSent = await message.reply({ attachment: streamFor(list) });
+        if (attSent?.messageID) messageIDs.push(attSent.messageID);
+      } catch (_) {}
+      try {
+        const sent = await message.reply(body);
+        if (sent?.messageID) messageIDs.push(sent.messageID);
+        return { sent, messageIDs, mode: attSent ? "split" : "text-fallback" };
+      } catch (err) {
+        // Preview landed but the list text did not: keep the
+        // session alive on the preview message (its number
+        // badges still identify every result) instead of
+        // throwing into a duplicate legacy send.
+        if (attSent?.messageID) return { sent: attSent, messageIDs, mode: "split-body-failed" };
+        throw err;
+      }
+    }
+  } finally {
+    if (list.length) await cleanupFiles(list, deps.cleanupDelayMs ?? 2000);
+  }
+}
+
+module.exports = {
+  CELL_W,
+  CELL_H,
+  BADGE_FILL,
+  layoutCollage,
+  extFromBuffer,
+  fetchThumbBuffer,
+  buildNumberedCollage,
+  buildPreviewFiles,
+  sendBodyWithPreview,
+  _test: { drawNumberBadge, drawPlayBadge, drawPlaceholder, drawCover, loadCanvas }
+};

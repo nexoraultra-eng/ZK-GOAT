@@ -3,9 +3,13 @@
 /**
  * Pinterest — ZK Bot (by ZK Zihad)
  * Pinterest search: prothome 10 ta result er numbered list
- * ashe, number diye reply dile shei image/video ta pathay.
- * "next" reply dile porer 10 ta ashe (page 2, 3, ...).
- * _pinterest -v <word> dile video search hoy.
+ * ashe — list er sathe number-badge deya preview collage
+ * image o ashe, jate chobi dekhei number choose kora jay.
+ * Number diye reply dile shei image/video ta pathay.
+ * "next" reply dile porer 10 ta ashe (page 2, 3, ...) —
+ * shei page er o nijer collage thake.
+ * _pinterest -v <word> dile video search hoy (video gulor
+ * poster thumbnail collage e dekhay, 🎬/play badge shoho).
  *
  * Source: Pinterest public BaseSearchResource JSON
  *   GET https://www.pinterest.com/resource/BaseSearchResource/get/
@@ -34,6 +38,7 @@ const {
   LIMITS,
   TMP_DIR
 } = require("./assets/zkWeb.js");
+const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.js");
 
 const PAGE_SIZE = 10;
 const SEARCH_PAGE_SIZE = 25; // Pinterest theke ekbare beshi ene page kata hoy
@@ -152,6 +157,39 @@ async function searchPins(query, deps = {}) {
 function pinImageUrl(pin) {
   const images = pin?.images || {};
   return images["736x"]?.url || images["474x"]?.url || images.orig?.url || images["236x"]?.url || "";
+}
+
+/** Pinterest CDN size segment swap: orig/736x → 474x (fast preview). */
+function downscalePinCdnUrl(url) {
+  if (!url) return "";
+  return String(url).replace(/\/(orig|originals|736x|474x|236x|564x|1200x)\//i, "/474x/");
+}
+
+/** Small preview thumbnail for the numbered collage. */
+function pinThumbUrl(pin) {
+  const images = pin?.images || {};
+  const direct = images["474x"]?.url || images["236x"]?.url || "";
+  if (direct) return direct;
+  const big = images["736x"]?.url || images.orig?.url || images["564x"]?.url || "";
+  return downscalePinCdnUrl(big);
+}
+
+/** Video poster for the collage: pin image first, then cover fields. */
+function pinPosterUrl(pin) {
+  const thumb = pinThumbUrl(pin);
+  if (thumb) return thumb;
+  const candidates = [
+    pin?.cover_image_url,
+    pin?.thumbnail_url,
+    pin?.video_cover_url,
+    pin?.image_cover_url
+  ];
+  const list = pin?.videos?.video_list || pin?.video_list || {};
+  for (const rendition of Object.values(list)) {
+    candidates.push(rendition?.thumbnail, rendition?.poster, rendition?.cover, rendition?.thumbnail_url);
+  }
+  const found = candidates.find((u) => typeof u === "string" && /^https?:\/\//i.test(u));
+  return found ? downscalePinCdnUrl(found) : "";
 }
 
 function pinTitle(pin) {
@@ -404,22 +442,52 @@ async function sendList(ctx, session, deps = {}) {
   const pagePins = session.pins.slice(0, PAGE_SIZE);
   const hasNext = session.pins.length > PAGE_SIZE || Boolean(session.bookmark);
   const body = formatList(session.query, pagePins, { mode: session.mode, page: session.page, hasNext });
-  const sent = await message.reply(body);
+
+  // Preview collage: list er sathe number-badge deya chobi
+  // grid, jate user chobi dekhei number choose korte pare.
+  // Video pin gulor poster thumbnail ashe play badge shoho.
+  // Collage fail hole alada thumbnail attachment, shetao
+  // fail hole shudhu text list (ager behavior).
+  let preview = { files: [] };
+  try {
+    preview = await buildPreviewFiles(
+      pagePins.map((pin, index) => {
+        const video = session.mode === "video" || isVideoPin(pin);
+        return {
+          url: video ? pinPosterUrl(pin) : pinThumbUrl(pin),
+          number: index + 1,
+          video
+        };
+      }),
+      { ...deps, thumbHeaders: { Referer: "https://www.pinterest.com/" }, prefix: "pincollage" }
+    );
+  } catch (_) {
+    preview = { files: [] };
+  }
+
+  const { sent, messageIDs } = await sendBodyWithPreview(message, body, preview.files, deps);
   const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
   if (!sent?.messageID || !registry || typeof registry.set !== "function") {
     throw new Error("reply registry unavailable");
   }
-  registry.set(sent.messageID, {
-    commandName: commandName || "pinterest",
-    messageID: sent.messageID,
-    author: event.senderID,
-    query: session.query,
-    mode: session.mode,
-    pins: pagePins,
-    restPins: session.pins.slice(PAGE_SIZE),
-    page: session.page,
-    bookmark: session.bookmark || null
-  });
+  // Combined send e ekta message; split send e collage +
+  // list duto message — dutotei reply session register hoy,
+  // jate jekono tate reply dilei number/next kaj kore.
+  const ids = messageIDs.length ? messageIDs : [sent.messageID];
+  for (const id of ids) {
+    registry.set(id, {
+      commandName: commandName || "pinterest",
+      messageID: id,
+      siblingIDs: ids,
+      author: event.senderID,
+      query: session.query,
+      mode: session.mode,
+      pins: pagePins,
+      restPins: session.pins.slice(PAGE_SIZE),
+      page: session.page,
+      bookmark: session.bookmark || null
+    });
+  }
   return sent;
 }
 
@@ -462,7 +530,14 @@ async function handleReply(ctx, deps = {}) {
   const text = String(event.body || "").trim().toLowerCase();
   const pins = Array.isArray(Reply.pins) ? Reply.pins : [];
 
-  if (api && Reply.messageID) api.unsendMessage(Reply.messageID).catch(() => {});
+  if (api && typeof api.unsendMessage === "function") {
+    const ids = new Set([Reply.messageID, ...(Array.isArray(Reply.siblingIDs) ? Reply.siblingIDs : [])]);
+    for (const id of ids) {
+      if (!id) continue;
+      const pending = api.unsendMessage(id);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    }
+  }
 
   if (text === "next") {
     try {
@@ -508,16 +583,16 @@ module.exports = {
   config: {
     name: "pinterest",
     aliases: ["pin", "pins"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 8,
     role: 0,
     description: {
-      en: "Pinterest search — numbered list of 10, reply to pick, \"next\" for the next page; -v for videos"
+      en: "Pinterest search — numbered list of 10 with a preview collage, reply to pick, \"next\" for the next page; -v for videos"
     },
     shortDescription: "Pinterest image/video search",
     longDescription:
-      "Search Pinterest by keyword. Shows a numbered list of 10 results; reply with a number to get that image, or reply \"next\" for the next 10. Use -v to search videos and receive the chosen video file (max 83MB).",
+      "Search Pinterest by keyword. Shows a numbered list of 10 results with a preview collage image (number badges match the list; video posters carry a play badge); reply with a number to get that image, or reply \"next\" for the next 10. Use -v to search videos and receive the chosen video file (max 83MB).",
     category: "image",
     guide: {
       en: "{pn} <word> — 10 ta image er list\n{pn} -v <word> — 10 ta video er list\nReply: number = oi ta nao, next = porer page"
@@ -533,7 +608,8 @@ module.exports = {
   },
 
   _test: {
-    parseArgs, buildSearchUrl, searchPins, searchPage, pinImageUrl, pinTitle,
+    parseArgs, buildSearchUrl, searchPins, searchPage, pinImageUrl, pinThumbUrl, pinPosterUrl,
+    downscalePinCdnUrl, pinTitle,
     pinVideoInfo, isVideoPin, formatCaption, formatList, downloadPinVideo,
     sendPinImage, sendPinVideo, sendList, run, handleReply, parseHlsPlaylist, downloadHlsSegments, PAGE_SIZE
   }

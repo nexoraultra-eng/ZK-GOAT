@@ -50,12 +50,13 @@ test("config: ZK Zihad, countDown 5, role 0, config category", () => {
 });
 
 test("card render: exact user design with global + group prefix", () => {
+  // v2.9.10: ZK Zihad's updated card design (small-caps labels).
   const card = _test.prefixCard("t-custom");
   assert.equal(card, [
-    "╭─「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
-    "│ 🪩 Global : _",
-    "│ 🪄 Group  : !",
-    "╰─────────────"
+    "╭───「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
+    "│ 🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : _",
+    "│ 🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : !",
+    "╰───────────────"
   ].join("\n"));
 });
 
@@ -63,7 +64,8 @@ test("_prefix with no args replies the card", async () => {
   const message = fakeMessage();
   await _test.onStart({ message, role: 0, args: [], commandName: "prefix", event: EVENT, threadsData: fakeThreadsData() });
   assert.match(message.replies[0], /ᴘʀᴇғɪx ɪɴғᴏ/);
-  assert.match(message.replies[0], /Global : _/);
+  assert.match(message.replies[0], /ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : _/);
+  assert.match(message.replies[0], /ɢʀᴏᴜᴘ ᴘʀᴇғɪx {2}: _/);
 });
 
 test("bare \"prefix\" in chat triggers the card once per messageID (30s guard)", async () => {
@@ -135,7 +137,7 @@ test("-g denied for non-admin; bot admin writes config + card", async () => {
   const adminMessage = fakeMessage();
   await _test.onStart({ message: adminMessage, role: 2, args: ["!", "-g"], commandName: "prefix", event: EVENT, threadsData: fakeThreadsData() });
   assert.equal(global.GoatBot.config.prefix, "!");
-  assert.match(adminMessage.replies[0], /Global : !/);
+  assert.match(adminMessage.replies[0], /ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : !/);
   const written = JSON.parse(fs.readFileSync(global.client.dirConfig, "utf8"));
   assert.equal(written.prefix, "!");
   global.GoatBot.config.prefix = "_"; // restore for other tests

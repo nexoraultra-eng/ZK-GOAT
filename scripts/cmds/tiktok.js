@@ -35,6 +35,7 @@ const {
   safeErrorMessage,
   LIMITS
 } = require("./assets/zkWeb.js");
+const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.js");
 
 const API_BASE = "https://www.tikwm.com/api";
 const TIKTOK_HOSTS = new Set([
@@ -321,6 +322,19 @@ function formatVideoCaption(info, chosen, noteLines = []) {
   });
 }
 
+/** Cover/poster thumbnail for the numbered preview collage. */
+function videoCoverUrl(video) {
+  const candidates = [
+    video?.cover,
+    video?.origin_cover,
+    video?.dynamic_cover,
+    video?.ai_dynamic_cover,
+    video?.thumbnail,
+    video?.poster
+  ];
+  return candidates.find((u) => typeof u === "string" && /^https?:\/\//i.test(u)) || "";
+}
+
 function formatSearchResults(keyword, videos, { page = 1, hasNext = false } = {}) {
   const lines = videos.slice(0, PAGE_SIZE).map((video, index) => {
     const author = video.author?.nickname || video.author?.unique_id || "Unknown";
@@ -343,25 +357,47 @@ async function sendSearchList(ctx, session, deps = {}) {
   const restVideos = session.videos.slice(PAGE_SIZE);
   const hasNext = restVideos.length > 0 || (session.hasMore && session.cursor != null);
   const body = formatSearchResults(session.keyword, pageVideos, { page: session.page || 1, hasNext });
-  const sent = await message.reply(body);
+
+  // Preview collage: video cover gula number badge shoho
+  // ekta grid image e, list er sathe pathano hoy. Cover na
+  // thakle ba collage fail hole shudhu text list jay.
+  let preview = { files: [] };
+  try {
+    preview = await buildPreviewFiles(
+      pageVideos.map((video, index) => ({
+        url: videoCoverUrl(video),
+        number: index + 1,
+        video: true
+      })),
+      { ...deps, thumbHeaders: { Referer: "https://www.tiktok.com/" }, prefix: "ttcollage" }
+    );
+  } catch (_) {
+    preview = { files: [] };
+  }
+
+  const { sent, messageIDs } = await sendBodyWithPreview(message, body, preview.files, deps);
   const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
   if (!sent?.messageID || !registry || typeof registry.set !== "function") {
     throw new Error("reply registry unavailable");
   }
-  registry.set(sent.messageID, {
-    commandName: commandName || "tiktok",
-    messageID: sent.messageID,
-    author: event.senderID,
-    keyword: session.keyword,
-    videos: pageVideos,
-    restVideos,
-    challengeId: session.challengeId || null,
-    cursor: session.cursor ?? null,
-    hasMore: Boolean(session.hasMore),
-    feed: Boolean(session.feed),
-    page: session.page || 1,
-    expiresAt: Date.now() + SESSION_TTL_MS
-  });
+  const ids = messageIDs.length ? messageIDs : [sent.messageID];
+  for (const id of ids) {
+    registry.set(id, {
+      commandName: commandName || "tiktok",
+      messageID: id,
+      siblingIDs: ids,
+      author: event.senderID,
+      keyword: session.keyword,
+      videos: pageVideos,
+      restVideos,
+      challengeId: session.challengeId || null,
+      cursor: session.cursor ?? null,
+      hasMore: Boolean(session.hasMore),
+      feed: Boolean(session.feed),
+      page: session.page || 1,
+      expiresAt: Date.now() + SESSION_TTL_MS
+    });
+  }
   return sent;
 }
 
@@ -473,7 +509,14 @@ async function handleReply(ctx, deps = {}) {
   }
 
   const text = String(event.body || "").trim().toLowerCase();
-  if (api && Reply.messageID) api.unsendMessage(Reply.messageID).catch(() => {});
+  if (api && typeof api.unsendMessage === "function") {
+    const ids = new Set([Reply.messageID, ...(Array.isArray(Reply.siblingIDs) ? Reply.siblingIDs : [])]);
+    for (const id of ids) {
+      if (!id) continue;
+      const pending = api.unsendMessage(id);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    }
+  }
 
   if (text === "next") {
     try {
@@ -560,6 +603,7 @@ module.exports = {
     isRateLimitMsg,
     pickDownload,
     videoUrlFor,
+    videoCoverUrl,
     formatVideoCaption,
     formatSearchResults,
     sendSearchList,
