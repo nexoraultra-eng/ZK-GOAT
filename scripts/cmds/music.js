@@ -112,6 +112,7 @@ function trackLine(track, index) {
 
 function sourceLabel(source) {
   if (source === "facebook") return "Facebook Music";
+  if (source === "instagram") return "Instagram Music";
   if (source === "catalog") return "ZK Music Catalog";
   return "iTunes";
 }

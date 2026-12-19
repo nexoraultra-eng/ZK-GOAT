@@ -1106,7 +1106,14 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				verifySent: verifyMusicSent,
 				musicSearchDocId: deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "",
 				musicSearchFriendlyName: deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || "",
-				musicSearchQuery: deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || ""
+				musicSearchQuery: deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || "",
+				// v2.9.35: Instagram catalog search runs only
+				// when the operator configures an IG session
+				// (a Facebook cookie cannot mint one).
+				igSessionId: deps.igSessionId || process.env.ZK_IG_SESSIONID || "",
+				igDsUserId: deps.igDsUserId || process.env.ZK_IG_DS_USER_ID || "",
+				igAppId: deps.igAppId || process.env.ZK_IG_APP_ID || "",
+				igUserAgent: deps.igUserAgent || process.env.ZK_IG_USER_AGENT || ""
 			});
 		}
 		return sharedMusic;

@@ -58,13 +58,56 @@
  *     natively — MEDIA shape (send_type 3 +
  *     attachment_fbids) first for captured tracks, then
  *     the sticker shapes, all fetch-back verified.
+ *   - v2.9.35 research (2026-12-19, public sources):
+ *     Facebook's music catalog search is mobile-app-only
+ *     (Messenger music stickers, profile music and story
+ *     music all live in the apps; facebook.com has no
+ *     music picker), and no Messenger music-search
+ *     doc_id is published anywhere clean (mautrix-meta's
+ *     GraphQL package, fca-nx docs and Comet query-name
+ *     searches all come up empty; Meta's GraphQL is
+ *     persisted-query only and doc_ids rotate roughly
+ *     monthly, so a hardcoded id would rot anyway). The
+ *     one documented catalog-search wire in Meta's
+ *     stack is Instagram's private music API
+ *     (i.instagram.com/api/v1/music/search/,
+ *     music/audio_global_search/, music/search_v2/ —
+ *     instagrapi's search_music, instagram-private-api's
+ *     MusicRepository, WIMN's measured chain): tracks
+ *     carry audio_asset_id, audio_cluster_id,
+ *     is_eligible_for_vinyl_sticker,
+ *     cover_artwork_thumbnail_uri, duration_in_ms and
+ *     progressive_download_url — the same Alacorn
+ *     catalog fields a received Messenger music sticker
+ *     carries, so an IG audio_asset_id is the best
+ *     public candidate for the LS sticker send (still
+ *     only live-verifiable). IG auth is an IG session:
+ *     Authorization "Bearer IGT:2:" + base64 JSON
+ *     {ds_user_id, sessionid} (instagrapi's
+ *     login_by_sessionid shape) plus an IG Android
+ *     User-Agent; a Facebook cookie alone cannot mint
+ *     it, so the IG strategy runs only when
+ *     ZK_IG_SESSIONID is configured. The FB probe
+ *     stays as discovery: zero-track responses now log
+ *     a sanitized response shape and failures log the
+ *     full GraphQL error text (including any
+ *     "Did you mean" field suggestions), so one live
+ *     run shows exactly what Facebook answered.
  *
  * searchMusic(query, { limit }):
- *   1. Facebook GraphQL music search when a session GraphQL
- *      surface exists (ZK FCA postGraphql, or the nx adapter's
- *      httpPost shim). Bounded by FB_SEARCH_TIMEOUT_MS; any
- *      failure except auth/checkpoint falls through.
- *   2. iTunes Search API fallback for track metadata
+ *   1. Facebook GraphQL persisted doc when one is
+ *      configured (ZK_MUSIC_SEARCH_DOC_ID / captured
+ *      query) — a real capture outranks everything.
+ *   2. Instagram catalog search (v2.9.35) when an IG
+ *      session is configured (ZK_IG_SESSIONID): the
+ *      documented Meta catalog wire; tracks carry real
+ *      audio_asset ids for the native LS send.
+ *   3. Facebook GraphQL text-strategy probe (bounded,
+ *      shape-logged discovery) when a session GraphQL
+ *      surface exists (ZK FCA postGraphql, or the nx
+ *      adapter's httpPost shim). Any failure except
+ *      auth/checkpoint falls through.
+ *   4. iTunes Search API fallback for track metadata
  *      (title/artist/album/duration/cover/30s preview).
  *   Resolves { tracks, source, rateLimited }.
  *
@@ -95,8 +138,20 @@ const FB_SEARCH_TIMEOUT_MS = 4000;
 // v2.9.32: the FB catalog probe runs several bounded
 // strategies; the whole probe stays inside one budget so a
 // dead strategy can never starve the iTunes fallback.
-const FB_SEARCH_BUDGET_MS = 9000;
-const FB_STRATEGY_TIMEOUT_MS = 3000;
+// v2.9.35: six text strategies share a 12s budget.
+const FB_SEARCH_BUDGET_MS = 12000;
+const FB_STRATEGY_TIMEOUT_MS = 2500;
+// v2.9.35: Instagram catalog search bounds (documented
+// private-API wire; see header research notes).
+const IG_API_BASE = "https://i.instagram.com/api/v1";
+const IG_SEARCH_BUDGET_MS = 10000;
+const IG_ENDPOINT_TIMEOUT_MS = 5000;
+const IG_DEFAULT_APP_ID = "567067343352427";
+// IG rejects outdated app versions outright (WIMN's
+// measured rule), so the UA is env-overridable
+// (ZK_IG_USER_AGENT) when this one ages out.
+const IG_DEFAULT_USER_AGENT =
+  "Instagram 360.0.0.46.88 Android (34/14; 480dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 673519483)";
 const LS_TASK_TIMEOUT_MS = 8000;
 // Lightspeed send-task constants (see header facts).
 const LS_SEND_LABEL = "46";
@@ -235,6 +290,10 @@ function normalizeTrack(raw, source) {
   ]);
   if (!title && !artist) return null;
   const audioAssetId = audioAssetIdOf(merged);
+  // v2.9.35: IG catalog tracks also carry the cluster id
+  // (the song grouping Meta's music-note wire sends next
+  // to audio_asset_id) — kept for completeness.
+  const audioClusterId = firstString(merged, ["audio_cluster_id", "audioClusterId"]) || null;
   const mediaContentFbid = mediaContentFbidOf(merged);
   // v2.9.33: captured catalog tracks carry the attachment
   // fbid of the received sticker — the id a send_type 3
@@ -258,6 +317,7 @@ function normalizeTrack(raw, source) {
     id: String(merged.id || merged.trackId || fbMusicId || ""),
     fbMusicId,
     audioAssetId,
+    audioClusterId,
     mediaContentFbid,
     attachmentFbid,
     songId: fbMusicId,
@@ -538,7 +598,10 @@ function buildFbSearchStrategies(query, limit, deps = {}) {
   const docId = deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "";
   const friendlyName = deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || MUSIC_FRIENDLY_NAME;
   const queryOverride = deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || "";
-  const variables = { query: q, search_query: q, count, first: count };
+  // Extra variables are harmless when a field ignores
+  // them, and the MUSIC-typed strategies below read
+  // search_type / type from this same bag.
+  const variables = { query: q, search_query: q, count, first: count, search_type: "MUSIC", type: "MUSIC" };
   const strategies = [];
   if (docId) {
     strategies.push({ name: "doc", docId: String(docId), friendlyName, variables });
@@ -568,9 +631,260 @@ function buildFbSearchStrategies(query, limit, deps = {}) {
       friendlyName,
       variables,
       query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { audio_search(query: $query, first: $count) { edges { node { ${FB_TRACK_FIELDS} } } } }`
+    },
+    // v2.9.35 discovery round 2: the typed-search and
+    // typeahead surfaces are the other places a catalog
+    // search can hide in FB's schema. Each costs one
+    // bounded request and its outcome (including any
+    // "Did you mean" suggestion) is logged, so a live
+    // run either finds tracks or names the real field.
+    {
+      name: "search-music",
+      docId: "",
+      friendlyName,
+      variables,
+      query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { search(query: $query, search_type: MUSIC, first: $count) { edges { node { ${FB_TRACK_FIELDS} } } } }`
+    },
+    {
+      name: "viewer-audio",
+      docId: "",
+      friendlyName,
+      variables,
+      query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { viewer { audio_search(query: $query, first: $count) { edges { node { ${FB_TRACK_FIELDS} } } } } }`
+    },
+    {
+      name: "typeahead-music",
+      docId: "",
+      friendlyName,
+      variables,
+      query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { typeahead_search(query: $query, type: MUSIC, first: $count) { edges { node { ${FB_TRACK_FIELDS} } } } }`
     }
   );
   return strategies;
+}
+
+/**
+ * v2.9.35: sanitized shape of a GraphQL response for the
+ * zero-track log line — key paths and value kinds only,
+ * never values (a response can carry session-shaped
+ * strings). Turns "tracks=0" into "tracks=0
+ * shape=data.music_search:null" so the next live run
+ * shows what Facebook actually answered.
+ */
+function describeFbShape(parsed) {
+  if (!parsed || typeof parsed !== "object") return "non-object";
+  const parts = [];
+  const kindOf = (v) => (v === null ? "null" : Array.isArray(v) ? `array(${v.length})` : typeof v);
+  const walk = (node, path, depth) => {
+    if (parts.length >= 10) return;
+    if (depth > 0) parts.push(`${path}:${kindOf(node)}`);
+    if (depth >= 2 || !node || typeof node !== "object" || Array.isArray(node)) return;
+    for (const key of Object.keys(node).slice(0, 8)) {
+      walk(node[key], path ? `${path}.${key}` : key, depth + 1);
+      if (parts.length >= 10) return;
+    }
+  };
+  walk(parsed, "", 0);
+  return parts.join(",") || "empty";
+}
+
+function firstGraphqlError(parsed) {
+  const errors = parsed && Array.isArray(parsed.errors) ? parsed.errors : [];
+  const first = errors.find((e) => e && e.message);
+  return first ? String(first.message).slice(0, 200) : "";
+}
+
+// ---------- Instagram catalog search (v2.9.35) ----------
+//
+// The documented Meta catalog wire (instagrapi
+// search_music -> music/audio_global_search/;
+// instagram-private-api MusicRepository -> music/search/;
+// WIMN's measured chain POST music/search_v2 ->
+// audio_global_search). Auth is an IG session, which a
+// Facebook cookie cannot mint, so this runs only when
+// ZK_IG_SESSIONID (or deps.igSessionId) is configured.
+// Tracks normalize through the same asset fields the
+// Messenger sticker carries (audio_asset_id,
+// is_eligible_for_vinyl_sticker, cover/duration/preview),
+// and the native LS send tries the audio-asset id.
+
+function igMusicConfig(deps = {}) {
+  const sessionId = String(deps.igSessionId || process.env.ZK_IG_SESSIONID || "").trim();
+  if (!sessionId) return null;
+  let dsUserId = String(deps.igDsUserId || process.env.ZK_IG_DS_USER_ID || "").trim();
+  if (!dsUserId) {
+    // An IG sessionid starts with the ds_user_id
+    // ("<id>:<...>:<...>"), URL-encoded on the wire.
+    try {
+      const head = decodeURIComponent(sessionId).split(":")[0];
+      if (/^\d+$/.test(head)) dsUserId = head;
+    } catch (_) { /* malformed sessionid — auth will fail closed below */ }
+  }
+  return {
+    sessionId,
+    dsUserId,
+    appId: String(deps.igAppId || process.env.ZK_IG_APP_ID || IG_DEFAULT_APP_ID),
+    userAgent: String(deps.igUserAgent || process.env.ZK_IG_USER_AGENT || IG_DEFAULT_USER_AGENT)
+  };
+}
+
+function igUuid() {
+  try {
+    return require("node:crypto").randomUUID();
+  } catch (_) {
+    return `zk-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+  }
+}
+
+function buildIgAuthHeaders(cfg) {
+  // instagrapi's login_by_sessionid identity: a Bearer
+  // IGT:2 token whose payload is base64 JSON of
+  // {ds_user_id, sessionid, should_use_header_over_cookies}.
+  const payload = Buffer.from(JSON.stringify({
+    ds_user_id: cfg.dsUserId,
+    sessionid: cfg.sessionId,
+    should_use_header_over_cookies: true
+  }), "utf8").toString("base64");
+  const deviceId = igUuid();
+  return {
+    Authorization: `Bearer IGT:2:${payload}`,
+    "X-IG-App-ID": cfg.appId,
+    "X-IG-Device-ID": deviceId,
+    "X-IG-Android-ID": `android-${deviceId.replace(/-/g, "").slice(0, 16)}`,
+    "X-IG-Connection-Type": "WIFI",
+    "Accept-Language": "en-US",
+    "User-Agent": cfg.userAgent,
+    Cookie: `sessionid=${cfg.sessionId}${cfg.dsUserId ? `; ds_user_id=${cfg.dsUserId}` : ""}`
+  };
+}
+
+function extractIgTracks(parsed, limit) {
+  const tracks = [];
+  const seen = new Set();
+  const seenNodes = new WeakSet();
+  (function walk(node, depth) {
+    if (!node || typeof node !== "object" || depth > 10 || tracks.length >= limit) return;
+    if (seenNodes.has(node)) return;
+    seenNodes.add(node);
+    if (!Array.isArray(node)) {
+      // IG wraps hits as { track: {...} } or
+      // { audio: {...} }; the walk reaches the inner
+      // object on its own. A catalog track must carry
+      // an audio_asset_id — that id is the whole point
+      // of this strategy.
+      const assetId = audioAssetIdOf(node);
+      const title = firstString(node, ["title", "track_title", "name"]);
+      if (assetId && title && !seen.has(assetId)) {
+        const track = normalizeTrack(node, "instagram");
+        if (track) {
+          seen.add(assetId);
+          tracks.push(track);
+        }
+      }
+    }
+    const children = Array.isArray(node) ? node : Object.values(node);
+    for (const child of children) walk(child, depth + 1);
+  })(parsed, 0);
+  return tracks.slice(0, limit);
+}
+
+function igEndpointPlans(query) {
+  const q = String(query || "");
+  const searchSessionId = igUuid();
+  const browseSessionId = igUuid();
+  return [
+    {
+      name: "music/search",
+      method: "GET",
+      url: `${IG_API_BASE}/music/search/?${new URLSearchParams({
+        query: q,
+        search_session_id: searchSessionId,
+        browse_session_id: browseSessionId
+      }).toString()}`,
+      body: null
+    },
+    {
+      name: "music/audio_global_search",
+      method: "POST",
+      url: `${IG_API_BASE}/music/audio_global_search/`,
+      body: {
+        query: q,
+        search_session_id: searchSessionId,
+        browse_session_id: browseSessionId,
+        serp_session_id: igUuid()
+      }
+    },
+    {
+      name: "music/search_v2",
+      method: "POST",
+      url: `${IG_API_BASE}/music/search_v2/`,
+      body: {
+        query: q,
+        product: "music_in_feed",
+        search_session_id: searchSessionId,
+        browse_session_id: browseSessionId
+      }
+    }
+  ];
+}
+
+async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, log } = {}) {
+  const cfg = igMusicConfig(deps);
+  if (!cfg) return null; // not configured — caller skips silently
+  const mlog = typeof log === "function" ? log : (() => {});
+  const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
+  if (!fetchFn) {
+    mlog("ig-search skipped reason=no-fetch");
+    return [];
+  }
+  const headers = buildIgAuthHeaders(cfg);
+  const budgetMs = Number(deps.igSearchBudgetMs) > 0 ? Number(deps.igSearchBudgetMs) : IG_SEARCH_BUDGET_MS;
+  const startedAt = Date.now();
+  for (const plan of igEndpointPlans(query)) {
+    const remaining = budgetMs - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      mlog(`ig-search budget exhausted after ${budgetMs}ms`);
+      break;
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), Math.min(IG_ENDPOINT_TIMEOUT_MS, remaining))
+      : null;
+    try {
+      const init = { method: plan.method, headers: { ...headers }, signal: controller ? controller.signal : undefined };
+      if (plan.body) {
+        init.headers["Content-Type"] = "application/x-www-form-urlencoded";
+        init.body = new URLSearchParams(plan.body).toString();
+      }
+      const res = await fetchFn(plan.url, init);
+      const text = res && typeof res.text === "function" ? await res.text() : "";
+      let parsed = null;
+      try {
+        parsed = JSON.parse(String(text || "").replace(/^for \(;;\);/, ""));
+      } catch (_) { /* handled below as non-JSON */ }
+      if (!res || !res.ok || !parsed) {
+        const status = res ? res.status : "no-response";
+        const igMessage = parsed ? String(parsed.message || parsed.error || "") : "";
+        mlog(`ig-search endpoint=${plan.name} FAIL http=${status}${igMessage ? ` ig=${igMessage.slice(0, 60)}` : ""}`);
+        if (res && res.status === 429) break; // IG rate limit: stop the chain, fall through
+        if (igMessage === "login_required" || (parsed && parsed.error_type === "login_required")) break; // stale session: every endpoint would say the same
+        continue;
+      }
+      if (parsed.message === "login_required" || parsed.error_type === "login_required") {
+        mlog(`ig-search endpoint=${plan.name} FAIL ig=login_required (ZK_IG_SESSIONID stale?)`);
+        break;
+      }
+      const tracks = extractIgTracks(parsed, limit);
+      mlog(`ig-search endpoint=${plan.name} tracks=${tracks.length}`);
+      if (tracks.length) return tracks;
+    } catch (err) {
+      const timedOut = controller && controller.signal.aborted;
+      mlog(`ig-search endpoint=${plan.name} FAIL reason=${timedOut ? "timeout" : errorText(err).slice(0, 80)}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  return [];
 }
 
 function createMusic(session, http, graphql, sender, deps = {}) {
@@ -626,20 +940,22 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const limit = Math.min(Math.max(Number(opts.limit) || 5, 1), 25);
     let rateLimited = false;
 
-    // 1) Facebook catalog search (bounded multi-strategy
-    // probe, v2.9.32). A persisted doc runs first when
-    // configured; text strategies follow. Session-dead
-    // verdicts are authoritative and stop the probe; a
-    // rate limit stops FB attempts and marks the result.
-    if (graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly) {
-      const strategies = buildFbSearchStrategies(q, limit, deps);
-      const budgetMs = Number(deps.fbSearchBudgetMs) > 0 ? Number(deps.fbSearchBudgetMs) : FB_SEARCH_BUDGET_MS;
-      const startedAt = Date.now();
+    // Facebook catalog search (bounded multi-strategy
+    // probe, v2.9.32; discovery logging v2.9.35). Order:
+    // a configured persisted doc / captured query first,
+    // then the Instagram catalog (when an IG session is
+    // configured), then the FB text strategies.
+    // Session-dead verdicts are authoritative and stop
+    // the probe; a rate limit stops FB attempts and
+    // marks the result.
+    const fbBudgetMs = Number(deps.fbSearchBudgetMs) > 0 ? Number(deps.fbSearchBudgetMs) : FB_SEARCH_BUDGET_MS;
+    const fbStartedAt = Date.now();
+    const runFbStrategies = async (strategies) => {
       for (const strategy of strategies) {
-        const remaining = budgetMs - (Date.now() - startedAt);
+        const remaining = fbBudgetMs - (Date.now() - fbStartedAt);
         if (remaining <= 0) {
-          mlog(`fb-search budget exhausted after ${budgetMs}ms`);
-          break;
+          mlog(`fb-search budget exhausted after ${fbBudgetMs}ms`);
+          return null;
         }
         const timeoutMs = Math.min(fbSearchTimeoutMs > 0 && deps.fbSearchTimeoutMs ? fbSearchTimeoutMs : FB_STRATEGY_TIMEOUT_MS, remaining);
         try {
@@ -654,21 +970,59 @@ function createMusic(session, http, graphql, sender, deps = {}) {
             "Facebook music search"
           );
           const tracks = extractFbTracks(parsed, limit);
-          mlog(`fb-search strategy=${strategy.name} tracks=${tracks.length}`);
-          if (tracks.length) return { tracks, source: "facebook", rateLimited: false };
+          if (tracks.length) {
+            mlog(`fb-search strategy=${strategy.name} tracks=${tracks.length}`);
+            return tracks;
+          }
+          // v2.9.35: a zero-track answer logs its
+          // sanitized shape (+ first GraphQL error when
+          // the surface returns one without throwing),
+          // so one live run shows what FB answered.
+          const gqlError = firstGraphqlError(parsed);
+          mlog(`fb-search strategy=${strategy.name} tracks=0 shape=${describeFbShape(parsed)}${gqlError ? ` error=${gqlError}` : ""}`);
         } catch (err) {
-          mlog(`fb-search strategy=${strategy.name} FAIL class=${err.zkErrorClass || "unknown"} reason=${errorText(err).slice(0, 100)}`);
+          // 200 chars: GraphQL "Did you mean" field
+          // suggestions are the discovery payload.
+          mlog(`fb-search strategy=${strategy.name} FAIL class=${err.zkErrorClass || "unknown"} reason=${errorText(err).slice(0, 200)}`);
           if (isSessionDead(err)) throw err;
           if (isRateLimited(err)) {
             rateLimited = true;
-            break;
+            return null;
           }
           // otherwise try the next strategy
         }
       }
+      return null;
+    };
+
+    const fbStrategies = graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly
+      ? buildFbSearchStrategies(q, limit, deps)
+      : [];
+    const docStrategies = fbStrategies.filter((s) => s.name === "doc" || s.name === "env-query");
+    const textStrategies = fbStrategies.filter((s) => s.name !== "doc" && s.name !== "env-query");
+
+    // 1) Configured FB doc / captured query.
+    if (docStrategies.length) {
+      const tracks = await runFbStrategies(docStrategies);
+      if (tracks) return { tracks, source: "facebook", rateLimited: false };
     }
 
-    // 2) iTunes fallback.
+    // 2) Instagram catalog (v2.9.35) — the documented
+    // Meta catalog wire. Runs only with an IG session
+    // configured; every IG failure falls through (an IG
+    // auth problem must never mask the FB session).
+    if (!opts.itunesOnly) {
+      const igTracks = await searchMusicInstagram(q, { limit, fetchImpl, deps, log: mlog });
+      if (igTracks && igTracks.length) return { tracks: igTracks, source: "instagram", rateLimited };
+    }
+
+    // 3) FB text-strategy probe.
+    if (textStrategies.length && !rateLimited) {
+      const tracks = await runFbStrategies(textStrategies);
+      if (tracks) return { tracks, source: "facebook", rateLimited: false };
+    }
+
+    // 4) iTunes fallback.
     try {
       const tracks = await searchMusicItunes(q, { limit, fetchImpl });
       return { tracks, source: "itunes", rateLimited };
@@ -869,12 +1223,20 @@ module.exports = {
   fbMusicIdOf,
   searchMusicItunes,
   extractFbTracks,
+  describeFbShape,
+  igMusicConfig,
+  buildIgAuthHeaders,
+  extractIgTracks,
+  igEndpointPlans,
+  searchMusicInstagram,
   isRateLimited,
   isTimeoutError,
   ITUNES_TIMEOUT_MS,
   FB_SEARCH_TIMEOUT_MS,
   FB_SEARCH_BUDGET_MS,
   FB_STRATEGY_TIMEOUT_MS,
+  IG_SEARCH_BUDGET_MS,
+  IG_ENDPOINT_TIMEOUT_MS,
   LS_TASK_TIMEOUT_MS,
   LS_SEND_LABEL,
   SEND_TYPE_STICKER,

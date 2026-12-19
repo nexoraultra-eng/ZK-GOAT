@@ -46,7 +46,7 @@ test("buildFbSearchStrategies: doc first when configured, then text strategies",
   assert.equal(strategies[0].docId, "12345");
   assert.equal(strategies[0].variables.query, "saiyara");
   assert.equal(strategies[0].variables.search_query, "saiyara");
-  assert.deepEqual(strategies.slice(1).map((s) => s.name), ["music_search", "viewer-music", "audio-search"]);
+  assert.deepEqual(strategies.slice(1).map((s) => s.name), ["music_search", "viewer-music", "audio-search", "search-music", "viewer-audio", "typeahead-music"]);
   for (const s of strategies.slice(1)) {
     assert.match(s.query, /audio_asset_id/);
     assert.match(s.query, /media_content_fbid/);
@@ -65,7 +65,7 @@ test("buildFbSearchStrategies: env query override replaces text strategies", () 
 
 test("buildFbSearchStrategies: no doc configured -> text strategies only", () => {
   const strategies = musicEngine.buildFbSearchStrategies("saiyara", 3, {});
-  assert.deepEqual(strategies.map((s) => s.name), ["music_search", "viewer-music", "audio-search"]);
+  assert.deepEqual(strategies.map((s) => s.name), ["music_search", "viewer-music", "audio-search", "search-music", "viewer-audio", "typeahead-music"]);
   assert.equal(strategies[0].variables.count, 3);
 });
 
@@ -170,7 +170,7 @@ test("searchMusic: all FB strategies empty -> iTunes fallback", async () => {
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
   const result = await music.searchMusic("saiyara", { limit: 3 });
-  assert.equal(calls, 3);
+  assert.equal(calls, 6);
   assert.equal(result.source, "itunes");
   assert.equal(result.tracks[0].fbMusicId, null);
 });
