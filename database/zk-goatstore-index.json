@@ -1,0 +1,495 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "name": "avatar",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "image",
+      "desc": "Create a cartoon avatar with signature frame (DiceBear)",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "calc",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "Safe math calculator (no eval)",
+      "aliases": [
+        "calculate",
+        "math"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "currency",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "Convert currency with live exchange rates",
+      "aliases": [
+        "curr",
+        "convert",
+        "exchange"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "define",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "Get English word meaning, pronunciation and examples",
+      "aliases": [
+        "dict",
+        "dictionary",
+        "meaning"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "dhbc",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "game",
+      "desc": "Play catch-the-word: guess the word from emoji clues",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "emojimix",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "fun",
+      "desc": "Mix 2 emojis together (Emoji Kitchen)",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "fact",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "fun",
+      "desc": "Get a random interesting fact",
+      "aliases": [
+        "facts",
+        "randomfact"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "goatstore",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "Public command store — search and install commands",
+      "aliases": [
+        "gs",
+        "cmdstore"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "gpt",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "box chat",
+      "desc": "GPT chat and AI image generation (works without API key)",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "guard",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "owner",
+      "desc": "Session guard (bot admin only): check Facebook session health, backup appState, anti-suspend status",
+      "aliases": [
+        "session",
+        "antiban"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "help",
+      "author": "ZK Zihad",
+      "version": "2.4",
+      "category": "info",
+      "desc": "View command list and command usage",
+      "aliases": [],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "hubble",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "image",
+      "desc": "View Hubble telescope image for a birthday date",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "joke",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "fun",
+      "desc": "Get a random clean joke",
+      "aliases": [
+        "jokes",
+        "funny"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "lyrics",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "media",
+      "desc": "Get song lyrics from LRCLIB (no API key)",
+      "aliases": [
+        "lyric",
+        "songlyrics"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "meme",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "fun",
+      "desc": "Get a random SFW meme",
+      "aliases": [
+        "memes"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "moon",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "image",
+      "desc": "View the moon phase image for a chosen night (dd/mm/yyyy)",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "msgcount",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "group",
+      "desc": "Today",
+      "aliases": [
+        "mgc",
+        "msgs",
+        "today"
+      ],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "music",
+      "author": "ZK Zihad",
+      "version": "2.1",
+      "category": "music",
+      "desc": "Search a song and send its 30s preview audio fast",
+      "aliases": [
+        "musicsticker",
+        "ms"
+      ],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "namaz",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "info",
+      "desc": "Prayer times for a city (Aladhan API, no key needed)",
+      "aliases": [
+        "prayer",
+        "salah",
+        "namaj"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "noprefix",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "config",
+      "desc": "Turn prefix-less command use on/off for this thread (group admin)",
+      "aliases": [
+        "nopfx",
+        "prefixless"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "pending",
+      "author": "ZK Zihad",
+      "version": "1.1",
+      "category": "owner",
+      "desc": "Manage pending message requests (bot admin only): list, approve or reject threads waiting in the pending/other folder",
+      "aliases": [
+        "pend"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "ping",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "info",
+      "desc": "Check bot response speed and uptime",
+      "aliases": [
+        "speed"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "pinterest",
+      "author": "ZK Zihad",
+      "version": "2.1",
+      "category": "image",
+      "desc": "Pinterest search — numbered list of 10 with a preview collage, reply to pick, \\",
+      "aliases": [
+        "pin",
+        "pins"
+      ],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "prefix",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "config",
+      "desc": "Show or change the bot prefix for this group or globally (bot admin)",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "qr",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "Generate a QR code image from text or a link",
+      "aliases": [
+        "qrcode",
+        "qrgen"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "quran",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "info",
+      "desc": "Random Quran ayah with Bangla translation (AlQuran Cloud, no key)",
+      "aliases": [
+        "ayah",
+        "ayat"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "raw",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "Get a raw link for a bot command file",
+      "aliases": [
+        "rawlink"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "sing",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "media",
+      "desc": "Search and download a song from YouTube as MP3",
+      "aliases": [
+        "sg"
+      ],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "songinfo",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "media",
+      "desc": "Search song info with cover art (iTunes Search API, no key)",
+      "aliases": [
+        "songsearch",
+        "musicinfo"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "store",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "utility",
+      "desc": "List stored raw links for bot files",
+      "aliases": [
+        "rawstore"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "texttoimage",
+      "author": "ZK Zihad (based on NTKhang)",
+      "version": "2.2",
+      "category": "info",
+      "desc": "Create image from your text (free, no API key needed)",
+      "aliases": [
+        "midjourney",
+        "openjourney",
+        "text2image"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "tiktok",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "download",
+      "desc": "Download TikTok videos (no watermark when available) or search TikTok",
+      "aliases": [
+        "tt",
+        "ttdl",
+        "tiktokdl"
+      ],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "uptime",
+      "author": "ZK Zihad",
+      "version": "2.2",
+      "category": "info",
+      "desc": "Show bot uptime breakdown, system info and bot totals",
+      "aliases": [
+        "up"
+      ],
+      "url": "",
+      "featured": true,
+      "source": "local"
+    },
+    {
+      "name": "video",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "media",
+      "desc": "Search and download a video from YouTube as MP4",
+      "aliases": [
+        "ytv",
+        "mp4",
+        "vid"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "wallpaper",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "image",
+      "desc": "Get a random HD wallpaper",
+      "aliases": [
+        "wall",
+        "bg"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "weather",
+      "author": "ZK Zihad",
+      "version": "2.0",
+      "category": "other",
+      "desc": "View current weather and 5-day forecast (Open-Meteo, no API key)",
+      "aliases": [],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    },
+    {
+      "name": "wl",
+      "author": "ZK Zihad",
+      "version": "1.0",
+      "category": "config",
+      "desc": "Whitelist mode: when ON, only admins can use the bot (toggle: admin only)",
+      "aliases": [
+        "whitelist"
+      ],
+      "url": "",
+      "featured": false,
+      "source": "local"
+    }
+  ]
+}

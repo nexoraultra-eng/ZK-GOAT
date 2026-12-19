@@ -1148,7 +1148,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		const promise = musicTimeout((async () => {
 			if (rawSearchMusic) return rawSearchMusic.call(api, query, opts || {});
 			return getSharedMusic().searchMusic(query, opts || {});
-		})(), 10000, "Music search");
+		})(), 4000, "Music search");
 		if (typeof callback === "function")
 			promise.then((v) => callback(null, v), (e) => callback(e));
 		return promise;
@@ -1162,9 +1162,9 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		const promise = musicTimeout((async () => {
 			if (rawSendMusicSticker) return rawSendMusicSticker.call(api, track, threadID, opts || {});
 			// v2.9.8: shared core — native LS music sticker
-			// first, cover + preview fallback inside.
+			// first, audio-only preview fallback inside.
 			return getSharedMusic().sendMusicSticker(track, threadID, opts || {});
-		})(), 25000, "Music sticker send");
+		})(), 12000, "Music sticker send");
 		if (typeof callback === "function")
 			promise.then((v) => callback(null, v), (e) => callback(e));
 		return promise;

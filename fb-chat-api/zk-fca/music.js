@@ -115,15 +115,25 @@
  * every step either lands something visible + playable or
  * throws a classified error for the caller's error box:
  *   1. Native LS sticker task (send_type 2 + sticker_id)
- *      via deps.lsTask (nx: api.lsTask).
+ *      via deps.lsTask (nx: api.lsTask) — only when the
+ *      track carries native ids.
  *   2. Native LS media re-share task (send_type 3 +
  *      attachment_fbids) when step 1 hard-fails (skipped on
  *      ack timeout — the sticker may already exist).
  *   3. Sender sticker send (ZK: OldMessage HTTP sticker_id;
  *      nx: sendMessage sticker path) on hard failures.
- *   4. Cover card + 30s preview audio attachments with a
- *      caption (title, artist, "▶️ preview").
- *   5. Caption-only send when attachments fail.
+ *   4. AUDIO-ONLY fallback (v2.9.41): the 30s preview as
+ *      one attachment with the one-line caption
+ *      "🎵 Title - Artist" — no cover picture. One 800ms
+ *      fetch-back verify; a confirmed-invisible verdict
+ *      resends once via an in-core fetched stream.
+ *   5. Caption-only send when no audio route lands.
+ *
+ * v2.9.41 speed round: searchMusic races the native-id
+ * sources against iTunes concurrently (2.6s budget,
+ * 600ms native grace, 10-minute per-query cache) and
+ * logs searchMs; sends log sendMs. Target: audio in
+ * the chat ~3s after the command in the common case.
  *
  * All errors are classified (zkErrorClass); Facebook rate
  * limits map to class "rate-limit" with code "RATE_LIMITED".
@@ -133,26 +143,47 @@ const zkErrors = require("../src/zkErrors");
 
 const ITUNES_URL = "https://itunes.apple.com/search";
 const MUSIC_FRIENDLY_NAME = "ZKMusicSearchQuery";
-const ITUNES_TIMEOUT_MS = 8000;
+// v2.9.41 speed round: _music must land audio in ~3s.
+// Search runs the native-id sources (FB doc/probe + IG
+// catalog) CONCURRENTLY with iTunes inside one 2.6s
+// budget (iTunes capped at 2.5s; a native hit wins, an
+// iTunes hit waits only a 600ms grace for a native hit),
+// results cache for 10 minutes per query, sends are
+// audio-only (no cover), and fetch-back verification is
+// a single 800ms attempt with one alternate-route resend
+// on a confirmed-invisible verdict.
+const ITUNES_TIMEOUT_MS = 2500;
 const FB_SEARCH_TIMEOUT_MS = 4000;
 // v2.9.32: the FB catalog probe runs several bounded
 // strategies; the whole probe stays inside one budget so a
 // dead strategy can never starve the iTunes fallback.
-// v2.9.35: six text strategies share a 12s budget.
-const FB_SEARCH_BUDGET_MS = 12000;
-const FB_STRATEGY_TIMEOUT_MS = 2500;
+// v2.9.41: the native budget shrinks to fit the 3s
+// audio target — live runs showed FB answers (hits and
+// field errors alike) inside ~1s.
+const FB_SEARCH_BUDGET_MS = 2200;
+const FB_STRATEGY_TIMEOUT_MS = 1200;
 // v2.9.35: Instagram catalog search bounds (documented
 // private-API wire; see header research notes).
 const IG_API_BASE = "https://i.instagram.com/api/v1";
-const IG_SEARCH_BUDGET_MS = 10000;
-const IG_ENDPOINT_TIMEOUT_MS = 5000;
+const IG_SEARCH_BUDGET_MS = 2200;
+const IG_ENDPOINT_TIMEOUT_MS = 1200;
+// v2.9.41: concurrent-search race bounds + result cache.
+const SEARCH_BUDGET_MS = 2600;
+const SEARCH_GRACE_MS = 600;
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const SEARCH_EMPTY_CACHE_TTL_MS = 60 * 1000;
+const SEARCH_CACHE_MAX = 100;
+const VERIFY_TIMEOUT_MS = 800;
 const IG_DEFAULT_APP_ID = "567067343352427";
 // IG rejects outdated app versions outright (WIMN's
 // measured rule), so the UA is env-overridable
 // (ZK_IG_USER_AGENT) when this one ages out.
 const IG_DEFAULT_USER_AGENT =
   "Instagram 360.0.0.46.88 Android (34/14; 480dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 673519483)";
-const LS_TASK_TIMEOUT_MS = 8000;
+// v2.9.41: 8s -> 2.5s so a hung native ack cannot blow
+// the ~3s audio target; a timeout still skips further
+// native shapes and lands the audio fallback.
+const LS_TASK_TIMEOUT_MS = 2500;
 // Lightspeed send-task constants (see header facts).
 const LS_SEND_LABEL = "46";
 const LS_SEND_TASK_ID = 400;
@@ -347,26 +378,30 @@ function formatDuration(ms) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+// v2.9.41: one-line caption — _music sends ONLY the 30s
+// preview audio now (no cover picture), so the caption
+// is a single "🎵 Title - Artist" line riding on the
+// audio message. No "ZK Bot • by ZK Zihad" footer
+// (v2.8.9, ZK Zihad).
 function buildMusicCaption(track) {
   const t = normalizeTrack(track, track && track.source) || track || {};
-  const lines = [`🎵 ${t.title || "Unknown title"}`, `🎤 ${t.artist || "Unknown artist"}`];
-  if (t.album) lines.push(`💿 ${t.album}`);
-  const dur = formatDuration(t.durationMs);
-  if (dur) lines.push(`⏱️ ${dur}`);
-  if (t.previewUrl) lines.push("▶️ preview (30s) — tap the audio to listen");
-  // v2.8.9: no "ZK Bot • by ZK Zihad" footer in replies (ZK Zihad).
-  return lines.join("\n");
+  return `🎵 ${t.title || "Unknown title"} - ${t.artist || "Unknown artist"}`;
 }
 
-/** Fallback send form: caption + cover/preview attachments. */
+const buildMusicAudioCaption = buildMusicCaption;
+
+/** Fallback send form: one-line caption + preview audio only. */
 function buildMusicFallbackMessage(track) {
   const t = normalizeTrack(track, track && track.source) || {};
-  const attachment = [];
-  if (t.coverUrl) attachment.push(t.coverUrl);
-  if (t.previewUrl) attachment.push(t.previewUrl);
   const form = { body: buildMusicCaption(t) };
-  if (attachment.length) form.attachment = attachment;
+  if (t.previewUrl) form.attachment = t.previewUrl;
   return form;
+}
+
+/** True when the track carries a native music id (FB/IG/catalog). */
+function hasNativeMusicIds(track) {
+  const t = normalizeTrack(track, track && track.source) || {};
+  return Boolean(t.fbMusicId || t.mediaContentFbid || t.audioAssetId || t.attachmentFbid);
 }
 
 /**
@@ -899,59 +934,116 @@ function createMusic(session, http, graphql, sender, deps = {}) {
   const verifySent = typeof deps.verifySent === "function" ? deps.verifySent : null;
   const log = typeof deps.log === "function" ? deps.log : ((line) => console.log(line));
   const mlog = (line) => { try { log(`[ZK Music] ${line}`); } catch (_) { /* logging must never break a send */ } };
-  const verifyDelayMs = Number(deps.verifyDelayMs) >= 0 ? Number(deps.verifyDelayMs) : 1500;
+  // v2.9.41: ONE quick verify attempt (800ms). The old
+  // 2-attempt/6s verify could add ~7.5s after the user
+  // already had the audio. A slow history fetch now
+  // resolves "unavailable" (the ack is trusted for the
+  // proven single-attachment/native shapes); only a fast
+  // confirmed-invisible verdict triggers the caller's
+  // alternate-route resend.
+  const verifyTimeoutMs = Number(deps.verifyTimeoutMs) > 0 ? Number(deps.verifyTimeoutMs) : VERIFY_TIMEOUT_MS;
 
   async function verifyVisible(threadID, messageID, stage) {
     if (!verifySent || !messageID) return null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0 && verifyDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
-      }
-      let verdict;
-      try {
-        verdict = await withTimeout(
-          verifySent(String(threadID), String(messageID)),
-          6000,
-          "Music send verify"
-        );
-      } catch (err) {
-        mlog(`${stage} verify unavailable reason=${errorText(err).slice(0, 80)}`);
-        return null;
-      }
-      if (verdict === true) {
-        mlog(`${stage} verify=visible messageID=${messageID}`);
-        return true;
-      }
-      if (verdict === null) {
-        mlog(`${stage} verify=unavailable messageID=${messageID}`);
-        return null;
-      }
-      mlog(`${stage} verify=not-visible attempt=${attempt + 1} messageID=${messageID}`);
+    let verdict;
+    try {
+      verdict = await withTimeout(
+        verifySent(String(threadID), String(messageID)),
+        verifyTimeoutMs,
+        "Music send verify"
+      );
+    } catch (err) {
+      mlog(`${stage} verify unavailable reason=${errorText(err).slice(0, 80)}`);
+      return null;
     }
+    if (verdict === true) {
+      mlog(`${stage} verify=visible messageID=${messageID}`);
+      return true;
+    }
+    if (verdict === null) {
+      mlog(`${stage} verify=unavailable messageID=${messageID}`);
+      return null;
+    }
+    mlog(`${stage} verify=not-visible messageID=${messageID}`);
     return false;
   }
   const fbSearchTimeoutMs = Number(deps.fbSearchTimeoutMs) > 0
     ? Number(deps.fbSearchTimeoutMs)
     : FB_SEARCH_TIMEOUT_MS;
 
+  // v2.9.41: per-query result cache (10 min; empty
+  // results 60s so a transient miss cannot stick).
+  // In-flight searches dedupe onto one promise.
+  const searchCache = new Map();
+
   async function searchMusicImpl(query, opts = {}) {
     const q = String(query || "").trim();
     if (!q) throw validationError("Please pass a song name to search");
     const limit = Math.min(Math.max(Number(opts.limit) || 5, 1), 25);
+    const cacheKey = `${q.toLowerCase()}|${limit}`;
+    const cached = searchCache.get(cacheKey);
+    if (cached) {
+      if (cached.promise) {
+        mlog(`search cache wait query="${q}"`);
+        return cached.promise;
+      }
+      const ttl = cached.result.tracks.length ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_CACHE_TTL_MS;
+      if (Date.now() - cached.at < ttl) {
+        mlog(`search cache hit query="${q}" source=${cached.result.source} tracks=${cached.result.tracks.length} searchMs=0`);
+        return {
+          tracks: [...cached.result.tracks],
+          source: cached.result.source,
+          rateLimited: cached.result.rateLimited
+        };
+      }
+      searchCache.delete(cacheKey);
+    }
+    const promise = runSearch(q, limit, opts);
+    searchCache.set(cacheKey, { promise });
+    try {
+      const result = await promise;
+      if (searchCache.size > SEARCH_CACHE_MAX) {
+        searchCache.delete(searchCache.keys().next().value);
+      }
+      searchCache.set(cacheKey, { at: Date.now(), result });
+      return result;
+    } catch (err) {
+      searchCache.delete(cacheKey);
+      throw err;
+    }
+  }
+
+  async function runSearch(q, limit, opts) {
+    const startedAt = Date.now();
     let rateLimited = false;
+    // Set when the race decides: the background native
+    // probe stops between strategies instead of running
+    // out its budget against Facebook for nothing.
+    let decided = false;
+    const finish = (result) => {
+      decided = true;
+      const out = {
+        tracks: (result && result.tracks) || [],
+        source: (result && result.source) || "itunes",
+        rateLimited: Boolean(result && result.rateLimited != null ? result.rateLimited : rateLimited)
+      };
+      mlog(`search done query="${q}" source=${out.source} tracks=${out.tracks.length} searchMs=${Date.now() - startedAt}`);
+      return out;
+    };
 
     // Facebook catalog search (bounded multi-strategy
-    // probe, v2.9.32; discovery logging v2.9.35). Order:
-    // a configured persisted doc / captured query first,
-    // then the Instagram catalog (when an IG session is
-    // configured), then the FB text strategies.
-    // Session-dead verdicts are authoritative and stop
-    // the probe; a rate limit stops FB attempts and
-    // marks the result.
+    // probe, v2.9.32; discovery logging v2.9.35). Order
+    // inside the native side: a configured persisted doc
+    // / captured query first, then the Instagram catalog
+    // (when an IG session is configured), then the FB
+    // text strategies. Session-dead verdicts are
+    // authoritative and stop the probe; a rate limit
+    // stops FB attempts and marks the result.
     const fbBudgetMs = Number(deps.fbSearchBudgetMs) > 0 ? Number(deps.fbSearchBudgetMs) : FB_SEARCH_BUDGET_MS;
-    const fbStartedAt = Date.now();
+    const fbStartedAt = startedAt;
     const runFbStrategies = async (strategies) => {
       for (const strategy of strategies) {
+        if (decided) return null;
         const remaining = fbBudgetMs - (Date.now() - fbStartedAt);
         if (remaining <= 0) {
           mlog(`fb-search budget exhausted after ${fbBudgetMs}ms`);
@@ -1001,35 +1093,91 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const docStrategies = fbStrategies.filter((s) => s.name === "doc" || s.name === "env-query");
     const textStrategies = fbStrategies.filter((s) => s.name !== "doc" && s.name !== "env-query");
 
-    // 1) Configured FB doc / captured query.
-    if (docStrategies.length) {
-      const tracks = await runFbStrategies(docStrategies);
-      if (tracks) return { tracks, source: "facebook", rateLimited: false };
-    }
-
-    // 2) Instagram catalog (v2.9.35) — the documented
-    // Meta catalog wire. Runs only with an IG session
-    // configured; every IG failure falls through (an IG
-    // auth problem must never mask the FB session).
-    if (!opts.itunesOnly) {
+    // Native-id sources, in priority order. Resolves
+    // { tracks, source } or null; session-dead throws.
+    const nativeSearch = async () => {
+      if (opts.itunesOnly) return null;
+      // 1) Configured FB doc / captured query.
+      if (docStrategies.length) {
+        const tracks = await runFbStrategies(docStrategies);
+        if (tracks) return { tracks, source: "facebook" };
+      }
+      if (decided) return null;
+      // 2) Instagram catalog (v2.9.35) — the documented
+      // Meta catalog wire. Runs only with an IG session
+      // configured; every IG failure falls through (an
+      // IG auth problem must never mask the FB session).
       const igTracks = await searchMusicInstagram(q, { limit, fetchImpl, deps, log: mlog });
-      if (igTracks && igTracks.length) return { tracks: igTracks, source: "instagram", rateLimited };
+      if (igTracks && igTracks.length) return { tracks: igTracks, source: "instagram" };
+      if (decided) return null;
+      // 3) FB text-strategy probe.
+      if (textStrategies.length && !rateLimited) {
+        const tracks = await runFbStrategies(textStrategies);
+        if (tracks) return { tracks, source: "facebook" };
+      }
+      return null;
+    };
+
+    // v2.9.41: native sources and iTunes run
+    // CONCURRENTLY. A native hit wins the moment it
+    // lands; an iTunes hit waits only SEARCH_GRACE_MS
+    // for a native hit before winning; the whole race
+    // is capped at SEARCH_BUDGET_MS. Session-dead from
+    // the native side stays authoritative (it throws
+    // even when iTunes already answered, as long as it
+    // lands before the decision).
+    const budgetMs = Number(deps.searchBudgetMs) > 0 ? Number(deps.searchBudgetMs) : SEARCH_BUDGET_MS;
+    const graceMs = Number(deps.searchGraceMs) >= 0 ? Number(deps.searchGraceMs) : SEARCH_GRACE_MS;
+    const itunesTimeoutMs = Number(deps.itunesTimeoutMs) > 0 ? Number(deps.itunesTimeoutMs) : ITUNES_TIMEOUT_MS;
+    const deadlineAt = startedAt + budgetMs;
+
+    let native = null;
+    let itunes = null;
+    let itunesAt = 0;
+    const nativeSettled = (async () => {
+      try {
+        return { ok: true, value: await nativeSearch() };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    })();
+    const itunesSettled = (async () => {
+      try {
+        return { ok: true, value: await searchMusicItunes(q, { limit, fetchImpl, timeoutMs: itunesTimeoutMs }) };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    })();
+
+    while (!native || !itunes) {
+      const now = Date.now();
+      if (native && !native.ok && isSessionDead(native.error)) throw native.error;
+      if (native && native.ok && native.value && native.value.tracks.length) return finish(native.value);
+      if (itunes && itunes.ok && itunes.value.length) {
+        if (native) return finish({ tracks: itunes.value, source: "itunes" });
+        if (now >= itunesAt + graceMs || now >= deadlineAt) return finish({ tracks: itunes.value, source: "itunes" });
+      }
+      if (now >= deadlineAt) break;
+      const waits = [];
+      if (!native) waits.push(nativeSettled.then((r) => { native = r; }));
+      if (!itunes) waits.push(itunesSettled.then((r) => { itunes = r; itunesAt = Date.now(); }));
+      let wakeAt = deadlineAt;
+      if (itunes && itunes.ok && itunes.value.length && !native) {
+        wakeAt = Math.min(wakeAt, itunesAt + graceMs);
+      }
+      waits.push(new Promise((resolve) => setTimeout(resolve, Math.max(1, wakeAt - now))));
+      await Promise.race(waits);
     }
 
-    // 3) FB text-strategy probe.
-    if (textStrategies.length && !rateLimited) {
-      const tracks = await runFbStrategies(textStrategies);
-      if (tracks) return { tracks, source: "facebook", rateLimited: false };
+    if (native && !native.ok && isSessionDead(native.error)) throw native.error;
+    if (native && native.ok && native.value && native.value.tracks.length) return finish(native.value);
+    if (itunes && itunes.ok && itunes.value.length) return finish({ tracks: itunes.value, source: "itunes" });
+    if (itunes && !itunes.ok) {
+      if (rateLimited && !isRateLimited(itunes.error)) throw rateLimitedError();
+      throw classifiedError(itunes.error);
     }
-
-    // 4) iTunes fallback.
-    try {
-      const tracks = await searchMusicItunes(q, { limit, fetchImpl });
-      return { tracks, source: "itunes", rateLimited };
-    } catch (err) {
-      if (rateLimited && !isRateLimited(err)) throw rateLimitedError();
-      throw classifiedError(err);
-    }
+    if (native && !native.ok && isRateLimited(native.error)) rateLimited = true;
+    return finish({ tracks: [], source: "itunes", rateLimited });
   }
 
   function searchMusic(query, opts, callback) {
@@ -1096,6 +1244,18 @@ function createMusic(session, http, graphql, sender, deps = {}) {
   }
 
   async function sendMusicStickerImpl(track, threadID, opts = {}) {
+    const sendStartedAt = Date.now();
+    try {
+      const result = await doSendMusicSticker(track, threadID, opts);
+      mlog(`send done via=${(result && result.via) || "unknown"} sendMs=${Date.now() - sendStartedAt}`);
+      return result;
+    } catch (err) {
+      mlog(`send FAIL sendMs=${Date.now() - sendStartedAt} reason=${errorText(err).slice(0, 80)}`);
+      throw err;
+    }
+  }
+
+  async function doSendMusicSticker(track, threadID, opts = {}) {
     if (threadID == null || String(threadID).trim() === "") {
       throw validationError("Please pass a threadID to send the music sticker to");
     }
@@ -1141,48 +1301,75 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       err.zkErrorClass = "network";
       throw err;
     }
-    // v2.9.30: split fallback sends. The 2026-12-19 live
-    // failure sent cover + preview as TWO mixed attachments
-    // in one MQTT send: upload 2/2 ok, send acked, nothing
-    // rendered. Single-attachment sends are the proven shape
-    // (photo sends and audio sends each work alone), so the
-    // fallback now sends cover+caption first, then the
-    // preview audio as its own message, verifying each when
-    // a verifier is available.
+    // v2.9.41: AUDIO-ONLY fallback. _music sends just the
+    // 30s preview as ONE attachment with the one-line
+    // caption — no cover picture (ZK Zihad: "picture bad
+    // deo shudu audio 30sec"). Route A hands the preview
+    // URL to the sender (the nx shim streams it into the
+    // upload; ZK FCA fetches it). The single 800ms
+    // fetch-back verify decides: visible/unavailable ends
+    // here; confirmed-invisible resends ONCE via route B
+    // (an in-core fetched stream with filename/contentType
+    // hints — a different upload path), then the caption
+    // text floor guarantees _music never ends silent.
     const caption = buildMusicCaption(normalized);
     const parts = [];
     let anyVerified = false;
-    let anySent = false;
-    const sendPart = async (form, stage) => {
+    const sendAudioPart = async (form, stage) => {
       const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
-      anySent = true;
       const verdict = await verifyVisible(tid, result && result.messageID, stage);
       if (verdict === true) anyVerified = true;
       parts.push({ stage, messageID: (result && result.messageID) || null, verified: verdict === true });
       mlog(`${stage} sent messageID=${(result && result.messageID) || "?"} verified=${verdict === true}`);
-      return result;
+      return { result, verdict };
     };
-    if (normalized.coverUrl) {
-      try {
-        await sendPart({ body: caption, attachment: normalized.coverUrl }, "fallback-cover");
-      } catch (err) {
-        if (isSessionDead(err)) throw err;
-        mlog(`fallback-cover FAIL reason=${errorText(err).slice(0, 80)}`);
-      }
-    }
     if (normalized.previewUrl) {
+      let routeA = null;
       try {
-        await sendPart({ body: normalized.coverUrl ? "" : caption, attachment: normalized.previewUrl }, "fallback-audio");
+        routeA = await sendAudioPart({ body: caption, attachment: normalized.previewUrl }, "audio");
       } catch (err) {
         if (isSessionDead(err)) throw err;
-        mlog(`fallback-audio FAIL reason=${errorText(err).slice(0, 80)}`);
+        mlog(`audio FAIL reason=${errorText(err).slice(0, 80)}`);
+      }
+      if (routeA && routeA.verdict !== false) {
+        return { threadID: tid, messageID: parts[0].messageID, via: "fallback", verified: anyVerified, parts };
+      }
+      // Route B: alternate-route resend (route A threw or
+      // was confirmed invisible).
+      try {
+        const stream = await fetchPreviewStream(normalized.previewUrl);
+        const routeB = await sendAudioPart({ body: caption, attachment: stream }, "audio-alt");
+        if (routeB.verdict !== false) {
+          return { threadID: tid, messageID: parts[parts.length - 1].messageID, via: "fallback", verified: anyVerified, parts };
+        }
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        mlog(`audio-alt FAIL reason=${errorText(err).slice(0, 80)}`);
+        // Stream fetch failed before any send — one last
+        // URL-form attempt so a transient stream problem
+        // cannot silence the command.
+        if (!routeA) {
+          try {
+            const retry = await sendAudioPart({ body: caption, attachment: normalized.previewUrl }, "audio-retry");
+            if (retry.verdict !== false) {
+              return { threadID: tid, messageID: parts[parts.length - 1].messageID, via: "fallback", verified: anyVerified, parts };
+            }
+          } catch (retryErr) {
+            if (isSessionDead(retryErr)) throw retryErr;
+            mlog(`audio-retry FAIL reason=${errorText(retryErr).slice(0, 80)}`);
+          }
+        }
+      }
+      if (parts.length) {
+        // Audio sent but confirmed invisible on every
+        // route — report the parts so the command layer
+        // can land its visible floor.
+        return { threadID: tid, messageID: parts[0].messageID, via: "fallback", verified: false, parts };
       }
     }
-    if (anySent) {
-      return { threadID: tid, messageID: parts[0].messageID, via: "fallback", verified: anyVerified, parts };
-    }
-    // No attachment landed — the caption alone must still go
-    // out so _music never ends in silence.
+    // No preview (or no audio route landed) — the caption
+    // alone must still go out so _music never ends in
+    // silence.
     const result = await sender.sendMessage(
       { body: caption },
       tid,
@@ -1192,6 +1379,66 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     );
     mlog(`fallback-text sent messageID=${(result && result.messageID) || "?"}`);
     return { ...result, via: "fallback-text", verified: false, parts };
+  }
+
+  // v2.9.41 route B: fetch the preview as a Node stream
+  // with filename/contentType hints (fca-nx keys the
+  // upload media type off them; ZK FCA reads the same
+  // properties). Headers must land inside 1.5s so a dead
+  // preview host cannot stall the resend.
+  async function fetchPreviewStream(url) {
+    const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
+    if (!fetchFn) {
+      const err = new Error("fetch is not available for the music preview stream");
+      err.zkErrorClass = "network";
+      throw err;
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+    if (timer && typeof timer.unref === "function") timer.unref();
+    let res;
+    try {
+      res = await fetchFn(url, {
+        headers: { "User-Agent": "ZKBot/2.9" },
+        redirect: "follow",
+        signal: controller ? controller.signal : undefined
+      });
+    } catch (err) {
+      if (controller && controller.signal.aborted) {
+        const timeoutErr = new Error("Music preview stream timed out after 1500ms");
+        timeoutErr.zkErrorClass = "network";
+        timeoutErr.code = "ZK_TIMEOUT";
+        throw timeoutErr;
+      }
+      throw classifiedError(err);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!res || !res.ok) {
+      const err = new Error(`Music preview stream failed (HTTP ${res ? res.status : "no response"})`);
+      err.zkErrorClass = "network";
+      throw err;
+    }
+    const contentType = res.headers && typeof res.headers.get === "function"
+      ? String(res.headers.get("content-type") || "")
+      : "";
+    const { Readable } = require("node:stream");
+    let stream;
+    if (res.body && typeof res.body.getReader === "function") {
+      stream = Readable.fromWeb(res.body);
+    } else if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
+      stream = Readable.from(res.body);
+    } else if (typeof res.arrayBuffer === "function") {
+      stream = Readable.from([Buffer.from(await res.arrayBuffer())]);
+    } else {
+      const err = new Error("Music preview stream body could not be read");
+      err.zkErrorClass = "network";
+      throw err;
+    }
+    const ext = contentType.includes("audio/mpeg") ? ".mp3" : ".m4a";
+    stream.filename = `zk-music-preview${ext}`;
+    stream.contentType = contentType || "audio/mp4";
+    return stream;
   }
 
   function sendMusicSticker(track, threadID, opts, callback) {
@@ -1213,7 +1460,9 @@ module.exports = {
   normalizeTrack,
   formatDuration,
   buildMusicCaption,
+  buildMusicAudioCaption,
   buildMusicFallbackMessage,
+  hasNativeMusicIds,
   buildMusicLsPayload,
   buildNativeMusicTasks,
   buildFbSearchStrategies,
@@ -1237,6 +1486,10 @@ module.exports = {
   FB_STRATEGY_TIMEOUT_MS,
   IG_SEARCH_BUDGET_MS,
   IG_ENDPOINT_TIMEOUT_MS,
+  SEARCH_BUDGET_MS,
+  SEARCH_GRACE_MS,
+  SEARCH_CACHE_TTL_MS,
+  VERIFY_TIMEOUT_MS,
   LS_TASK_TIMEOUT_MS,
   LS_SEND_LABEL,
   SEND_TYPE_STICKER,

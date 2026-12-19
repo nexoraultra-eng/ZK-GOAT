@@ -313,7 +313,7 @@ test("searchMusic extracts Facebook tracks when GraphQL answers", async () => {
   assert.equal(result.tracks[0].fbMusicId, "fb9");
 });
 
-test("sendMusicSticker falls back to cover + preview when native send fails", async () => {
+test("sendMusicSticker falls back to audio only when native send fails", async () => {
   const sent = [];
   const sender = {
     sendMessage: async (form, threadID) => {
@@ -329,12 +329,11 @@ test("sendMusicSticker falls back to cover + preview when native send fails", as
   );
   assert.equal(result.via, "fallback");
   assert.equal(sent[0].form.sticker, "fb9", "native sticker attempted first");
-  // v2.9.30: split sends — cover+caption, then preview audio.
-  assert.equal(sent[1].form.attachment, "https://img.example/c.jpg");
-  assert.match(sent[1].form.body, /FB Song/);
-  assert.match(sent[1].form.body, /FB Artist/);
-  assert.match(sent[1].form.body, /▶️ preview/);
-  assert.equal(sent[2].form.attachment, "https://audio.example/p.m4a");
+  // v2.9.41: audio-only fallback — one preview send
+  // with the one-line caption, no cover.
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].form.attachment, "https://audio.example/p.m4a");
+  assert.equal(sent[1].form.body, "🎵 FB Song - FB Artist");
 });
 
 test("sendMusicSticker native success reports music-sticker via", async () => {
@@ -391,70 +390,88 @@ test("prefix replies are the ZK prefix card (v2.9.9, author ZK Zihad)", async ()
   assert.match(String(typeof captured[0] === "string" ? captured[0] : captured[0].body), /ᴘʀᴇғɪx ɪɴғᴏ/);
 });
 
-test("music command: best match sends sticker with reaction feedback", async () => {
-  const reactions = [];
-  const sent = [];
-  const message = mockMessage([], reactions);
-  const api = {
-    searchMusic: async () => ({
-      tracks: [{ id: "1", title: "Song A", artist: "Artist A", coverUrl: "", previewUrl: "" }],
-      source: "itunes"
-    }),
-    sendMusicSticker: async (track, threadID) => {
-      sent.push({ track, threadID });
-      return { messageID: "ms1", via: "fallback" };
-    }
-  };
-  await musicCmd.onStart({ args: ["Song", "A"], message, event: baseEvent(), api });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].track.title, "Song A");
-  assert.deepEqual(reactions, ["⏳", "✅"]);
+test("music command: best match streams audio with reaction feedback", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
+  });
+  try {
+    const reactions = [];
+    const captured = [];
+    const message = mockMessage(captured, reactions);
+    let stickerCalls = 0;
+    const api = {
+      searchMusic: async () => ({
+        tracks: [{ id: "1", title: "Song A", artist: "Artist A", coverUrl: "", previewUrl: "https://audio.example/a.m4a" }],
+        source: "itunes"
+      }),
+      sendMusicSticker: async () => { stickerCalls += 1; return { messageID: "ms1", via: "fallback" }; }
+    };
+    await musicCmd.onStart({ args: ["Song", "A"], message, event: baseEvent(), api });
+    assert.equal(stickerCalls, 0, "no native ids -> audio route");
+    assert.equal(captured.length, 1);
+    assert.equal(String(captured[0].body), "🎵 Song A - Artist A");
+    assert.ok(captured[0].attachment && typeof captured[0].attachment.pipe === "function");
+    assert.deepEqual(reactions, ["⏳", "✅"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("music command: -c list registers reply; number reply sends chosen track", async () => {
-  const captured = [];
-  const reactions = [];
-  const message = mockMessage(captured, reactions);
-  const sent = [];
-  const tracks = [
-    { id: "1", title: "One", artist: "A", coverUrl: "", previewUrl: "" },
-    { id: "2", title: "Two", artist: "B", coverUrl: "", previewUrl: "" }
-  ];
-  const api = {
-    searchMusic: async () => ({ tracks, source: "itunes" }),
-    sendMusicSticker: async (track) => {
-      sent.push(track);
-      return { messageID: "ms2", via: "fallback" };
-    }
-  };
-  global.GoatBot = global.GoatBot || {};
-  global.GoatBot.onReply = new Map();
-
-  await musicCmd.onStart({ args: ["-c", "2", "song"], message, event: baseEvent(), api });
-  assert.match(String(captured[0]), /Reply with the number to send the music sticker:/);
-  assert.match(String(captured[0]), /1\. One - A/);
-  assert.match(String(captured[0]), /2\. Two - B/);
-  const registration = [...global.GoatBot.onReply.values()][0];
-  assert.ok(registration, "onReply registered");
-  assert.equal(registration.commandName, "music");
-
-  await musicCmd.onReply({
-    event: { ...baseEvent(), body: "2" },
-    message,
-    Reply: registration,
-    api
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
   });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].title, "Two");
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    const tracks = [
+      { id: "1", title: "One", artist: "A", coverUrl: "", previewUrl: "https://audio.example/one.m4a" },
+      { id: "2", title: "Two", artist: "B", coverUrl: "", previewUrl: "https://audio.example/two.m4a" }
+    ];
+    const api = {
+      searchMusic: async () => ({ tracks, source: "itunes" })
+    };
+    global.GoatBot = global.GoatBot || {};
+    global.GoatBot.onReply = new Map();
 
-  captured.length = 0;
-  await musicCmd.onReply({
-    event: { ...baseEvent(), body: "9" },
-    message,
-    Reply: registration,
-    api
-  });
-  assert.match(String(captured[0]), /Invalid choice/);
+    await musicCmd.onStart({ args: ["-c", "2", "song"], message, event: baseEvent(), api });
+    assert.match(String(captured[0]), /Reply with the number to send the song:/);
+    assert.match(String(captured[0]), /1\. One - A/);
+    assert.match(String(captured[0]), /2\. Two - B/);
+    const registration = [...global.GoatBot.onReply.values()][0];
+    assert.ok(registration, "onReply registered");
+    assert.equal(registration.commandName, "music");
+
+    await musicCmd.onReply({
+      event: { ...baseEvent(), body: "2" },
+      message,
+      Reply: registration,
+      api
+    });
+    const audioSend = captured.find((f) => f && typeof f === "object" && f.attachment);
+    assert.ok(audioSend, "chosen track audio sent");
+    assert.equal(String(audioSend.body), "🎵 Two - B");
+
+    captured.length = 0;
+    await musicCmd.onReply({
+      event: { ...baseEvent(), body: "9" },
+      message,
+      Reply: registration,
+      api
+    });
+    assert.match(String(captured[0]), /Invalid choice/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("music command: hung search times out into an error reply, never silence (v2.9.1)", async () => {
@@ -611,24 +628,22 @@ test("nx adapter: partial attachment failure sends what downloaded (v2.9.2)", as
   assert.equal((await drainStream(att)).toString(), "cover-bytes");
 });
 
-test("nx adapter: sendMusicSticker fallback sends cover+preview as streams (v2.9.2)", async () => {
+test("nx adapter: sendMusicSticker fallback sends one audio stream (v2.9.41)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "image/jpeg") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "nx");
   const result = await api.sendMusicSticker(
     { title: "It's You", artist: "Ali Gatie", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
     "t1",
     { replyToMessage: "e1" }
   );
   assert.equal(result.via, "fallback");
-  // v2.9.30: split sends — one stream attachment per message.
-  assert.equal(captured.length, 2);
-  for (const form of captured) {
-    const att = form.attachment;
-    assert.ok(att && typeof att.pipe === "function", "every fallback attachment is a stream");
-    await drainStream(att);
-  }
-  assert.match(String(captured[0].body), /It's You/);
+  // v2.9.41: audio-only — one preview stream, no cover.
+  assert.equal(captured.length, 1);
+  const att = captured[0].attachment;
+  assert.ok(att && typeof att.pipe === "function", "fallback attachment is a stream");
+  await drainStream(att);
+  assert.equal(String(captured[0].body), "🎵 It's You - Ali Gatie");
 });
 
 // ---------- v2.9.2: music visible-reply watchdog ----------
@@ -686,8 +701,10 @@ test("music command: sticker send rejection propagates to the error box (v2.9.2)
   const message = mockMessage(captured, reactions);
   const api = {
     searchMusic: async () => ({
-      tracks: [{ id: "1", title: "Song", artist: "Singer", coverUrl: "", previewUrl: "" }],
-      source: "itunes"
+      // Native-id track: the engine sticker path runs
+      // and its auth rejection must stay authoritative.
+      tracks: [{ id: "1", fbMusicId: "987654321", title: "Song", artist: "Singer", coverUrl: "", previewUrl: "" }],
+      source: "facebook"
     }),
     sendMusicSticker: async () => {
       const err = new Error("session dead");
@@ -701,13 +718,13 @@ test("music command: sticker send rejection propagates to the error box (v2.9.2)
   assert.deepEqual(reactions, ["⏳", "❌"]);
 });
 
-test("music command: engine without sendMusicSticker downloads cover to a stream (v2.9.2)", async () => {
+test("music command: engine without sendMusicSticker streams the preview audio (v2.9.41)", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: true,
     status: 200,
-    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "image/jpeg" : null) },
-    arrayBuffer: async () => Buffer.from("cover-jpeg")
+    headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "audio/mp4" : null) },
+    arrayBuffer: async () => Buffer.from("preview-audio")
   });
   try {
     const captured = [];
@@ -715,7 +732,7 @@ test("music command: engine without sendMusicSticker downloads cover to a stream
     const message = mockMessage(captured, reactions);
     const api = {
       searchMusic: async () => ({
-        tracks: [{ id: "1", title: "Song", artist: "Singer", coverUrl: "https://img.example/c.jpg", previewUrl: "" }],
+        tracks: [{ id: "1", title: "Song", artist: "Singer", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" }],
         source: "itunes"
       })
       // no sendMusicSticker on this engine
@@ -723,8 +740,9 @@ test("music command: engine without sendMusicSticker downloads cover to a stream
     await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
     assert.equal(captured.length, 1);
     const att = captured[0].attachment;
-    assert.ok(att && typeof att.pipe === "function", "cover is sent as a read stream, not a URL string");
-    assert.equal((await drainStream(att)).toString(), "cover-jpeg");
+    assert.ok(att && typeof att.pipe === "function", "audio is sent as a stream, not a URL string");
+    assert.equal((await drainStream(att)).toString(), "preview-audio");
+    assert.equal(String(captured[0].body), "🎵 Song - Singer");
   } finally {
     globalThis.fetch = originalFetch;
   }

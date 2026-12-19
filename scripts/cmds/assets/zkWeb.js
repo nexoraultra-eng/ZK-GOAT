@@ -321,6 +321,73 @@ async function downloadToTemp(url, options = {}) {
   return { path: filePath, size, contentType, finalUrl };
 }
 
+// v2.9.41: streaming download for fast audio sends. The
+// response body is handed to the caller as a Node stream
+// the moment headers land, so the Messenger upload starts
+// while the bytes are still downloading (no temp-file
+// round trip). The stream carries filename/contentType
+// properties: fca-nx keys the upload media type off them
+// (a bare stream would upload as a generic file), and ZK
+// FCA's attachmentToFile reads the same properties. A
+// byte-counting transform enforces the size cap while
+// streaming. fetchWithTimeout's timer stays armed for
+// the whole stream lifetime, so timeoutMs bounds headers
+// + body together.
+async function fetchStream(url, options = {}) {
+  const {
+    maxBytes = LIMITS.audio,
+    timeoutMs = 10000,
+    fetchImpl,
+    label = "Stream download",
+    headers = {},
+    filenamePrefix = "zk-stream",
+    fallbackExt = ".m4a",
+    fallbackContentType = "audio/mp4",
+    ...rest
+  } = options;
+
+  const res = await fetchWithTimeout(url, {
+    ...rest,
+    headers: { "User-Agent": BROWSER_UA, ...headers },
+    redirect: "follow"
+  }, timeoutMs, fetchImpl);
+  await assertOk(res, label);
+
+  const declared = contentLengthOf(res);
+  if (declared && declared > maxBytes) throw tooLargeError(declared, maxBytes);
+
+  const contentType = headerGet(res.headers, "content-type") || "";
+  const finalUrl = res.url || url;
+  const { Readable, Transform } = require("stream");
+  let source;
+  if (res.body && typeof res.body.getReader === "function") {
+    source = Readable.fromWeb(res.body);
+  } else if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
+    source = Readable.from(res.body);
+  } else if (typeof res.arrayBuffer === "function") {
+    source = Readable.from([Buffer.from(await res.arrayBuffer())]);
+  } else {
+    throw makeError(`${label} response body could not be read`, "ZK_BAD_RESPONSE");
+  }
+
+  let size = 0;
+  const counter = new Transform({
+    transform(chunk, _encoding, callback) {
+      size += chunk.length;
+      if (size > maxBytes) {
+        callback(tooLargeError(size, maxBytes));
+        return;
+      }
+      callback(null, chunk);
+    }
+  });
+  const stream = source.pipe(counter);
+  const ext = safeExt(extensionFromContentType(contentType) || extensionFromUrl(finalUrl), fallbackExt);
+  stream.filename = `${filenamePrefix}${ext}`;
+  stream.contentType = contentType || fallbackContentType;
+  return { stream, contentType: stream.contentType, filename: stream.filename, finalUrl };
+}
+
 async function cleanupFiles(files, delayMs = 2000) {
   const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
   const remove = async () => {
@@ -417,6 +484,7 @@ module.exports = {
   fetchJson,
   fetchText,
   fetchBuffer,
+  fetchStream,
   downloadToTemp,
   writeBufferToTemp,
   fetchImageToTemp,

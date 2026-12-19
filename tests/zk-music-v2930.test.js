@@ -102,7 +102,7 @@ test("engine: native ack verified visible ends the chain (no fallback)", async (
   assert.ok(logs.some((l) => l.includes("verify=visible")), "verify logging present");
 });
 
-test("engine: native ack NOT visible falls through to split fallback", async () => {
+test("engine: native ack NOT visible falls through to audio-only fallback", async () => {
   const logs = [];
   let lsCalls = 0;
   const lsTask = async () => {
@@ -129,10 +129,13 @@ test("engine: native ack NOT visible falls through to split fallback", async () 
   assert.equal(lsCalls, 2, "both native shapes attempted after verify failure");
   assert.equal(result.via, "fallback");
   assert.equal(result.verified, true);
-  assert.equal(result.parts.length, 2, "cover and audio sent as split parts");
+  // v2.9.41: audio-only fallback — a single preview
+  // part, no cover send.
+  assert.equal(result.parts.length, 1, "audio sent as the only fallback part");
   const fallbackForms = sent.filter((s) => !s.form.sticker);
-  assert.equal(fallbackForms[0].form.attachment, "https://img.example/c.jpg");
-  assert.equal(fallbackForms[1].form.attachment, "https://audio.example/p.m4a");
+  assert.equal(fallbackForms.length, 1);
+  assert.equal(fallbackForms[0].form.attachment, "https://audio.example/p.m4a");
+  assert.equal(fallbackForms[0].form.body, "🎵 Tumi Robe Nirobe - Rabindra Sangeet");
   assert.ok(logs.some((l) => l.includes("verify=not-visible")), "verify-fail logging present");
 });
 
@@ -162,9 +165,15 @@ test("engine: fallback parts confirmed invisible still return parts for command 
       return { messageID: `fb-${sent.length}`, threadID };
     }
   };
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
+  });
   const music = musicEngine.createMusic(fakeSession(), null, null, sender, {
     verifySent: async () => false,
-    verifyDelayMs: 0,
+    fetchImpl,
     log: () => {}
   });
   const result = await music.sendMusicSticker(
@@ -173,12 +182,17 @@ test("engine: fallback parts confirmed invisible still return parts for command 
   );
   assert.equal(result.via, "fallback");
   assert.equal(result.verified, false);
+  // v2.9.41: route A (URL) invisible -> route B
+  // (streamed alternate) invisible -> parts reported.
   assert.equal(sent.length, 2);
+  assert.equal(result.parts.length, 2);
+  assert.equal(sent[0].form.attachment, "https://audio.example/p.m4a");
+  assert.ok(sent[1].form.attachment && typeof sent[1].form.attachment.pipe === "function", "alternate route sends a stream");
 });
 
 // ---------- command: verify + visible fallback ----------
 
-test("command: engine fallback unverified + verify false runs split visible path", async () => {
+test("command: native-id engine result invisible runs the command audio routes", async () => {
   const restore = mockFetchMedia();
   try {
     const captured = [];
@@ -188,24 +202,25 @@ test("command: engine fallback unverified + verify false runs split visible path
       searchMusic: async () => ({
         tracks: [{
           id: "1",
+          fbMusicId: "987654321",
           title: "Mehbooba",
           artist: "Singer",
           durationMs: 200000,
           coverUrl: "https://img.example/cover.jpg",
           previewUrl: "https://audio.example/preview.m4a"
         }],
-        source: "itunes"
+        source: "facebook"
       }),
       // Engine claims fallback success but nothing renders.
       sendMusicSticker: async () => ({ messageID: "ghost-1", via: "fallback", verified: false }),
       zkVerifySent: async (threadID, messageID) => String(messageID).startsWith("sent-")
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-    assert.equal(captured.length, 2, "cover + audio split sends after invisible engine result");
-    const bodies = [];
-    for (const form of captured) bodies.push((await drainStream(form.attachment)).toString());
-    assert.ok(bodies.includes("cover-jpeg"));
-    assert.ok(bodies.includes("preview-audio"));
+    // v2.9.41: one streamed audio send after the
+    // invisible engine result — no cover.
+    assert.equal(captured.length, 1, "single audio send after invisible engine result");
+    assert.equal((await drainStream(captured[0].attachment)).toString(), "preview-audio");
+    assert.equal(String(captured[0].body), "🎵 Mehbooba - Singer");
     assert.deepEqual(reactions, ["⏳", "✅"]);
   } finally {
     restore();
@@ -246,12 +261,13 @@ test("command: native ack with verify unavailable is accepted (no duplicate)", a
   assert.deepEqual(reactions, ["⏳", "✅"]);
 });
 
-test("command: attachments confirmed invisible end in caption text, never silence", async () => {
+test("command: audio routes confirmed invisible end in caption text, never silence", async () => {
   const restore = mockFetchMedia();
   try {
     const captured = [];
     const reactions = [];
     const message = mockMessage(captured, reactions);
+    let stickerCalls = 0;
     const api = {
       searchMusic: async () => ({
         tracks: [{
@@ -264,16 +280,15 @@ test("command: attachments confirmed invisible end in caption text, never silenc
         }],
         source: "itunes"
       }),
-      sendMusicSticker: async () => {
-        const err = new Error("native sticker rejected");
-        err.zkErrorClass = "network";
-        throw err;
-      },
+      sendMusicSticker: async () => { stickerCalls += 1; return { messageID: "x" }; },
       zkVerifySent: async () => false
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-    assert.equal(captured.length, 3, "cover, audio, then caption text floor");
-    assert.match(String(captured[2]), /Mehbooba/);
+    // v2.9.41: streamed route invisible -> temp-file
+    // alternate route invisible -> caption text floor.
+    assert.equal(stickerCalls, 0, "no native attempt without native ids");
+    assert.equal(captured.length, 3, "stream audio, file audio, then caption text floor");
+    assert.equal(String(captured[2]), "🎵 Mehbooba - Singer");
     assert.deepEqual(reactions, ["⏳", "✅"]);
   } finally {
     restore();

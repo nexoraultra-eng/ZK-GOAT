@@ -1,11 +1,12 @@
 "use strict";
 
 // v2.9.34: _music flow rebuilt to the classic music-
-// sticker shape (direct send; -c numbered list with a
-// cover collage; number reply sends; "Invalid choice"
-// on a bad reply; exact rate-limit wording). Original
-// ZK code — catalog-first search and the verified
-// native send chain stay ours.
+// sticker shape (direct send; -c numbered list; number
+// reply sends; "Invalid choice" on a bad reply; exact
+// rate-limit wording). v2.9.41: the list is text-only
+// and sends are audio-only (native sticker only with
+// native ids). Original ZK code — catalog-first search
+// and the verified send chain stay ours.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -38,7 +39,7 @@ test("config: aliases musicsticker/ms, countDown 10, author ZK Zihad", () => {
   assert.deepEqual(musicCmd.config.aliases, ["musicsticker", "ms"]);
   assert.equal(musicCmd.config.countDown, 10);
   assert.equal(musicCmd.config.author, "ZK Zihad");
-  assert.equal(musicCmd.config.version, "2.0");
+  assert.equal(musicCmd.config.version, "2.1");
   assert.equal(musicCmd.langs.en.busy, "Facebook is rate limiting music search right now, please try again in a few minutes.");
   assert.equal(musicCmd.langs.en.invalidReply, "Invalid choice");
 });
@@ -65,31 +66,40 @@ test("trackLine: 'Title - Artist (m:ss)' with duration aliases", () => {
   );
   assert.equal(_test.trackLine({ title: "No Artist" }, 2), "3. No Artist");
   assert.equal(_test.listText([{ title: "A", artist: "B", durationMs: 60000 }]),
-    "Reply with the number to send the music sticker:\n1. A - B (1:00)");
+    "Reply with the number to send the song:\n1. A - B (1:00)");
 });
 
-test("direct: _music <song> sends best match with ⏳→✅", async () => {
-  const captured = [];
-  const reactions = [];
-  const sent = [];
-  const api = {
-    searchMusic: async () => ({
-      tracks: [
-        { id: "1", title: "Best", artist: "A", coverUrl: "", previewUrl: "" },
-        { id: "2", title: "Second", artist: "B", coverUrl: "", previewUrl: "" }
-      ],
-      source: "itunes"
-    }),
-    sendMusicSticker: async (track, threadID) => {
-      sent.push({ track, threadID });
-      return { messageID: "ms1", via: "music-sticker", verified: true };
-    }
-  };
-  await musicCmd.onStart({ args: ["best"], message: mockMessage(captured, reactions), event: baseEvent(), api });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].track.title, "Best");
-  assert.equal(sent[0].threadID, "t1");
-  assert.deepEqual(reactions, ["⏳", "✅"]);
+test("direct: _music <song> streams best match audio with ⏳→✅", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
+  });
+  try {
+    const captured = [];
+    const reactions = [];
+    let stickerCalls = 0;
+    const api = {
+      searchMusic: async () => ({
+        tracks: [
+          { id: "1", title: "Best", artist: "A", coverUrl: "", previewUrl: "https://audio.example/best.m4a" },
+          { id: "2", title: "Second", artist: "B", coverUrl: "", previewUrl: "https://audio.example/second.m4a" }
+        ],
+        source: "itunes"
+      }),
+      sendMusicSticker: async () => { stickerCalls += 1; return { messageID: "ms1", via: "music-sticker", verified: true }; }
+    };
+    await musicCmd.onStart({ args: ["best"], message: mockMessage(captured, reactions), event: baseEvent(), api });
+    assert.equal(stickerCalls, 0, "no native ids -> no sticker attempt");
+    assert.equal(captured.length, 1);
+    assert.equal(String(captured[0].body), "🎵 Best - A");
+    assert.ok(captured[0].attachment && typeof captured[0].attachment.pipe === "function", "audio stream attached");
+    assert.deepEqual(reactions, ["⏳", "✅"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("direct: send failure marks ❌ and replies an error", async () => {
@@ -152,33 +162,20 @@ test("rate limit: thrown RATE_LIMITED and rateLimited flag both give the exact b
   assert.equal(_test.isRateLimited(null, { rateLimited: true, tracks: [{}] }), false);
 });
 
-test("list: sendList attaches one numbered collage and registers every message ID", async () => {
+test("list: sendList is text-only and registers the reply session", async () => {
   const captured = [];
   const message = mockMessage(captured, []);
   const tracks = [
     { title: "One", artist: "A", durationMs: 61000, coverUrl: "https://img/1.jpg" },
     { title: "Two", artist: "B", durationMs: 122000, coverUrl: "https://img/2.jpg" }
   ];
-  let previewItems = null;
-  const deps = {
-    buildPreviewFiles: async (items) => {
-      previewItems = items;
-      return { files: ["/tmp/collage.jpg"], kind: "collage", fetched: 2, drawn: 2 };
-    },
-    sendBodyWithPreview: async (msg, body, files) => {
-      const sent = await msg.reply({ body, attachment: files });
-      return { sent, messageIDs: [sent.messageID], mode: "combined" };
-    }
-  };
   global.GoatBot = global.GoatBot || {};
   global.GoatBot.onReply = new Map();
-  const sent = await _test.sendList({ message, event: baseEvent(), tracks }, deps);
+  const sent = await _test.sendList({ message, event: baseEvent(), tracks });
   assert.ok(sent.messageID);
-  assert.deepEqual(previewItems, [
-    { url: "https://img/1.jpg", number: 1 },
-    { url: "https://img/2.jpg", number: 2 }
-  ]);
-  assert.match(bodyOf(captured[0]), /Reply with the number to send the music sticker:/);
+  assert.equal(captured.length, 1, "one text message, no collage");
+  assert.equal(typeof captured[0], "string", "list body is plain text");
+  assert.match(bodyOf(captured[0]), /Reply with the number to send the song:/);
   assert.match(bodyOf(captured[0]), /1\. One - A \(1:01\)/);
   assert.match(bodyOf(captured[0]), /2\. Two - B \(2:02\)/);
   const reg = global.GoatBot.onReply.get(sent.messageID);
@@ -188,36 +185,43 @@ test("list: sendList attaches one numbered collage and registers every message I
   assert.equal(reg.results.length, 2);
 });
 
-test("list: -c flow end-to-end, number reply unsends list and sends chosen track", async () => {
-  const captured = [];
-  const reactions = [];
-  const message = mockMessage(captured, reactions);
-  const sentTracks = [];
-  const unsent = [];
-  const tracks = [
-    { id: "1", title: "One", artist: "A", coverUrl: "", previewUrl: "" },
-    { id: "2", title: "Two", artist: "B", coverUrl: "", previewUrl: "" }
-  ];
-  const api = {
-    searchMusic: async () => ({ tracks, source: "itunes" }),
-    sendMusicSticker: async (track) => {
-      sentTracks.push(track);
-      return { messageID: "ms9", via: "music-sticker", verified: true };
-    },
-    unsendMessage: async (id) => { unsent.push(id); }
-  };
-  global.GoatBot = global.GoatBot || {};
-  global.GoatBot.onReply = new Map();
+test("list: -c flow end-to-end, number reply unsends list and sends chosen track audio", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
+  });
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    const unsent = [];
+    const tracks = [
+      { id: "1", title: "One", artist: "A", coverUrl: "", previewUrl: "https://audio.example/one.m4a" },
+      { id: "2", title: "Two", artist: "B", coverUrl: "", previewUrl: "https://audio.example/two.m4a" }
+    ];
+    const api = {
+      searchMusic: async () => ({ tracks, source: "itunes" }),
+      unsendMessage: async (id) => { unsent.push(id); }
+    };
+    global.GoatBot = global.GoatBot || {};
+    global.GoatBot.onReply = new Map();
 
-  await musicCmd.onStart({ args: ["-c", "2", "song"], message, event: baseEvent(), api });
-  const reg = [...global.GoatBot.onReply.values()][0];
-  assert.ok(reg, "list registered");
-  assert.deepEqual(reactions, ["⏳", "✅"]);
+    await musicCmd.onStart({ args: ["-c", "2", "song"], message, event: baseEvent(), api });
+    const reg = [...global.GoatBot.onReply.values()][0];
+    assert.ok(reg, "list registered");
+    assert.deepEqual(reactions, ["⏳", "✅"]);
 
-  await musicCmd.onReply({ event: { ...baseEvent(), body: "2" }, message, Reply: reg, api });
-  assert.equal(sentTracks.length, 1);
-  assert.equal(sentTracks[0].title, "Two");
-  assert.deepEqual(unsent, [reg.messageID], "list message unsent on choice");
+    await musicCmd.onReply({ event: { ...baseEvent(), body: "2" }, message, Reply: reg, api });
+    assert.deepEqual(unsent, [reg.messageID], "list message unsent on choice");
+    const audioSend = captured.find((f) => f && typeof f === "object" && f.attachment);
+    assert.ok(audioSend, "chosen track audio sent");
+    assert.equal(String(audioSend.body), "🎵 Two - B");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("reply: out-of-range and non-numeric replies get 'Invalid choice'", async () => {

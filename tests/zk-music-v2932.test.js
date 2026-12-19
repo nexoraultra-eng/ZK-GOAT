@@ -251,9 +251,8 @@ test("sendMusicSticker falls to audio-id sticker when media-id send is not visib
     lsTask,
     verifySent: async () => {
       verifyCalls++;
-      return verifyCalls > 2; // first attempt: both verify tries fail
-    },
-    verifyDelayMs: 0
+      return verifyCalls > 1; // v2.9.41: one quick verify attempt per shape
+    }
   });
   const result = await music.sendMusicSticker(
     { audioAssetId: "88001", mediaContentFbid: "99001", title: "Saiyaara", artist: "Tanishk Bagchi" },

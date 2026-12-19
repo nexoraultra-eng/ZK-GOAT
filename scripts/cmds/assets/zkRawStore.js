@@ -1,0 +1,332 @@
+"use strict";
+
+/**
+ * zkRawStore.js — raw-link store core
+ * Author : ZK Zihad
+ *
+ * Uploads a bot code file to a public paste service and
+ * returns a RAW link (plain-text URL), like the
+ * pastebin-raw links ZK Zihad showed (goatstore.js /
+ * autolink.js). Links are cached per file content-hash
+ * in database/zk-rawstore.json, so repeat calls are
+ * instant and a changed file gets a fresh link.
+ *
+ * Services are tried in order until one answers with a
+ * usable URL (10s timeout each):
+ *   1. ZK_PASTE_URL env override (POST text, URL back)
+ *   2. paste.rs   (POST https://paste.rs/)
+ *   3. dpaste.org (POST https://dpaste.org/api/, /raw)
+ *   4. ix.io      (POST https://ix.io/ f:1)
+ *   5. 0x0.st     (POST https://0x0.st file)
+ *
+ * Safety: only .js/.md/.json files under scripts/ and
+ * fb-chat-api/ can be shared. account.txt, *.session.json,
+ * config.json and .env are hard-blocked, tmp/ is blocked,
+ * and cookie-shaped content (fbstate JSON) is refused.
+ */
+
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const ROOT = path.resolve(__dirname, "..", "..", "..");
+const DEFAULT_STORE_PATH = path.join(ROOT, "database", "zk-rawstore.json");
+const ALLOWED_EXTS = new Set([".js", ".md", ".json"]);
+const ALLOWED_ROOTS = ["scripts", "fb-chat-api"];
+const NAME_SEARCH_DIRS = [
+  path.join("scripts", "cmds"),
+  path.join("scripts", "cmds", "assets"),
+  path.join("fb-chat-api", "zk-fca")
+];
+const MAX_BYTES = 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 10000;
+
+function storePath(deps = {}) {
+  return deps.storePath || process.env.ZK_RAWSTORE_PATH || DEFAULT_STORE_PATH;
+}
+
+function isBlockedName(base) {
+  const lower = String(base || "").toLowerCase();
+  if (lower === "account.txt" || lower === "config.json" || lower === ".env") return true;
+  if (lower.endsWith(".session.json")) return true;
+  if (lower.startsWith("account.")) return true;
+  if (lower.includes(".env")) return true;
+  return false;
+}
+
+// Refuse cookie-shaped content (fbstate JSON / cookie
+// strings) even inside an otherwise allowed file.
+function looksLikeSecrets(content) {
+  const text = String(content || "");
+  if (/"key"\s*:\s*"(c_user|xs|datr|sb)"/.test(text)) return true;
+  if (/\bc_user=\d{6,}/.test(text)) return true;
+  return false;
+}
+
+function normalizeInput(input) {
+  let text = String(input || "").trim();
+  text = text.replace(/\\/g, "/");
+  text = text.replace(/^\.\//, "").replace(/^\//, "");
+  if (text.startsWith("_")) text = text.slice(1);
+  return text.trim();
+}
+
+function checkCandidate(rootDir, relPosix) {
+  const rel = path.posix.normalize(relPosix);
+  if (rel.startsWith("..") || rel.includes("/../")) return null;
+  const parts = rel.split("/");
+  if (!ALLOWED_ROOTS.includes(parts[0])) return null;
+  if (parts.includes("tmp")) return null;
+  const base = parts[parts.length - 1];
+  if (isBlockedName(base)) return null;
+  if (!ALLOWED_EXTS.has(path.posix.extname(base).toLowerCase())) return null;
+  const abs = path.join(rootDir, ...parts);
+  const relToRoot = path.relative(rootDir, abs);
+  if (relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) return null;
+  try {
+    if (!fs.statSync(abs).isFile()) return null;
+  } catch {
+    return null;
+  }
+  return { abs, relPath: rel, name: base };
+}
+
+// Resolve a user-supplied name/path to an allowed file.
+// Accepts: "music", "music.js", "_music",
+// "scripts/cmds/music.js", "fb-chat-api/zk-fca/music.js".
+function resolveFile(input, deps = {}) {
+  const rootDir = deps.rootDir || ROOT;
+  const text = normalizeInput(input);
+  if (!text) return null;
+
+  if (text.includes("/")) {
+    return checkCandidate(rootDir, text);
+  }
+
+  const ext = path.posix.extname(text).toLowerCase();
+  const stem = ext ? text.slice(0, -ext.length) : text;
+  const exts = ext ? [ext] : [".js", ".md", ".json"];
+  for (const dir of NAME_SEARCH_DIRS) {
+    for (const e of exts) {
+      const hit = checkCandidate(rootDir, `${dir.split(path.sep).join("/")}/${stem}${e}`);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function loadStore(deps = {}) {
+  try {
+    const raw = fs.readFileSync(storePath(deps), "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object") {
+      return { version: 1, entries: parsed.entries };
+    }
+  } catch {
+    // missing or corrupt store → start empty
+  }
+  return { version: 1, entries: {} };
+}
+
+function saveStore(store, deps = {}) {
+  const target = storePath(deps);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, target);
+}
+
+function listEntries(deps = {}) {
+  const store = loadStore(deps);
+  return Object.values(store.entries)
+    .filter((e) => e && e.url && e.name)
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+}
+
+function deleteEntry(input, deps = {}) {
+  const hit = resolveFile(input, deps);
+  const store = loadStore(deps);
+  const key = hit ? hit.relPath : null;
+  if (key && store.entries[key]) {
+    delete store.entries[key];
+    saveStore(store, deps);
+    return { deleted: true, name: hit.name };
+  }
+  // Allow deleting by stored name even if the file moved.
+  const wanted = normalizeInput(input).toLowerCase();
+  for (const [k, entry] of Object.entries(store.entries)) {
+    if (String(entry.name || "").toLowerCase() === wanted || k.toLowerCase() === wanted) {
+      delete store.entries[k];
+      saveStore(store, deps);
+      return { deleted: true, name: entry.name };
+    }
+  }
+  return { deleted: false, name: hit ? hit.name : normalizeInput(input) };
+}
+
+function extractUrl(text) {
+  const first = String(text || "").trim().split(/\s+/)[0] || "";
+  return /^https?:\/\/[^\s]+$/.test(first) ? first : null;
+}
+
+async function postWithTimeout(fetchImpl, url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readUrlResponse(res, service) {
+  if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+    throw new Error(`${service} answered HTTP ${res ? res.status : "?"}`);
+  }
+  const text = typeof res.text === "function" ? await res.text() : "";
+  const url = extractUrl(text);
+  if (!url) throw new Error(`${service} returned no URL`);
+  return url;
+}
+
+// Each service: upload(content, fileName, ctx) → raw URL.
+const SERVICES = [
+  {
+    id: "env",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const target = process.env.ZK_PASTE_URL;
+      if (!target) throw new Error("ZK_PASTE_URL not set");
+      const res = await postWithTimeout(fetchImpl, target, {
+        method: "POST",
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        body: content
+      }, timeoutMs);
+      return readUrlResponse(res, "ZK_PASTE_URL");
+    }
+  },
+  {
+    id: "paste.rs",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const res = await postWithTimeout(fetchImpl, "https://paste.rs/", {
+        method: "POST",
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        body: content
+      }, timeoutMs);
+      return readUrlResponse(res, "paste.rs");
+    }
+  },
+  {
+    id: "dpaste.org",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const body = new URLSearchParams({ content, format: "url" });
+      const res = await postWithTimeout(fetchImpl, "https://dpaste.org/api/", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: body.toString()
+      }, timeoutMs);
+      const url = await readUrlResponse(res, "dpaste.org");
+      return url.endsWith("/raw") ? url : `${url.replace(/\/$/, "")}/raw`;
+    }
+  },
+  {
+    id: "ix.io",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const form = new FormData();
+      form.append("f:1", content);
+      const res = await postWithTimeout(fetchImpl, "https://ix.io/", {
+        method: "POST",
+        body: form
+      }, timeoutMs);
+      return readUrlResponse(res, "ix.io");
+    }
+  },
+  {
+    id: "0x0.st",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const form = new FormData();
+      form.append("file", new Blob([content], { type: "text/plain" }), fileName);
+      const res = await postWithTimeout(fetchImpl, "https://0x0.st", {
+        method: "POST",
+        body: form
+      }, timeoutMs);
+      return readUrlResponse(res, "0x0.st");
+    }
+  }
+];
+
+async function uploadRaw(content, fileName, deps = {}) {
+  const fetchImpl = deps.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== "function") throw new Error("No fetch available");
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const services = deps.services || SERVICES;
+  const failures = [];
+  for (const service of services) {
+    if (service.id === "env" && !process.env.ZK_PASTE_URL && !deps.services) continue;
+    try {
+      const url = await service.upload(content, fileName, { fetchImpl, timeoutMs });
+      console.log(`[ZK Raw] uploaded file=${fileName} service=${service.id}`);
+      return { url, service: service.id };
+    } catch (err) {
+      failures.push(`${service.id}: ${err && err.message ? err.message : err}`);
+      console.log(`[ZK Raw] service=${service.id} failed: ${err && err.message ? err.message : err}`);
+    }
+  }
+  const err = new Error("All paste services failed. Try again in a bit.");
+  err.zkFailures = failures;
+  throw err;
+}
+
+async function getRawLink(input, deps = {}) {
+  const hit = resolveFile(input, deps);
+  if (!hit) {
+    const err = new Error(`File not found: ${normalizeInput(input) || "(empty)"}. Use a command name like: _raw music`);
+    err.code = "ZK_RAW_NOT_FOUND";
+    throw err;
+  }
+  const content = fs.readFileSync(hit.abs, "utf8");
+  if (Buffer.byteLength(content, "utf8") > MAX_BYTES) {
+    const err = new Error(`File is too large to share: ${hit.name}`);
+    err.code = "ZK_RAW_TOO_LARGE";
+    throw err;
+  }
+  if (looksLikeSecrets(content)) {
+    const err = new Error(`Refused: ${hit.name} looks like it contains session data.`);
+    err.code = "ZK_RAW_BLOCKED";
+    throw err;
+  }
+
+  const hash = crypto.createHash("sha256").update(content).digest("hex");
+  const store = loadStore(deps);
+  const cached = store.entries[hit.relPath];
+  if (cached && cached.hash === hash && cached.url) {
+    console.log(`[ZK Raw] cache hit file=${hit.name}`);
+    return { name: hit.name, relPath: hit.relPath, url: cached.url, service: cached.service || "", cached: true };
+  }
+
+  const { url, service } = await uploadRaw(content, hit.name, deps);
+  store.entries[hit.relPath] = {
+    name: hit.name,
+    relPath: hit.relPath,
+    hash,
+    url,
+    service,
+    updatedAt: new Date().toISOString()
+  };
+  saveStore(store, deps);
+  return { name: hit.name, relPath: hit.relPath, url, service, cached: false };
+}
+
+module.exports = {
+  resolveFile,
+  getRawLink,
+  uploadRaw,
+  listEntries,
+  deleteEntry,
+  loadStore,
+  saveStore,
+  isBlockedName,
+  looksLikeSecrets,
+  normalizeInput,
+  SERVICES,
+  _test: { extractUrl, checkCandidate, MAX_BYTES }
+};

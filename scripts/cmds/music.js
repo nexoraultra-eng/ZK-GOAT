@@ -1,39 +1,46 @@
 // ============================================
-//  MUSIC.JS — Messenger music sticker search/send
+//  MUSIC.JS — fast 30s preview audio search/send
 //  Author : ZK Zihad
-//  v2.9.34: flow rebuilt to the classic music-sticker
-//  shape the user asked for — _music <song> sends the
-//  best match straight away; _music -c <n> <song>
-//  shows a numbered list with a cover collage and a
-//  number reply sends that track. Search stays ours
-//  (captured-sticker catalog first, then the Facebook
-//  probe, then iTunes) and every send still goes
-//  through the verified native LS chain with the
-//  cover + preview fallback behind it.
+//  v2.9.41 speed round (ZK Zihad: "picture bad deo
+//  shudu audio 30sec ... speed diye Hobe 3 sec"):
+//  _music sends ONLY the 30s preview audio with a
+//  one-line caption — no cover picture. The native
+//  Messenger sticker is attempted only when the track
+//  carries FB/IG/catalog native ids. Search races the
+//  native sources against iTunes in the engine (2.6s
+//  budget + 10-minute cache); the audio streams into
+//  the upload instead of downloading first; one 800ms
+//  fetch-back verify guards visibility, with a
+//  temp-file alternate route behind it. -c lists are
+//  text-only numbered names. Target: audio in chat
+//  ~3s after the command.
 // ============================================
 
 const { simpleBox } = require("./assets/zkBox.js");
 const { withReactionFeedback, classifyError } = require("./assets/zkFca.js");
-const { fetchImageToTemp, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
-const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.js");
+const { fetchStream, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
 const musicCatalog = require("./assets/zkMusicCatalog.js");
 
 const LIST_TTL_MS = 5 * 60 * 1000;
 const MAX_LIST = 10;
-// v2.9.1: hard caps so _music always answers — a hung search
-// or send must end in a boxed error, never silence.
-const SEARCH_TIMEOUT_MS = 10000;
-const SEND_TIMEOUT_MS = 25000;
-const THUMB_TIMEOUT_MS = 8000;
-// v2.9.2: visible-reply watchdog. v2.9.1's per-step caps still
-// allowed ~60s of stacked waits (search 10s + send 25s +
-// caption 25s + an unbounded error-box send), and the nx
-// URL-attachment silent drop (fixed in zkEngine) meant no
-// error ever fired at all. Now: if no visible reply has landed
-// within WATCHDOG_MS of the command starting, the error box
-// goes out immediately and every later send path checks the
-// guard so the original work cannot double-send.
-const WATCHDOG_MS = 40000;
+// v2.9.41: tight caps for the ~3s target. The engine
+// search budget is 2.6s; the command cap adds slack
+// for the catalog merge. Each send stage is capped so
+// stacked waits stay inside the watchdog.
+const SEARCH_TIMEOUT_MS = 3500;
+const SEND_TIMEOUT_MS = 8000;
+const AUDIO_STREAM_TIMEOUT_MS = 10000;
+const AUDIO_DOWNLOAD_TIMEOUT_MS = 5000;
+const VERIFY_TIMEOUT_MS = 800;
+// v2.9.2: visible-reply watchdog — if no visible reply
+// has landed within WATCHDOG_MS of the command
+// starting, the error box goes out immediately and
+// every later send path checks the guard so the
+// original work cannot double-send. v2.9.41: 40s ->
+// 15s (worst bounded path: search 2.6s + native 2.5s
+// + verify 0.8s + stream send ~2s + verify 0.8s +
+// alternate route ~2s + verify 0.8s ≈ 11.5s).
+const WATCHDOG_MS = 15000;
 const ERROR_SEND_TIMEOUT_MS = 10000;
 let watchdogMsOverride = null;
 function currentWatchdogMs() {
@@ -120,13 +127,14 @@ function sourceLabel(source) {
 const RATE_LIMIT_TEXT = "Facebook is rate limiting music search right now, please try again in a few minutes.";
 const INVALID_CHOICE_TEXT = "Invalid choice";
 
+// v2.9.41: text-only numbered list (no cover collage —
+// the user dropped pictures from _music entirely).
 function listText(tracks) {
   const lines = tracks.map((t, i) => trackLine(t, i)).join("\n");
-  return `Reply with the number to send the music sticker:\n${lines}`;
+  return `Reply with the number to send the song:\n${lines}`;
 }
 
-// Kept for older callers/tests: the list body is plain
-// text now (the numbered cover collage carries the art).
+// Kept for older callers/tests.
 function listBox(tracks) {
   return listText(tracks);
 }
@@ -222,41 +230,135 @@ function mlog(line) {
   try { console.log(`[ZK Music] ${line}`); } catch (_) { /* logging must never break a send */ }
 }
 
+// v2.9.41: ONE quick verify attempt (800ms). A slow
+// history fetch resolves "unavailable" and the send ack
+// is trusted (single-attachment sends are the proven
+// shape); only a fast confirmed-invisible verdict
+// triggers the alternate-route resend.
 async function verifyVisible(api, threadID, messageID, stage) {
   if (!api || typeof api.zkVerifySent !== "function" || !messageID) return null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1500));
-    let verdict;
-    try {
-      verdict = await withTimeout(api.zkVerifySent(String(threadID), String(messageID)), 6000, "Music verify");
-    } catch (err) {
-      mlog(`${stage} verify unavailable reason=${String((err && err.message) || err).slice(0, 80)}`);
-      return null;
-    }
-    if (verdict === true) {
-      mlog(`${stage} verify=visible messageID=${messageID}`);
-      return true;
-    }
-    if (verdict === null) {
-      mlog(`${stage} verify=unavailable messageID=${messageID}`);
-      return null;
-    }
-    mlog(`${stage} verify=not-visible attempt=${attempt + 1} messageID=${messageID}`);
+  let verdict;
+  try {
+    verdict = await withTimeout(api.zkVerifySent(String(threadID), String(messageID)), VERIFY_TIMEOUT_MS, "Music verify");
+  } catch (err) {
+    mlog(`${stage} verify unavailable reason=${String((err && err.message) || err).slice(0, 80)}`);
+    return null;
   }
+  if (verdict === true) {
+    mlog(`${stage} verify=visible messageID=${messageID}`);
+    return true;
+  }
+  if (verdict === null) {
+    mlog(`${stage} verify=unavailable messageID=${messageID}`);
+    return null;
+  }
+  mlog(`${stage} verify=not-visible messageID=${messageID}`);
   return false;
 }
 
+// v2.9.41: one-line caption riding on the audio message.
 function trackCaption(track) {
-  const lines = [`🎤 ${track.artist}`];
-  if (track.album) lines.push(`💿 ${track.album}`);
-  const dur = formatDuration(trackDurationMs(track));
-  if (dur) lines.push(`⏱️ ${dur}`);
-  if (track.previewUrl) lines.push("▶️ preview (30s) — tap the audio to listen");
-  return simpleBox(track.title, lines, "🎵");
+  return `🎵 ${track.title || "Unknown title"} - ${track.artist || "Unknown artist"}`;
+}
+
+function hasNativeIds(track) {
+  return Boolean(track && (track.fbMusicId || track.mediaContentFbid || track.audioAssetId || track.attachmentFbid));
+}
+
+// v2.9.41: audio-only send. Route A streams the preview
+// straight into the upload (fetchStream — headers land,
+// upload starts, no temp-file wait). One 800ms verify;
+// confirmed-invisible (or a stream/send failure) falls
+// to route B: download to a temp file and send the file
+// stream (the proven v2.9.30 shape). The one-line
+// caption text is the guaranteed-visible floor. No
+// cover image is ever fetched or sent.
+async function sendAudioTrack({ api, message, event, track, guard }) {
+  const caption = trackCaption(track);
+  const watchdogSent = () => Boolean(guard && guard.fired);
+  const throwIfWatchdog = () => {
+    if (!watchdogSent()) return;
+    const err = new Error("Music watchdog already replied");
+    err.zkErrorClass = "network";
+    err.code = "ZK_WATCHDOG";
+    throw err;
+  };
+  throwIfWatchdog();
+
+  if (!track.previewUrl) {
+    mlog("audio skip reason=no-preview — caption floor");
+    const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
+    if (guard) guard.markReplied();
+    return { ...textSent, via: "caption-text" };
+  }
+
+  // Route A: streamed upload.
+  try {
+    const { stream } = await fetchStream(track.previewUrl, {
+      label: "Music preview",
+      timeoutMs: AUDIO_STREAM_TIMEOUT_MS,
+      maxBytes: LIMITS.audio,
+      filenamePrefix: "zk-music-preview"
+    });
+    throwIfWatchdog();
+    const sent = await withTimeout(
+      message.reply({ body: caption, attachment: stream }),
+      SEND_TIMEOUT_MS,
+      "Music audio send"
+    );
+    if (guard) guard.markReplied();
+    const verdict = await verifyVisible(api, event.threadID, sent && sent.messageID, "audio-stream");
+    mlog(`audio-stream sent messageID=${(sent && sent.messageID) || "?"} visible=${verdict !== false}`);
+    if (verdict !== false) return { ...sent, via: "audio-stream" };
+    mlog("audio-stream not visible — alternate route");
+  } catch (err) {
+    if (err && err.code === "ZK_WATCHDOG") throw err;
+    if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+    throwIfWatchdog();
+    mlog(`audio-stream FAIL reason=${String((err && err.message) || err).slice(0, 80)} — alternate route`);
+  }
+
+  // Route B: temp-file download + file-stream send.
+  const files = [];
+  try {
+    const downloaded = await withTimeout(
+      downloadToTemp(track.previewUrl, {
+        label: "Music preview",
+        prefix: "zkmusic",
+        timeoutMs: AUDIO_DOWNLOAD_TIMEOUT_MS,
+        maxBytes: LIMITS.audio
+      }),
+      AUDIO_DOWNLOAD_TIMEOUT_MS + 2000,
+      "Music preview download"
+    );
+    const previewFile = downloaded.path || downloaded;
+    files.push(previewFile);
+    throwIfWatchdog();
+    const sent = await withTimeout(
+      sendWithAttachments(message, caption, [previewFile], { cleanupDelayMs: 4000 }),
+      SEND_TIMEOUT_MS,
+      "Music audio send"
+    );
+    if (guard) guard.markReplied();
+    const verdict = await verifyVisible(api, event.threadID, sent && sent.messageID, "audio-file");
+    mlog(`audio-file sent messageID=${(sent && sent.messageID) || "?"} visible=${verdict !== false}`);
+    if (verdict !== false) return { ...sent, via: "audio-file" };
+    mlog("audio-file not visible — caption floor");
+  } catch (err) {
+    if (err && err.code === "ZK_WATCHDOG") throw err;
+    if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+    throwIfWatchdog();
+    mlog(`audio-file FAIL reason=${String((err && err.message) || err).slice(0, 80)} — caption floor`);
+  } finally {
+    if (files.length) await cleanupFiles(files, 5000).catch(() => {});
+  }
+
+  const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
+  if (guard) guard.markReplied();
+  return { ...textSent, via: "caption-text" };
 }
 
 async function sendTrack({ api, message, event, track, guard }) {
-  const caption = trackCaption(track);
   // v2.9.2: the watchdog already put a visible reply out —
   // starting (or continuing) a send now would double-reply.
   const watchdogSent = () => Boolean(guard && guard.fired);
@@ -267,9 +369,13 @@ async function sendTrack({ api, message, event, track, guard }) {
     throw err;
   }
 
-  mlog(`chosen title="${track.title}" artist="${track.artist}" source=${track.source || "unknown"} fbMusicId=${track.fbMusicId ? "yes" : "no"}`);
-  let nativeError = null;
-  if (api && typeof api.sendMusicSticker === "function") {
+  const native = hasNativeIds(track);
+  mlog(`chosen title="${track.title}" artist="${track.artist}" source=${track.source || "unknown"} nativeIds=${native ? "yes" : "no"}`);
+
+  // v2.9.41: the native sticker is attempted ONLY when
+  // the track carries FB/IG/catalog native ids — every
+  // other track goes straight to the streamed audio.
+  if (native && api && typeof api.sendMusicSticker === "function") {
     try {
       const sent = await withTimeout(
         api.sendMusicSticker(track, event.threadID, {
@@ -283,120 +389,27 @@ async function sendTrack({ api, message, event, track, guard }) {
       );
       const via = (sent && sent.via) || "unknown";
       mlog(`engine send via=${via} messageID=${(sent && sent.messageID) || "?"} verified=${Boolean(sent && sent.verified)}`);
-      // v2.9.30: verify before claiming success. A native
-      // LS sticker ack (real messageID from the task ack)
+      // Verify before claiming success. A native LS
+      // sticker ack (real messageID from the task ack)
       // is strong proof the server built the XMA, so an
       // unavailable verifier still accepts native vias.
-      // Engine fallback vias (the mixed-attachment class
-      // that rendered nothing live) always re-verify here
-      // and fall through to the split visible path when
-      // the message cannot be confirmed visible.
+      // An engine audio-fallback result re-verifies here
+      // and falls through to the command audio routes
+      // when the message cannot be confirmed visible.
       const isNativeVia = via.startsWith("music-sticker") || via.startsWith("music-media");
       if (sent && sent.verified) return sent;
       const verdict = await verifyVisible(api, event.threadID, sent && sent.messageID, "engine-send");
       if (verdict === true) return sent;
       if (verdict === null && isNativeVia) return sent;
-      mlog(`engine send not confirmed visible (via=${via}) — running split visible fallback`);
-      nativeError = new Error(`Music send via ${via} not confirmed visible`);
-      nativeError.zkErrorClass = "network";
-      nativeError.code = "ZK_NOT_VISIBLE";
+      mlog(`engine send not confirmed visible (via=${via}) — command audio routes`);
     } catch (err) {
       if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
       if (watchdogSent()) throw err;
-      mlog(`engine send FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
-      // v2.9.8: native sticker + engine fallback both failed —
-      // do not settle for a bare caption yet. Fall through to
-      // the command-level cover + preview download send below
-      // so the user still gets a playable preview; the caption
-      // reply remains the last resort inside that path.
-      nativeError = err;
+      mlog(`engine send FAIL reason=${String((err && err.message) || err).slice(0, 80)} — command audio routes`);
     }
   }
-  // Cover + preview send (engine without the music surface,
-  // or the native sticker path failed above).
-  // v2.9.2: download to temp files and send read streams —
-  // fca-nx silently drops URL-string attachments (the send
-  // "succeeds" with nothing visible), which is exactly how
-  // _music went silent on the nx engine.
-  // v2.9.30: split visible fallback — cover+caption as one
-  // single-attachment message, preview audio as its own.
-  // Mixed multi-attachment MQTT sends acked but rendered
-  // nothing live; single-attachment sends are proven.
-  const files = [];
-  let coverFile = null;
-  let previewFile = null;
-  try {
-    const downloads = [];
-    if (track.coverUrl) {
-      downloads.push(withTimeout(
-        fetchImageToTemp(track.coverUrl, { label: "Music cover", prefix: "zkmusic", timeoutMs: THUMB_TIMEOUT_MS }),
-        THUMB_TIMEOUT_MS + 2000,
-        "Music cover download"
-      ).then((r) => { coverFile = r.path || r; files.push(coverFile); }));
-    }
-    if (track.previewUrl) {
-      downloads.push(withTimeout(
-        downloadToTemp(track.previewUrl, {
-          label: "Music preview",
-          prefix: "zkmusic",
-          timeoutMs: THUMB_TIMEOUT_MS,
-          maxBytes: LIMITS.audio
-        }),
-        THUMB_TIMEOUT_MS + 2000,
-        "Music preview download"
-      ).then((r) => { previewFile = r.path || r; files.push(previewFile); }));
-    }
-    await Promise.allSettled(downloads);
-    mlog(`fallback downloads cover=${coverFile ? "ok" : "none"} preview=${previewFile ? "ok" : "none"}`);
-    if (watchdogSent()) {
-      const err = new Error("Music watchdog already replied");
-      err.zkErrorClass = "network";
-      err.code = "ZK_WATCHDOG";
-      throw err;
-    }
-    let visible = false;
-    let lastSent = null;
-    if (coverFile) {
-      lastSent = await withTimeout(
-        sendWithAttachments(message, caption, [coverFile], { cleanupDelayMs: 4000 }),
-        SEND_TIMEOUT_MS,
-        "Music cover send"
-      );
-      if (guard) guard.markReplied();
-      const verdict = await verifyVisible(api, event.threadID, lastSent && lastSent.messageID, "fallback-cover");
-      visible = verdict !== false;
-      mlog(`fallback-cover sent messageID=${(lastSent && lastSent.messageID) || "?"} visible=${visible}`);
-    }
-    if (previewFile) {
-      const audioSent = await withTimeout(
-        sendWithAttachments(message, coverFile ? "" : caption, [previewFile], { cleanupDelayMs: 4000 }),
-        SEND_TIMEOUT_MS,
-        "Music preview send"
-      );
-      if (guard) guard.markReplied();
-      const verdict = await verifyVisible(api, event.threadID, audioSent && audioSent.messageID, "fallback-audio");
-      if (verdict !== false) visible = true;
-      lastSent = audioSent;
-      mlog(`fallback-audio sent messageID=${(audioSent && audioSent.messageID) || "?"} visible=${verdict !== false}`);
-    }
-    if (visible && lastSent) return lastSent;
-    if (coverFile || previewFile) {
-      // Attachments sent but confirmed invisible — plain
-      // text is the guaranteed-visible floor.
-      mlog("fallback attachments not visible — sending caption text");
-    }
-    const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
-    if (guard) guard.markReplied();
-    return textSent;
-  } catch (err) {
-    if (err && err.code === "ZK_WATCHDOG") throw err;
-    if (watchdogSent()) throw err;
-    mlog(`fallback FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
-    if (!files.length) throw err;
-    return withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
-  } finally {
-    if (files.length) await cleanupFiles(files, 5000).catch(() => {});
-  }
+
+  return sendAudioTrack({ api, message, event, track, guard });
 }
 
 function registerListReply(messageIDs, event, tracks) {
@@ -417,31 +430,14 @@ function registerListReply(messageIDs, event, tracks) {
   }
 }
 
-// v2.9.34: the choice list carries ONE numbered cover
-// collage (zkCollage, same as Pinterest/TikTok lists)
-// instead of separate thumbnails — mixed multi-attachment
-// sends acked but rendered nothing live (v2.9.30), while a
-// single collage image is proven. If the collage cannot
-// render, zkCollage falls back to raw thumbs, then to a
-// plain text list. The reply session is registered on
-// every message the send produced (combined or split), so
-// replying to any of them with a number works.
-async function sendList({ message, event, tracks }, deps = {}) {
+// v2.9.41: the choice list is TEXT ONLY — numbered
+// names, no cover collage (pictures dropped from
+// _music). One plain message, registered for the
+// number reply.
+async function sendList({ message, event, tracks }) {
   const body = listText(tracks);
-  let preview = { files: [] };
-  try {
-    const build = deps.buildPreviewFiles || buildPreviewFiles;
-    preview = await build(
-      tracks.map((track, index) => ({ url: track.coverUrl || "", number: index + 1 })),
-      { thumbTimeoutMs: THUMB_TIMEOUT_MS, prefix: "zkmusiclist" }
-    );
-  } catch (_) {
-    preview = { files: [] };
-  }
-  const send = deps.sendBodyWithPreview || sendBodyWithPreview;
-  const { sent, messageIDs } = await send(message, body, preview.files || [], deps);
-  const ids = messageIDs && messageIDs.length ? messageIDs : (sent && sent.messageID ? [sent.messageID] : []);
-  registerListReply(ids, event, tracks);
+  const sent = await withTimeout(message.reply(body), SEND_TIMEOUT_MS, "Music list send");
+  registerListReply(sent && sent.messageID ? [sent.messageID] : [], event, tracks);
   return sent;
 }
 
@@ -449,16 +445,16 @@ module.exports = {
   config: {
     name: "music",
     aliases: ["musicsticker", "ms"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 10,
     role: 0,
     description: {
-      en: "Search a song and send it as a Messenger music sticker"
+      en: "Search a song and send its 30s preview audio fast"
     },
     category: "music",
     guide: {
-      en: "{pn} <song name>: send the best matching music sticker directly\n"
+      en: "{pn} <song name>: send the best matching song preview directly\n"
         + "{pn} -c <count> <song name>: show a list of songs to choose from"
     }
   },
@@ -467,7 +463,7 @@ module.exports = {
     en: {
       noResult: "No song found for \"%1\"",
       busy: RATE_LIMIT_TEXT,
-      choose: "Reply with the number to send the music sticker:\n%1",
+      choose: "Reply with the number to send the song:\n%1",
       invalidReply: INVALID_CHOICE_TEXT,
       error: "An error occurred: %1"
     }
@@ -507,15 +503,18 @@ module.exports = {
       }
     };
 
+    const startedAt = Date.now();
     try {
       await withReactionFeedback({ message, api, event }, async () => {
         let found;
+        const searchStartedAt = Date.now();
         try {
           found = await searchTracks(api, query, count > 0 ? count : 5, { direct: count === 0 });
         } catch (err) {
           await replyError(err);
           throw err;
         }
+        const searchMs = Date.now() - searchStartedAt;
         if (guard.fired) {
           // Watchdog already replied visibly — stop here (the
           // throw marks the ❌ reaction; no second reply goes
@@ -526,6 +525,7 @@ module.exports = {
         }
         const { tracks, source } = found;
         if (!tracks.length) {
+          mlog(`timing query="${query}" searchMs=${searchMs} sendMs=0 totalMs=${Date.now() - startedAt} via=no-result`);
           if (isRateLimited(null, found)) {
             await replyOnce(simpleBox("Music Sticker", [RATE_LIMIT_TEXT], "⏳"));
             return;
@@ -535,14 +535,17 @@ module.exports = {
           ], "🔍"));
           return;
         }
+        const sendStartedAt = Date.now();
         if (count > 0) {
           await sendList({ message, event, tracks });
           guard.markReplied();
+          mlog(`timing query="${query}" searchMs=${searchMs} sendMs=${Date.now() - sendStartedAt} totalMs=${Date.now() - startedAt} via=list`);
           return;
         }
         try {
-          await sendTrack({ api, message, event, track: tracks[0], guard });
+          const sentTrack = await sendTrack({ api, message, event, track: tracks[0], guard });
           guard.markReplied();
+          mlog(`timing query="${query}" searchMs=${searchMs} sendMs=${Date.now() - sendStartedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
         } catch (err) {
           await replyError(err);
           throw err;
@@ -583,11 +586,13 @@ module.exports = {
     }
     // v2.9.2: same visible-reply watchdog as onStart.
     const guard = createReplyGuard(message);
+    const startedAt = Date.now();
     try {
       await withReactionFeedback({ message, api, event }, async () => {
         try {
-          await sendTrack({ api, message, event, track: tracks[choice - 1], guard });
+          const sentTrack = await sendTrack({ api, message, event, track: tracks[choice - 1], guard });
           guard.markReplied();
+          mlog(`timing query="reply:${choice}" searchMs=0 sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
         } catch (err) {
           if (!guard.fired) {
             await withTimeout(message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send")
@@ -633,9 +638,9 @@ module.exports = {
 
   // Exported for tests
   _test: {
-    parseArgs, formatDuration, trackLine, trackCaption, listBox, listText, errorHint, searchTracks, sendTrack, sendList, registerListReply,
-    withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, createReplyGuard,
-    catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE, isRateLimited, trackDurationMs,
+    parseArgs, formatDuration, trackLine, trackCaption, listBox, listText, errorHint, searchTracks, sendTrack, sendAudioTrack, sendList, registerListReply,
+    withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, VERIFY_TIMEOUT_MS, createReplyGuard,
+    catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE, isRateLimited, trackDurationMs, hasNativeIds,
     RATE_LIMIT_TEXT, INVALID_CHOICE_TEXT,
     setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }
   }

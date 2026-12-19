@@ -142,7 +142,7 @@ test("LS sticker hard-reject falls to media re-share task", async () => {
   assert.equal(JSON.parse(calls[1].tasks[0].payload).send_type, 3);
 });
 
-test("LS ack timeout skips further native attempts and sends cover + preview", async () => {
+test("LS ack timeout skips further native attempts and sends audio only", async () => {
   const lsTask = async () => {
     throw { error: "Lightspeed task ack timed out." };
   };
@@ -156,16 +156,15 @@ test("LS ack timeout skips further native attempts and sends cover + preview", a
   const music = musicEngine.createMusic(fakeSession(), null, null, sender, { lsTask });
   const result = await music.sendMusicSticker(FB_TRACK, "t1");
   assert.equal(result.via, "fallback");
-  // v2.9.30: split sends — cover+caption, then preview audio.
-  assert.equal(sent.length, 2, "no sender-sticker retry after an LS timeout");
-  assert.equal(sent[0].form.attachment, "https://img.example/c.jpg");
-  assert.match(sent[0].form.body, /Tumi Robe Nirobe/);
-  assert.match(sent[0].form.body, /Rabindra Sangeet/);
-  assert.match(sent[0].form.body, /▶️ preview/);
-  assert.equal(sent[1].form.attachment, "https://audio.example/p.m4a");
+  // v2.9.41: audio-only fallback — one preview send with
+  // the one-line caption, no cover, no sender-sticker
+  // retry after an LS timeout.
+  assert.equal(sent.length, 1, "no sender-sticker retry after an LS timeout");
+  assert.equal(sent[0].form.attachment, "https://audio.example/p.m4a");
+  assert.equal(sent[0].form.body, "🎵 Tumi Robe Nirobe - Rabindra Sangeet");
 });
 
-test("LS hard failures fall to sender sticker, then to cover + preview", async () => {
+test("LS hard failures fall to sender sticker, then to audio only", async () => {
   const lsTask = async () => {
     throw { error: "MQTT not connected." };
   };
@@ -181,8 +180,10 @@ test("LS hard failures fall to sender sticker, then to cover + preview", async (
   const result = await music.sendMusicSticker(FB_TRACK, "t1");
   assert.equal(result.via, "fallback");
   assert.equal(sent[0].form.sticker, "987654321");
-  assert.equal(sent[1].form.attachment, "https://img.example/c.jpg");
-  assert.equal(sent[2].form.attachment, "https://audio.example/p.m4a");
+  // v2.9.41: audio-only fallback — no cover send.
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].form.attachment, "https://audio.example/p.m4a");
+  assert.equal(sent[1].form.body, "🎵 Tumi Robe Nirobe - Rabindra Sangeet");
 });
 
 test("fallback attachment failure degrades to caption-only, never silence", async () => {
@@ -194,15 +195,23 @@ test("fallback attachment failure degrades to caption-only, never silence", asyn
       return { messageID: "fb4", threadID };
     }
   };
-  const music = musicEngine.createMusic(fakeSession(), null, null, sender, {});
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
+  });
+  const music = musicEngine.createMusic(fakeSession(), null, null, sender, { fetchImpl });
   const result = await music.sendMusicSticker(
     { title: "Song", artist: "Singer", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
     "t1"
   );
   assert.equal(result.via, "fallback-text");
-  // v2.9.30: cover send, audio send, then caption text.
-  assert.match(sent[2].form.body, /Song/);
-  assert.match(sent[2].form.body, /▶️ preview/);
+  // v2.9.41: audio URL route, streamed alternate route,
+  // URL retry — all rejected — then the caption floor.
+  assert.equal(sent.length, 4);
+  assert.equal(sent[3].form.body, "🎵 Song - Singer");
+  assert.equal(sent[3].form.attachment, undefined);
 });
 
 test("native auth failure is authoritative (no fallback masking)", async () => {
@@ -363,43 +372,43 @@ test("nx adapter: sendMusicSticker uses lsTask native sticker task", async () =>
   assert.equal(captured.length, 0, "no fallback send after native success");
 });
 
-test("nx adapter: lsTask failure falls back to cover+preview streams with preview caption", async () => {
+test("nx adapter: lsTask failure falls back to one audio stream with one-line caption", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   api.lsTask = async () => {
     throw { error: "Lightspeed task ack timed out." };
   };
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "image/jpeg") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "nx");
   const result = await api.sendMusicSticker(FB_TRACK, "t1", { replyToMessage: "e1" });
   assert.equal(result.via, "fallback");
-  // v2.9.30: split sends — cover+caption, then preview audio.
-  assert.equal(captured.length, 2);
-  for (const form of captured) {
-    const att = form.attachment;
-    assert.ok(att && typeof att.pipe === "function", "fallback attachments are single streams");
-    await drainStream(att);
-  }
-  assert.match(String(captured[0].body), /Tumi Robe Nirobe/);
-  assert.match(String(captured[0].body), /▶️ preview/);
+  // v2.9.41: audio-only fallback — a single preview
+  // stream, no cover send.
+  assert.equal(captured.length, 1);
+  const att = captured[0].attachment;
+  assert.ok(att && typeof att.pipe === "function", "fallback attachment is a single stream");
+  await drainStream(att);
+  assert.equal(String(captured[0].body), "🎵 Tumi Robe Nirobe - Rabindra Sangeet");
 });
 
 // ---------- command level ----------
 
-test("music command: native failure downloads BOTH cover and preview with preview caption", async () => {
+test("music command: iTunes track streams ONLY the preview audio (no cover fetch, no sticker call)", async () => {
   const originalFetch = globalThis.fetch;
+  const fetchedUrls = [];
   globalThis.fetch = async (url) => {
-    const isAudio = String(url).includes("preview");
+    fetchedUrls.push(String(url));
     return {
       ok: true,
       status: 200,
-      headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? (isAudio ? "audio/mp4" : "image/jpeg") : null) },
-      arrayBuffer: async () => Buffer.from(isAudio ? "preview-audio" : "cover-jpeg")
+      headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "audio/mp4" : null) },
+      arrayBuffer: async () => Buffer.from("preview-audio")
     };
   };
   try {
     const captured = [];
     const reactions = [];
     const message = mockMessage(captured, reactions);
+    let stickerCalls = 0;
     const api = {
       searchMusic: async () => ({
         tracks: [{
@@ -412,26 +421,18 @@ test("music command: native failure downloads BOTH cover and preview with previe
         }],
         source: "itunes"
       }),
-      sendMusicSticker: async () => {
-        const err = new Error("native sticker rejected");
-        err.zkErrorClass = "network";
-        throw err;
-      }
+      sendMusicSticker: async () => { stickerCalls += 1; return { messageID: "x" }; }
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-    // v2.9.30: split sends — cover+caption, then preview audio.
-    assert.equal(captured.length, 2);
-    const bodies = [];
-    for (const form of captured) {
-      const att = form.attachment;
-      assert.ok(att && typeof att.pipe === "function", "single stream attachment per message");
-      bodies.push((await drainStream(att)).toString());
-    }
-    assert.ok(bodies.includes("cover-jpeg"), "cover bytes sent");
-    assert.ok(bodies.includes("preview-audio"), "preview audio bytes sent");
-    assert.match(String(captured[0].body), /Mehbooba/);
-    assert.match(String(captured[0].body), /Singer/);
-    assert.match(String(captured[0].body), /▶️ preview/);
+    // v2.9.41: no native ids -> straight to streamed
+    // audio; the cover is never fetched or sent.
+    assert.equal(stickerCalls, 0, "native sticker not attempted without native ids");
+    assert.equal(captured.length, 1);
+    const att = captured[0].attachment;
+    assert.ok(att && typeof att.pipe === "function", "audio sent as a stream");
+    assert.equal((await drainStream(att)).toString(), "preview-audio");
+    assert.equal(String(captured[0].body), "🎵 Mehbooba - Singer");
+    assert.ok(!fetchedUrls.some((u) => u.includes("cover.jpg")), "cover URL never fetched");
     assert.deepEqual(reactions, ["⏳", "✅"]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -457,10 +458,7 @@ test("music command: total failure ends in the English error box", async () => {
   assert.deepEqual(reactions, ["⏳", "❌"]);
 });
 
-test("trackCaption carries title, artist, duration and preview line", () => {
+test("trackCaption is the one-line audio caption", () => {
   const caption = musicCmd._test.trackCaption(FB_TRACK);
-  assert.match(caption, /Tumi Robe Nirobe/);
-  assert.match(caption, /Rabindra Sangeet/);
-  assert.match(caption, /3:34/);
-  assert.match(caption, /▶️ preview/);
+  assert.equal(caption, "🎵 Tumi Robe Nirobe - Rabindra Sangeet");
 });
