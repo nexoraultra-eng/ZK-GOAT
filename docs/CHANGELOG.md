@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.51 — GoatStore search/details branch-block restyle (2026-12-19)
+
+- **Why:** ZK Zihad's 15:36 +06 screenshots: he likes the reference store's search list (each result a branch block with ID/Type/Author/Version/Category/Upload, ending in a reply-to-install hint) and asked for ours in that style but simple and original; the details view was a dense field dump and needed the same neat treatment.
+- **Search (`scripts/cmds/goatstore.js`):** results render as branch blocks under `╭─「 Search: <query> 」` — `├─ N. <name>` then ID, Type (G-Bot/Mirai/Event), Author, Version, Category, and Upload (`Fri Nov 27 2026`, omitted when absent). Footer keeps the number-for-details hint with page/total (and `reply "next" for more` only when more pages exist), closing with `╰─ Reply "in <id>" to install (admin)`. Reply-number → details and reply `in <id>` → install (admin) are unchanged.
+- **Details:** one short branch block — name, ID, Type, Author, Version, Category, Aliases (when present), About (one line), Upload — closing with `╰─ Reply "in" to install (admin)`. Likes/Views/Installs, Framework, raw-link, and install-command lines are dropped; install is via reply `in` or `_goatstore install <id>`.
+- **Tests:** new `tests/zk-goatstore-v2951.test.js` (search branch shape + G-Bot/Mirai/Event types, date format/omission, paging footer, exact details render, clean local-entry details). Details expectations updated in `zk-goatstore-v2943`/`zk-goatstore-v2945`. Full suite green; `node --check` clean.
+- **Live test:** `!goatstore uptime` → branch-block list; reply a number → short details; reply `in <id>` as admin → install.
+
 ## v2.9.50 — GoatStore home simplification (2026-12-19)
 
 - **Why:** ZK Zihad's 15:22 +06 screenshot marked the long `_goatstore` home (categories + featured + usage) and asked for only the red-marked usage block + total.

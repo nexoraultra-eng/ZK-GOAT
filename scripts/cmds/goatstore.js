@@ -89,39 +89,55 @@ function formatHome(entries, cloud = {}) {
   ].join("\n");
 }
 
-function formatSearch(result, title) {
-  const offset = (result.page - 1) * result.pageSize;
-  const lines = result.results.map((e, i) => entryLine(e, i, offset));
-  lines.push(`Page ${result.page}/${result.pages} • ${result.total} found`);
-  lines.push(`Reply a number for details, "in <id>" to install (admin)${result.page < result.pages ? ", or next for more" : ""}.`);
-  if (result.source === "local-fallback") lines.push("Cloud store unreachable — showing local store.");
-  return zkBox({
-    title: title || (result.query ? `Search: ${result.query}` : TITLE),
-    sections: [{ lines }]
-  });
+function typeLabel(entry) {
+  if (entry.kind === "event") return "Event";
+  return entry.framework === "mirai" ? "Mirai" : "G-Bot";
 }
 
-function formatDetails(entry, deps = {}) {
-  const url = store.resolveRawUrl(entry, deps) || entry.url || "";
-  const lines = [
-    `Name: ${entry.displayName || entry.name}`,
-    `Author: ${entry.author}`,
-    `Version: ${entry.version}`,
-    `Category: ${entry.category}`,
-    `Type: ${entry.kind === "event" ? "event" : "command"}`
-  ];
-  if (entry.id) lines.push(`ID: ${entry.id}`);
-  if (entry.framework) lines.push(`Framework: ${entry.framework}`);
-  if (entry.aliases.length) lines.push(`Aliases: ${entry.aliases.join(", ")}`);
-  if (entry.desc) lines.push(`About: ${entry.desc}`);
-  if (entry.likes || entry.views || entry.installs) {
-    lines.push(`Likes: ${entry.likes} • Views: ${entry.views} • Installs: ${entry.installs}`);
-  }
-  if (entry.uploadDate) lines.push(`Upload: ${new Date(entry.uploadDate).toDateString()}`);
-  lines.push(url ? `Raw link: ${url}` : "Raw link: pending");
-  lines.push(`Install: _goatstore install ${entry.id || entry.name} (bot admin)`);
-  lines.push(`Reply "in" to install (bot admin).`);
-  return zkBox({ title: TITLE, sections: [{ lines }] });
+function uploadDateText(entry) {
+  if (!entry.uploadDate) return "";
+  const d = new Date(entry.uploadDate);
+  return Number.isNaN(d.getTime()) ? "" : d.toDateString();
+}
+
+// One branch block per store file: name on the branch,
+// then ID / Type / Author / Version / Category / Upload.
+function branchBlock(entry, number) {
+  const lines = [`├─ ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
+  if (entry.id) lines.push(`│ ID: ${entry.id}`);
+  lines.push(`│ Type: ${typeLabel(entry)}`);
+  lines.push(`│ Author: ${entry.author}`);
+  lines.push(`│ Version: ${entry.version}`);
+  lines.push(`│ Category: ${entry.category}`);
+  const upload = uploadDateText(entry);
+  if (upload) lines.push(`│ Upload: ${upload}`);
+  return lines;
+}
+
+function formatSearch(result, title) {
+  const offset = (result.page - 1) * result.pageSize;
+  const head = title || (result.query ? `Search: ${result.query}` : TITLE);
+  const lines = [`╭─「 ${head} 」`];
+  result.results.forEach((e, i) => lines.push(...branchBlock(e, offset + i + 1)));
+  if (result.source === "local-fallback") lines.push("│ Cloud store unreachable — showing local store.");
+  lines.push(`│ Reply a number for details • Page ${result.page}/${result.pages} • ${result.total} found${result.page < result.pages ? ` • reply "next" for more` : ""}`);
+  lines.push(`╰─ Reply "in <id>" to install (admin)`);
+  return lines.join("\n");
+}
+
+function formatDetails(entry) {
+  const lines = [`╭─「 ${TITLE} 」`, `├─ ${entry.displayName || entry.name}`];
+  if (entry.id) lines.push(`│ ID: ${entry.id}`);
+  lines.push(`│ Type: ${typeLabel(entry)}`);
+  lines.push(`│ Author: ${entry.author}`);
+  lines.push(`│ Version: ${entry.version}`);
+  lines.push(`│ Category: ${entry.category}`);
+  if (entry.aliases.length) lines.push(`│ Aliases: ${entry.aliases.join(", ")}`);
+  if (entry.desc) lines.push(`│ About: ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
+  const upload = uploadDateText(entry);
+  if (upload) lines.push(`│ Upload: ${upload}`);
+  lines.push(`╰─ Reply "in" to install (admin)`);
+  return lines.join("\n");
 }
 
 function formatInstalled(registry) {
