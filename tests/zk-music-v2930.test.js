@@ -97,7 +97,10 @@ test("engine: native ack verified visible ends the chain (no fallback)", async (
   });
   const result = await music.sendMusicSticker(FB_TRACK, "t1", { replyToMessage: "e1" });
   assert.equal(result.via, "music-sticker-ls");
-  assert.equal(result.verified, true);
+  // v2.9.46 send-first-verify-later: ack returns at
+  // once (verified null); the async verify settles true.
+  assert.equal(result.verified, null);
+  assert.equal(await result.pendingVerify, true);
   assert.ok(logs.some((l) => l.includes("[ZK Music] send start")), "stage logging present");
   assert.ok(logs.some((l) => l.includes("verify=visible")), "verify logging present");
 });
@@ -126,12 +129,21 @@ test("engine: native ack NOT visible falls through to audio-only fallback", asyn
     log: (line) => logs.push(line)
   });
   const result = await music.sendMusicSticker(FB_TRACK, "t1", { replyToMessage: "e1" });
+  // v2.9.46: first native ack returns immediately;
+  // the async invisible verdict walks the chain:
+  // second native shape -> sender sticker -> audio.
+  assert.equal(result.via, "music-sticker-ls");
+  let settled = result;
+  while (settled && settled.pendingVerify) {
+    const next = await settled.pendingVerify;
+    if (!next || typeof next !== "object") break;
+    settled = next;
+  }
   assert.equal(lsCalls, 2, "both native shapes attempted after verify failure");
-  assert.equal(result.via, "fallback");
-  assert.equal(result.verified, true);
+  assert.equal(settled.via, "fallback");
   // v2.9.41: audio-only fallback — a single preview
   // part, no cover send.
-  assert.equal(result.parts.length, 1, "audio sent as the only fallback part");
+  assert.equal(settled.parts.length, 1, "audio sent as the only fallback part");
   const fallbackForms = sent.filter((s) => !s.form.sticker);
   assert.equal(fallbackForms.length, 1);
   assert.equal(fallbackForms[0].form.attachment, "https://audio.example/p.m4a");
@@ -154,7 +166,10 @@ test("engine: verify unavailable trusts the native ack (no duplicate fallback)",
   });
   const result = await music.sendMusicSticker(FB_TRACK, "t1");
   assert.equal(result.via, "music-sticker-ls");
-  assert.equal(result.verified, false);
+  // v2.9.46: unavailable async verify trusts the ack
+  // (pendingVerify settles null, no resend runs).
+  assert.equal(result.verified, null);
+  assert.equal(await result.pendingVerify, null);
 });
 
 test("engine: fallback parts confirmed invisible still return parts for command floor", async () => {
@@ -181,11 +196,17 @@ test("engine: fallback parts confirmed invisible still return parts for command 
     "t1"
   );
   assert.equal(result.via, "fallback");
-  assert.equal(result.verified, false);
-  // v2.9.41: route A (URL) invisible -> route B
-  // (streamed alternate) invisible -> parts reported.
-  assert.equal(sent.length, 2);
-  assert.equal(result.parts.length, 2);
+  assert.equal(result.verified, null, "ack returns before verify (v2.9.46)");
+  // v2.9.46: async invisible verdicts walk route A ->
+  // route B -> caption floor; parts accumulate.
+  let settled = result;
+  while (settled && settled.pendingVerify) {
+    const next = await settled.pendingVerify;
+    if (!next || typeof next !== "object") break;
+    settled = next;
+  }
+  assert.equal(sent.length, 3, "route A, route B, caption floor");
+  assert.equal(settled.parts.length, 2);
   assert.equal(sent[0].form.attachment, "https://audio.example/p.m4a");
   assert.ok(sent[1].form.attachment && typeof sent[1].form.attachment.pipe === "function", "alternate route sends a stream");
 });
@@ -253,7 +274,9 @@ test("command: native ack with verify unavailable is accepted (no duplicate)", a
       tracks: [{ id: "9", fbMusicId: "987654321", title: "Song", artist: "Singer" }],
       source: "facebook"
     }),
-    sendMusicSticker: async () => ({ messageID: "mid.6", via: "music-media-ls", verified: false }),
+    // v2.9.46: engine returns on ack with verified
+    // null + async verify pending — command accepts.
+    sendMusicSticker: async () => ({ messageID: "mid.6", via: "music-media-ls", verified: null }),
     zkVerifySent: async () => null
   };
   await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
@@ -284,8 +307,11 @@ test("command: audio routes confirmed invisible end in caption text, never silen
       zkVerifySent: async () => false
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-    // v2.9.41: streamed route invisible -> temp-file
-    // alternate route invisible -> caption text floor.
+    // v2.9.46: resends are async — wait for the chain
+    // (stream invisible -> file invisible -> caption).
+    for (let i = 0; i < 100 && captured.length < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     assert.equal(stickerCalls, 0, "no native attempt without native ids");
     assert.equal(captured.length, 3, "stream audio, file audio, then caption text floor");
     assert.equal(String(captured[2]), "🎵 Mehbooba - Singer");

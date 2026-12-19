@@ -35,6 +35,18 @@
  * fb-chat-api/ can be shared. account.txt, *.session.json,
  * config.json and .env are hard-blocked, tmp/ is blocked,
  * and cookie-shaped content (fbstate JSON) is refused.
+ *
+ * v2.9.46 self-hosting: every public paste service
+ * failed live from the Singapore host (paste.rs 400,
+ * ix.io no URL, sprunge 404, hastebin 401, 0x0.st
+ * fetch failed), so raw files are now served by the
+ * bot's own HTTP server (bot/healthServer.js route
+ * GET /raw/<relPath>, text/plain, same allowlist +
+ * blocklist). _raw returns the deterministic
+ * self-hosted link instantly — no upload. The paste
+ * chain below remains only as a fallback when no
+ * public base URL is known (ZK_RAW_BASE_URL env, else
+ * Render's RENDER_EXTERNAL_URL).
  */
 
 const fs = require("node:fs");
@@ -125,6 +137,47 @@ function resolveFile(input, deps = {}) {
     }
   }
   return null;
+}
+
+// ---------- self-hosted raw links (v2.9.46) ----------
+
+function selfHostBase(deps = {}) {
+  for (const candidate of [deps.rawBaseUrl, process.env.ZK_RAW_BASE_URL, process.env.RENDER_EXTERNAL_URL]) {
+    const clean = String(candidate || "").trim().replace(/\/+$/, "");
+    if (/^https?:\/\//.test(clean)) return clean;
+  }
+  return "";
+}
+
+function selfHostUrl(relPath, deps = {}) {
+  const base = selfHostBase(deps);
+  if (!base) return "";
+  const encoded = String(relPath || "").split("/").map(encodeURIComponent).join("/");
+  return `${base}/raw/${encoded}`;
+}
+
+// Serve one allowlisted file for the health server's
+// GET /raw/<relPath> route. Accepts a relPath
+// ("scripts/cmds/music.js") or a bare name ("music.js"
+// / "music"). Returns { status, body, name } — 404 for
+// anything blocked, missing, oversized or secret-shaped
+// (the route never reveals which).
+function serveRawFile(input, deps = {}) {
+  const rootDir = deps.rootDir || ROOT;
+  const text = normalizeInput(String(input || "").replace(/^raw\//, ""));
+  if (!text) return { status: 404, body: "Not Found\n", name: "" };
+  const hit = text.includes("/") ? checkCandidate(rootDir, text) : resolveFile(text, deps);
+  if (!hit) return { status: 404, body: "Not Found\n", name: "" };
+  let content;
+  try {
+    content = fs.readFileSync(hit.abs, "utf8");
+  } catch {
+    return { status: 404, body: "Not Found\n", name: "" };
+  }
+  if (Buffer.byteLength(content, "utf8") > MAX_BYTES || looksLikeSecrets(content)) {
+    return { status: 404, body: "Not Found\n", name: "" };
+  }
+  return { status: 200, body: content, name: hit.name, relPath: hit.relPath };
 }
 
 // In-memory cache layer, keyed by store path + relPath +
@@ -437,6 +490,32 @@ async function getRawLink(input, deps = {}) {
   }
 
   const hash = crypto.createHash("sha256").update(content).digest("hex");
+  // v2.9.46: self-hosted link first — deterministic,
+  // instant, no upload (every paste service failed
+  // live from Singapore). The entry is still recorded
+  // so _store lists it; the link itself never changes
+  // for a given file path.
+  const selfUrl = selfHostUrl(hit.relPath, deps);
+  if (selfUrl) {
+    const store = loadStore(deps);
+    const cached = store.entries[hit.relPath];
+    const already = Boolean(cached && cached.hash === hash && cached.url === selfUrl);
+    if (!already) {
+      const entry = {
+        name: hit.name,
+        relPath: hit.relPath,
+        hash,
+        url: selfUrl,
+        service: "self",
+        updatedAt: new Date().toISOString()
+      };
+      rememberEntry(deps, entry);
+      store.entries[hit.relPath] = entry;
+      saveStore(store, deps);
+    }
+    console.log(`[ZK Raw] self-hosted file=${hit.name} cached=${already}`);
+    return { name: hit.name, relPath: hit.relPath, url: selfUrl, service: "self", cached: already };
+  }
   // Memory layer first: same instance + unchanged file
   // must hit even if the file cache write was lost.
   const memoryHit = recallEntry(deps, hit.relPath, hash);
@@ -476,6 +555,9 @@ async function getRawLink(input, deps = {}) {
 
 module.exports = {
   resolveFile,
+  serveRawFile,
+  selfHostBase,
+  selfHostUrl,
   getRawLink,
   uploadRaw,
   listEntries,

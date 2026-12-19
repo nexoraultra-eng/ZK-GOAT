@@ -230,7 +230,8 @@ test("sendMusicSticker native LS uses media id first and reports music-sticker-l
     "t1"
   );
   assert.equal(result.via, "music-sticker-ls");
-  assert.equal(result.verified, true);
+  assert.equal(result.verified, null, "ack first (v2.9.46)");
+  assert.equal(await result.pendingVerify, true);
   assert.equal(sentPayloads.length, 1);
   assert.equal(sentPayloads[0].sticker_id, "99001");
 });
@@ -259,6 +260,9 @@ test("sendMusicSticker falls to audio-id sticker when media-id send is not visib
     "t1"
   );
   assert.equal(result.via, "music-sticker-ls");
+  // v2.9.46: async invisible verdict resends shape 2.
+  let settled = await result.pendingVerify;
+  while (settled && settled.pendingVerify) settled = await settled.pendingVerify;
   assert.equal(sentPayloads.length, 2);
   assert.equal(sentPayloads[0].sticker_id, "99001");
   assert.equal(sentPayloads[1].sticker_id, "88001");

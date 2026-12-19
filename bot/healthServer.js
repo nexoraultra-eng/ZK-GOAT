@@ -148,6 +148,28 @@ function handleHealthRequest(req, res, state) {
 		return sendJson(res, 200, uptimePayload());
 	}
 
+	if (pathname.startsWith("/raw/")) {
+		// v2.9.46: self-hosted raw file links. The raw
+		// store core enforces the same allowlist +
+		// blocklist as _raw (scripts/, fb-chat-api/ code
+		// files only; account/config/session/.env never
+		// served). Plain text so Messenger's in-app
+		// browser shows the file directly.
+		try {
+			const rawStore = require("../scripts/cmds/assets/zkRawStore.js");
+			const served = rawStore.serveRawFile(pathname.slice("/raw/".length));
+			if (served.status !== 200) return sendText(res, 404, "Not Found\n");
+			res.writeHead(200, {
+				"Content-Type": "text/plain; charset=utf-8",
+				"Content-Length": Buffer.byteLength(served.body),
+				"Cache-Control": "public, max-age=60"
+			});
+			return res.end(req.method === "HEAD" ? undefined : served.body);
+		} catch (_) {
+			return sendText(res, 404, "Not Found\n");
+		}
+	}
+
 	if (pathname === "/favicon.ico") {
 		res.writeHead(204);
 		return res.end();

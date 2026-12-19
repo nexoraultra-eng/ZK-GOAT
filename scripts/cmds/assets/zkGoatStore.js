@@ -1203,21 +1203,40 @@ async function publishCommand(name, deps = {}) {
     err.reasons = scan.reasons;
     throw err;
   }
-  const rawStore = deps.rawStoreImpl || require("./zkRawStore.js");
-  const raw = await rawStore.getRawLink(key, deps.rawDeps || deps);
+  // v2.9.46: publish prefers the cloud store upload;
+  // when the cloud is unavailable the self-hosted raw
+  // link (bot's own /raw route) is used instead.
+  let publishUrl = "";
+  let cloudId = "";
+  if (cloudEnabled(deps)) {
+    try {
+      const uploaded = await uploadCloudFile(key, { kind: "command" }, deps);
+      if (uploaded && uploaded.url) {
+        publishUrl = uploaded.url;
+        cloudId = uploaded.id || "";
+      }
+    } catch (err) {
+      console.log(`[ZK GoatStore] publish cloud upload failed name=${key} reason=${String((err && err.message) || err).slice(0, 80)} — self-hosted link fallback`);
+    }
+  }
+  if (!publishUrl) {
+    const rawStore = deps.rawStoreImpl || require("./zkRawStore.js");
+    const raw = await rawStore.getRawLink(key, deps.rawDeps || deps);
+    publishUrl = raw.url;
+  }
   const entry = {
-    id: "",
+    id: cloudId,
     name: scan.config.name,
     author: scan.config.author,
     version: scan.config.version,
     category: scan.config.category,
     desc: scan.config.desc,
     aliases: scan.config.aliases,
-    url: raw.url,
+    url: publishUrl,
     kind: "command",
     framework: "goat",
     featured: false,
-    source: "published"
+    source: cloudId ? "cloud" : "published"
   };
   const local = loadLocalIndex(deps);
   const idx = local.findIndex((e) => e.name === entry.name);

@@ -1,6 +1,13 @@
 // ============================================
 //  MUSIC.JS — fast 30s preview audio search/send
 //  Author : ZK Zihad
+//  v2.9.46 speed round 2 (ZK Zihad: "aro speed Koro
+//  1sec,2sec"): send-first-verify-later — the ack
+//  returns immediately and the fetch-back verify runs
+//  async, resending only on confirmed-invisible.
+//  Engine search: iTunes 1.2s cap + keep-alive +
+//  250ms native grace + 30min cache. Timing logs
+//  carry searchMs/streamMs/uploadMs/totalMs.
 //  v2.9.41 speed round (ZK Zihad: "picture bad deo
 //  shudu audio 30sec ... speed diye Hobe 3 sec"):
 //  _music sends ONLY the 30s preview audio with a
@@ -27,10 +34,15 @@ const MAX_LIST = 10;
 // search budget is 2.6s; the command cap adds slack
 // for the catalog merge. Each send stage is capped so
 // stacked waits stay inside the watchdog.
-const SEARCH_TIMEOUT_MS = 3500;
-const SEND_TIMEOUT_MS = 8000;
-const AUDIO_STREAM_TIMEOUT_MS = 10000;
-const AUDIO_DOWNLOAD_TIMEOUT_MS = 5000;
+// v2.9.46 speed round 2 (1-2s target): engine search
+// budget is 1.6s (iTunes cap 1.2s, native grace
+// 250ms, 30min cache); sends return on ack and the
+// fetch-back verify runs async (send-first-verify-
+// later), so caps only bound search + upload.
+const SEARCH_TIMEOUT_MS = 2000;
+const SEND_TIMEOUT_MS = 6000;
+const AUDIO_STREAM_TIMEOUT_MS = 4000;
+const AUDIO_DOWNLOAD_TIMEOUT_MS = 4000;
 const VERIFY_TIMEOUT_MS = 800;
 // v2.9.2: visible-reply watchdog — if no visible reply
 // has landed within WATCHDOG_MS of the command
@@ -40,7 +52,7 @@ const VERIFY_TIMEOUT_MS = 800;
 // 15s (worst bounded path: search 2.6s + native 2.5s
 // + verify 0.8s + stream send ~2s + verify 0.8s +
 // alternate route ~2s + verify 0.8s ≈ 11.5s).
-const WATCHDOG_MS = 15000;
+const WATCHDOG_MS = 10000;
 const ERROR_SEND_TIMEOUT_MS = 10000;
 let watchdogMsOverride = null;
 function currentWatchdogMs() {
@@ -289,73 +301,105 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
     mlog("audio skip reason=no-preview — caption floor");
     const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
     if (guard) guard.markReplied();
-    return { ...textSent, via: "caption-text" };
+    return { ...textSent, via: "caption-text", streamMs: 0, uploadMs: 0 };
   }
 
-  // Route A: streamed upload.
+  const captionFloor = async () => {
+    const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
+    if (guard) guard.markReplied();
+    return { ...textSent, via: "caption-text" };
+  };
+
+  // v2.9.46 send-first-verify-later: the ack returns
+  // to the user immediately; the fetch-back verify
+  // runs in the background and only a
+  // confirmed-invisible verdict resends via the
+  // alternate route (then the caption floor).
+  // User-perceived latency = search + stream headers
+  // + upload, never the verify.
+  const scheduleVerify = (messageID, stage, onInvisible) => {
+    const p = (async () => {
+      const verdict = await verifyVisible(api, event.threadID, messageID, stage);
+      if (verdict === false) {
+        mlog(`${stage} async resend start`);
+        return onInvisible();
+      }
+      return verdict;
+    })().catch((err) => {
+      mlog(`${stage} async verify FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
+      return null;
+    });
+    return p;
+  };
+
+  const routeB = async () => {
+    const files = [];
+    try {
+      const downloaded = await withTimeout(
+        downloadToTemp(track.previewUrl, {
+          label: "Music preview",
+          prefix: "zkmusic",
+          timeoutMs: AUDIO_DOWNLOAD_TIMEOUT_MS,
+          maxBytes: LIMITS.audio
+        }),
+        AUDIO_DOWNLOAD_TIMEOUT_MS + 2000,
+        "Music preview download"
+      );
+      const previewFile = downloaded.path || downloaded;
+      files.push(previewFile);
+      throwIfWatchdog();
+      const uploadStartedAt = Date.now();
+      const sent = await withTimeout(
+        sendWithAttachments(message, caption, [previewFile], { cleanupDelayMs: 4000 }),
+        SEND_TIMEOUT_MS,
+        "Music audio send"
+      );
+      const uploadMs = Date.now() - uploadStartedAt;
+      if (guard) guard.markReplied();
+      mlog(`audio-file sent messageID=${(sent && sent.messageID) || "?"} uploadMs=${uploadMs}`);
+      const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-file", captionFloor);
+      return { ...sent, via: "audio-file", uploadMs, pendingVerify };
+    } catch (err) {
+      if (err && err.code === "ZK_WATCHDOG") throw err;
+      if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
+      throwIfWatchdog();
+      mlog(`audio-file FAIL reason=${String((err && err.message) || err).slice(0, 80)} — caption floor`);
+      return captionFloor();
+    } finally {
+      if (files.length) await cleanupFiles(files, 5000).catch(() => {});
+    }
+  };
+
+  // Route A: streamed upload. Headers land, upload
+  // starts, ack returns — verify happens after.
   try {
+    const streamStartedAt = Date.now();
     const { stream } = await fetchStream(track.previewUrl, {
       label: "Music preview",
       timeoutMs: AUDIO_STREAM_TIMEOUT_MS,
       maxBytes: LIMITS.audio,
       filenamePrefix: "zk-music-preview"
     });
+    const streamMs = Date.now() - streamStartedAt;
     throwIfWatchdog();
+    const uploadStartedAt = Date.now();
     const sent = await withTimeout(
       message.reply({ body: caption, attachment: stream }),
       SEND_TIMEOUT_MS,
       "Music audio send"
     );
+    const uploadMs = Date.now() - uploadStartedAt;
     if (guard) guard.markReplied();
-    const verdict = await verifyVisible(api, event.threadID, sent && sent.messageID, "audio-stream");
-    mlog(`audio-stream sent messageID=${(sent && sent.messageID) || "?"} visible=${verdict !== false}`);
-    if (verdict !== false) return { ...sent, via: "audio-stream" };
-    mlog("audio-stream not visible — alternate route");
+    mlog(`audio-stream sent messageID=${(sent && sent.messageID) || "?"} streamMs=${streamMs} uploadMs=${uploadMs}`);
+    const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-stream", routeB);
+    return { ...sent, via: "audio-stream", streamMs, uploadMs, pendingVerify };
   } catch (err) {
     if (err && err.code === "ZK_WATCHDOG") throw err;
     if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
     throwIfWatchdog();
     mlog(`audio-stream FAIL reason=${String((err && err.message) || err).slice(0, 80)} — alternate route`);
+    return routeB();
   }
-
-  // Route B: temp-file download + file-stream send.
-  const files = [];
-  try {
-    const downloaded = await withTimeout(
-      downloadToTemp(track.previewUrl, {
-        label: "Music preview",
-        prefix: "zkmusic",
-        timeoutMs: AUDIO_DOWNLOAD_TIMEOUT_MS,
-        maxBytes: LIMITS.audio
-      }),
-      AUDIO_DOWNLOAD_TIMEOUT_MS + 2000,
-      "Music preview download"
-    );
-    const previewFile = downloaded.path || downloaded;
-    files.push(previewFile);
-    throwIfWatchdog();
-    const sent = await withTimeout(
-      sendWithAttachments(message, caption, [previewFile], { cleanupDelayMs: 4000 }),
-      SEND_TIMEOUT_MS,
-      "Music audio send"
-    );
-    if (guard) guard.markReplied();
-    const verdict = await verifyVisible(api, event.threadID, sent && sent.messageID, "audio-file");
-    mlog(`audio-file sent messageID=${(sent && sent.messageID) || "?"} visible=${verdict !== false}`);
-    if (verdict !== false) return { ...sent, via: "audio-file" };
-    mlog("audio-file not visible — caption floor");
-  } catch (err) {
-    if (err && err.code === "ZK_WATCHDOG") throw err;
-    if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
-    throwIfWatchdog();
-    mlog(`audio-file FAIL reason=${String((err && err.message) || err).slice(0, 80)} — caption floor`);
-  } finally {
-    if (files.length) await cleanupFiles(files, 5000).catch(() => {});
-  }
-
-  const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
-  if (guard) guard.markReplied();
-  return { ...textSent, via: "caption-text" };
 }
 
 async function sendTrack({ api, message, event, track, guard }) {
@@ -388,20 +432,17 @@ async function sendTrack({ api, message, event, track, guard }) {
         "Music sticker send"
       );
       const via = (sent && sent.via) || "unknown";
-      mlog(`engine send via=${via} messageID=${(sent && sent.messageID) || "?"} verified=${Boolean(sent && sent.verified)}`);
-      // Verify before claiming success. A native LS
-      // sticker ack (real messageID from the task ack)
-      // is strong proof the server built the XMA, so an
-      // unavailable verifier still accepts native vias.
-      // An engine audio-fallback result re-verifies here
-      // and falls through to the command audio routes
-      // when the message cannot be confirmed visible.
-      const isNativeVia = via.startsWith("music-sticker") || via.startsWith("music-media");
-      if (sent && sent.verified) return sent;
-      const verdict = await verifyVisible(api, event.threadID, sent && sent.messageID, "engine-send");
-      if (verdict === true) return sent;
-      if (verdict === null && isNativeVia) return sent;
-      mlog(`engine send not confirmed visible (via=${via}) — command audio routes`);
+      mlog(`engine send via=${via} messageID=${(sent && sent.messageID) || "?"} verified=${sent && sent.verified} uploadMs=${sent && sent.uploadMs != null ? sent.uploadMs : "?"}`);
+      // v2.9.46 send-first-verify-later: the engine
+      // returns on ack and verifies in the background
+      // (resending via its alternate route only on a
+      // confirmed-invisible verdict), so the command
+      // accepts the ack immediately. Only an explicit
+      // verified=false (every engine route confirmed
+      // invisible) falls through to the command audio
+      // routes.
+      if (sent && sent.verified !== false) return sent;
+      mlog(`engine send confirmed invisible (via=${via}) — command audio routes`);
     } catch (err) {
       if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
       if (watchdogSent()) throw err;
@@ -545,7 +586,7 @@ module.exports = {
         try {
           const sentTrack = await sendTrack({ api, message, event, track: tracks[0], guard });
           guard.markReplied();
-          mlog(`timing query="${query}" searchMs=${searchMs} sendMs=${Date.now() - sendStartedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
+          mlog(`timing query="${query}" searchMs=${searchMs} streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - sendStartedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
         } catch (err) {
           await replyError(err);
           throw err;
@@ -592,7 +633,7 @@ module.exports = {
         try {
           const sentTrack = await sendTrack({ api, message, event, track: tracks[choice - 1], guard });
           guard.markReplied();
-          mlog(`timing query="reply:${choice}" searchMs=0 sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
+          mlog(`timing query="reply:${choice}" searchMs=0 streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
         } catch (err) {
           if (!guard.fired) {
             await withTimeout(message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send")

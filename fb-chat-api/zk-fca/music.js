@@ -152,7 +152,16 @@ const MUSIC_FRIENDLY_NAME = "ZKMusicSearchQuery";
 // audio-only (no cover), and fetch-back verification is
 // a single 800ms attempt with one alternate-route resend
 // on a confirmed-invisible verdict.
-const ITUNES_TIMEOUT_MS = 2500;
+// v2.9.46 speed round 2 (target: audio in chat in
+// 1-2s): iTunes direct capped at 1.2s over a keep-alive
+// undici Agent (connections + DNS/TLS warmed at boot),
+// native grace 600ms -> 250ms, search cache 10min ->
+// 30min, and sends are send-first-verify-later — the
+// fetch-back verify runs AFTER the ack and only an
+// async confirmed-invisible verdict resends via the
+// alternate route, so user-perceived latency is
+// search + upload only.
+const ITUNES_TIMEOUT_MS = 1200;
 const FB_SEARCH_TIMEOUT_MS = 4000;
 // v2.9.32: the FB catalog probe runs several bounded
 // strategies; the whole probe stays inside one budget so a
@@ -160,17 +169,19 @@ const FB_SEARCH_TIMEOUT_MS = 4000;
 // v2.9.41: the native budget shrinks to fit the 3s
 // audio target — live runs showed FB answers (hits and
 // field errors alike) inside ~1s.
-const FB_SEARCH_BUDGET_MS = 2200;
-const FB_STRATEGY_TIMEOUT_MS = 1200;
+const FB_SEARCH_BUDGET_MS = 1200;
+const FB_STRATEGY_TIMEOUT_MS = 600;
 // v2.9.35: Instagram catalog search bounds (documented
 // private-API wire; see header research notes).
 const IG_API_BASE = "https://i.instagram.com/api/v1";
-const IG_SEARCH_BUDGET_MS = 2200;
-const IG_ENDPOINT_TIMEOUT_MS = 1200;
+const IG_SEARCH_BUDGET_MS = 1200;
+const IG_ENDPOINT_TIMEOUT_MS = 600;
 // v2.9.41: concurrent-search race bounds + result cache.
-const SEARCH_BUDGET_MS = 2600;
-const SEARCH_GRACE_MS = 600;
-const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+// v2.9.46: budget 2.6s -> 1.6s, grace 600ms -> 250ms,
+// cache 10min -> 30min.
+const SEARCH_BUDGET_MS = 1600;
+const SEARCH_GRACE_MS = 250;
+const SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const SEARCH_EMPTY_CACHE_TTL_MS = 60 * 1000;
 const SEARCH_CACHE_MAX = 100;
 const VERIFY_TIMEOUT_MS = 800;
@@ -183,7 +194,7 @@ const IG_DEFAULT_USER_AGENT =
 // v2.9.41: 8s -> 2.5s so a hung native ack cannot blow
 // the ~3s audio target; a timeout still skips further
 // native shapes and lands the audio fallback.
-const LS_TASK_TIMEOUT_MS = 2500;
+const LS_TASK_TIMEOUT_MS = 1800;
 // Lightspeed send-task constants (see header facts).
 const LS_SEND_LABEL = "46";
 const LS_SEND_TASK_ID = 400;
@@ -191,6 +202,70 @@ const LS_SEND_VERSION_ID = "24804310205905615";
 const LS_SOURCE = 2097153;
 const SEND_TYPE_STICKER = 2;
 const SEND_TYPE_MEDIA = 3;
+
+// v2.9.46: keep-alive fetch for the music hot paths
+// (iTunes search, IG catalog, preview streams). Global
+// fetch opens a fresh TLS connection per request when
+// the pool is cold; a shared undici Agent with
+// keep-alive reuses connections across commands, which
+// is worth 100-300ms per call from a datacenter host.
+// Injected fetchImpl (tests) always wins; any undici
+// load failure falls back to global fetch.
+let musicAgent = null;
+let musicFetch = null;
+function getMusicFetch(fetchImpl) {
+  if (fetchImpl) return fetchImpl;
+  if (musicFetch) return musicFetch;
+  try {
+    const undici = require("undici");
+    musicAgent = new undici.Agent({
+      keepAliveTimeout: 30000,
+      keepAliveMaxTimeout: 60000,
+      connections: 8
+    });
+    musicFetch = (url, init = {}) => undici.fetch(url, { ...init, dispatcher: musicAgent });
+  } catch (_) {
+    musicFetch = typeof fetch === "function" ? fetch : null;
+  }
+  return musicFetch;
+}
+
+// v2.9.46: boot warm-up — resolve DNS and open TLS
+// connections to the iTunes search host and the
+// preview CDN hosts before the first _music arrives,
+// so the first command does not pay DNS + handshake.
+// Best-effort and fire-and-forget: every failure is
+// swallowed and nothing here can delay a send.
+const WARM_HOSTS = ["itunes.apple.com", "audio-ssl.itunes.apple.com"];
+let warmStarted = false;
+function warmMusicConnections(fetchImpl) {
+  if (warmStarted) return Promise.resolve(false);
+  warmStarted = true;
+  const fetchFn = getMusicFetch(fetchImpl);
+  const jobs = [];
+  try {
+    const dns = require("node:dns");
+    for (const host of WARM_HOSTS) {
+      jobs.push(new Promise((resolve) => dns.lookup(host, () => resolve())));
+    }
+  } catch (_) { /* DNS warm is best-effort */ }
+  if (fetchFn) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
+    if (timer && typeof timer.unref === "function") timer.unref();
+    jobs.push(
+      Promise.resolve()
+        .then(() => fetchFn(`${ITUNES_URL}?term=a&media=music&entity=song&limit=1`, {
+          headers: { "User-Agent": "ZKBot/2.9" },
+          signal: controller ? controller.signal : undefined
+        }))
+        .then((res) => (res && typeof res.text === "function" ? res.text() : null))
+        .catch(() => null)
+        .finally(() => { if (timer) clearTimeout(timer); })
+    );
+  }
+  return Promise.all(jobs).then(() => true).catch(() => false);
+}
 
 function dual(promise, callback) {
   if (typeof callback === "function") {
@@ -515,7 +590,7 @@ function buildNativeMusicTasks(track, threadID, opts = {}) {
 }
 
 async function searchMusicItunes(query, { limit = 5, fetchImpl, timeoutMs = ITUNES_TIMEOUT_MS } = {}) {
-  const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
+  const fetchFn = getMusicFetch(fetchImpl);
   if (!fetchFn) {
     const err = new Error("fetch is not available for iTunes music search");
     err.zkErrorClass = "network";
@@ -867,7 +942,7 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
   const cfg = igMusicConfig(deps);
   if (!cfg) return null; // not configured — caller skips silently
   const mlog = typeof log === "function" ? log : (() => {});
-  const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
+  const fetchFn = getMusicFetch(fetchImpl);
   if (!fetchFn) {
     mlog("ig-search skipped reason=no-fetch");
     return [];
@@ -967,6 +1042,38 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     mlog(`${stage} verify=not-visible messageID=${messageID}`);
     return false;
   }
+  // v2.9.46 send-first-verify-later: the send ack is
+  // returned to the caller immediately and the
+  // fetch-back verify runs in the background. Only a
+  // confirmed-invisible verdict triggers the alternate
+  // route resend (onInvisible). User-perceived latency
+  // is therefore search + upload only; the verify's
+  // 800ms never sits in front of the audio. The
+  // returned promise is attached to the send result as
+  // pendingVerify so tests (and shutdown hooks) can
+  // await the resend chain.
+  function scheduleVerify(threadID, messageID, stage, onInvisible) {
+    const p = (async () => {
+      const verdict = await verifyVisible(threadID, messageID, stage);
+      if (verdict === false && typeof onInvisible === "function") {
+        mlog(`${stage} async resend start`);
+        return onInvisible();
+      }
+      return verdict;
+    })().catch((err) => {
+      mlog(`${stage} async verify FAIL reason=${errorText(err).slice(0, 80)}`);
+      return null;
+    });
+    return p;
+  }
+
+  // Boot warm-up (DNS + TLS) for the music hosts —
+  // skipped under the test runner and when a fetch is
+  // injected, so tests never touch the network.
+  if (!deps.fetchImpl && deps.warmConnections !== false && !process.env.NODE_TEST_CONTEXT && process.env.ZK_MUSIC_WARM !== "0") {
+    warmMusicConnections().catch(() => {});
+  }
+
   const fbSearchTimeoutMs = Number(deps.fbSearchTimeoutMs) > 0
     ? Number(deps.fbSearchTimeoutMs)
     : FB_SEARCH_TIMEOUT_MS;
@@ -1188,66 +1295,78 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     return dual(searchMusicImpl(query, opts || {}).catch((e) => { throw classifiedError(e); }), callback);
   }
 
-  async function sendNativeLsTask(attempt, threadID) {
-    // fca-nx's own LS ack timeout is 15s; race it at 8s so
-    // native + fallback cannot stack past the command's
-    // visible-reply watchdog. A race timeout is handled like
-    // an ack timeout: skip further native attempts, land
-    // the fallback.
+  // v2.9.46: native ack -> return at once; the
+  // fetch-back verify runs async and only a
+  // confirmed-invisible verdict continues the chain
+  // (onInvisible). With asyncVerify off the old
+  // blocking verify runs inline (kept for callers
+  // that need a settled verdict).
+  async function sendNativeLsTask(attempt, threadID, { asyncVerify = true, onInvisible = null } = {}) {
+    const ackStartedAt = Date.now();
     const ack = await withTimeout(lsTask(attempt.lsTaskOpts), LS_TASK_TIMEOUT_MS, "Music sticker LS task");
+    const uploadMs = Date.now() - ackStartedAt;
     const ackMessageID = ack && (ack.messageID || ack.messageId || ack.mid);
     const messageID = ackMessageID || attempt.otid;
-    mlog(`native ${attempt.kind} ack messageID=${messageID} ackId=${ackMessageID ? "real" : "otid-fallback"}`);
-    // v2.9.30: an ack alone no longer proves visibility —
-    // the 2026-12-19 live failure acked cleanly and rendered
-    // nothing. Fetch the message back: only a verified
-    // renderable message ends the chain here. verify=false
-    // throws a typed error so the caller tries the next
-    // native shape, then the visible fallback.
-    const verdict = await verifyVisible(threadID, messageID, `native-${attempt.kind}`);
-    if (verdict === false) {
-      const err = new Error(`Native music ${attempt.kind} acked but not visible in thread`);
-      err.zkErrorClass = "network";
-      err.code = "ZK_NOT_VISIBLE";
-      throw err;
-    }
-    return {
+    mlog(`native ${attempt.kind} ack messageID=${messageID} ackId=${ackMessageID ? "real" : "otid-fallback"} uploadMs=${uploadMs}`);
+    const result = {
       threadID: String(threadID),
       messageID: String(messageID),
       timestamp: Date.now(),
       via: attempt.kind.startsWith("sticker") ? "music-sticker-ls" : "music-media-ls",
-      verified: verdict === true
+      verified: null,
+      uploadMs
     };
+    if (!asyncVerify) {
+      const verdict = await verifyVisible(threadID, messageID, `native-${attempt.kind}`);
+      if (verdict === false) {
+        const err = new Error(`Native music ${attempt.kind} acked but not visible in thread`);
+        err.zkErrorClass = "network";
+        err.code = "ZK_NOT_VISIBLE";
+        throw err;
+      }
+      result.verified = verdict === true;
+      return result;
+    }
+    result.pendingVerify = scheduleVerify(threadID, messageID, `native-${attempt.kind}`, onInvisible);
+    return result;
   }
 
-  async function sendNativeSenderSticker(track, threadID, opts) {
+  async function sendNativeSenderSticker(track, threadID, opts, { asyncVerify = true, onInvisible = null } = {}) {
     const t = normalizeTrack(track, track && track.source) || {};
     const form = { sticker: String(t.mediaContentFbid || t.audioAssetId || t.fbMusicId), body: "" };
     const reply = opts.replyToMessage || null;
     // ZK FCA: OldMessage is the proven HTTP sticker_id path.
     // nx shim: sendMessage's sticker path (LS + HTTP fallback
     // inside fca-nx). Either way a rejection degrades to the
-    // cover + preview fallback below.
+    // audio fallback below.
     const send = typeof sender.OldMessage === "function"
       ? () => sender.OldMessage(form, threadID, null, reply, opts.isSingleUser)
       : () => sender.sendMessage(form, threadID, null, reply, opts.isSingleUser);
+    const ackStartedAt = Date.now();
     const result = await send();
-    mlog(`native sender-sticker ack messageID=${(result && result.messageID) || "?"}`);
-    const verdict = await verifyVisible(threadID, result && result.messageID, "native-sender-sticker");
-    if (verdict === false) {
-      const err = new Error("Sender music sticker acked but not visible in thread");
-      err.zkErrorClass = "network";
-      err.code = "ZK_NOT_VISIBLE";
-      throw err;
+    const uploadMs = Date.now() - ackStartedAt;
+    mlog(`native sender-sticker ack messageID=${(result && result.messageID) || "?"} uploadMs=${uploadMs}`);
+    const out = { ...result, via: "music-sticker", verified: null, uploadMs };
+    if (!asyncVerify) {
+      const verdict = await verifyVisible(threadID, result && result.messageID, "native-sender-sticker");
+      if (verdict === false) {
+        const err = new Error("Sender music sticker acked but not visible in thread");
+        err.zkErrorClass = "network";
+        err.code = "ZK_NOT_VISIBLE";
+        throw err;
+      }
+      out.verified = verdict === true;
+      return out;
     }
-    return { ...result, via: "music-sticker", verified: verdict === true };
+    out.pendingVerify = scheduleVerify(threadID, result && result.messageID, "native-sender-sticker", onInvisible);
+    return out;
   }
 
   async function sendMusicStickerImpl(track, threadID, opts = {}) {
     const sendStartedAt = Date.now();
     try {
       const result = await doSendMusicSticker(track, threadID, opts);
-      mlog(`send done via=${(result && result.via) || "unknown"} sendMs=${Date.now() - sendStartedAt}`);
+      mlog(`send done via=${(result && result.via) || "unknown"} uploadMs=${(result && result.uploadMs) != null ? result.uploadMs : "?"} sendMs=${Date.now() - sendStartedAt}`);
       return result;
     } catch (err) {
       mlog(`send FAIL sendMs=${Date.now() - sendStartedAt} reason=${errorText(err).slice(0, 80)}`);
@@ -1262,15 +1381,105 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const normalized = normalizeTrack(track, track && track.source);
     if (!normalized) throw validationError("Please pass a track from searchMusic");
     const tid = String(threadID);
+    const asyncVerify = opts.asyncVerify !== false;
     mlog(`send start title="${normalized.title}" artist="${normalized.artist}" source=${normalized.source || "unknown"} fbMusicId=${normalized.fbMusicId ? "yes" : "no"} mediaFbid=${normalized.mediaContentFbid ? "yes" : "no"} audioAsset=${normalized.audioAssetId ? "yes" : "no"} attachmentFbid=${normalized.attachmentFbid ? "yes" : "no"} cover=${normalized.coverUrl ? "yes" : "no"} preview=${normalized.previewUrl ? "yes" : "no"}`);
 
-    if ((normalized.fbMusicId || normalized.attachmentFbid) && !opts.forceFallback) {
-      let nativeTimedOut = false;
-      // Native 1+2: Lightspeed tasks (nx api.lsTask).
-      if (lsTask) {
-        for (const attempt of buildNativeMusicTasks(normalized, tid, opts)) {
+    if (!sender || typeof sender.sendMessage !== "function") {
+      const err = new Error("Sender unavailable for music fallback send");
+      err.zkErrorClass = "network";
+      throw err;
+    }
+
+    // v2.9.41/v2.9.46 AUDIO-ONLY fallback: the 30s
+    // preview as ONE attachment with the one-line
+    // caption — no cover picture. Route A hands the
+    // preview URL to the sender (the nx shim streams
+    // it into the upload; ZK FCA fetches it) and
+    // returns on ack; the fetch-back verify runs
+    // async and only a confirmed-invisible verdict
+    // resends via route B (an in-core fetched stream),
+    // then the caption text floor guarantees _music
+    // never ends silent.
+    const caption = buildMusicCaption(normalized);
+    const parts = [];
+    const sendPart = async (form, stage) => {
+      const partStartedAt = Date.now();
+      const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
+      const uploadMs = Date.now() - partStartedAt;
+      parts.push({ stage, messageID: (result && result.messageID) || null, uploadMs });
+      mlog(`${stage} sent messageID=${(result && result.messageID) || "?"} uploadMs=${uploadMs}`);
+      return { result, uploadMs };
+    };
+    const captionFloor = async () => {
+      const result = await sender.sendMessage(
+        { body: caption },
+        tid,
+        null,
+        opts.replyToMessage || null,
+        opts.isSingleUser
+      );
+      mlog(`fallback-text sent messageID=${(result && result.messageID) || "?"}`);
+      return { ...result, via: "fallback-text", verified: false, parts };
+    };
+    const confirmOrResend = async (sent, stage, onInvisible) => {
+      if (!asyncVerify) {
+        const verdict = await verifyVisible(tid, sent.result && sent.result.messageID, stage);
+        if (verdict !== false) {
+          return { threadID: tid, messageID: sent.result.messageID, via: "fallback", verified: verdict === true, uploadMs: sent.uploadMs, parts };
+        }
+        return onInvisible();
+      }
+      const pendingVerify = scheduleVerify(tid, sent.result && sent.result.messageID, stage, onInvisible);
+      return { threadID: tid, messageID: sent.result.messageID, via: "fallback", verified: null, uploadMs: sent.uploadMs, parts, pendingVerify };
+    };
+    const routeB = async (routeAAcked) => {
+      try {
+        const streamStartedAt = Date.now();
+        const stream = await fetchPreviewStream(normalized.previewUrl);
+        mlog(`audio-alt streamMs=${Date.now() - streamStartedAt}`);
+        const sentB = await sendPart({ body: caption, attachment: stream }, "audio-alt");
+        return confirmOrResend(sentB, "audio-alt", captionFloor);
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        mlog(`audio-alt FAIL reason=${errorText(err).slice(0, 80)}`);
+        // Stream fetch failed before any send — one last
+        // URL-form attempt so a transient stream problem
+        // cannot silence the command.
+        if (!routeAAcked) {
           try {
-            return await sendNativeLsTask(attempt, tid);
+            const retry = await sendPart({ body: caption, attachment: normalized.previewUrl }, "audio-retry");
+            return confirmOrResend(retry, "audio-retry", captionFloor);
+          } catch (retryErr) {
+            if (isSessionDead(retryErr)) throw retryErr;
+            mlog(`audio-retry FAIL reason=${errorText(retryErr).slice(0, 80)}`);
+          }
+        }
+      }
+      return captionFloor();
+    };
+    const audioFallback = async () => {
+      if (!normalized.previewUrl) return captionFloor();
+      let routeA = null;
+      try {
+        routeA = await sendPart({ body: caption, attachment: normalized.previewUrl }, "audio");
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        mlog(`audio FAIL reason=${errorText(err).slice(0, 80)}`);
+      }
+      if (routeA) return confirmOrResend(routeA, "audio", () => routeB(true));
+      return routeB(false);
+    };
+
+    if ((normalized.fbMusicId || normalized.attachmentFbid) && !opts.forceFallback) {
+      const attempts = lsTask ? buildNativeMusicTasks(normalized, tid, opts) : [];
+      let nativeTimedOut = false;
+      const nativeChain = async (fromIndex) => {
+        for (let i = fromIndex; i < attempts.length; i++) {
+          try {
+            return await sendNativeLsTask(attempts[i], tid, {
+              asyncVerify,
+              onInvisible: () => nativeChain(i + 1)
+            });
           } catch (err) {
             if (isSessionDead(err)) throw err;
             if (isRateLimited(err)) throw rateLimitedError(errorText(err) || undefined);
@@ -1280,105 +1489,28 @@ function createMusic(session, http, graphql, sender, deps = {}) {
               nativeTimedOut = true;
               break;
             }
-            // hard failure: try the next native shape
+            // hard failure (or sync-mode ZK_NOT_VISIBLE):
+            // try the next native shape
           }
         }
-      }
-      // Native 3: sender sticker send.
-      if (!nativeTimedOut && sender && (typeof sender.sendMessage === "function" || typeof sender.OldMessage === "function")) {
-        try {
-          return await sendNativeSenderSticker(normalized, tid, opts);
-        } catch (err) {
-          if (isSessionDead(err)) throw err;
-          if (isRateLimited(err)) throw rateLimitedError(errorText(err) || undefined);
-          // fall through to cover + preview fallback
+        if (!nativeTimedOut && sender && (typeof sender.sendMessage === "function" || typeof sender.OldMessage === "function")) {
+          try {
+            return await sendNativeSenderSticker(normalized, tid, opts, {
+              asyncVerify,
+              onInvisible: audioFallback
+            });
+          } catch (err) {
+            if (isSessionDead(err)) throw err;
+            if (isRateLimited(err)) throw rateLimitedError(errorText(err) || undefined);
+            // fall through to the audio fallback
+          }
         }
-      }
+        return audioFallback();
+      };
+      return nativeChain(0);
     }
 
-    if (!sender || typeof sender.sendMessage !== "function") {
-      const err = new Error("Sender unavailable for music fallback send");
-      err.zkErrorClass = "network";
-      throw err;
-    }
-    // v2.9.41: AUDIO-ONLY fallback. _music sends just the
-    // 30s preview as ONE attachment with the one-line
-    // caption — no cover picture (ZK Zihad: "picture bad
-    // deo shudu audio 30sec"). Route A hands the preview
-    // URL to the sender (the nx shim streams it into the
-    // upload; ZK FCA fetches it). The single 800ms
-    // fetch-back verify decides: visible/unavailable ends
-    // here; confirmed-invisible resends ONCE via route B
-    // (an in-core fetched stream with filename/contentType
-    // hints — a different upload path), then the caption
-    // text floor guarantees _music never ends silent.
-    const caption = buildMusicCaption(normalized);
-    const parts = [];
-    let anyVerified = false;
-    const sendAudioPart = async (form, stage) => {
-      const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
-      const verdict = await verifyVisible(tid, result && result.messageID, stage);
-      if (verdict === true) anyVerified = true;
-      parts.push({ stage, messageID: (result && result.messageID) || null, verified: verdict === true });
-      mlog(`${stage} sent messageID=${(result && result.messageID) || "?"} verified=${verdict === true}`);
-      return { result, verdict };
-    };
-    if (normalized.previewUrl) {
-      let routeA = null;
-      try {
-        routeA = await sendAudioPart({ body: caption, attachment: normalized.previewUrl }, "audio");
-      } catch (err) {
-        if (isSessionDead(err)) throw err;
-        mlog(`audio FAIL reason=${errorText(err).slice(0, 80)}`);
-      }
-      if (routeA && routeA.verdict !== false) {
-        return { threadID: tid, messageID: parts[0].messageID, via: "fallback", verified: anyVerified, parts };
-      }
-      // Route B: alternate-route resend (route A threw or
-      // was confirmed invisible).
-      try {
-        const stream = await fetchPreviewStream(normalized.previewUrl);
-        const routeB = await sendAudioPart({ body: caption, attachment: stream }, "audio-alt");
-        if (routeB.verdict !== false) {
-          return { threadID: tid, messageID: parts[parts.length - 1].messageID, via: "fallback", verified: anyVerified, parts };
-        }
-      } catch (err) {
-        if (isSessionDead(err)) throw err;
-        mlog(`audio-alt FAIL reason=${errorText(err).slice(0, 80)}`);
-        // Stream fetch failed before any send — one last
-        // URL-form attempt so a transient stream problem
-        // cannot silence the command.
-        if (!routeA) {
-          try {
-            const retry = await sendAudioPart({ body: caption, attachment: normalized.previewUrl }, "audio-retry");
-            if (retry.verdict !== false) {
-              return { threadID: tid, messageID: parts[parts.length - 1].messageID, via: "fallback", verified: anyVerified, parts };
-            }
-          } catch (retryErr) {
-            if (isSessionDead(retryErr)) throw retryErr;
-            mlog(`audio-retry FAIL reason=${errorText(retryErr).slice(0, 80)}`);
-          }
-        }
-      }
-      if (parts.length) {
-        // Audio sent but confirmed invisible on every
-        // route — report the parts so the command layer
-        // can land its visible floor.
-        return { threadID: tid, messageID: parts[0].messageID, via: "fallback", verified: false, parts };
-      }
-    }
-    // No preview (or no audio route landed) — the caption
-    // alone must still go out so _music never ends in
-    // silence.
-    const result = await sender.sendMessage(
-      { body: caption },
-      tid,
-      null,
-      opts.replyToMessage || null,
-      opts.isSingleUser
-    );
-    mlog(`fallback-text sent messageID=${(result && result.messageID) || "?"}`);
-    return { ...result, via: "fallback-text", verified: false, parts };
+    return audioFallback();
   }
 
   // v2.9.41 route B: fetch the preview as a Node stream
@@ -1387,7 +1519,7 @@ function createMusic(session, http, graphql, sender, deps = {}) {
   // properties). Headers must land inside 1.5s so a dead
   // preview host cannot stall the resend.
   async function fetchPreviewStream(url) {
-    const fetchFn = fetchImpl || (typeof fetch === "function" ? fetch : null);
+    const fetchFn = getMusicFetch(fetchImpl);
     if (!fetchFn) {
       const err = new Error("fetch is not available for the music preview stream");
       err.zkErrorClass = "network";
@@ -1478,6 +1610,7 @@ module.exports = {
   extractIgTracks,
   igEndpointPlans,
   searchMusicInstagram,
+  warmMusicConnections,
   isRateLimited,
   isTimeoutError,
   ITUNES_TIMEOUT_MS,

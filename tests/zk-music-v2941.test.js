@@ -177,12 +177,13 @@ test("engine: fallback sends ONE audio attachment with the one-line caption, nev
     "t1"
   );
   assert.equal(result.via, "fallback");
-  assert.equal(result.verified, true);
+  assert.equal(result.verified, null, "ack first (v2.9.46)");
+  assert.equal(await result.pendingVerify, true);
   assert.equal(sent.length, 1, "single audio send");
   assert.equal(sent[0].form.attachment, "https://audio.example/p.m4a");
   assert.equal(sent[0].form.body, "🎵 Song - Singer");
   assert.ok(!sent.some((s) => String(s.form.attachment).includes("c.jpg")), "cover never sent");
-  assert.ok(logs.some((l) => /send done via=fallback sendMs=\d+/.test(l)), "sendMs timing logged");
+  assert.ok(logs.some((l) => /send done via=fallback uploadMs=\d+ sendMs=\d+/.test(l)), "sendMs timing logged");
 });
 
 test("engine: invisible audio resends once via the streamed alternate route", async () => {
@@ -209,7 +210,9 @@ test("engine: invisible audio resends once via the streamed alternate route", as
     "t1"
   );
   assert.equal(result.via, "fallback");
-  assert.equal(result.verified, true);
+  assert.equal(result.verified, null, "ack first (v2.9.46)");
+  let settled = await result.pendingVerify;
+  while (settled && settled.pendingVerify) settled = await settled.pendingVerify;
   assert.equal(sent.length, 2, "route A + one alternate resend");
   assert.equal(sent[0].form.attachment, "https://audio.example/p.m4a");
   const alt = sent[1].form.attachment;
@@ -241,7 +244,8 @@ test("engine: verify is a single 800ms attempt (slow history = unavailable, ack 
   assert.equal(verifyCalls, 1, "exactly one verify attempt");
   assert.ok(elapsed < 1100, `send returned in ${elapsed}ms without waiting out the slow history`);
   assert.equal(result.via, "fallback");
-  assert.equal(result.verified, false, "unavailable verify reports unverified, not failure");
+  assert.equal(result.verified, null, "ack returns before verify (v2.9.46)");
+  assert.equal(await result.pendingVerify, null, "slow history settles unavailable, ack trusted");
 });
 
 test("engine: hasNativeMusicIds + one-line caption helpers", () => {
@@ -305,6 +309,10 @@ test("command: invisible stream resends via temp-file route, then visible", asyn
       zkVerifySent: async (threadID, messageID) => messageID === "sent-2"
     };
     await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
+    // v2.9.46: alternate-route resend is async.
+    for (let i = 0; i < 100 && captured.length < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     assert.equal(captured.length, 2, "stream route + temp-file alternate route");
     assert.equal((await drainStream(captured[0].attachment)).toString(), "preview-audio");
     assert.equal((await drainStream(captured[1].attachment)).toString(), "preview-audio");
