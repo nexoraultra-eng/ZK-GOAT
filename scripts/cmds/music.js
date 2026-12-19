@@ -13,6 +13,7 @@
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
 const { withReactionFeedback, classifyError } = require("./assets/zkFca.js");
 const { fetchImageToTemp, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
+const musicCatalog = require("./assets/zkMusicCatalog.js");
 
 const LIST_TTL_MS = 5 * 60 * 1000;
 const MAX_LIST = 10;
@@ -94,6 +95,12 @@ function trackLine(track, index) {
   return `${index + 1}. ${track.title} — ${track.artist}${dur ? ` (${dur})` : ""}`;
 }
 
+function sourceLabel(source) {
+  if (source === "facebook") return "Facebook Music";
+  if (source === "catalog") return "ZK Music Catalog";
+  return "iTunes";
+}
+
 function listBox(tracks, query, source) {
   return zkBox({
     title: "Music Search",
@@ -103,7 +110,7 @@ function listBox(tracks, query, source) {
       {
         lines: [
           { text: "💬 Reply with a number — I'll send that song's music sticker", raw: true },
-          `Source: ${source === "facebook" ? "Facebook Music" : "iTunes"}`
+          `Source: ${sourceLabel(source)}`
         ]
       }
     ]
@@ -119,16 +126,71 @@ function errorHint(err) {
   return "Could not search music — try another name.";
 }
 
-async function searchTracks(api, query, limit) {
+// v2.9.33: catalog-first search. Native ids cannot be
+// searched (no public FB doc_id; the probe returned
+// tracks=0 live), but captured stickers carry them, so
+// the catalog is checked before any network search:
+//  - direct send (no -c): a strong catalog match
+//    (score >= 85) is used immediately — native
+//    re-share, no network wait;
+//  - list mode: catalog matches lead the list, network
+//    results fill the rest, deduped.
+const CATALOG_DIRECT_SCORE = 85;
+
+function catalogMatches(query, limit) {
+  try {
+    return musicCatalog.findMatches(query, limit);
+  } catch (_) {
+    return [];
+  }
+}
+
+function trackDedupeKey(track) {
+  return String(
+    track.fbMusicId || track.attachmentFbid ||
+    `${musicCatalog.normalizeText(track.title)}|${musicCatalog.normalizeText(track.artist)}`
+  );
+}
+
+async function searchTracks(api, query, limit, opts = {}) {
+  const cat = catalogMatches(query, limit);
+  if (cat.length) {
+    mlog(`catalog query="${query}" hits=${cat.length} topScore=${cat[0].score} top="${cat[0].title}"`);
+  }
+  if (opts.direct && cat.length && cat[0].score >= CATALOG_DIRECT_SCORE) {
+    return { tracks: cat, source: "catalog", rateLimited: false };
+  }
   if (!api || typeof api.searchMusic !== "function") {
+    if (cat.length) return { tracks: cat, source: "catalog", rateLimited: false };
     const err = new Error("Music search is unavailable on this engine");
     err.zkErrorClass = "unknown";
     throw err;
   }
-  const result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search");
-  const tracks = result && Array.isArray(result.tracks) ? result.tracks : [];
-  mlog(`search query="${query}" results=${tracks.length} source=${(result && result.source) || "itunes"}`);
-  return { tracks, source: (result && result.source) || "itunes", rateLimited: Boolean(result && result.rateLimited) };
+  let result;
+  try {
+    result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search");
+  } catch (err) {
+    if (cat.length) {
+      mlog(`network search FAIL reason=${String((err && err.message) || err).slice(0, 80)} — catalog hits used`);
+      return { tracks: cat, source: "catalog", rateLimited: false };
+    }
+    throw err;
+  }
+  const netTracks = result && Array.isArray(result.tracks) ? result.tracks : [];
+  mlog(`search query="${query}" results=${netTracks.length} source=${(result && result.source) || "itunes"}`);
+  if (!cat.length) {
+    return { tracks: netTracks, source: (result && result.source) || "itunes", rateLimited: Boolean(result && result.rateLimited) };
+  }
+  const seen = new Set();
+  const merged = [];
+  for (const track of [...cat, ...netTracks]) {
+    const key = trackDedupeKey(track);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(track);
+    if (merged.length >= limit) break;
+  }
+  return { tracks: merged, source: "catalog", rateLimited: Boolean(result && result.rateLimited) };
 }
 
 // v2.9.30: stage logging + fetch-back verification. The
@@ -185,12 +247,17 @@ async function sendTrack({ api, message, event, track, guard }) {
     throw err;
   }
 
-  mlog(`chosen title="${track.title}" artist="${track.artist}" fbMusicId=${track.fbMusicId ? "yes" : "no"}`);
+  mlog(`chosen title="${track.title}" artist="${track.artist}" source=${track.source || "unknown"} fbMusicId=${track.fbMusicId ? "yes" : "no"}`);
   let nativeError = null;
   if (api && typeof api.sendMusicSticker === "function") {
     try {
       const sent = await withTimeout(
-        api.sendMusicSticker(track, event.threadID, { replyToMessage: event.messageID }),
+        api.sendMusicSticker(track, event.threadID, {
+          replyToMessage: event.messageID,
+          // v2.9.33: catalog tracks re-share natively —
+          // MEDIA shape (send_type 3) first in the engine.
+          reshare: track.source === "catalog"
+        }),
         SEND_TIMEOUT_MS,
         "Music sticker send"
       );
@@ -358,7 +425,7 @@ module.exports = {
   config: {
     name: "music",
     aliases: ["musicsticker", "ms"],
-    version: "1.2",
+    version: "1.3",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
@@ -412,7 +479,7 @@ module.exports = {
       await withReactionFeedback({ message, api, event }, async () => {
         let found;
         try {
-          found = await searchTracks(api, query, count > 0 ? count : 5);
+          found = await searchTracks(api, query, count > 0 ? count : 5, { direct: count === 0 });
         } catch (err) {
           await replyError(err);
           throw err;
@@ -506,10 +573,33 @@ module.exports = {
     }
   },
 
+  // v2.9.33: capture native music stickers from incoming
+  // messages into the catalog (ids + title/artist), so
+  // _music can re-share them natively later. onAnyEvent
+  // runs for every event with no whitelist/role gate, so
+  // stickers from anyone in the bot's chats are captured.
+  // Side-effect only: returns nothing, never replies, and
+  // swallows every error so capture can never break chat.
+  // Verbose [ZK MusicCap] structure logging is gated
+  // behind ZK_MUSIC_CAPTURE=1 (inside the catalog module).
+  onAnyEvent: async function ({ event, api }) {
+    try {
+      if (!event || !Array.isArray(event.attachments) || !event.attachments.length) return;
+      let botID = "";
+      try {
+        botID = api && typeof api.getCurrentUserID === "function" ? String(api.getCurrentUserID() || "") : "";
+      } catch (_) { /* bot-id lookup is best-effort */ }
+      musicCatalog.captureFromEvent(event, { botID });
+    } catch (_) {
+      /* capture must never break the event path */
+    }
+  },
+
   // Exported for tests
   _test: {
     parseArgs, formatDuration, trackLine, trackCaption, listBox, errorHint, searchTracks, sendTrack, registerListReply,
     withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, createReplyGuard,
+    catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE,
     setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }
   }
 };

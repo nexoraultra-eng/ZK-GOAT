@@ -50,6 +50,14 @@
  *     the iTunes fallback. ZK_MUSIC_SEARCH_QUERY /
  *     ZK_MUSIC_SEARCH_FRIENDLY_NAME override the text
  *     strategies when a real capture becomes available.
+ *   - v2.9.33: the probe returned tracks=0 live, so
+ *     native ids now also come from CAPTURE: incoming
+ *     music stickers are cataloged (scripts/cmds/assets/
+ *     zkMusicCatalog.js) with their media/audio/
+ *     attachment ids, and _music re-shares catalog hits
+ *     natively — MEDIA shape (send_type 3 +
+ *     attachment_fbids) first for captured tracks, then
+ *     the sticker shapes, all fetch-back verified.
  *
  * searchMusic(query, { limit }):
  *   1. Facebook GraphQL music search when a session GraphQL
@@ -196,6 +204,13 @@ function mediaContentFbidOf(raw) {
   return id || null;
 }
 
+function attachmentFbidOf(raw) {
+  const id = firstString(raw, [
+    "attachment_fbid", "attachmentFbid", "attachmentFBID"
+  ]);
+  return id || null;
+}
+
 function fbMusicIdOf(raw) {
   // Compat id for older callers: the media-content id (the
   // XMA's own id) wins, then the audio-asset id, then the
@@ -221,6 +236,10 @@ function normalizeTrack(raw, source) {
   if (!title && !artist) return null;
   const audioAssetId = audioAssetIdOf(merged);
   const mediaContentFbid = mediaContentFbidOf(merged);
+  // v2.9.33: captured catalog tracks carry the attachment
+  // fbid of the received sticker — the id a send_type 3
+  // re-share is built around.
+  const attachmentFbid = attachmentFbidOf(merged);
   const fbMusicId = fbMusicIdOf(merged);
   const coverRaw =
     imageUrlOf(merged.coverUrl) ||
@@ -240,6 +259,7 @@ function normalizeTrack(raw, source) {
     fbMusicId,
     audioAssetId,
     mediaContentFbid,
+    attachmentFbid,
     songId: fbMusicId,
     title: String(title || "Unknown title"),
     artist: String(artist || "Unknown artist"),
@@ -301,9 +321,14 @@ function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage, 
   // media-content id (the server-built XMA) and the
   // audio-asset id. idKind picks which one this attempt
   // sends; the compat fbMusicId is the last resort.
+  // v2.9.33: a MEDIA re-share (send_type 3) of a captured
+  // sticker carries its attachment fbid first — that is
+  // the id the received XMA itself is addressed by.
   const sendId = idKind === "audio"
     ? (t.audioAssetId || t.fbMusicId)
-    : (t.mediaContentFbid || t.fbMusicId);
+    : sendType === SEND_TYPE_MEDIA
+      ? (t.attachmentFbid || t.mediaContentFbid || t.fbMusicId)
+      : (t.mediaContentFbid || t.fbMusicId);
   const payload = {
     thread_id: String(threadID),
     otid: String(otid || generateOtid()),
@@ -335,18 +360,32 @@ function buildNativeMusicTasks(track, threadID, opts = {}) {
   // v2.9.32: try the media-content id before the
   // audio-asset id, sticker shape before media shape,
   // deduped when both ids collapse to one value.
-  const shapes = [
-    { kind: "sticker", sendType: SEND_TYPE_STICKER, idKind: "media" },
-    { kind: "sticker-audio", sendType: SEND_TYPE_STICKER, idKind: "audio" },
-    { kind: "media", sendType: SEND_TYPE_MEDIA, idKind: "media" },
-    { kind: "media-audio", sendType: SEND_TYPE_MEDIA, idKind: "audio" }
-  ];
+  // v2.9.33: a catalog track was captured from a real
+  // received sticker, so its faithful re-share is the
+  // MEDIA shape (send_type 3 + attachment_fbids) first;
+  // sticker shapes follow as fallbacks.
+  const reshare = opts.reshare === true || t.source === "catalog";
+  const shapes = reshare
+    ? [
+        { kind: "media", sendType: SEND_TYPE_MEDIA, idKind: "media" },
+        { kind: "sticker", sendType: SEND_TYPE_STICKER, idKind: "media" },
+        { kind: "sticker-audio", sendType: SEND_TYPE_STICKER, idKind: "audio" },
+        { kind: "media-audio", sendType: SEND_TYPE_MEDIA, idKind: "audio" }
+      ]
+    : [
+        { kind: "sticker", sendType: SEND_TYPE_STICKER, idKind: "media" },
+        { kind: "sticker-audio", sendType: SEND_TYPE_STICKER, idKind: "audio" },
+        { kind: "media", sendType: SEND_TYPE_MEDIA, idKind: "media" },
+        { kind: "media-audio", sendType: SEND_TYPE_MEDIA, idKind: "audio" }
+      ];
   const seen = new Set();
   const attempts = [];
   for (const { kind, sendType, idKind } of shapes) {
     const sendId = idKind === "audio"
       ? (t.audioAssetId || t.fbMusicId)
-      : (t.mediaContentFbid || t.fbMusicId);
+      : sendType === SEND_TYPE_MEDIA
+        ? (t.attachmentFbid || t.mediaContentFbid || t.fbMusicId)
+        : (t.mediaContentFbid || t.fbMusicId);
     if (!sendId) continue;
     const key = `${sendType}:${sendId}`;
     if (seen.has(key)) continue;
@@ -709,9 +748,9 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const normalized = normalizeTrack(track, track && track.source);
     if (!normalized) throw validationError("Please pass a track from searchMusic");
     const tid = String(threadID);
-    mlog(`send start title="${normalized.title}" artist="${normalized.artist}" fbMusicId=${normalized.fbMusicId ? "yes" : "no"} mediaFbid=${normalized.mediaContentFbid ? "yes" : "no"} audioAsset=${normalized.audioAssetId ? "yes" : "no"} cover=${normalized.coverUrl ? "yes" : "no"} preview=${normalized.previewUrl ? "yes" : "no"}`);
+    mlog(`send start title="${normalized.title}" artist="${normalized.artist}" source=${normalized.source || "unknown"} fbMusicId=${normalized.fbMusicId ? "yes" : "no"} mediaFbid=${normalized.mediaContentFbid ? "yes" : "no"} audioAsset=${normalized.audioAssetId ? "yes" : "no"} attachmentFbid=${normalized.attachmentFbid ? "yes" : "no"} cover=${normalized.coverUrl ? "yes" : "no"} preview=${normalized.previewUrl ? "yes" : "no"}`);
 
-    if (normalized.fbMusicId && !opts.forceFallback) {
+    if ((normalized.fbMusicId || normalized.attachmentFbid) && !opts.forceFallback) {
       let nativeTimedOut = false;
       // Native 1+2: Lightspeed tasks (nx api.lsTask).
       if (lsTask) {
@@ -826,6 +865,7 @@ module.exports = {
   buildFbSearchStrategies,
   audioAssetIdOf,
   mediaContentFbidOf,
+  attachmentFbidOf,
   fbMusicIdOf,
   searchMusicItunes,
   extractFbTracks,
