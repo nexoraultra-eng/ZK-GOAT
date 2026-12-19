@@ -1104,7 +1104,9 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				fetchImpl: deps.fetchImpl || null,
 				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
 				verifySent: verifyMusicSent,
-				musicSearchDocId: deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || ""
+				musicSearchDocId: deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "",
+				musicSearchFriendlyName: deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || "",
+				musicSearchQuery: deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || ""
 			});
 		}
 		return sharedMusic;

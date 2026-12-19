@@ -29,11 +29,27 @@
  *     cover_artwork_thumbnail_uri, duration_in_ms. Facebook
  *     music-search results are extracted against these keys
  *     plus the older music_id/song_id spellings.
- *   - No public Facebook GraphQL music-search doc_id exists,
- *     so the FB search below is best-effort: a configurable
- *     persisted doc (deps.musicSearchDocId /
- *     ZK_MUSIC_SEARCH_DOC_ID) with generic result extraction
- *     and a short timeout, then the iTunes fallback.
+ *   - A received music sticker's content (mautrix-meta
+ *     slidetypes.MessageContentMusicSticker, read
+ *     2026-12-19) carries BOTH ids: media_content_fbid and
+ *     audio_asset_id, plus audio_track {
+ *     web_30s_preview_download_url, title, display_artist },
+ *     attribution_link and preview_url. The send side
+ *     therefore tries the media-content id first (the
+ *     server-built XMA's own id), then the audio-asset id,
+ *     as sticker_id (send_type 2) and as attachment_fbids
+ *     (send_type 3), each fetch-back verified.
+ *   - No public Facebook GraphQL music-search doc_id exists
+ *     (re-searched 2026-12-19: mautrix-meta, fca forks and
+ *     Meta's own Audio API docs publish asset fields but no
+ *     Messenger catalog-search document). The FB search
+ *     below is therefore a bounded multi-strategy probe:
+ *     a persisted doc when ZK_MUSIC_SEARCH_DOC_ID is set,
+ *     then non-persisted query texts against the likely
+ *     catalog fields, each logged with its outcome, then
+ *     the iTunes fallback. ZK_MUSIC_SEARCH_QUERY /
+ *     ZK_MUSIC_SEARCH_FRIENDLY_NAME override the text
+ *     strategies when a real capture becomes available.
  *
  * searchMusic(query, { limit }):
  *   1. Facebook GraphQL music search when a session GraphQL
@@ -68,6 +84,11 @@ const ITUNES_URL = "https://itunes.apple.com/search";
 const MUSIC_FRIENDLY_NAME = "ZKMusicSearchQuery";
 const ITUNES_TIMEOUT_MS = 8000;
 const FB_SEARCH_TIMEOUT_MS = 4000;
+// v2.9.32: the FB catalog probe runs several bounded
+// strategies; the whole probe stays inside one budget so a
+// dead strategy can never starve the iTunes fallback.
+const FB_SEARCH_BUDGET_MS = 9000;
+const FB_STRATEGY_TIMEOUT_MS = 3000;
 const LS_TASK_TIMEOUT_MS = 8000;
 // Lightspeed send-task constants (see header facts).
 const LS_SEND_LABEL = "46";
@@ -161,50 +182,80 @@ function durationMsOf(raw) {
   return 0;
 }
 
-function fbMusicIdOf(raw) {
+function audioAssetIdOf(raw) {
   const id = firstString(raw, [
-    "fbMusicId", "music_id", "audio_id", "song_id", "songId", "audioId",
-    "media_content_fbid", "mediaContentFBID", "musicId"
+    "audio_asset_id", "audioAssetId", "audio_id", "audioId"
+  ]);
+  return id || null;
+}
+
+function mediaContentFbidOf(raw) {
+  const id = firstString(raw, [
+    "media_content_fbid", "mediaContentFBID", "mediaContentFbid", "media_content_id"
+  ]);
+  return id || null;
+}
+
+function fbMusicIdOf(raw) {
+  // Compat id for older callers: the media-content id (the
+  // XMA's own id) wins, then the audio-asset id, then the
+  // legacy spellings.
+  const id = mediaContentFbidOf(raw) || audioAssetIdOf(raw) || firstString(raw, [
+    "fbMusicId", "music_id", "song_id", "songId", "musicId"
   ]);
   return id || null;
 }
 
 function normalizeTrack(raw, source) {
   if (!raw || typeof raw !== "object") return null;
-  const title = firstString(raw, ["title", "trackName", "song_title", "track_title", "name"]);
-  const artist = firstString(raw, [
+  // v2.9.32: received music stickers nest the track under
+  // audio_track { title, display_artist,
+  // web_30s_preview_download_url } — flatten it so search
+  // results in that shape normalize like flat ones.
+  const nested = raw.audio_track && typeof raw.audio_track === "object" ? raw.audio_track : {};
+  const merged = { ...nested, ...raw };
+  const title = firstString(merged, ["title", "trackName", "song_title", "track_title", "name"]);
+  const artist = firstString(merged, [
     "artist", "artistName", "display_artist", "artist_name", "singer", "subtitle"
   ]);
   if (!title && !artist) return null;
-  const fbMusicId = fbMusicIdOf(raw);
+  const audioAssetId = audioAssetIdOf(merged);
+  const mediaContentFbid = mediaContentFbidOf(merged);
+  const fbMusicId = fbMusicIdOf(merged);
   const coverRaw =
-    imageUrlOf(raw.coverUrl) ||
-    imageUrlOf(raw.cover_artwork_thumbnail_uri) ||
-    imageUrlOf(raw.artworkUrl600) ||
-    imageUrlOf(raw.artworkUrl100) ||
-    imageUrlOf(raw.cover_url) ||
-    imageUrlOf(raw.image_url) ||
-    imageUrlOf(raw.artwork_url) ||
-    imageUrlOf(raw.cover) ||
-    imageUrlOf(raw.image) ||
-    imageUrlOf(raw.thumbnail);
-  const startTimeRaw = Number(raw.startTime != null ? raw.startTime : raw.start_time);
+    imageUrlOf(merged.coverUrl) ||
+    imageUrlOf(merged.cover_artwork_thumbnail_uri) ||
+    imageUrlOf(merged.cover_artwork_uri) ||
+    imageUrlOf(merged.artworkUrl600) ||
+    imageUrlOf(merged.artworkUrl100) ||
+    imageUrlOf(merged.cover_url) ||
+    imageUrlOf(merged.image_url) ||
+    imageUrlOf(merged.artwork_url) ||
+    imageUrlOf(merged.cover) ||
+    imageUrlOf(merged.image) ||
+    imageUrlOf(merged.thumbnail);
+  const startTimeRaw = Number(merged.startTime != null ? merged.startTime : merged.start_time);
   return {
-    id: String(raw.id || raw.trackId || fbMusicId || ""),
+    id: String(merged.id || merged.trackId || fbMusicId || ""),
     fbMusicId,
+    audioAssetId,
+    mediaContentFbid,
     songId: fbMusicId,
     title: String(title || "Unknown title"),
     artist: String(artist || "Unknown artist"),
-    album: String(raw.album || raw.collectionName || raw.album_title || raw.collection_name || ""),
-    durationMs: durationMsOf(raw),
+    album: String(merged.album || merged.collectionName || merged.album_title || merged.collection_name || ""),
+    durationMs: durationMsOf(merged),
     coverUrl: String(coverRaw || "").replace("100x100bb", "600x600bb"),
-    previewUrl: firstString(raw, [
+    previewUrl: firstString(merged, [
       "previewUrl", "preview_url", "web_30s_preview_download_url",
-      "preview_download_url", "playable_url", "audioUrl", "audio_url", "download_url"
+      "preview_download_url", "download_url", "playable_url",
+      "audioUrl", "audio_url", "fast_start_progressive_download_url",
+      "progressive_download_url"
     ]),
-    url: String(raw.url || raw.trackViewUrl || raw.link || ""),
+    url: String(merged.url || merged.trackViewUrl || merged.attribution_link || merged.link || ""),
     startTime: Number.isFinite(startTimeRaw) && startTimeRaw > 0 ? startTimeRaw : 0,
-    source: source || raw.source || "unknown"
+    vinylEligible: merged.is_eligible_for_vinyl_sticker === true,
+    source: source || merged.source || "unknown"
   };
 }
 
@@ -244,8 +295,15 @@ function buildMusicFallbackMessage(track) {
  * (3) carries attachment_fbids. Shape mirrors the public
  * SendMessageTask fields (see header).
  */
-function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage } = {}) {
+function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage, idKind } = {}) {
   const t = normalizeTrack(track, track && track.source) || {};
+  // v2.9.32: a music sticker carries two ids — the
+  // media-content id (the server-built XMA) and the
+  // audio-asset id. idKind picks which one this attempt
+  // sends; the compat fbMusicId is the last resort.
+  const sendId = idKind === "audio"
+    ? (t.audioAssetId || t.fbMusicId)
+    : (t.mediaContentFbid || t.fbMusicId);
   const payload = {
     thread_id: String(threadID),
     otid: String(otid || generateOtid()),
@@ -259,8 +317,8 @@ function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage }
     multitab_env: 0,
     metadata_dataclass: JSON.stringify({ media_accessibility_metadata: { alt_text: null } })
   };
-  if (sendType === SEND_TYPE_STICKER) payload.sticker_id = String(t.fbMusicId);
-  if (sendType === SEND_TYPE_MEDIA) payload.attachment_fbids = [String(t.fbMusicId)];
+  if (sendType === SEND_TYPE_STICKER) payload.sticker_id = String(sendId);
+  if (sendType === SEND_TYPE_MEDIA) payload.attachment_fbids = [String(sendId)];
   if (replyToMessage) {
     payload.reply_metadata = {
       reply_source_id: String(replyToMessage),
@@ -271,20 +329,36 @@ function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage }
   return payload;
 }
 
-/** Both native LS attempts, in order, as lsTask option bags. */
+/** Native LS attempts, in order, as lsTask option bags. */
 function buildNativeMusicTasks(track, threadID, opts = {}) {
-  const kinds = [
-    { kind: "sticker", sendType: SEND_TYPE_STICKER },
-    { kind: "media", sendType: SEND_TYPE_MEDIA }
+  const t = normalizeTrack(track, track && track.source) || {};
+  // v2.9.32: try the media-content id before the
+  // audio-asset id, sticker shape before media shape,
+  // deduped when both ids collapse to one value.
+  const shapes = [
+    { kind: "sticker", sendType: SEND_TYPE_STICKER, idKind: "media" },
+    { kind: "sticker-audio", sendType: SEND_TYPE_STICKER, idKind: "audio" },
+    { kind: "media", sendType: SEND_TYPE_MEDIA, idKind: "media" },
+    { kind: "media-audio", sendType: SEND_TYPE_MEDIA, idKind: "audio" }
   ];
-  return kinds.map(({ kind, sendType }) => {
+  const seen = new Set();
+  const attempts = [];
+  for (const { kind, sendType, idKind } of shapes) {
+    const sendId = idKind === "audio"
+      ? (t.audioAssetId || t.fbMusicId)
+      : (t.mediaContentFbid || t.fbMusicId);
+    if (!sendId) continue;
+    const key = `${sendType}:${sendId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const otid = generateOtid();
-    const payload = buildMusicLsPayload(track, threadID, {
+    const payload = buildMusicLsPayload(t, threadID, {
       sendType,
       otid,
+      idKind,
       replyToMessage: opts.replyToMessage
     });
-    return {
+    attempts.push({
       kind,
       otid,
       lsTaskOpts: {
@@ -301,8 +375,9 @@ function buildNativeMusicTasks(track, threadID, opts = {}) {
           failure_count: null
         }]
       }
-    };
-  });
+    });
+  }
+  return attempts;
 }
 
 async function searchMusicItunes(query, { limit = 5, fetchImpl, timeoutMs = ITUNES_TIMEOUT_MS } = {}) {
@@ -366,10 +441,12 @@ function extractFbTracks(parsed, limit) {
       // Relay edges wrap the asset in { node: {...} } — the
       // walk reaches the inner node on its own; a node counts
       // as a track when it carries a title plus an artist or
-      // a Facebook music/audio id.
+      // a Facebook music/audio id. v2.9.32: the title may
+      // live in a nested audio_track (received-sticker shape).
+      const nested = node.audio_track && typeof node.audio_track === "object" ? node.audio_track : {};
       const fbId = fbMusicIdOf(node) || (node.id != null ? String(node.id) : null);
-      const title = firstString(node, ["title", "song_title", "track_title", "name"]);
-      const artist = firstString(node, ["display_artist", "artist", "artist_name", "singer", "subtitle"]);
+      const title = firstString(node, ["title", "song_title", "track_title", "name"]) || firstString(nested, ["title"]);
+      const artist = firstString(node, ["display_artist", "artist", "artist_name", "singer", "subtitle"]) || firstString(nested, ["display_artist", "artist"]);
       if (title && (artist || fbId)) {
         const track = normalizeTrack({ ...node, fbMusicId: fbId }, "facebook");
         if (track) {
@@ -401,6 +478,60 @@ function withTimeout(promise, ms, label) {
       (e) => { clearTimeout(timer); reject(e); }
     );
   });
+}
+
+// v2.9.32: FB catalog search strategies. No public
+// Messenger music-search doc_id exists, so the search runs
+// a persisted doc when one is configured, then bounded
+// non-persisted query texts against the catalog fields the
+// public asset shapes use (audio_asset_id /
+// media_content_fbid / audio_track). Every strategy is
+// logged with its outcome; the first with tracks wins.
+const FB_TRACK_FIELDS =
+  "id audio_asset_id audio_id music_id media_content_fbid title display_artist artist " +
+  "duration_in_ms duration_ms cover_artwork_thumbnail_uri cover_artwork_uri cover_url " +
+  "web_30s_preview_download_url preview_url download_url is_eligible_for_vinyl_sticker " +
+  "audio_track { title display_artist web_30s_preview_download_url }";
+
+function buildFbSearchStrategies(query, limit, deps = {}) {
+  const q = String(query || "");
+  const count = Math.min(Math.max(Number(limit) || 5, 1), 25);
+  const docId = deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "";
+  const friendlyName = deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || MUSIC_FRIENDLY_NAME;
+  const queryOverride = deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || "";
+  const variables = { query: q, search_query: q, count, first: count };
+  const strategies = [];
+  if (docId) {
+    strategies.push({ name: "doc", docId: String(docId), friendlyName, variables });
+  }
+  if (queryOverride) {
+    strategies.push({ name: "env-query", docId: "", friendlyName, variables, query: String(queryOverride) });
+    return strategies;
+  }
+  strategies.push(
+    {
+      name: "music_search",
+      docId: "",
+      friendlyName,
+      variables,
+      query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { music_search(query: $query, count: $count) { results { ${FB_TRACK_FIELDS} } } }`
+    },
+    {
+      name: "viewer-music",
+      docId: "",
+      friendlyName,
+      variables,
+      query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { viewer { music_search(query: $query, first: $count) { edges { node { ${FB_TRACK_FIELDS} } } } } }`
+    },
+    {
+      name: "audio-search",
+      docId: "",
+      friendlyName,
+      variables,
+      query: `query ${MUSIC_FRIENDLY_NAME}($query: String, $count: Int) { audio_search(query: $query, first: $count) { edges { node { ${FB_TRACK_FIELDS} } } } }`
+    }
+  );
+  return strategies;
 }
 
 function createMusic(session, http, graphql, sender, deps = {}) {
@@ -456,28 +587,45 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const limit = Math.min(Math.max(Number(opts.limit) || 5, 1), 25);
     let rateLimited = false;
 
-    // 1) Facebook GraphQL music search (best effort, timed).
+    // 1) Facebook catalog search (bounded multi-strategy
+    // probe, v2.9.32). A persisted doc runs first when
+    // configured; text strategies follow. Session-dead
+    // verdicts are authoritative and stop the probe; a
+    // rate limit stops FB attempts and marks the result.
     if (graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly) {
-      try {
-        const parsed = await withTimeout(
-          graphql.postGraphql({
-            friendlyName: deps.musicSearchFriendlyName || MUSIC_FRIENDLY_NAME,
-            docId: deps.musicSearchDocId || "",
-            variables: { query: q, count: limit },
-            query:
-              "query ZKMusicSearchQuery($query: String, $count: Int) { music_search(query: $query, count: $count) { results { music_id audio_id song_id title display_artist artist album duration_ms duration_in_ms cover_url cover_artwork_thumbnail_uri preview_url } } }"
-          }),
-          fbSearchTimeoutMs,
-          "Facebook music search"
-        );
-        const tracks = extractFbTracks(parsed, limit);
-        if (tracks.length) return { tracks, source: "facebook", rateLimited: false };
-      } catch (err) {
-        if (isRateLimited(err)) rateLimited = true;
-        // Session-dead verdicts are authoritative: do not mask
-        // a dead session behind a public API answer.
-        if (isSessionDead(err)) throw err;
-        // otherwise (incl. FB search timeout) fall through
+      const strategies = buildFbSearchStrategies(q, limit, deps);
+      const budgetMs = Number(deps.fbSearchBudgetMs) > 0 ? Number(deps.fbSearchBudgetMs) : FB_SEARCH_BUDGET_MS;
+      const startedAt = Date.now();
+      for (const strategy of strategies) {
+        const remaining = budgetMs - (Date.now() - startedAt);
+        if (remaining <= 0) {
+          mlog(`fb-search budget exhausted after ${budgetMs}ms`);
+          break;
+        }
+        const timeoutMs = Math.min(fbSearchTimeoutMs > 0 && deps.fbSearchTimeoutMs ? fbSearchTimeoutMs : FB_STRATEGY_TIMEOUT_MS, remaining);
+        try {
+          const parsed = await withTimeout(
+            graphql.postGraphql({
+              friendlyName: strategy.friendlyName,
+              docId: strategy.docId,
+              variables: strategy.variables,
+              query: strategy.query
+            }),
+            timeoutMs,
+            "Facebook music search"
+          );
+          const tracks = extractFbTracks(parsed, limit);
+          mlog(`fb-search strategy=${strategy.name} tracks=${tracks.length}`);
+          if (tracks.length) return { tracks, source: "facebook", rateLimited: false };
+        } catch (err) {
+          mlog(`fb-search strategy=${strategy.name} FAIL class=${err.zkErrorClass || "unknown"} reason=${errorText(err).slice(0, 100)}`);
+          if (isSessionDead(err)) throw err;
+          if (isRateLimited(err)) {
+            rateLimited = true;
+            break;
+          }
+          // otherwise try the next strategy
+        }
       }
     }
 
@@ -526,13 +674,14 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       threadID: String(threadID),
       messageID: String(messageID),
       timestamp: Date.now(),
-      via: attempt.kind === "sticker" ? "music-sticker-ls" : "music-media-ls",
+      via: attempt.kind.startsWith("sticker") ? "music-sticker-ls" : "music-media-ls",
       verified: verdict === true
     };
   }
 
   async function sendNativeSenderSticker(track, threadID, opts) {
-    const form = { sticker: String(track.fbMusicId), body: "" };
+    const t = normalizeTrack(track, track && track.source) || {};
+    const form = { sticker: String(t.mediaContentFbid || t.audioAssetId || t.fbMusicId), body: "" };
     const reply = opts.replyToMessage || null;
     // ZK FCA: OldMessage is the proven HTTP sticker_id path.
     // nx shim: sendMessage's sticker path (LS + HTTP fallback
@@ -560,7 +709,7 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const normalized = normalizeTrack(track, track && track.source);
     if (!normalized) throw validationError("Please pass a track from searchMusic");
     const tid = String(threadID);
-    mlog(`send start title="${normalized.title}" artist="${normalized.artist}" fbMusicId=${normalized.fbMusicId ? "yes" : "no"} cover=${normalized.coverUrl ? "yes" : "no"} preview=${normalized.previewUrl ? "yes" : "no"}`);
+    mlog(`send start title="${normalized.title}" artist="${normalized.artist}" fbMusicId=${normalized.fbMusicId ? "yes" : "no"} mediaFbid=${normalized.mediaContentFbid ? "yes" : "no"} audioAsset=${normalized.audioAssetId ? "yes" : "no"} cover=${normalized.coverUrl ? "yes" : "no"} preview=${normalized.previewUrl ? "yes" : "no"}`);
 
     if (normalized.fbMusicId && !opts.forceFallback) {
       let nativeTimedOut = false;
@@ -674,12 +823,18 @@ module.exports = {
   buildMusicFallbackMessage,
   buildMusicLsPayload,
   buildNativeMusicTasks,
+  buildFbSearchStrategies,
+  audioAssetIdOf,
+  mediaContentFbidOf,
+  fbMusicIdOf,
   searchMusicItunes,
   extractFbTracks,
   isRateLimited,
   isTimeoutError,
   ITUNES_TIMEOUT_MS,
   FB_SEARCH_TIMEOUT_MS,
+  FB_SEARCH_BUDGET_MS,
+  FB_STRATEGY_TIMEOUT_MS,
   LS_TASK_TIMEOUT_MS,
   LS_SEND_LABEL,
   SEND_TYPE_STICKER,
