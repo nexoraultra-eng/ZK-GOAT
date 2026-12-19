@@ -426,8 +426,8 @@ test("command: short home uses cloud total, cloud search, reply in installs (adm
 
   const search = fakeCtx({ args: ["search", "cloud"] });
   await goatCmd._test.run(search, { ...deps, fetchImpl });
-  assert.match(search.replies[0], /├─ 1\. hellostore/);
-  assert.match(search.replies[0], /│ ID: 42/);
+  assert.match(search.replies[0], /◆ 1\. hellostore/);
+  assert.match(search.replies[0], /◆ ID: 42/);
   const replyData = global.GoatBot.onReply.get("m1");
   assert.ok(replyData, "search reply registered");
 
@@ -451,7 +451,7 @@ test("command: bare id details + reply in; like; -e search; upload admin gate", 
 
   const details = fakeCtx({ args: ["42"] });
   await goatCmd._test.run(details, { ...deps, fetchImpl });
-  assert.match(details.replies[0], /├─ hellostore/);
+  assert.match(details.replies[0], /◆ hellostore/);
   assert.match(details.replies[0], /ID: 42/);
   const detailReply = global.GoatBot.onReply.get("m1");
   assert.equal(detailReply.singleId, "42");
@@ -466,7 +466,7 @@ test("command: bare id details + reply in; like; -e search; upload admin gate", 
 
   const events = fakeCtx({ args: ["-e", "welcome"] });
   await goatCmd._test.run(events, { ...deps, fetchImpl });
-  assert.match(events.replies[0], /├─ 1\. welcomecloud/);
+  assert.match(events.replies[0], /◆ 1\. welcomecloud/);
 
   const memberUpload = fakeCtx({ args: ["upload", "hellostore"], role: 1 });
   await goatCmd._test.run(memberUpload, { ...deps, fetchImpl });

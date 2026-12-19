@@ -50,19 +50,21 @@ test("search: branch blocks with header, fields and install footer", () => {
     ]
   });
   const lines = out.split("\n");
-  assert.equal(lines[0], "╭─「 Search: uptime 」");
-  assert.match(out, /├─ 1\. uptime3/);
-  assert.match(out, /│ ID: 6117/);
-  assert.match(out, /│ Type: G-Bot/);
-  assert.match(out, /│ Author: xalman/);
-  assert.match(out, /│ Version: 4\.1/);
-  assert.match(out, /│ Category: system/);
-  assert.match(out, /│ Upload: Fri Nov 27 2026/);
-  assert.match(out, /├─ 2\. uptime/);
-  assert.match(out, /│ Type: Mirai/);
-  assert.match(out, /│ Upload: Sat Nov 21 2026/);
-  assert.equal(lines[lines.length - 1], `╰─ Reply "in <id>" to install (admin)`);
-  assert.match(out, /Reply a number for details • Page 1\/1 • 2 found/);
+  assert.equal(lines[0], "╭─「 GoatStore 」");
+  assert.equal(lines[1], "◆ Search: uptime");
+  assert.match(out, /◆ 1\. uptime3/);
+  assert.match(out, /◆ ID: 6117/);
+  assert.match(out, /◆ Type: G-Bot/);
+  assert.match(out, /◆ Author: xalman/);
+  assert.match(out, /◆ Version: 4\.1/);
+  assert.match(out, /◆ Category: system/);
+  assert.match(out, /◆ Upload: Fri Nov 27 2026/);
+  assert.match(out, /◆ 2\. uptime/);
+  assert.match(out, /◆ Type: Mirai/);
+  assert.match(out, /◆ Upload: Sat Nov 21 2026/);
+  assert.equal(lines[lines.length - 1], `╰─ Reply in <id> to install (admin)`);
+  assert.match(out, /◆ Reply a number for details/);
+  assert.doesNotMatch(out, /◆ Page/);
   assert.doesNotMatch(out, /next/);
   assert.doesNotMatch(out, /Likes|Raw link/);
 });
@@ -76,7 +78,7 @@ test("search: paging footer hints next only when more pages", () => {
     total: 25,
     results: [entry({ name: "filler0", id: "1" })]
   });
-  assert.match(out, /Page 1\/3 • 25 found • reply "next" for more/);
+  assert.match(out, /◆ Page 1\/3 • reply next for more/);
 });
 
 test("search: event type and missing upload date omit cleanly", () => {
@@ -88,8 +90,8 @@ test("search: event type and missing upload date omit cleanly", () => {
     total: 11,
     results: [entry({ name: "welcome", kind: "event", id: "77", uploadDate: "" })]
   });
-  assert.match(out, /├─ 11\. welcome/);
-  assert.match(out, /│ Type: Event/);
+  assert.match(out, /◆ 11\. welcome/);
+  assert.match(out, /◆ Type: Event/);
   assert.doesNotMatch(out, /Upload:/);
 });
 
@@ -109,15 +111,15 @@ test("details: short branch block, no stats or raw link lines", () => {
   }));
   assert.equal(out, [
     "╭─「 GoatStore 」",
-    "├─ syntaxcheck",
-    "│ ID: 5604",
-    "│ Type: G-Bot",
-    "│ Author: Zihad",
-    "│ Version: 1.0",
-    "│ Category: tools",
-    "│ Aliases: syntax, jscheck",
-    "│ About: Checks JS syntax quickly",
-    "│ Upload: Mon Oct 19 2026",
+    "◆ syntaxcheck",
+    "◆ ID: 5604",
+    "◆ Type: G-Bot",
+    "◆ Author: Zihad",
+    "◆ Version: 1.0",
+    "◆ Category: tools",
+    "◆ Aliases: syntax, jscheck",
+    "◆ About: Checks JS syntax quickly",
+    "◆ Upload: Mon Oct 19 2026",
     `╰─ Reply "in" to install (admin)`
   ].join("\n"));
   assert.doesNotMatch(out, /Likes|Views|Installs|Raw link|Framework/);
@@ -126,6 +128,6 @@ test("details: short branch block, no stats or raw link lines", () => {
 test("details: local entry without id/date stays clean", () => {
   const out = formatDetails(entry({ name: "music", id: "", uploadDate: "", desc: "" }));
   assert.doesNotMatch(out, /ID:|Upload:|About:|Aliases:/);
-  assert.match(out, /├─ music/);
+  assert.match(out, /◆ music/);
   assert.match(out, /╰─ Reply "in" to install \(admin\)/);
 });

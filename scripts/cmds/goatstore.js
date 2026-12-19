@@ -100,42 +100,46 @@ function uploadDateText(entry) {
   return Number.isNaN(d.getTime()) ? "" : d.toDateString();
 }
 
-// One branch block per store file: name on the branch,
+// One ◆ marker block per store file: numbered name,
 // then ID / Type / Author / Version / Category / Upload.
-function branchBlock(entry, number) {
-  const lines = [`├─ ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
-  if (entry.id) lines.push(`│ ID: ${entry.id}`);
-  lines.push(`│ Type: ${typeLabel(entry)}`);
-  lines.push(`│ Author: ${entry.author}`);
-  lines.push(`│ Version: ${entry.version}`);
-  lines.push(`│ Category: ${entry.category}`);
+function markerBlock(entry, number) {
+  const lines = [`◆ ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
+  if (entry.id) lines.push(`◆ ID: ${entry.id}`);
+  lines.push(`◆ Type: ${typeLabel(entry)}`);
+  lines.push(`◆ Author: ${entry.author}`);
+  lines.push(`◆ Version: ${entry.version}`);
+  lines.push(`◆ Category: ${entry.category}`);
   const upload = uploadDateText(entry);
-  if (upload) lines.push(`│ Upload: ${upload}`);
+  if (upload) lines.push(`◆ Upload: ${upload}`);
   return lines;
 }
 
 function formatSearch(result, title) {
   const offset = (result.page - 1) * result.pageSize;
   const head = title || (result.query ? `Search: ${result.query}` : TITLE);
-  const lines = [`╭─「 ${head} 」`];
-  result.results.forEach((e, i) => lines.push(...branchBlock(e, offset + i + 1)));
-  if (result.source === "local-fallback") lines.push("│ Cloud store unreachable — showing local store.");
-  lines.push(`│ Reply a number for details • Page ${result.page}/${result.pages} • ${result.total} found${result.page < result.pages ? ` • reply "next" for more` : ""}`);
-  lines.push(`╰─ Reply "in <id>" to install (admin)`);
+  const lines = [`╭─「 ${TITLE} 」`];
+  if (head && head !== TITLE) lines.push(`◆ ${head}`);
+  result.results.forEach((e, i) => lines.push(...markerBlock(e, offset + i + 1)));
+  if (result.source === "local-fallback") lines.push("◆ Cloud store unreachable — showing local store.");
+  lines.push("◆ Reply a number for details");
+  if (result.pages > 1) {
+    lines.push(`◆ Page ${result.page}/${result.pages}${result.page < result.pages ? " • reply next for more" : ""}`);
+  }
+  lines.push(`╰─ Reply in <id> to install (admin)`);
   return lines.join("\n");
 }
 
 function formatDetails(entry) {
-  const lines = [`╭─「 ${TITLE} 」`, `├─ ${entry.displayName || entry.name}`];
-  if (entry.id) lines.push(`│ ID: ${entry.id}`);
-  lines.push(`│ Type: ${typeLabel(entry)}`);
-  lines.push(`│ Author: ${entry.author}`);
-  lines.push(`│ Version: ${entry.version}`);
-  lines.push(`│ Category: ${entry.category}`);
-  if (entry.aliases.length) lines.push(`│ Aliases: ${entry.aliases.join(", ")}`);
-  if (entry.desc) lines.push(`│ About: ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
+  const lines = [`╭─「 ${TITLE} 」`, `◆ ${entry.displayName || entry.name}`];
+  if (entry.id) lines.push(`◆ ID: ${entry.id}`);
+  lines.push(`◆ Type: ${typeLabel(entry)}`);
+  lines.push(`◆ Author: ${entry.author}`);
+  lines.push(`◆ Version: ${entry.version}`);
+  lines.push(`◆ Category: ${entry.category}`);
+  if (entry.aliases.length) lines.push(`◆ Aliases: ${entry.aliases.join(", ")}`);
+  if (entry.desc) lines.push(`◆ About: ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
   const upload = uploadDateText(entry);
-  if (upload) lines.push(`│ Upload: ${upload}`);
+  if (upload) lines.push(`◆ Upload: ${upload}`);
   lines.push(`╰─ Reply "in" to install (admin)`);
   return lines.join("\n");
 }

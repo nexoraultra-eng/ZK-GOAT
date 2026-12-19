@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.52 — GoatStore design v2: ◆ marker blocks (2026-12-19)
+
+- **Why:** ZK Zihad's 15:47 +06 screenshot of the live v2.9.51 search list: "Terpor kmon Jani design mile nah" — the branch-block design doesn't match what he wants. He asked for the reference store's information structure (header, per-result name + ID/Type/Author/Version/Category/Upload, reply-to-install footer) but a **different, simple, original design** — and the details view in the same style.
+- **Search (`scripts/cmds/goatstore.js`):** header is now always `╭─「 GoatStore 」`, with a `◆ Search: <query>` context line (or the browse title — Author/Category/Events/Commands). Each result is a ◆ marker block: `◆ N. <name>` then `◆ ID:`, `◆ Type:` (G-Bot/Mirai/Event), `◆ Author:`, `◆ Version:`, `◆ Category:`, `◆ Upload:` (omitted when absent). Footer: `◆ Reply a number for details`, a paging line only on multi-page results (`◆ Page 1/2 • reply next for more`, last page shows `◆ Page 2/2` with no next hint), closing with `╰─ Reply in <id> to install (admin)`. The local-fallback note keeps its line in ◆ style. Reply-number → details, reply `in <id>` → install (admin), and `next`/`p <page>` paging are unchanged.
+- **Details:** same ◆ markers — `◆ <name>`, ID, Type, Author, Version, Category, Aliases (when present), About (one line), Upload — closing with `╰─ Reply "in" to install (admin)`.
+- **Tests:** new `tests/zk-goatstore-v2952.test.js` (exact search render with paging, last-page/single-page paging rules, title context + local-fallback ◆ lines, exact details render, no old branch/reference glyphs, reply flows unchanged). ◆ expectations updated in `zk-goatstore-v2943`/`zk-goatstore-v2945`/`zk-goatstore-v2951`. Full suite green; `node --check` clean.
+- **Live test:** `!goatstore music` → ◆ marker list; reply a number → ◆ details; reply `in <id>` as admin → install.
+
 ## v2.9.51 — GoatStore search/details branch-block restyle (2026-12-19)
 
 - **Why:** ZK Zihad's 15:36 +06 screenshots: he likes the reference store's search list (each result a branch block with ID/Type/Author/Version/Category/Upload, ending in a reply-to-install hint) and asked for ours in that style but simple and original; the details view was a dense field dump and needed the same neat treatment.
