@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.56 — Help details: old short layout, emojis only (2026-12-19)
+
+- **Why:** ZK Zihad's 16:21 +06 screenshot of the live v2.9.55 `!help sing`: "Amon kno eto gula kno r link kno ... shudu help info ager moto Khali emoji boshaiba" — why so many lines, why a link; keep the old help info and just put emojis on it. v2.9.55 dumped the whole multi-line guide (all usage variants + the Example section with a youtu.be link).
+- **Details (`scripts/cmds/help.js` config 2.6):** back to the old short layout — one line per field in the tree box (`╭─「 <name> 」` … `╰─ Category: <category>`), fields Name, About, Aliases, Usage, Role, Cooldown, Category, with ONE emoji before each field label and no extra lines. Usage shows the **first guide line only**; any guide line containing `http` is dropped before picking, so no link can reach the details box (a guide whose only line is a link omits Usage entirely). Empty About still omitted; aliases still show `—` when none.
+- **List unchanged:** the full two-column `_help` list keeps its compact form (centered one-line category headers, no blank lines, full list for everyone); unknown-command reply unchanged.
+- **Tests:** new `tests/zk-help-v2956.test.js` (exact short render for a sing-style guide — 8 lines, no http, no Example; link-only guide omits Usage; link-first guide falls to the next line; one emoji per label + old header/footer; real `sing` config renders short with no http; list unchanged). The v2.9.55 multi-line-usage test now asserts first-line-only. Full suite green; `node --check` clean.
+- **Live test:** `!help sing` → 8-line details box, one usage line, no link.
+
 ## v2.9.55 — Help details: simple emoji box (2026-12-19)
 
 - **Why:** ZK Zihad at 16:10 +06: "help file details info gula emoji moto shadiye Koro simple moto" — arrange the `_help <command>` details info with emojis, simple style.

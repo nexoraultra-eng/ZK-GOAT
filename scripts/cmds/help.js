@@ -74,10 +74,16 @@ function roleLabel(role) {
 	return ROLE_LABELS[role] || `Role ${role}`;
 }
 
-// _help <command> details: one simple emoji line per field
-// (v2.9.55, ZK Zihad's ask). Empty fields are omitted;
-// aliases show "—" when the command has none. The full
-// two-column list above stays compact and emoji-free.
+// _help <command> details: the old short layout — one
+// line per field in the tree box — with ONE emoji before
+// each field label (v2.9.56: v2.9.55 dumped the whole
+// multi-line guide incl. Example links, which ZK Zihad
+// rejected as too long; he asked for the old help info
+// with only emojis added). Usage shows the FIRST guide
+// line only, and any guide line containing a link is
+// dropped. Empty fields are omitted; aliases show "—"
+// when the command has none. The full two-column list
+// above stays compact and emoji-free.
 function formatCommandDetails(cfg, prefix) {
 	const rawDescription = typeof cfg.description === "string"
 		? cfg.description
@@ -87,7 +93,9 @@ function formatCommandDetails(cfg, prefix) {
 	let guide = cfg.guide?.en || cfg.guide || "";
 	if (typeof guide === "object") guide = guide.en || "";
 	guide = String(guide).replace(/\{pn\}/g, `${prefix}${cfg.name}`);
-	const usageLines = guide.split("\n").map(line => line.trim()).filter(Boolean);
+	const usageLine = guide.split("\n")
+		.map(line => line.trim())
+		.filter(line => line && !/http/i.test(line))[0];
 
 	const lines = [
 		`╭─「 ${cfg.name} 」`,
@@ -96,10 +104,8 @@ function formatCommandDetails(cfg, prefix) {
 	if (description)
 		lines.push(`│ 📝 About: ${description}`);
 	lines.push(`│ 🔤 Aliases: ${cfg.aliases?.length ? cfg.aliases.join(", ") : "—"}`);
-	if (usageLines.length === 1)
-		lines.push(`│ ✍️ Usage: ${usageLines[0]}`);
-	else if (usageLines.length > 1)
-		lines.push("│ ✍️ Usage:", ...usageLines.map(line => `│ ${line}`));
+	if (usageLine)
+		lines.push(`│ ✍️ Usage: ${usageLine}`);
 	lines.push(
 		`│ 👤 Role: ${roleLabel(cfg.role)}`,
 		`│ ⏱️ Cooldown: ${cfg.countDown || 1}s`,
@@ -111,7 +117,7 @@ function formatCommandDetails(cfg, prefix) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.5",
+		version: "2.6",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,

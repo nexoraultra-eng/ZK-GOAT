@@ -102,7 +102,7 @@ test("details: no aliases shows a dash, several aliases join with commas", async
   assert.match(await runHelp(help, ["music"]), /│ 🔤 Aliases: ms, musicsticker/);
 });
 
-test("details: multi-line guide renders a Usage header plus one line each", async () => {
+test("details: multi-line guide shows only the first usage line (v2.9.56)", async () => {
   const commands = new Map([
     ["ytb", mk("ytb", "media", {
       guide: { en: "{pn} <query>\n{pn} -v <query>\n{pn} -a <query>" }
@@ -110,7 +110,8 @@ test("details: multi-line guide renders a Usage header plus one line each", asyn
   ]);
   const help = loadHelp(commands);
   const text = await runHelp(help, ["ytb"]);
-  assert.match(text, /│ ✍️ Usage:\n│ _ytb <query>\n│ _ytb -v <query>\n│ _ytb -a <query>\n│ 👤 Role: Everyone/);
+  assert.match(text, /│ ✍️ Usage: _ytb <query>\n│ 👤 Role: Everyone/);
+  assert.doesNotMatch(text, /-v <query>|-a <query>/);
 });
 
 test("details: empty About and Usage are omitted, category falls back to other", async () => {
