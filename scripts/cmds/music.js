@@ -1,18 +1,21 @@
 // ============================================
 //  MUSIC.JS — Messenger music sticker search/send
 //  Author : ZK Zihad
-//  v2.8.0: _music <song> sends the best match as a
-//  music sticker; _music -c <n> <song> lists matches
-//  with cover thumbnails — reply with a number to
-//  send that track. Uses ZK FCA api.searchMusic /
-//  api.sendMusicSticker (native Lightspeed music sticker
-//  first; cover card + playable 30s preview fallback with
-//  a "▶️ preview" caption when native is unavailable).
+//  v2.9.34: flow rebuilt to the classic music-sticker
+//  shape the user asked for — _music <song> sends the
+//  best match straight away; _music -c <n> <song>
+//  shows a numbered list with a cover collage and a
+//  number reply sends that track. Search stays ours
+//  (captured-sticker catalog first, then the Facebook
+//  probe, then iTunes) and every send still goes
+//  through the verified native LS chain with the
+//  cover + preview fallback behind it.
 // ============================================
 
-const { zkBox, simpleBox } = require("./assets/zkBox.js");
+const { simpleBox } = require("./assets/zkBox.js");
 const { withReactionFeedback, classifyError } = require("./assets/zkFca.js");
 const { fetchImageToTemp, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
+const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.js");
 const musicCatalog = require("./assets/zkMusicCatalog.js");
 
 const LIST_TTL_MS = 5 * 60 * 1000;
@@ -72,27 +75,39 @@ function withTimeout(promise, ms, label) {
   });
 }
 
+// v2.9.34: count flag in any position — "-c 5", "--count 5"
+// or "count 5". No flag means direct mode (send best match).
+// A flag with a missing/invalid number defaults to 5; the
+// count is clamped to 1..MAX_LIST.
+const COUNT_FLAGS = new Set(["-c", "--count", "count"]);
+
 function parseArgs(args) {
   const list = Array.isArray(args) ? [...args] : [];
   let count = 0;
-  const cIndex = list.findIndex((a) => String(a).toLowerCase() === "-c");
-  if (cIndex >= 0) {
-    const n = Number(list[cIndex + 1]);
-    count = Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MAX_LIST) : 5;
-    list.splice(cIndex, Number.isFinite(n) ? 2 : 1);
+  for (let i = 0; i < list.length; i++) {
+    if (!COUNT_FLAGS.has(String(list[i]).toLowerCase())) continue;
+    const parsed = parseInt(list[i + 1], 10);
+    count = Number.isNaN(parsed) ? 5 : Math.min(Math.max(parsed, 1), MAX_LIST);
+    list.splice(i, Number.isNaN(parsed) ? 1 : 2);
+    break;
   }
   return { count, query: list.join(" ").trim() };
 }
 
 function formatDuration(ms) {
-  const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
   if (!totalSec) return "";
   return `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, "0")}`;
 }
 
+function trackDurationMs(track) {
+  return Number(track && (track.durationMs ?? track.duration)) || 0;
+}
+
 function trackLine(track, index) {
-  const dur = formatDuration(track.durationMs);
-  return `${index + 1}. ${track.title} — ${track.artist}${dur ? ` (${dur})` : ""}`;
+  const dur = formatDuration(trackDurationMs(track));
+  const artist = track.artist ? ` - ${track.artist}` : "";
+  return `${index + 1}. ${track.title || "Unknown"}${artist}${dur ? ` (${dur})` : ""}`;
 }
 
 function sourceLabel(source) {
@@ -101,29 +116,33 @@ function sourceLabel(source) {
   return "iTunes";
 }
 
-function listBox(tracks, query, source) {
-  return zkBox({
-    title: "Music Search",
-    icon: "🎵",
-    sections: [
-      { heading: `"${query}"`, lines: tracks.map((t, i) => trackLine(t, i)) },
-      {
-        lines: [
-          { text: "💬 Reply with a number — I'll send that song's music sticker", raw: true },
-          `Source: ${sourceLabel(source)}`
-        ]
-      }
-    ]
-  });
+const RATE_LIMIT_TEXT = "Facebook is rate limiting music search right now, please try again in a few minutes.";
+const INVALID_CHOICE_TEXT = "Invalid choice";
+
+function listText(tracks) {
+  const lines = tracks.map((t, i) => trackLine(t, i)).join("\n");
+  return `Reply with the number to send the music sticker:\n${lines}`;
+}
+
+// Kept for older callers/tests: the list body is plain
+// text now (the numbered cover collage carries the art).
+function listBox(tracks) {
+  return listText(tracks);
 }
 
 function errorHint(err) {
   const classified = classifyError(err);
   const cls = (err && err.zkErrorClass) || classified.class;
-  if (cls === "rate-limit") return "Facebook is rate limiting right now — try again in a bit.";
+  if (cls === "rate-limit" || (err && err.code === "RATE_LIMITED")) return RATE_LIMIT_TEXT;
   if (cls === "auth" || cls === "checkpoint") return "Bot session problem — please tell the admin.";
   if (cls === "network") return "Network problem — try again in a bit.";
   return "Could not search music — try another name.";
+}
+
+function isRateLimited(err, found) {
+  if (found && found.rateLimited && !(found.tracks && found.tracks.length)) return true;
+  if (!err) return false;
+  return err.code === "RATE_LIMITED" || err.error === "RATE_LIMITED" || err.zkErrorClass === "rate-limit";
 }
 
 // v2.9.33: catalog-first search. Native ids cannot be
@@ -229,7 +248,7 @@ async function verifyVisible(api, threadID, messageID, stage) {
 function trackCaption(track) {
   const lines = [`🎤 ${track.artist}`];
   if (track.album) lines.push(`💿 ${track.album}`);
-  const dur = formatDuration(track.durationMs);
+  const dur = formatDuration(trackDurationMs(track));
   if (dur) lines.push(`⏱️ ${dur}`);
   if (track.previewUrl) lines.push("▶️ preview (30s) — tap the audio to listen");
   return simpleBox(track.title, lines, "🎵");
@@ -379,72 +398,84 @@ async function sendTrack({ api, message, event, track, guard }) {
   }
 }
 
-function registerListReply(sent, event, tracks) {
+function registerListReply(messageIDs, event, tracks) {
   const store = global.GoatBot?.onReply;
-  if (!sent?.messageID || !store) return;
-  store.set(sent.messageID, {
-    commandName: "music",
-    messageID: sent.messageID,
-    author: event.senderID,
-    threadID: event.threadID,
-    tracks,
-    at: Date.now()
-  });
+  const ids = (Array.isArray(messageIDs) ? messageIDs : [messageIDs]).filter(Boolean);
+  if (!ids.length || !store) return;
+  for (const id of ids) {
+    store.set(id, {
+      commandName: "music",
+      messageID: id,
+      siblingIDs: ids,
+      author: event.senderID,
+      threadID: event.threadID,
+      tracks,
+      results: tracks,
+      at: Date.now()
+    });
+  }
 }
 
-async function sendList({ api, message, event, tracks, query, source }) {
-  const body = listBox(tracks, query, source);
-  const files = [];
+// v2.9.34: the choice list carries ONE numbered cover
+// collage (zkCollage, same as Pinterest/TikTok lists)
+// instead of separate thumbnails — mixed multi-attachment
+// sends acked but rendered nothing live (v2.9.30), while a
+// single collage image is proven. If the collage cannot
+// render, zkCollage falls back to raw thumbs, then to a
+// plain text list. The reply session is registered on
+// every message the send produced (combined or split), so
+// replying to any of them with a number works.
+async function sendList({ message, event, tracks }, deps = {}) {
+  const body = listText(tracks);
+  let preview = { files: [] };
   try {
-    // v2.9.1: thumbnails in parallel with a short cap — five
-    // sequential 60s downloads could delay the list for
-    // minutes and look like silence.
-    const thumbs = await Promise.allSettled(
-      tracks.slice(0, 5)
-        .filter((track) => track.coverUrl)
-        .map((track) => withTimeout(
-          fetchImageToTemp(track.coverUrl, { label: "Music cover", prefix: "zkmusic", timeoutMs: THUMB_TIMEOUT_MS }),
-          THUMB_TIMEOUT_MS + 2000,
-          "Music cover download"
-        ))
+    const build = deps.buildPreviewFiles || buildPreviewFiles;
+    preview = await build(
+      tracks.map((track, index) => ({ url: track.coverUrl || "", number: index + 1 })),
+      { thumbTimeoutMs: THUMB_TIMEOUT_MS, prefix: "zkmusiclist" }
     );
-    for (const thumb of thumbs) {
-      if (thumb.status === "fulfilled") files.push(thumb.value.path || thumb.value);
-    }
-    const sent = files.length
-      ? await sendWithAttachments(message, body, files, { cleanupDelayMs: 4000 })
-      : await message.reply(body);
-    registerListReply(sent, event, tracks);
-    return sent;
-  } finally {
-    if (files.length) await cleanupFiles(files, 5000).catch(() => {});
+  } catch (_) {
+    preview = { files: [] };
   }
+  const send = deps.sendBodyWithPreview || sendBodyWithPreview;
+  const { sent, messageIDs } = await send(message, body, preview.files || [], deps);
+  const ids = messageIDs && messageIDs.length ? messageIDs : (sent && sent.messageID ? [sent.messageID] : []);
+  registerListReply(ids, event, tracks);
+  return sent;
 }
 
 module.exports = {
   config: {
     name: "music",
     aliases: ["musicsticker", "ms"],
-    version: "1.3",
+    version: "2.0",
     author: "ZK Zihad",
-    countDown: 5,
+    countDown: 10,
     role: 0,
     description: {
       en: "Search a song and send it as a Messenger music sticker"
     },
     category: "music",
     guide: {
-      en: "{pn} <song name> — send the best match as a music sticker\n"
-        + "{pn} -c <n> <song name> — list n matches with covers, reply a number to choose\n"
-        + "Example:\n"
-        + "  {pn} Tumi Robe Nirobe\n"
-        + "  {pn} -c 5 Moner Manush"
+      en: "{pn} <song name>: send the best matching music sticker directly\n"
+        + "{pn} -c <count> <song name>: show a list of songs to choose from"
+    }
+  },
+
+  langs: {
+    en: {
+      noResult: "No song found for \"%1\"",
+      busy: RATE_LIMIT_TEXT,
+      choose: "Reply with the number to send the music sticker:\n%1",
+      invalidReply: INVALID_CHOICE_TEXT,
+      error: "An error occurred: %1"
     }
   },
 
   onStart: async function ({ args, message, event, api }) {
     const { count, query } = parseArgs(args);
     if (!query) {
+      if (message && typeof message.SyntaxError === "function") return message.SyntaxError();
       return message.reply(simpleBox("Music Sticker", [
         "Enter a song name:",
         "_music Tumi Robe Nirobe",
@@ -494,14 +525,17 @@ module.exports = {
         }
         const { tracks, source } = found;
         if (!tracks.length) {
+          if (isRateLimited(null, found)) {
+            await replyOnce(simpleBox("Music Sticker", [RATE_LIMIT_TEXT], "⏳"));
+            return;
+          }
           await replyOnce(simpleBox("Music Sticker", [
-            `No song found named "${query}".`,
-            "Try a different spelling."
+            `No song found for "${query}"`
           ], "🔍"));
           return;
         }
         if (count > 0) {
-          await sendList({ api, message, event, tracks, query, source });
+          await sendList({ message, event, tracks });
           guard.markReplied();
           return;
         }
@@ -526,31 +560,32 @@ module.exports = {
   },
 
   onReply: async function ({ event, message, Reply, api }) {
-    const tracks = (Reply && Reply.tracks) || [];
+    const tracks = (Reply && (Reply.tracks || Reply.results)) || [];
     const at = (Reply && Reply.at) || 0;
     if (!tracks.length) return;
-    if (Date.now() - at > LIST_TTL_MS) {
+    if (at && Date.now() - at > LIST_TTL_MS) {
       return message.reply(simpleBox("Music Sticker", [
         "This list has expired — search again with _music -c."
       ], "⏳"));
     }
-    const text = String(event.body || "").trim();
-    const n = Number(text);
-    if (!Number.isInteger(n) || n < 1 || n > tracks.length) {
-      if (/^\d+$/.test(text)) {
-        return message.reply(simpleBox("Music Sticker", [
-          `There is no song #${text} (${tracks.length} total).`,
-          "Reply with a number from the list."
-        ], "❌"));
+    const choice = parseInt(String(event.body || "").trim(), 10);
+    if (Number.isNaN(choice) || choice < 1 || choice > tracks.length) {
+      return message.reply(simpleBox("Music Sticker", [INVALID_CHOICE_TEXT], "❌"));
+    }
+    // The choice is made — take the list down (best-effort;
+    // a failed unsend never blocks the sticker send).
+    const listIDs = (Reply.siblingIDs && Reply.siblingIDs.length ? Reply.siblingIDs : [Reply.messageID]).filter(Boolean);
+    if (api && typeof api.unsendMessage === "function") {
+      for (const id of listIDs) {
+        try { await api.unsendMessage(id); } catch (_) { /* cosmetic */ }
       }
-      return; // unrelated chat on the list message stays silent
     }
     // v2.9.2: same visible-reply watchdog as onStart.
     const guard = createReplyGuard(message);
     try {
       await withReactionFeedback({ message, api, event }, async () => {
         try {
-          await sendTrack({ api, message, event, track: tracks[n - 1], guard });
+          await sendTrack({ api, message, event, track: tracks[choice - 1], guard });
           guard.markReplied();
         } catch (err) {
           if (!guard.fired) {
@@ -597,9 +632,10 @@ module.exports = {
 
   // Exported for tests
   _test: {
-    parseArgs, formatDuration, trackLine, trackCaption, listBox, errorHint, searchTracks, sendTrack, registerListReply,
+    parseArgs, formatDuration, trackLine, trackCaption, listBox, listText, errorHint, searchTracks, sendTrack, sendList, registerListReply,
     withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, createReplyGuard,
-    catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE,
+    catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE, isRateLimited, trackDurationMs,
+    RATE_LIMIT_TEXT, INVALID_CHOICE_TEXT,
     setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }
   }
 };

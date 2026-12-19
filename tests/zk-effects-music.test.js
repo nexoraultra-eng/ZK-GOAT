@@ -431,7 +431,9 @@ test("music command: -c list registers reply; number reply sends chosen track", 
   global.GoatBot.onReply = new Map();
 
   await musicCmd.onStart({ args: ["-c", "2", "song"], message, event: baseEvent(), api });
-  assert.match(String(captured[0]), /Music Search/);
+  assert.match(String(captured[0]), /Reply with the number to send the music sticker:/);
+  assert.match(String(captured[0]), /1\. One - A/);
+  assert.match(String(captured[0]), /2\. Two - B/);
   const registration = [...global.GoatBot.onReply.values()][0];
   assert.ok(registration, "onReply registered");
   assert.equal(registration.commandName, "music");
@@ -452,7 +454,7 @@ test("music command: -c list registers reply; number reply sends chosen track", 
     Reply: registration,
     api
   });
-  assert.match(String(captured[0]), /no song #/);
+  assert.match(String(captured[0]), /Invalid choice/);
 });
 
 test("music command: hung search times out into an error reply, never silence (v2.9.1)", async () => {
