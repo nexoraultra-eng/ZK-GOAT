@@ -1,5 +1,14 @@
 # ZK Bot Changelog
 
+## v2.9.58 — Raw upgrade: ZK Zihad's raw.js (reply/typed code) (2026-12-19)
+
+- **Why:** ZK Zihad shared his own `raw.js` (author Zihad) at 16:36 +06 — "eita Amar raw file add Koro r design simple Hobe r aliases rw,raw" — add this as my raw file, simple design, aliases `rw` + `raw`. His file's features are adopted in our code with English texts.
+- **Command (`scripts/cmds/raw.js` config 2.0, aliases `rw`/`rawlink`, role 2):** three inputs in his order — `_raw <command>` gives the bot command file's raw link (self-hosted `/raw/<path>` first, as before); replying to a message with `_raw` links the replied code, or a replied .js file attachment's content (downloaded, 512KB cap); `_raw <code...>` links the typed code (newlines preserved from the message body). A single word that is not a command file answers `❌ <name>.js not found.`; no input shows a short 3-line usage.
+- **Content chain (`scripts/cmds/assets/zkRawStore.js` `getContentRawLink` + `CONTENT_SERVICES`):** replied/typed code has no file path, so it uploads via his chain — Vercel first when `ZK_RAW_VERCEL_URL` + `ZK_RAW_API_KEY` env are set (`POST /api/new`, `x-api-key`, never hardcoded), then bpa.st (`POST https://bpa.st/curl`, `raw` + `expiry=1month` → Raw URL), paste.rs, and dpaste **last** (its links hit a security-check page in Messenger before). Every returned link is fetched back and must answer 200 with the exact plain text before it is cached (verify-then-cache, as with bot files); links cache by content hash (memory + file). Safety unchanged and widened: cookie/appState-shaped content is refused before any upload, secret files stay blocked, 512KB cap on content.
+- **Design:** simple three-line box — `╭─「 Raw 」`, `│ 📄 File: <title>`, `╰─ <link>`; upload failure is one line: `❌ Upload failed. Try again.` Bot-admin gate unchanged.
+- **Tests:** new `tests/zk-raw-v2958.test.js` (config aliases/role/author, self-hosted command-file link with zero uploads + exact box, reply-code upload, reply-file download+upload, typed multi-line code, not-found + 3-line usage, chain order bpa→paste→dpaste-last, HTML-verify fallthrough, Vercel env first with `x-api-key`, content-hash cache, secret block with zero calls, 512KB cap, all-fail error line, member refusal). Success/not-found expectations updated in `zk-rawstore-v2942`. Full suite green; `node --check` clean.
+- **Live test:** `!raw music` → self-hosted link; reply to a code message with `!raw` → bpa.st link; reply to a .js file with `!rw` → link; `!raw const x = 1;` → typed-code link; `!raw nope` → `❌ nope.js not found.`
+
 ## v2.9.57 — Help details: Author + Version restored (2026-12-19)
 
 - **Why:** ZK Zihad's 16:27 +06 screenshot of the live v2.9.56 `!help sing` / `!help goatstore`: "Author koi 😒 bolci na sob thik thakbe Ulta bujo kno 😒" — where is Author; he had said everything must stay. v2.9.55 dropped the Version and Author lines "to keep it short", and v2.9.56 kept them dropped.

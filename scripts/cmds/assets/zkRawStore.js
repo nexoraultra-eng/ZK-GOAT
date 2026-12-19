@@ -63,6 +63,9 @@ const NAME_SEARCH_DIRS = [
   path.join("fb-chat-api", "zk-fca")
 ];
 const MAX_BYTES = 1024 * 1024;
+// Reply/typed code (v2.9.58) caps at 512KB — pasted
+// snippets, not whole repos.
+const MAX_CONTENT_BYTES = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 10000;
 
 function storePath(deps = {}) {
@@ -79,11 +82,16 @@ function isBlockedName(base) {
 }
 
 // Refuse cookie-shaped content (fbstate JSON / cookie
-// strings) even inside an otherwise allowed file.
+// strings) even inside an otherwise allowed file or a
+// replied/typed snippet (v2.9.58: reply code goes
+// through the same gate before any upload).
 function looksLikeSecrets(content) {
   const text = String(content || "");
-  if (/"key"\s*:\s*"(c_user|xs|datr|sb)"/.test(text)) return true;
+  if (/"key"\s*:\s*"(c_user|xs|datr|sb|fr|presence)"/.test(text)) return true;
   if (/\bc_user=\d{6,}/.test(text)) return true;
+  if (/\b(xs|datr|sb|fr)=[A-Za-z0-9%._-]{8,}/.test(text)) return true;
+  // appState/fbstate dumps: a cookie array literal.
+  if (/(appState|fbstate)\s*[:=]\s*\[?\s*\{\s*"key"\s*:/i.test(text)) return true;
   return false;
 }
 
@@ -395,6 +403,120 @@ const SERVICES = [
   }
 ];
 
+// ---------- reply/typed code chain (v2.9.58) ----------
+// ZK Zihad's own raw.js chain, re-implemented: his
+// Vercel service first when configured (env
+// ZK_RAW_VERCEL_URL + ZK_RAW_API_KEY — never hardcoded),
+// then bpa.st, paste.rs, and dpaste LAST (dpaste links
+// hit a security-check page in Messenger before, so it
+// only runs when the others fail). Every link is
+// fetched back and verified before caching, as with
+// bot files.
+function vercelConfig(deps = {}) {
+  const url = String(deps.rawVercelUrl || process.env.ZK_RAW_VERCEL_URL || "").trim().replace(/\/+$/, "");
+  const key = String(deps.rawApiKey || process.env.ZK_RAW_API_KEY || "").trim();
+  if (!/^https?:\/\//.test(url) || url.includes("YOUR-APP")) return null;
+  return { url, key };
+}
+
+const CONTENT_SERVICES = [
+  {
+    id: "vercel",
+    skip(deps = {}) {
+      return !vercelConfig(deps);
+    },
+    async upload(content, fileName, { fetchImpl, timeoutMs, deps }) {
+      const cfg = vercelConfig(deps);
+      if (!cfg) throw new Error("ZK_RAW_VERCEL_URL not set");
+      const headers = { "content-type": "text/plain; charset=utf-8" };
+      if (cfg.key) headers["x-api-key"] = cfg.key;
+      const res = await postWithTimeout(fetchImpl, `${cfg.url}/api/new`, {
+        method: "POST",
+        headers,
+        body: content
+      }, timeoutMs);
+      if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+        const err = new Error(`vercel answered HTTP ${res ? res.status : "?"}`);
+        err.status = res ? res.status : 0;
+        throw err;
+      }
+      const text = typeof res.text === "function" ? await res.text() : "";
+      let url = "";
+      try {
+        url = JSON.parse(text).url || "";
+      } catch {
+        const m = text.match(/"url"\s*:\s*"(https?:\/\/[^"]+)"/);
+        url = m ? m[1] : "";
+      }
+      if (!/^https?:\/\//.test(url)) {
+        const err = new Error("vercel returned no URL");
+        err.status = typeof res.status === "number" ? res.status : 0;
+        throw err;
+      }
+      return url;
+    }
+  },
+  {
+    id: "bpa.st",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const form = new URLSearchParams({ raw: content, expiry: "1month" });
+      const res = await postWithTimeout(fetchImpl, "https://bpa.st/curl", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString()
+      }, timeoutMs);
+      if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+        const err = new Error(`bpa.st answered HTTP ${res ? res.status : "?"}`);
+        err.status = res ? res.status : 0;
+        throw err;
+      }
+      const text = typeof res.text === "function" ? await res.text() : "";
+      const raw = text.match(/Raw URL:\s*(https?:\/\/\S+)/i);
+      if (raw) return raw[1];
+      const paste = text.match(/Paste URL:\s*(https?:\/\/bpa\.st\/(\S+))/i);
+      if (paste) return `https://bpa.st/raw/${paste[2]}`;
+      const err = new Error("bpa.st returned no URL");
+      err.status = typeof res.status === "number" ? res.status : 0;
+      throw err;
+    }
+  },
+  {
+    id: "paste.rs",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const res = await postWithTimeout(fetchImpl, "https://paste.rs/", {
+        method: "POST",
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        body: content
+      }, timeoutMs);
+      return readUrlResponse(res, "paste.rs");
+    }
+  },
+  {
+    id: "dpaste",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const form = new URLSearchParams({ content, syntax: "js", expiry_days: "365" });
+      const res = await postWithTimeout(fetchImpl, "https://dpaste.org/api/v2/", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString()
+      }, timeoutMs);
+      if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+        const err = new Error(`dpaste answered HTTP ${res ? res.status : "?"}`);
+        err.status = res ? res.status : 0;
+        throw err;
+      }
+      const text = typeof res.text === "function" ? await res.text() : "";
+      const link = text.trim().replace(/"/g, "").split(/\s+/)[0] || "";
+      if (!/^https?:\/\//.test(link)) {
+        const err = new Error("dpaste returned no URL");
+        err.status = typeof res.status === "number" ? res.status : 0;
+        throw err;
+      }
+      return link.endsWith("/raw") ? link : `${link.replace(/\/+$/, "")}/raw`;
+    }
+  }
+];
+
 // Fetch the returned URL back and require 200 + the
 // file's own plain text. An HTML answer (bot-check /
 // security interstitial, e.g. dpaste.org in Messenger's
@@ -434,18 +556,18 @@ function sleepRaw(ms, deps = {}) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function uploadRaw(content, fileName, deps = {}) {
+async function uploadWithServices(content, fileName, deps, services) {
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== "function") throw new Error("No fetch available");
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const services = deps.services || SERVICES;
   const failures = [];
   for (const service of services) {
     if (service.id === "env" && !process.env.ZK_PASTE_URL && !deps.services) continue;
+    if (typeof service.skip === "function" && service.skip(deps)) continue;
     const maxAttempts = service.id === "paste.rs" ? 2 : 1;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        const url = await service.upload(content, fileName, { fetchImpl, timeoutMs });
+        const url = await service.upload(content, fileName, { fetchImpl, timeoutMs, deps });
         await verifyRawUrl(url, content, { fetchImpl, timeoutMs });
         console.log(`[ZK Raw] uploaded file=${fileName} service=${service.id} verify=ok`);
         return { url, service: service.id };
@@ -468,6 +590,62 @@ async function uploadRaw(content, fileName, deps = {}) {
   const err = new Error("All paste services failed. Try again in a bit.");
   err.zkFailures = failures;
   throw err;
+}
+
+async function uploadRaw(content, fileName, deps = {}) {
+  return uploadWithServices(content, fileName, deps, deps.services || SERVICES);
+}
+
+// Raw link for replied/typed code (v2.9.58): no bot
+// file path exists, so the content uploads via
+// CONTENT_SERVICES and the verified link caches by
+// content hash (memory + file, key `content:<hash>`).
+async function getContentRawLink(content, title, deps = {}) {
+  const text = String(content == null ? "" : content);
+  const name = String(title || "Code").trim() || "Code";
+  if (!text.trim()) {
+    const err = new Error("No code to share.");
+    err.code = "ZK_RAW_EMPTY";
+    throw err;
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_CONTENT_BYTES) {
+    const err = new Error("Code is too large to share (max 512KB).");
+    err.code = "ZK_RAW_TOO_LARGE";
+    throw err;
+  }
+  if (looksLikeSecrets(text)) {
+    const err = new Error("Refused: the code looks like it contains session data.");
+    err.code = "ZK_RAW_BLOCKED";
+    throw err;
+  }
+  const hash = crypto.createHash("sha256").update(text).digest("hex");
+  const key = `content:${hash}`;
+  const memoryHit = recallEntry(deps, key, hash);
+  if (memoryHit && memoryHit.url) {
+    console.log(`[ZK Raw] content cache hit title=${name} layer=memory`);
+    return { name, url: memoryHit.url, service: memoryHit.service || "", cached: true };
+  }
+  const store = loadStore(deps);
+  const cached = store.entries[key];
+  if (cached && cached.hash === hash && cached.url) {
+    rememberEntry(deps, cached);
+    console.log(`[ZK Raw] content cache hit title=${name} layer=file`);
+    return { name, url: cached.url, service: cached.service || "", cached: true };
+  }
+  const { url, service } = await uploadWithServices(text, name, deps, deps.contentServices || CONTENT_SERVICES);
+  const entry = {
+    name,
+    relPath: key,
+    hash,
+    url,
+    service,
+    kind: "content",
+    updatedAt: new Date().toISOString()
+  };
+  rememberEntry(deps, entry);
+  store.entries[key] = entry;
+  saveStore(store, deps);
+  return { name, url, service, cached: false };
 }
 
 async function getRawLink(input, deps = {}) {
@@ -559,6 +737,7 @@ module.exports = {
   selfHostBase,
   selfHostUrl,
   getRawLink,
+  getContentRawLink,
   uploadRaw,
   listEntries,
   deleteEntry,
@@ -568,5 +747,6 @@ module.exports = {
   looksLikeSecrets,
   normalizeInput,
   SERVICES,
-  _test: { extractUrl, checkCandidate, verifyRawUrl, MAX_BYTES, memoryCache, recallEntry }
+  CONTENT_SERVICES,
+  _test: { extractUrl, checkCandidate, verifyRawUrl, vercelConfig, MAX_BYTES, MAX_CONTENT_BYTES, memoryCache, recallEntry }
 };

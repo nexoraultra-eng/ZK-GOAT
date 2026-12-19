@@ -342,13 +342,13 @@ test("_raw command: usage, success box, not-found box (bot admin)", async () => 
 
   const m2 = fakeMessage();
   await rawCmd._test.run({ args: ["demo"], message: m2, role: 2 }, deps);
-  assert.match(m2.replies[0], /Raw Link/);
-  assert.match(m2.replies[0], /File: demo\.js/);
+  assert.match(m2.replies[0], /╭─「 Raw 」/);
+  assert.match(m2.replies[0], /📄 File: demo\.js/);
   assert.match(m2.replies[0], /https:\/\/paste\.rs\/demo1/);
 
   const m3 = fakeMessage();
   await rawCmd._test.run({ args: ["nope"], message: m3, role: 2 }, deps);
-  assert.match(m3.replies[0], /File not found/);
+  assert.match(m3.replies[0], /❌ nope\.js not found\./);
 });
 
 test("_raw command: members and group admins are refused (v2.9.44)", async () => {
