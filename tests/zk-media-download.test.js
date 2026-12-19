@@ -688,7 +688,7 @@ test("race: all racers fail -> sequential fallback retries with full walks", asy
   }
 });
 
-test("race: racers receive tight clocks (6s resolve / 6s first byte / 30s audio total)", async () => {
+test("race: racers receive tight clocks (3s resolve / 3s first byte / 15s audio total)", async () => {
   const seen = {};
   const deps = {
     invidiousDownload: async (videoId, type, dest, d) => {
@@ -708,9 +708,9 @@ test("race: racers receive tight clocks (6s resolve / 6s first byte / 30s audio 
   try {
     await zkMedia.downloadWithSources({ videoId: "abc12345678", type: "audio", dest }, deps);
     assert.equal(seen.race, true);
-    assert.equal(seen.resolveTimeoutMs, 6000);
-    assert.equal(seen.firstByteTimeoutMs, 6000);
-    assert.equal(seen.totalTimeoutMs, 30000);
+    assert.equal(seen.resolveTimeoutMs, 3000);
+    assert.equal(seen.firstByteTimeoutMs, 3000);
+    assert.equal(seen.totalTimeoutMs, 15000);
   } finally {
     fs.rmSync(dest, { force: true });
   }

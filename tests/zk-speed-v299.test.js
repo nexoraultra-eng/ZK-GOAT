@@ -139,9 +139,11 @@ test("video race: ytdl and API join the race; ytdl win skips fallback", async ()
   }
 });
 
-test("video race: API racer can win; yt-dlp leads both races", async () => {
-  assert.deepEqual(zkMedia.RACE_ORDER, ["ytdlp", "innertube", "invidious", "cobalt", "piped"]);
-  assert.deepEqual(zkMedia.RACE_ORDER_VIDEO, ["ytdlp", "innertube", "piped", "cobalt", "invidious", "ytdl", "api"]);
+test("video race: API racer can win; piped leads both races, yt-dlp last", async () => {
+  // v2.9.48 live-evidence order: piped (cmf.sh) first, yt-dlp
+  // last and delayed.
+  assert.deepEqual(zkMedia.RACE_ORDER, ["piped", "cobalt", "invidious", "innertube", "ytdlp"]);
+  assert.deepEqual(zkMedia.RACE_ORDER_VIDEO, ["piped", "cobalt", "invidious", "innertube", "ytdl", "api", "ytdlp"]);
 
   const dest = tmpDest("mp4");
   const deps = {
@@ -163,7 +165,7 @@ test("video race: API racer can win; yt-dlp leads both races", async () => {
   }
 });
 
-test("video race clocks: video total 60s, audio total 30s", async () => {
+test("video race clocks: video total 20s, audio total 15s", async () => {
   const seen = {};
   const deps = {
     pipedDownload: async (videoId, type, dest, d) => {
@@ -183,8 +185,8 @@ test("video race clocks: video total 60s, audio total 30s", async () => {
   try {
     await zkMedia.downloadWithSources({ videoId: "abc12345678", type: "video", dest: vDest }, deps);
     await zkMedia.downloadWithSources({ videoId: "abc12345678", type: "audio", dest: aDest }, deps);
-    assert.equal(seen.video, 60000);
-    assert.equal(seen.audio, 30000);
+    assert.equal(seen.video, 20000);
+    assert.equal(seen.audio, 15000);
   } finally {
     fs.rmSync(vDest, { force: true });
     fs.rmSync(aDest, { force: true });

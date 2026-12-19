@@ -199,7 +199,7 @@ test("cobaltPayload: h264 + requested quality for video, mp3 for audio", () => {
   const audio = zkMedia.cobaltPayload("https://www.youtube.com/watch?v=abc", "audio");
   assert.equal(audio.audioFormat, "mp3");
   assert.equal(audio.downloadMode, "audio");
-  assert.deepEqual(zkMedia.COBALT_VIDEO_QUALITIES, ["480", "360", "720"]);
+  assert.deepEqual(zkMedia.COBALT_VIDEO_QUALITIES, ["480", "360"]); // v2.9.48: 480/360 only, speed first
 });
 
 // ---------- Innertube download via injected resolver ----------

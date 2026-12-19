@@ -118,22 +118,24 @@ test("resolveFastCandidates: SG simulation — yt-dlp/Innertube dead, Piped/Invi
   assert.ok(candidates.some((c) => c.source === "invidious" && c.kind === "single" && c.height === 360), "Invidious muxed 360p present");
 
   // Per-resolver outcome logging (the live failure was silent).
-  assert.ok(logs.some((l) => /resolver ytdlp FAIL/.test(l) && /bot/.test(l)), "yt-dlp failure logged with reason");
+  // v2.9.48: yt-dlp is a delayed last resort — Piped/Invidious
+  // delivered, so yt-dlp never launches and never fails.
+  assert.ok(!logs.some((l) => /resolver ytdlp FAIL/.test(l)), "yt-dlp skipped when piped/invidious deliver");
   assert.ok(logs.some((l) => /resolver innertube FAIL/.test(l)), "Innertube failure logged");
   assert.ok(logs.some((l) => /resolver piped instance=https:\/\/piped\.example ok candidates=[1-9]/.test(l)), "Piped instance success logged");
   assert.ok(logs.some((l) => /resolver invidious instance=https:\/\/inv\.example ok candidates=[1-9]/.test(l)), "Invidious instance success logged");
   assert.ok(logs.some((l) => /resolver piped ok candidates=/.test(l)), "Piped resolver summary logged");
   assert.ok(logs.some((l) => /resolve done candidates=[1-9]/.test(l)), "resolve summary logged");
-  assert.ok(failures.some((f) => f.source === "ytdlp"), "yt-dlp failure collected for the error box");
+  assert.ok(!failures.some((f) => f.source === "ytdlp"), "skipped yt-dlp is not a failure");
+  assert.ok(logs.some((l) => /resolve budget resolveBudgetMs=6000 perResolverMs=3000 abortedResolvers=\d+/.test(l)), "budget line logged");
 });
 
-test("resolveFastCandidates: zero candidates at the soft deadline waits for pending resolvers (hard cap)", async () => {
+test("resolveFastCandidates: a resolver answering inside the 6s budget still lands its candidates", async () => {
   const logs = [];
   const { candidates } = await zkMedia.resolveFastCandidates("suk3mW0tDPA", {
     log: (line) => logs.push(line),
     instanceHealth: new Map(),
-    fastResolveDeadlineMs: 50,
-    fastResolveHardDeadlineMs: 5000,
+    fastResolveDeadlineMs: 5000,
     infoTimeoutMs: 800,
     pipedInstances: ["https://piped.example"],
     invidiousInstances: ["https://inv.example"],
@@ -143,7 +145,7 @@ test("resolveFastCandidates: zero candidates at the soft deadline waits for pend
     ytdlImpl: { getInfo: async () => { throw new Error("HTTP 429"); } },
     resolveApi: async () => { throw new Error("HTTP 403"); },
     fetchJson: fakeFetchJson([
-      // Piped answers at 300ms — after the 50ms soft deadline.
+      // Piped answers at 300ms — inside the resolve budget.
       ["piped.example/streams/", async () => {
         await new Promise((r) => setTimeout(r, 300));
         return pipedPayload();
@@ -153,8 +155,8 @@ test("resolveFastCandidates: zero candidates at the soft deadline waits for pend
     ])
   });
 
-  assert.ok(candidates.some((c) => c.source === "piped"), "late Piped candidates are not lost to the deadline");
-  assert.ok(logs.some((l) => /deadline 50ms hit with 0 candidates; waiting for pending resolvers/.test(l)), "extension logged");
+  assert.ok(candidates.some((c) => c.source === "piped"), "Piped candidates inside the budget are kept");
+  assert.ok(logs.some((l) => /resolve budget resolveBudgetMs=5000/.test(l)), "budget line logged");
 });
 
 // ---------- relaxed pickers / candidate guarantees ----------
@@ -257,8 +259,8 @@ test("downloadFastVideo: all probes failing still attempts downloads by resolver
     });
     assert.equal(result.source, "piped", "Piped attempted first by resolver priority");
     assert.deepEqual(attempts.map((a) => a.id), ["pip"], "first bypass attempt wins");
-    assert.equal(attempts[0].allowCollapse, false, "bypass attempts never collapse-abort");
-    assert.ok(attempts[0].deadlineMs >= 60000, "bypass attempts get a generous deadline");
+    assert.equal(attempts[0].allowCollapse, true, "stall-switch stays armed while another candidate waits");
+    assert.ok(attempts[0].deadlineMs <= 20000 && attempts[0].deadlineMs >= 8000, "bypass attempts are budget-capped at 20s");
     assert.ok(logs.some((l) => /probe gate bypass/.test(l)), "bypass logged");
   } finally {
     fs.rmSync(dest, { force: true });

@@ -53,18 +53,37 @@ function isCloudflareText(text) {
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 30000, fetchImpl) {
   const fetchFn = getFetch(fetchImpl);
+  const { headerTimeoutMs, signal: callerSignal, ...fetchOptions } = options;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller
     ? setTimeout(() => controller.abort(), timeoutMs)
     : null;
   if (timer && typeof timer.unref === "function") timer.unref();
+  // v2.9.48: combine the caller's signal with our timeout —
+  // the old `options.signal || controller.signal` silently
+  // disabled the timeout whenever a caller passed a signal.
+  // headerTimeoutMs separately bounds connect+headers: the
+  // header timer clears the moment headers land, the body
+  // timer above stays armed for the whole read.
+  let headerTimer = null;
+  if (controller && callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason);
+    else callerSignal.addEventListener("abort", () => controller.abort(callerSignal.reason), { once: true });
+  }
+  if (controller && headerTimeoutMs) {
+    headerTimer = setTimeout(() => controller.abort(), headerTimeoutMs);
+    if (typeof headerTimer.unref === "function") headerTimer.unref();
+  }
 
   try {
-    return await fetchFn(url, {
-      ...options,
-      signal: options.signal || controller?.signal
+    const res = await fetchFn(url, {
+      ...fetchOptions,
+      signal: controller?.signal
     });
+    if (headerTimer) clearTimeout(headerTimer);
+    return res;
   } catch (err) {
+    if (headerTimer) clearTimeout(headerTimer);
     throw asTimeoutError(err, timeoutMs);
   }
   // NOTE: the timer is intentionally NOT cleared here. It
@@ -337,6 +356,8 @@ async function fetchStream(url, options = {}) {
   const {
     maxBytes = LIMITS.audio,
     timeoutMs = 10000,
+    headerTimeoutMs,
+    signal,
     fetchImpl,
     label = "Stream download",
     headers = {},
@@ -348,6 +369,8 @@ async function fetchStream(url, options = {}) {
 
   const res = await fetchWithTimeout(url, {
     ...rest,
+    headerTimeoutMs,
+    signal,
     headers: { "User-Agent": BROWSER_UA, ...headers },
     redirect: "follow"
   }, timeoutMs, fetchImpl);
