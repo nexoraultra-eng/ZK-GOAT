@@ -16,6 +16,9 @@
  *     HTTP /messaging/send/ fallback (OldMessage), numeric text
  *     effects 1-5 (incl. magic), stickers, mentions, replies and
  *     attachment upload
+ *   - native avatar effects (v2.9.36): profile-picture fetch
+ *     with silhouette rejection, animated-WebP compositing
+ *     and the send_type 9 avatar send (avatarEffect.js)
  *   - typing, reactions, unsend, read/delivery receipts, message
  *     requests, thread/user info, group actions, avatar/photo URL
  *     helpers, fb_dtsg refresh and authenticated HTTP helpers
@@ -44,6 +47,7 @@ const { createMqttListener } = require("./mqtt");
 const { createSender } = require("./send");
 const { createActions } = require("./actions");
 const { createMusic } = require("./music");
+const { createAvatarEffect } = require("./avatarEffect");
 const { createTokenRefresher, resolveTokenRefreshMs } = require("./tokenRefresh");
 
 function dual(promise, callback) {
@@ -81,6 +85,20 @@ function buildApi(session, deps = {}) {
 	const sender = createSender(session, http, graphql, () => mqtt, deps);
 	const actions = createActions(session, http, graphql, sender);
 	const music = createMusic(session, http, graphql, sender, deps);
+	// v2.9.36: native avatar effects. The avatar core
+	// fetches the bot profile picture through info, uploads
+	// through the sender and sends natively over the
+	// sender's MQTT avatar path. ZK FCA has no thread
+	// history surface, so fetch-back verification is
+	// unavailable here (deps.verifySent may supply one);
+	// the MQTT ack is the send proof, with the core's
+	// attachment/text fallbacks behind it.
+	const avatar = createAvatarEffect(session, http, graphql, sender, {
+		...deps,
+		getCurrentUserID: () => session.getCurrentUserID(),
+		getUserInfo: info.getUserInfo,
+		sendAvatarNative: (args) => sender.sendAvatarAttachment(args)
+	});
 
 	// ZK v2.8.3: session-token refresh. While the listener is
 	// healthy, periodically re-fetch fb_dtsg and persist the
@@ -303,6 +321,8 @@ function buildApi(session, deps = {}) {
 		uploadAttachment: sender.uploadAttachment,
 		searchMusic: music.searchMusic,
 		sendMusicSticker: music.sendMusicSticker,
+		sendAvatarEffect: avatar.sendAvatarEffect,
+		listAvatarEffects: avatar.listAvatarEffects,
 
 		getUserInfo: info.getUserInfo,
 		getThreadInfo(threadID, callback) {

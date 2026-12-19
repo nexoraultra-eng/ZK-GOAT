@@ -41,9 +41,12 @@
  *     gift->GIFT_WRAP, fire->FIRE, confetti->CELEBRATION; magic/
  *     sparkles has no fca-nx equivalent and sends plain), with the
  *     legacy plain-send fallback on effect/sticker failure and
- *     attachment size pre-checks preserved. Avatar effects
- *     were removed in v2.9.7 (simple + fast): avatar_* names
- *     resolve to no effect and send plain.
+ *     attachment size pre-checks preserved. Generic
+ *     avatar_* effect names still resolve to no effect and
+ *     send plain (v2.9.7); native avatar effects returned
+ *     in v2.9.36 through the dedicated api.sendAvatarEffect
+ *     surface (shared ZK avatar core on nx/legacy, ZK FCA's
+ *     own on zk) behind the _avt command.
  *   - api.sendTypingIndicator(threadID, callback) -> end(cb) —
  *     legacy contract restored over fca-nx's (threadID, isTyping)
  *   - api.getAppState() normalised to the legacy key/value shape;
@@ -1165,6 +1168,96 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		if (typeof callback === "function")
 			promise.then((v) => callback(null, v), (e) => callback(e));
 		return promise;
+	};
+
+	// v2.9.36 avatar effects: ZK FCA ships sendAvatarEffect
+	// natively; on nx/legacy the adapter supplies the same
+	// surface from the shared ZK avatar core
+	// (fb-chat-api/zk-fca/avatarEffect.js): bot profile
+	// picture fetch (silhouette rejected), animated-WebP
+	// compositing, native LS avatar task (send_type 9 /
+	// source 65556) on api.lsTask, fetch-back verified,
+	// then attachment and verified-text-effect fallbacks.
+	// Generic avatar_* effect names in sendMessage still
+	// send plain (v2.9.7) — avatar effects are reachable
+	// only through this dedicated API and the _avt command.
+	const rawSendAvatarEffect = typeof api.sendAvatarEffect === "function" ? api.sendAvatarEffect : null;
+	const rawUploadAttachment = typeof api.uploadAttachment === "function" ? api.uploadAttachment : null;
+
+	// Fetch-back verifier for avatar sends: the message
+	// must exist with a renderable attachment (animated
+	// image / photo / sticker, or any attachment carrying
+	// a media URL). Resolves true/false, or null when
+	// history is unavailable — never throws into the send.
+	async function verifyAvatarSent(threadID, messageID) {
+		if (!rawGetThreadHistory || !messageID) return null;
+		let history;
+		try {
+			history = await rawGetThreadHistory.call(api, String(threadID), 15, null);
+		} catch (_) {
+			return null;
+		}
+		if (!Array.isArray(history)) return null;
+		const mine = history.find((m) => m && String(m.messageID) === String(messageID));
+		if (!mine) return false;
+		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
+		return attachments.some((a) => {
+			if (!a || typeof a !== "object") return false;
+			if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+			return Boolean(a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl);
+		});
+	}
+	api.zkVerifyAvatarSent = verifyAvatarSent;
+
+	const avatarSender = {
+		uploadAttachment: async (attachment) => {
+			if (!rawUploadAttachment) {
+				const err = new Error("uploadAttachment is unavailable on this engine");
+				err.zkErrorClass = "network";
+				throw err;
+			}
+			return rawUploadAttachment.call(api, attachment);
+		},
+		// api.sendMessage is the adapter-wrapped send: nx
+		// Buffer attachments become .webp streams there,
+		// pacing and effect mapping apply.
+		sendMessage: (form, threadID, callback, replyToMessage, isSingleUser) =>
+			api.sendMessage(form, threadID, callback, replyToMessage, isSingleUser)
+	};
+
+	let sharedAvatar = null;
+	function getSharedAvatar() {
+		if (!sharedAvatar) {
+			const { createAvatarEffect } = require("./zk-fca/avatarEffect");
+			sharedAvatar = createAvatarEffect({}, null, null, avatarSender, {
+				fetchImpl: deps.fetchImpl || null,
+				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
+				verifySent: verifyAvatarSent,
+				getCurrentUserID: () => (typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : ""),
+				getUserInfo: (id) => api.getUserInfo(id),
+				log: (line) => { try { log.info("avatarEffect", line); } catch (_) { /* logging must never break a send */ } }
+			});
+		}
+		return sharedAvatar;
+	}
+
+	api.sendAvatarEffect = function (effect, threadID, opts, callback) {
+		if (typeof opts === "function") {
+			callback = opts;
+			opts = {};
+		}
+		const promise = musicTimeout((async () => {
+			if (rawSendAvatarEffect) return rawSendAvatarEffect.call(api, effect, threadID, opts || {});
+			return getSharedAvatar().sendAvatarEffect(effect, threadID, opts || {});
+		})(), 30000, "Avatar effect send");
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
+	};
+
+	api.listAvatarEffects = function () {
+		const { listAvatarEffects } = require("./zk-fca/avatarEffect");
+		return listAvatarEffects();
 	};
 
 	// v2.9.15 unsend: normalize unsendMessage across engines.

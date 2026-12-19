@@ -15,9 +15,11 @@
  * by id. Text effects go through ../src/zkTextEffects: the MQTT
  * and HTTP payloads carry text_effect_id plus the captured
  * power-up fields (power_up_style + metadata_dataclass.power_up)
- * for the verified ids 1-4. Avatar effects were removed in
- * v2.9.7 (simple + fast): avatar_* names resolve to no
- * effect and send plain.
+ * for the verified ids 1-4. Avatar effects live in the
+ * dedicated sendAvatarEffect API (v2.9.36,
+ * fb-chat-api/zk-fca/avatarEffect.js): generic avatar_*
+ * effect names still resolve to no effect here and send
+ * plain, so the removed _effect surface stays removed.
  *
  * All public methods use the callback/promise duality: pass a
  * callback or await the returned promise.
@@ -501,6 +503,22 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
 
     if (Buffer.isBuffer(attachment)) {
       buffer = attachment;
+      // v2.9.36: sniff magic bytes so a bare Buffer upload
+      // (e.g. the avatar-effect WebP) is typed as an image,
+      // not uploaded as a generic "file" attachment.
+      if (buffer.length >= 12 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") {
+        filename = "zk-attachment.webp";
+        contentType = "image/webp";
+      } else if (buffer.length >= 4 && buffer[0] === 0x89 && buffer.toString("ascii", 1, 4) === "PNG") {
+        filename = "zk-attachment.png";
+        contentType = "image/png";
+      } else if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+        filename = "zk-attachment.jpg";
+        contentType = "image/jpeg";
+      } else if (buffer.length >= 4 && buffer.toString("ascii", 0, 4) === "GIF8") {
+        filename = "zk-attachment.gif";
+        contentType = "image/gif";
+      }
     } else if (typeof attachment === "string") {
       if (/^https?:\/\//i.test(attachment)) {
         const fetched = await fetchToBuffer(attachment);
@@ -731,6 +749,73 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     };
   }
 
+  // ---------- avatar effect send (v2.9.36) ----------
+
+  // Native avatar presentation on ZK FCA's MQTT send path:
+  // the composited animated WebP (already uploaded) rides
+  // with the captured avatar pair send_type 9 / source
+  // 65556, string attachment_fbids and sync_group 1 (the
+  // LS label-46 field shapes). attachment_ids is included
+  // alongside for the legacy /send_message2 field name.
+  // Body stays empty unless the bubble truncated (the
+  // caller passes the full text then). See
+  // fb-chat-api/zk-fca/avatarEffect.js for the research
+  // notes and fallbacks.
+  function buildAvatarMqttPayload({ attachmentId, threadID, text, replyToMessage, isSingleUser, offlineId }) {
+    const payload = {
+      body: text ? String(text) : "",
+      thread_id: String(threadID),
+      message_id: offlineId,
+      offline_threading_id: offlineId,
+      timestamp: Date.now(),
+      send_type: 9,
+      source: 65556,
+      sync_group: 1,
+      attachment_fbids: [String(attachmentId)],
+      attachment_ids: [String(attachmentId)],
+      is_group_thread: isSingleUser !== true
+    };
+    if (replyToMessage) payload.reply_to_message_id = String(replyToMessage);
+    return payload;
+  }
+
+  async function sendAvatarAttachment({ attachmentId, threadID, text, replyToMessage, isSingleUser } = {}) {
+    const tid = assertThreadID(threadID);
+    if (attachmentId == null || String(attachmentId).trim() === "")
+      throw validationError("Please pass an uploaded attachment id for the avatar effect");
+    const mqtt = mqttOf();
+    if (!mqtt || !mqttConnected(mqtt)) {
+      const err = new Error("MQTT not connected");
+      err.zkErrorClass = "network";
+      err.code = "MQTT_NOT_CONNECTED";
+      throw err;
+    }
+    if (typeof mqtt.waitForAck !== "function") {
+      const err = new Error("MQTT ack tracking unavailable");
+      err.zkErrorClass = "network";
+      throw err;
+    }
+    const offlineId = generateOfflineThreadingId();
+    const payload = buildAvatarMqttPayload({
+      attachmentId,
+      threadID: tid,
+      text,
+      replyToMessage,
+      isSingleUser,
+      offlineId
+    });
+    const ackPromise = mqtt.waitForAck(offlineId, (deps && deps.ackTimeoutMs) || ACK_TIMEOUT_MS);
+    ackPromise.catch(() => {});
+    await mqttPublish(mqtt, MQTT_SEND_TOPIC, JSON.stringify(payload), { qos: 0 });
+    const ack = await ackPromise;
+    logEffectSend(`[ZK Send] avatar wire=zk-mqtt-avatar send_type=9 messageID=${(ack && ack.messageID) || offlineId}`);
+    return {
+      threadID: tid,
+      messageID: (ack && ack.messageID) || offlineId,
+      timestamp: (ack && ack.timestamp) || Date.now()
+    };
+  }
+
   // ---------- HTTP send ----------
 
   function findMessageId(parsed, depth) {
@@ -945,7 +1030,9 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     OldMessage,
     zkSendHttp,
     sendTypingIndicator,
-    uploadAttachment
+    uploadAttachment,
+    sendAvatarAttachment,
+    buildAvatarMqttPayload
   };
 }
 
