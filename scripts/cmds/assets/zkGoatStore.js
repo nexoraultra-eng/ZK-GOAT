@@ -11,13 +11,25 @@
  * written or loaded.
  *
  * Index sources:
- *   1. database/zk-goatstore-index.json (local, seeded
- *      with ZK Bot's own original commands)
- *   2. ZK_GOATSTORE_INDEX_URL env (optional remote JSON
+ *   1. Cloud store API (MiraiStore-compatible public
+ *      endpoints under ZK_STORE_API_BASE, default
+ *      https://store.cloudrx.cyou) — search, list,
+ *      trending, today's updates, like, raw download
+ *      and upload, all through a rate limiter
+ *      (150ms min gap, 12 requests / 10s, server
+ *      remainingSeconds backoff respected).
+ *   2. database/zk-goatstore-index.json (local, seeded
+ *      with ZK Bot's own original commands) — merged
+ *      as the fallback when the cloud API is down.
+ *   3. ZK_GOATSTORE_INDEX_URL env (optional remote JSON
  *      index, merged + cached 1h) — lets the public
  *      store grow without code changes.
  * Raw URLs resolve from the entry itself, else from the
- * _raw store (database/zk-rawstore.json).
+ * _raw store (database/zk-rawstore.json). Cloud entries
+ * carry numeric ids; code downloads from /raw/<id>
+ * (or the search result's rawCode) and still passes
+ * the full safety scan before install. Events install
+ * into scripts/events/ with the same scan.
  *
  * Install safety scan (all must pass):
  *   - valid JavaScript (vm compile), size cap
@@ -66,29 +78,66 @@ function installedPath(deps = {}) {
 function cmdsDir(deps = {}) {
   return deps.cmdsDir || path.join(deps.rootDir || ROOT, "scripts", "cmds");
 }
+function eventsDir(deps = {}) {
+  return deps.eventsDir || path.join(deps.rootDir || ROOT, "scripts", "events");
+}
+function kindDir(kind, deps = {}) {
+  return kind === "event" ? eventsDir(deps) : cmdsDir(deps);
+}
+function registryKey(name, kind) {
+  return kind === "event" ? `event:${name}` : name;
+}
 function nowMs(deps = {}) {
   return typeof deps.now === "function" ? deps.now() : Date.now();
 }
 
 // ————————————————— index —————————————————
 
+function safeStoreName(rawName, fallbackId) {
+  let name = String(rawName || "").trim().toLowerCase().replace(/\.js$/, "");
+  name = name.replace(/\s+/g, "_").replace(/[^a-z0-9_-]/g, "");
+  if (!name) name = fallbackId ? `gs_${fallbackId}` : "";
+  if (name && !/^[a-z0-9]/.test(name)) name = `gs_${name}`;
+  return NAME_RE.test(name) ? name : "";
+}
+
+function parseAliases(rawAliases) {
+  if (Array.isArray(rawAliases)) {
+    return rawAliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean);
+  }
+  if (typeof rawAliases === "string" && rawAliases.trim()) {
+    return rawAliases.split(/[,\s]+/).map((a) => a.trim().toLowerCase()).filter(Boolean);
+  }
+  return [];
+}
+
 function normalizeEntry(raw, source) {
   if (!raw || typeof raw !== "object") return null;
-  const name = String(raw.name || "").trim().toLowerCase();
-  if (!name || !NAME_RE.test(name)) return null;
-  const aliases = Array.isArray(raw.aliases)
-    ? raw.aliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean)
-    : raw.aliases
-      ? [String(raw.aliases).trim().toLowerCase()]
-      : [];
+  const id = raw.id != null && String(raw.id).trim() !== "" ? String(raw.id).trim() : "";
+  const name = safeStoreName(raw.name || raw.fileName || raw.filename, id);
+  if (!name) return null;
+  const kind = String(raw.kind || raw.type || "").toLowerCase().includes("event") ? "event" : "command";
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  };
   return {
+    id,
     name,
-    author: String(raw.author || "Unknown"),
+    displayName: String(raw.name || name),
+    author: String(raw.author || raw.credits || "Unknown"),
     version: String(raw.version || "1.0"),
     category: String(raw.category || "utility").toLowerCase(),
-    desc: String(raw.desc || raw.description || "").slice(0, 200),
-    aliases,
+    desc: String(raw.desc || raw.description || raw.changelog || "").slice(0, 200),
+    aliases: parseAliases(raw.aliases),
     url: String(raw.url || raw.rawUrl || ""),
+    rawCode: typeof raw.rawCode === "string" ? raw.rawCode : typeof raw.code === "string" ? raw.code : "",
+    kind,
+    framework: String(raw.framework || "goat").toLowerCase(),
+    likes: num(raw.likes),
+    views: num(raw.views),
+    installs: num(raw.installs),
+    uploadDate: raw.uploadDate || raw.createdAt || raw.updatedAt || "",
     featured: Boolean(raw.featured),
     source: raw.source || source || "local"
   };
@@ -242,6 +291,507 @@ function resolveRawUrl(entry, deps = {}) {
     return hit ? hit.url : "";
   } catch {
     return "";
+  }
+}
+
+// ————————————————— cloud store API —————————————————
+//
+// Original ZK client for the public MiraiStore-compatible
+// store API. Endpoint facts (public API behavior):
+//   GET  /miraistore/search?q=&limit=&offset=&framework=&kind=
+//        &author=&alias=1&bucket=&category=
+//   GET  /miraistore/list?limit=&offset=&framework=&kind=
+//   GET  /miraistore/trending?limit=
+//   GET  /miraistore/ratelimit/status?clientFp=
+//   GET  /raw/<id>                       file code (text)
+//   POST /miraistore/like/<id>           { userID, clientFp }
+//   POST /miraistore/install/<id>        { clientFp }
+//   POST /miraistore/upload              { rawCode, framework, kind, ... }
+// Search/list answer { commands: [...], total } (a numeric
+// q answers one object with rawCode). Rate-limit answers
+// carry remainingSeconds. All requests pass one limiter:
+// 150ms minimum gap, at most 12 per rolling 10s window.
+
+const DEFAULT_STORE_API_BASE = "https://store.cloudrx.cyou";
+const API_MIN_GAP_MS = 150;
+const API_WINDOW_MS = 10 * 1000;
+const API_MAX_PER_WINDOW = 12;
+const API_TIMEOUT_MS = 8000;
+
+function storeApiBase(deps = {}) {
+  if (deps.cloud === false) return "";
+  if (deps.storeApiBase === "") return "";
+  const base = deps.storeApiBase || process.env.ZK_STORE_API_BASE || DEFAULT_STORE_API_BASE;
+  return String(base).replace(/\/+$/, "");
+}
+
+function cloudEnabled(deps = {}) {
+  return Boolean(storeApiBase(deps));
+}
+
+function apiState(deps = {}) {
+  if (deps.apiState && typeof deps.apiState === "object") return deps.apiState;
+  if (!apiState.shared) apiState.shared = { times: [], chain: Promise.resolve(), blockedUntil: 0 };
+  return apiState.shared;
+}
+
+function sleepMs(ms, deps = {}) {
+  if (typeof deps.sleepImpl === "function") return deps.sleepImpl(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function scheduleApi(deps, makeReq) {
+  const state = apiState(deps);
+  const run = state.chain.then(async () => {
+    // Reserve a slot time up front (nextAt), then sleep
+    // until it. Slot arithmetic — not a sleep-and-recheck
+    // loop — so a frozen test clock cannot spin forever.
+    let at = Math.max(nowMs(deps), state.nextAt || 0);
+    if (state.blockedUntil && at < state.blockedUntil) {
+      const wait = state.blockedUntil - at;
+      if (wait > (deps.maxRateLimitWaitMs ?? 30000)) {
+        const err = new Error(`Store rate limited — try again in ${Math.ceil(wait / 1000)}s.`);
+        err.code = "ZK_STORE_RATE_LIMITED";
+        err.remainingSeconds = Math.ceil(wait / 1000);
+        throw err;
+      }
+      at = state.blockedUntil;
+    }
+    while (state.times.length && at - state.times[0] >= API_WINDOW_MS) state.times.shift();
+    if (state.times.length >= API_MAX_PER_WINDOW) {
+      at = state.times[0] + API_WINDOW_MS + 5;
+      while (state.times.length && at - state.times[0] >= API_WINDOW_MS) state.times.shift();
+    }
+    const waitMs = at - nowMs(deps);
+    if (waitMs > 0) await sleepMs(waitMs, deps);
+    state.times.push(at);
+    state.nextAt = at + API_MIN_GAP_MS;
+    return makeReq();
+  });
+  state.chain = run.then(() => {}, () => {});
+  return run;
+}
+
+function parseApiBody(text) {
+  const raw = String(text || "");
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+async function storeRequest(method, pathSuffix, opts = {}, deps = {}) {
+  const base = storeApiBase(deps);
+  if (!base) {
+    const err = new Error("Cloud store is disabled.");
+    err.code = "ZK_STORE_CLOUD_OFF";
+    throw err;
+  }
+  const fetchImpl = deps.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== "function") throw new Error("No fetch available");
+  const clientFp = opts.clientFp || deps.clientFp || deps.senderID || "zk-goatstore";
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(opts.params || {})) {
+    if (value != null && value !== "") params.set(key, String(value));
+  }
+  if (method === "GET" && !params.has("clientFp")) params.set("clientFp", String(clientFp));
+  const qs = params.toString();
+  const url = `${base}${pathSuffix}${qs ? `?${qs}` : ""}`;
+  const headers = { accept: "application/json, text/plain" };
+  const apiKey = deps.storeApiKey || process.env.ZK_STORE_API_KEY || "";
+  if (apiKey) headers["x-api-key"] = apiKey;
+  let body;
+  if (method !== "GET") {
+    headers["content-type"] = "application/json";
+    body = JSON.stringify({ clientFp: String(clientFp), ...(opts.body || {}) });
+  }
+
+  const attempt = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), deps.apiTimeoutMs ?? API_TIMEOUT_MS);
+    try {
+      const res = await fetchImpl(url, { method, headers, body, signal: controller.signal });
+      const text = res && typeof res.text === "function" ? await res.text() : "";
+      const data = parseApiBody(text);
+      const status = res && typeof res.status === "number" ? res.status : 200;
+      const remainingSeconds = Number(
+        (data && typeof data === "object" && (data.remainingSeconds ?? data.retryAfterSeconds)) || 0
+      );
+      if (status === 429 || remainingSeconds > 0) {
+        const state = apiState(deps);
+        state.blockedUntil = nowMs(deps) + Math.max(remainingSeconds, 1) * 1000;
+        const err = new Error(
+          (data && data.message) || `Store rate limited — try again in ${Math.max(remainingSeconds, 1)}s.`
+        );
+        err.code = "ZK_STORE_RATE_LIMITED";
+        err.remainingSeconds = Math.max(remainingSeconds, 1);
+        err.status = status;
+        err.data = data;
+        throw err;
+      }
+      if (res && typeof res.ok === "boolean" && !res.ok) {
+        const err = new Error((data && (data.message || data.error)) || `Store API error (HTTP ${status})`);
+        err.code = "ZK_STORE_API_ERROR";
+        err.status = status;
+        err.data = data;
+        throw err;
+      }
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await scheduleApi(deps, attempt);
+  } catch (err) {
+    // One bounded retry after a short server backoff.
+    if (err && err.code === "ZK_STORE_RATE_LIMITED" && err.remainingSeconds * 1000 <= (deps.maxRateLimitWaitMs ?? 30000)) {
+      await sleepMs(err.remainingSeconds * 1000 + 100, deps);
+      apiState(deps).blockedUntil = 0;
+      return scheduleApi(deps, attempt);
+    }
+    throw err;
+  }
+}
+
+function cloudList(data) {
+  if (Array.isArray(data)) return { list: data, total: data.length };
+  if (data && typeof data === "object") {
+    const list = data.commands || data.events || data.results || data.items || data.data;
+    if (Array.isArray(list) && list.length) {
+      return { list, total: Number(data.total ?? data.count ?? list.length) || list.length };
+    }
+    // A numeric-q search answers one object with rawCode.
+    if (data.rawCode || data.id != null) return { list: [data], total: 1 };
+    if (Array.isArray(list)) return { list, total: Number(data.total ?? data.count ?? 0) || 0 };
+  }
+  return { list: [], total: 0 };
+}
+
+function cloudEntries(data, deps = {}) {
+  const { list, total } = cloudList(data);
+  const base = storeApiBase(deps);
+  const entries = list
+    .map((raw) => {
+      const entry = normalizeEntry(raw, "cloud");
+      if (entry && !entry.url && entry.id) entry.url = `${base}/raw/${encodeURIComponent(entry.id)}`;
+      return entry;
+    })
+    .filter(Boolean);
+  return { entries, total };
+}
+
+const BUCKETS = {
+  goatcmd: { framework: "goat", kind: "command" },
+  goatevent: { framework: "goat", kind: "event" },
+  miraicmd: { framework: "mirai", kind: "command" },
+  miraievent: { framework: "mirai", kind: "event" }
+};
+
+function bucketFilters(bucket) {
+  return BUCKETS[String(bucket || "").toLowerCase()] || null;
+}
+
+async function searchCloud(query, opts = {}, deps = {}) {
+  const limit = Math.min(Math.max(1, Number(opts.limit) || PAGE_SIZE), 50);
+  const page = Math.max(1, Number(opts.page) || 1);
+  const params = { limit, offset: (page - 1) * limit, page };
+  if (opts.author) params.author = opts.author;
+  else params.q = query || "";
+  if (opts.alias) params.alias = 1;
+  const bucket = bucketFilters(opts.bucket);
+  if (opts.bucket) params.bucket = opts.bucket;
+  const framework = opts.framework || (bucket && bucket.framework);
+  const kind = opts.kind || (bucket && bucket.kind);
+  if (framework) params.framework = framework;
+  if (kind) params.kind = kind;
+  if (opts.category) params.category = opts.category;
+  const data = await storeRequest("GET", "/miraistore/search", { params, clientFp: opts.senderID }, deps);
+  const { entries, total } = cloudEntries(data, deps);
+  const pages = Math.max(1, Math.ceil(total / limit));
+  return { entries, total, page: Math.min(page, pages), pages, pageSize: limit, source: "cloud" };
+}
+
+async function listCloud(opts = {}, deps = {}) {
+  const limit = Math.min(Math.max(1, Number(opts.limit) || PAGE_SIZE), 50);
+  const page = Math.max(1, Number(opts.page) || 1);
+  const params = {
+    limit,
+    offset: (page - 1) * limit,
+    page,
+    framework: opts.framework || "goat",
+    kind: opts.kind || "command"
+  };
+  const data = await storeRequest("GET", "/miraistore/list", { params, clientFp: opts.senderID }, deps);
+  const { entries, total } = cloudEntries(data, deps);
+  const pages = Math.max(1, Math.ceil(total / limit));
+  return { entries, total, page: Math.min(page, pages), pages, pageSize: limit, source: "cloud" };
+}
+
+async function trendingCloud(limit = 5, deps = {}) {
+  const data = await storeRequest("GET", "/miraistore/trending", { params: { limit }, clientFp: deps.senderID }, deps);
+  return cloudEntries(data, deps).entries.slice(0, limit);
+}
+
+async function todayCloud(deps = {}) {
+  const data = await storeRequest(
+    "GET",
+    "/miraistore/list",
+    { params: { limit: 50, framework: "goat" }, clientFp: deps.senderID },
+    deps
+  );
+  const today = new Date(nowMs(deps)).toDateString();
+  return cloudEntries(data, deps).entries.filter(
+    (e) => e.uploadDate && new Date(e.uploadDate).toDateString() === today
+  );
+}
+
+async function rateLimitStatus(deps = {}) {
+  return storeRequest("GET", "/miraistore/ratelimit/status", { clientFp: deps.senderID }, deps);
+}
+
+async function likeCloud(id, deps = {}) {
+  const senderID = deps.senderID || "";
+  const data = await storeRequest(
+    "POST",
+    `/miraistore/like/${encodeURIComponent(String(id))}`,
+    { body: { userID: senderID, clientFp: senderID || "zk-goatstore" }, clientFp: senderID },
+    deps
+  );
+  if (data && typeof data === "object" && data.error) {
+    const err = new Error(data.message || data.error);
+    err.code = "ZK_STORE_API_ERROR";
+    err.data = data;
+    throw err;
+  }
+  return {
+    id: String(id),
+    likes: Number((data && data.likes) || 0),
+    alreadyLiked: Boolean(data && data.message),
+    message: (data && data.message) || ""
+  };
+}
+
+async function fetchCloudEntry(id, deps = {}) {
+  const data = await storeRequest(
+    "GET",
+    "/miraistore/search",
+    { params: { q: String(id) }, clientFp: deps.senderID },
+    deps
+  );
+  const { entries } = cloudEntries(data, deps);
+  return entries.find((e) => e.id === String(id)) || entries[0] || null;
+}
+
+async function downloadCloudRaw(id, deps = {}) {
+  const data = await storeRequest("GET", `/raw/${encodeURIComponent(String(id))}`, { clientFp: deps.senderID }, deps);
+  const text = typeof data === "string" ? data : data && typeof data.rawCode === "string" ? data.rawCode : "";
+  if (!text) throw new Error(`Store file ${id} has no code.`);
+  if (Buffer.byteLength(text, "utf8") > MAX_CODE_BYTES) throw new Error("File is too large (over 512KB)");
+  return text;
+}
+
+async function reportCloudInstall(id, deps = {}) {
+  try {
+    await storeRequest(
+      "POST",
+      `/miraistore/install/${encodeURIComponent(String(id))}`,
+      { body: { clientFp: deps.senderID || "zk-goatstore" }, clientFp: deps.senderID },
+      deps
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function detectFramework(code) {
+  const text = String(code || "");
+  const configAt = text.search(/\bconfig\s*[:=]\s*\{/);
+  const block = configAt >= 0 ? text.slice(configAt, configAt + 4000) : text.slice(0, 4000);
+  if (/\bcredits\s*:/.test(block) && /\bhasPerm(?:i)?ssion\s*[:(]/i.test(block)) return "mirai";
+  if (/\bauthor\s*:/.test(block) && /\brole\s*:/.test(block)) return "goat";
+  if (/module\.exports\s*=\s*\{/.test(text) && /\bon(?:Start|Chat|Reply|Load|Reaction|AnyEvent)\s*[:(]/.test(text)) return "goat";
+  if (/module\.exports\.config\s*=/.test(text) || /module\.exports\.run\s*=/.test(text)) return "mirai";
+  return "other";
+}
+
+function stampZkUpload(code, deps = {}) {
+  const text = String(code || "");
+  if (/^\/\/ code from ZK GoatStore/m.test(text)) return text;
+  return `// code from ZK GoatStore\n// api: ${storeApiBase(deps)}\n${text}`;
+}
+
+function findLocalStoreFile(fileName, kind, deps = {}) {
+  const base = path.basename(String(fileName || "").trim());
+  if (!base) return "";
+  const file = base.endsWith(".js") ? base : `${base}.js`;
+  const dirs = kind === "event" ? [eventsDir(deps)] : [cmdsDir(deps), eventsDir(deps)];
+  for (const dir of dirs) {
+    const target = path.join(dir, file);
+    if (fs.existsSync(target)) return target;
+  }
+  return "";
+}
+
+async function uploadCloudFile(fileName, opts = {}, deps = {}) {
+  const kind = opts.kind === "event" ? "event" : "command";
+  const filePath = findLocalStoreFile(fileName, kind, deps);
+  if (!filePath) {
+    const err = new Error(`File not found: ${fileName} (looked in scripts/${kind === "event" ? "events" : "cmds"})`);
+    err.code = "ZK_STORE_NOT_FOUND";
+    throw err;
+  }
+  const code = fs.readFileSync(filePath, "utf8");
+  try {
+    new vm.Script(code, { filename: path.basename(filePath) });
+  } catch (err) {
+    const wrapped = new Error(`Syntax error in ${path.basename(filePath)}: ${String(err.message || err).slice(0, 120)}`);
+    wrapped.code = "ZK_STORE_BAD_JS";
+    throw wrapped;
+  }
+  const framework = detectFramework(code);
+  if (framework !== "goat") {
+    const err = new Error(`Only GoatBot files can be uploaded here (detected: ${framework}).`);
+    err.code = "ZK_STORE_FRAMEWORK";
+    throw err;
+  }
+  const config = extractConfig(code);
+  if (!config || !config.name) {
+    const err = new Error("Missing module.exports.config.name — cannot upload.");
+    err.code = "ZK_STORE_BAD_JS";
+    throw err;
+  }
+  const body = {
+    rawCode: stampZkUpload(code, deps),
+    framework: "goat",
+    kind,
+    name: String(config.name),
+    author: String(config.author || "Unknown"),
+    version: String(config.version || "1.0"),
+    category: String(config.category || "utility"),
+    uploaderID: deps.senderID || "",
+    clientFp: deps.senderID || "zk-goatstore"
+  };
+  const data = await storeRequest("POST", "/miraistore/upload", { body, clientFp: deps.senderID }, deps);
+  if (data && typeof data === "object" && data.error) {
+    const err = new Error(data.message || data.error);
+    err.code = "ZK_STORE_UPLOAD_BLOCKED";
+    err.data = data;
+    throw err;
+  }
+  const id = data && data.id != null ? String(data.id) : "";
+  const result = {
+    id,
+    name: String(config.name).toLowerCase(),
+    kind,
+    version: String((data && data.version) || config.version || "1.0"),
+    pending: Boolean(data && data.pending),
+    updated: Boolean(data && data.updated),
+    olderVersion: Boolean(data && data.olderVersion),
+    message: (data && data.message) || "",
+    url: id ? `${storeApiBase(deps)}/raw/${encodeURIComponent(id)}` : ""
+  };
+  // Keep the local fallback index in sync with the upload.
+  try {
+    const local = loadLocalIndex(deps);
+    const entry = normalizeEntry(
+      {
+        id,
+        name: result.name,
+        author: body.author,
+        version: result.version,
+        category: body.category,
+        desc: (config.description && (config.description.en || config.description)) || config.shortDescription || "",
+        aliases: config.aliases || [],
+        url: result.url,
+        kind,
+        framework: "goat"
+      },
+      "cloud"
+    );
+    if (entry) {
+      const idx = local.findIndex((e) => e.name === entry.name && e.kind === entry.kind);
+      if (idx >= 0) local[idx] = { ...local[idx], ...entry, featured: local[idx].featured };
+      else local.push(entry);
+      local.sort((a, b) => a.name.localeCompare(b.name));
+      saveLocalIndex(local, deps);
+    }
+  } catch {
+    // Upload already succeeded; local index sync is best effort.
+  }
+  console.log(`[ZK GoatStore] uploaded name=${result.name} kind=${kind} id=${id || "?"} pending=${result.pending}`);
+  return result;
+}
+
+function localFilter(entries, opts = {}) {
+  const bucket = bucketFilters(opts.bucket);
+  const framework = opts.framework || (bucket && bucket.framework);
+  const kind = opts.kind || (bucket && bucket.kind);
+  return entries.filter((e) => {
+    if (kind && e.kind !== kind) return false;
+    if (framework && e.framework !== framework) return false;
+    if (opts.category && e.category !== String(opts.category).toLowerCase()) return false;
+    if (opts.author && !e.author.toLowerCase().includes(String(opts.author).toLowerCase())) return false;
+    if (opts.alias) {
+      const q = String(opts.aliasQuery || "").toLowerCase();
+      if (q && !e.aliases.some((a) => a === q || a.includes(q))) return false;
+    }
+    return true;
+  });
+}
+
+// Remote-first search/list with the local index as fallback.
+async function searchStore(query, opts = {}, deps = {}) {
+  const page = Math.max(1, Number(opts.page) || 1);
+  const localSearch = async () =>
+    searchIndex(localFilter(await getIndex(deps), { ...opts, aliasQuery: query }), opts.author ? "" : query, page);
+  if (cloudEnabled(deps)) {
+    try {
+      const cloud = await searchCloud(query, { ...opts, page }, deps);
+      if (cloud.total > 0 || opts.cloudOnly) return { ...cloud, results: cloud.entries, all: cloud.entries, query: String(query || "") };
+      const local = await localSearch();
+      return { ...local, source: "local-fallback", cloudEmpty: true };
+    } catch (err) {
+      const local = await localSearch();
+      return { ...local, source: "local-fallback", cloudError: err };
+    }
+  }
+  const local = await localSearch();
+  return { ...local, source: "local" };
+}
+
+async function listStore(opts = {}, deps = {}) {
+  const page = Math.max(1, Number(opts.page) || 1);
+  const kind = opts.kind || "command";
+  if (cloudEnabled(deps)) {
+    try {
+      const cloud = await listCloud({ ...opts, page, kind }, deps);
+      if (cloud.total > 0) return { ...cloud, results: cloud.entries, all: cloud.entries, query: "" };
+    } catch (err) {
+      const local = searchIndex((await getIndex(deps)).filter((e) => e.kind === kind), "", page);
+      return { ...local, source: "local-fallback", cloudError: err };
+    }
+  }
+  const local = searchIndex((await getIndex(deps)).filter((e) => e.kind === kind), "", page);
+  return { ...local, source: cloudEnabled(deps) ? "local-fallback" : "local" };
+}
+
+async function homeCloudData(deps = {}) {
+  if (!cloudEnabled(deps)) return { online: false, today: [], trending: [] };
+  try {
+    const trending = await trendingCloud(3, deps);
+    let today = [];
+    try {
+      today = await todayCloud(deps);
+    } catch {
+      today = [];
+    }
+    return { online: true, today, trending };
+  } catch (err) {
+    return { online: false, today: [], trending: [], error: err };
   }
 }
 
@@ -460,12 +1010,36 @@ async function downloadCode(url, deps = {}) {
   }
 }
 
-function defaultHotLoad(name, deps = {}) {
+async function fetchEntryCode(entry, deps = {}) {
+  if (entry.rawCode) return entry.rawCode;
+  if (entry.id && cloudEnabled(deps)) {
+    try {
+      return await downloadCloudRaw(entry.id, deps);
+    } catch (rawErr) {
+      try {
+        const fresh = await fetchCloudEntry(entry.id, deps);
+        if (fresh && fresh.rawCode) return fresh.rawCode;
+      } catch {
+        // fall through to the entry URL
+      }
+      if (!entry.url) throw rawErr;
+    }
+  }
+  const url = resolveRawUrl(entry, deps);
+  if (!url) {
+    const err = new Error(`No raw link yet for "${entry.name}". An admin can publish it first: _goatstore publish ${entry.name}`);
+    err.code = "ZK_STORE_NO_URL";
+    throw err;
+  }
+  return downloadCode(url, deps);
+}
+
+function defaultHotLoad(name, deps = {}, kind = "command") {
   const ctx = deps.loadCtx || {};
   const loadScripts = deps.loadScriptsImpl || (global.utils && global.utils.loadScripts);
   if (typeof loadScripts !== "function") return { hotLoaded: false, restartNeeded: true };
   const result = loadScripts(
-    "cmds",
+    kind === "event" ? "events" : "cmds",
     name,
     ctx.log || (global.utils && global.utils.log),
     ctx.configCommands || (global.GoatBot && global.GoatBot.configCommands),
@@ -489,23 +1063,30 @@ function defaultHotLoad(name, deps = {}) {
 }
 
 async function installEntry(entry, deps = {}) {
-  const url = resolveRawUrl(entry, deps);
-  if (!url) {
-    const err = new Error(`No raw link yet for "${entry.name}". An admin can publish it first: _goatstore publish ${entry.name}`);
-    err.code = "ZK_STORE_NO_URL";
+  const kind = deps.kind === "event" || entry.kind === "event" ? "event" : "command";
+  if (entry.framework && entry.framework !== "goat") {
+    const err = new Error(`"${entry.name}" is a ${entry.framework} file — only GoatBot files can be installed here.`);
+    err.code = "ZK_STORE_FRAMEWORK";
     throw err;
   }
 
-  const dir = cmdsDir(deps);
+  const dir = kindDir(kind, deps);
   const registry = loadInstalled(deps);
+  const guessKey = registryKey(entry.name, kind);
   const targetGuess = path.join(dir, `${entry.name}.js`);
-  if (fs.existsSync(targetGuess) && !registry.installed[entry.name]) {
+  if (fs.existsSync(targetGuess) && !registry.installed[guessKey]) {
     const err = new Error(`"${entry.name}" is already built into ZK Bot.`);
     err.code = "ZK_STORE_EXISTS";
     throw err;
   }
 
-  const code = await downloadCode(url, deps);
+  const code = await fetchEntryCode(entry, deps);
+  const framework = detectFramework(code);
+  if (framework !== "goat") {
+    const err = new Error(`"${entry.name}" looks like a ${framework} file — only GoatBot files can be installed here.`);
+    err.code = "ZK_STORE_FRAMEWORK";
+    throw err;
+  }
   const scan = scanCode(code, deps);
   if (!scan.ok) {
     const err = new Error(`Safety scan blocked "${entry.name}": ${scan.reasons.join("; ")}`);
@@ -515,8 +1096,9 @@ async function installEntry(entry, deps = {}) {
   }
 
   const name = scan.config.name;
+  const key = registryKey(name, kind);
   const target = path.join(dir, `${name}.js`);
-  if (fs.existsSync(target) && !registry.installed[name]) {
+  if (fs.existsSync(target) && !registry.installed[key]) {
     const err = new Error(`"${name}" already exists in the bot and is not store-installed.`);
     err.code = "ZK_STORE_EXISTS";
     throw err;
@@ -527,7 +1109,7 @@ async function installEntry(entry, deps = {}) {
   fs.writeFileSync(tmp, code, "utf8");
   fs.renameSync(tmp, target);
 
-  const load = defaultHotLoad(name, deps);
+  const load = defaultHotLoad(name, deps, kind);
   if (load.loadError) {
     try { fs.unlinkSync(target); } catch { /* already gone */ }
     const err = new Error(`"${name}" passed the scan but failed to load: ${load.loadError}`);
@@ -535,35 +1117,60 @@ async function installEntry(entry, deps = {}) {
     throw err;
   }
 
-  registry.installed[name] = {
+  const url = resolveRawUrl(entry, deps) || entry.url || "";
+  registry.installed[key] = {
     name,
+    kind,
+    id: entry.id || "",
     author: scan.config.author,
     version: scan.config.version,
     url,
+    source: entry.source || "local",
     installedAt: new Date(nowMs(deps)).toISOString(),
     hotLoaded: load.hotLoaded
   };
   saveInstalled(registry, deps);
-  console.log(`[ZK GoatStore] installed name=${name} hotLoaded=${load.hotLoaded}`);
-  return { name, config: scan.config, hotLoaded: load.hotLoaded, restartNeeded: load.restartNeeded };
+  if (entry.id && cloudEnabled(deps)) await reportCloudInstall(entry.id, deps);
+  console.log(`[ZK GoatStore] installed name=${name} kind=${kind} id=${entry.id || "-"} hotLoaded=${load.hotLoaded}`);
+  return { name, kind, id: entry.id || "", config: scan.config, hotLoaded: load.hotLoaded, restartNeeded: load.restartNeeded };
+}
+
+async function installCloudId(id, deps = {}) {
+  let entry = null;
+  try {
+    entry = await fetchCloudEntry(id, deps);
+  } catch {
+    entry = null;
+  }
+  if (!entry) {
+    entry = normalizeEntry({ id: String(id), name: `gs_${id}`, kind: deps.kind || "command" }, "cloud");
+    entry.url = `${storeApiBase(deps)}/raw/${encodeURIComponent(String(id))}`;
+  }
+  if (deps.kind) entry.kind = deps.kind;
+  return installEntry(entry, deps);
 }
 
 function removeInstalled(name, deps = {}) {
-  const key = String(name || "").trim().toLowerCase().replace(/^_/, "");
+  const base = String(name || "").trim().toLowerCase().replace(/^_/, "").replace(/\.js$/, "");
   const registry = loadInstalled(deps);
-  if (!registry.installed[key]) {
-    const err = new Error(`"${key}" is not store-installed.`);
+  const candidates = deps.kind === "event" ? [`event:${base}`, base] : [base, `event:${base}`];
+  const key = candidates.find((c) => registry.installed[c]);
+  if (!key) {
+    const err = new Error(`"${base}" is not store-installed.`);
     err.code = "ZK_STORE_NOT_INSTALLED";
     throw err;
   }
+  const record = registry.installed[key];
+  const kind = record.kind === "event" || key.startsWith("event:") ? "event" : "command";
+  const fileName = record.name || base;
   let unloaded = false;
   try {
     const ctx = deps.loadCtx || {};
     const unload = deps.unloadImpl || (global.utils && global.utils.unloadScripts);
     if (typeof unload === "function") {
       unload(
-        "cmds",
-        key,
+        kind === "event" ? "events" : "cmds",
+        fileName,
         ctx.configCommands || (global.GoatBot && global.GoatBot.configCommands),
         ctx.getLang || ((k) => k)
       );
@@ -572,12 +1179,12 @@ function removeInstalled(name, deps = {}) {
   } catch {
     unloaded = false;
   }
-  const target = path.join(cmdsDir(deps), `${key}.js`);
+  const target = path.join(kindDir(kind, deps), `${fileName}.js`);
   try { fs.unlinkSync(target); } catch { /* file already gone */ }
   delete registry.installed[key];
   saveInstalled(registry, deps);
-  console.log(`[ZK GoatStore] removed name=${key} unloaded=${unloaded}`);
-  return { name: key, unloaded };
+  console.log(`[ZK GoatStore] removed name=${fileName} kind=${kind} unloaded=${unloaded}`);
+  return { name: fileName, kind, unloaded };
 }
 
 async function publishCommand(name, deps = {}) {
@@ -599,6 +1206,7 @@ async function publishCommand(name, deps = {}) {
   const rawStore = deps.rawStoreImpl || require("./zkRawStore.js");
   const raw = await rawStore.getRawLink(key, deps.rawDeps || deps);
   const entry = {
+    id: "",
     name: scan.config.name,
     author: scan.config.author,
     version: scan.config.version,
@@ -606,6 +1214,8 @@ async function publishCommand(name, deps = {}) {
     desc: scan.config.desc,
     aliases: scan.config.aliases,
     url: raw.url,
+    kind: "command",
+    framework: "goat",
     featured: false,
     source: "published"
   };
@@ -643,5 +1253,33 @@ module.exports = {
   removeInstalled,
   loadInstalled,
   publishCommand,
-  _test: { scoreEntry, requiredPackages, BLOCK_RULES, resetRemoteCache: () => { remoteCache = { at: 0, url: "", entries: [] }; } }
+  // Cloud store API client
+  storeApiBase,
+  cloudEnabled,
+  storeRequest,
+  searchCloud,
+  listCloud,
+  trendingCloud,
+  todayCloud,
+  rateLimitStatus,
+  likeCloud,
+  fetchCloudEntry,
+  downloadCloudRaw,
+  uploadCloudFile,
+  searchStore,
+  listStore,
+  homeCloudData,
+  installCloudId,
+  detectFramework,
+  bucketFilters,
+  _test: {
+    scoreEntry,
+    requiredPackages,
+    BLOCK_RULES,
+    resetRemoteCache: () => { remoteCache = { at: 0, url: "", entries: [] }; },
+    resetApiState: () => { apiState.shared = { times: [], chain: Promise.resolve(), blockedUntil: 0 }; },
+    cloudEntries,
+    stampZkUpload,
+    safeStoreName
+  }
 };

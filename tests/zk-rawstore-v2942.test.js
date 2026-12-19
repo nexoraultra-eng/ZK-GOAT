@@ -72,7 +72,7 @@ function mockFetch(routes) {
         let uploaded = "";
         if (typeof options.body === "string") uploaded = options.body;
         else if (options.body && typeof options.body.get === "function") {
-          const part = options.body.get("f:1") || options.body.get("file");
+          const part = options.body.get("f:1") || options.body.get("file") || options.body.get("sprunge");
           uploaded = typeof part === "string" ? part : part && typeof part.text === "function" ? await part.text() : "";
         }
         served.set(first, uploaded);
@@ -167,7 +167,7 @@ test("HTML interstitial on verify falls through to the next service (v2.9.44)", 
 
 test("verify rejects non-200 and content mismatch; dpaste is gone (v2.9.44)", async () => {
   assert.ok(!core.SERVICES.some((s) => s.id === "dpaste.org"), "dpaste.org must not be in the chain");
-  assert.deepEqual(core.SERVICES.map((s) => s.id), ["env", "paste.rs", "ix.io", "0x0.st"]);
+  assert.deepEqual(core.SERVICES.map((s) => s.id), ["env", "paste.rs", "ix.io", "sprunge.us", "hastebin", "0x0.st"]);
 
   const fx = fixture();
   const { fetchImpl } = mockFetch({
@@ -212,6 +212,83 @@ test("upload falls through to ix.io and 0x0.st", async () => {
   const result = await core.getRawLink("demo", { ...fx, fetchImpl });
   assert.equal(result.service, "0x0.st");
   assert.equal(result.url, "https://0x0.st/AbC.txt");
+});
+
+test("memory cache: second call hits with zero uploads even if the store file is lost (v2.9.45)", async () => {
+  const fx = fixture();
+  const { fetchImpl, calls } = mockFetch({
+    "https://paste.rs/": { body: "https://paste.rs/mem1\n" }
+  });
+  const deps = { ...fx, fetchImpl };
+  const first = await core.getRawLink("demo", deps);
+  assert.equal(first.cached, false);
+  assert.equal(calls.length, 2);
+
+  // Simulate the live cache-miss: the file cache vanishes
+  // (ephemeral disk / lost write) between calls.
+  fs.rmSync(fx.storePath, { force: true });
+  const second = await core.getRawLink("demo", deps);
+  assert.equal(second.cached, true, "memory layer must hit for an unchanged file");
+  assert.equal(second.url, "https://paste.rs/mem1");
+  assert.equal(calls.length, 2, "second call must not upload again");
+  // List still shows it from the memory layer.
+  assert.equal(core.listEntries(deps).length, 1);
+});
+
+test("paste.rs HTTP 400 retries once after a pause (v2.9.45)", async () => {
+  const fx = fixture();
+  const content = fs.readFileSync(path.join(fx.rootDir, "scripts/cmds/demo.js"), "utf8");
+  let posts = 0;
+  const sleeps = [];
+  const fetchImpl = async (url, options = {}) => {
+    const method = String(options.method || "GET").toUpperCase();
+    if (String(url) === "https://paste.rs/" && method === "POST") {
+      posts++;
+      if (posts === 1) return { ok: false, status: 400, headers: { get: () => null }, text: async () => "bad request" };
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => "https://paste.rs/retry1\n" };
+    }
+    if (String(url) === "https://paste.rs/retry1") {
+      return { ok: true, status: 200, headers: { get: () => "text/plain" }, text: async () => content };
+    }
+    return { ok: false, status: 404, headers: { get: () => null }, text: async () => "not found" };
+  };
+  const result = await core.getRawLink("demo", {
+    ...fx,
+    fetchImpl,
+    sleepImpl: async (ms) => { sleeps.push(ms); }
+  });
+  assert.equal(result.service, "paste.rs");
+  assert.equal(result.url, "https://paste.rs/retry1");
+  assert.equal(posts, 2, "400 must retry exactly once");
+  assert.deepEqual(sleeps, [2000]);
+});
+
+test("sprunge.us and hastebin fallthrough (v2.9.45)", async () => {
+  const fx = fixture();
+  const sprunge = mockFetch({
+    "https://paste.rs/": { throw: "network down" },
+    "https://ix.io/": { ok: false, status: 500, body: "" },
+    "https://sprunge.us": { body: "http://sprunge.us/AbC1\n" }
+  });
+  const viaSprunge = await core.getRawLink("demo", { ...fx, fetchImpl: sprunge.fetchImpl });
+  assert.equal(viaSprunge.service, "sprunge.us");
+  assert.equal(viaSprunge.url, "http://sprunge.us/AbC1");
+
+  const fx2 = fixture();
+  const content = fs.readFileSync(path.join(fx2.rootDir, "scripts/cmds/demo.js"), "utf8");
+  const fetchImpl = async (url, options = {}) => {
+    const key = String(url);
+    if (key === "https://hastebin.com/documents") {
+      return { ok: true, status: 200, headers: { get: () => "application/json" }, text: async () => JSON.stringify({ key: "zkkey1" }) };
+    }
+    if (key === "https://hastebin.com/raw/zkkey1") {
+      return { ok: true, status: 200, headers: { get: () => "text/plain" }, text: async () => content };
+    }
+    return { ok: false, status: 503, headers: { get: () => null }, text: async () => "down" };
+  };
+  const viaHaste = await core.getRawLink("demo", { ...fx2, fetchImpl });
+  assert.equal(viaHaste.service, "hastebin");
+  assert.equal(viaHaste.url, "https://hastebin.com/raw/zkkey1");
 });
 
 test("all services failing rejects with a clean error", async () => {

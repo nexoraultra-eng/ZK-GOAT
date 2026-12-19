@@ -2,20 +2,28 @@
 
 /**
  * GOATSTORE — ZK Bot (by ZK Zihad)
- * Public command store: browse categories, search
- * thousands of command files, view details, and let
- * the bot admin install a command with one tap.
- * Every install passes a safety scan first (session
- * access, eval, shell, exfiltration hosts and unknown
- * packages are blocked).
+ * Public cloud command store: browse, search, trend,
+ * like and install GoatBot commands/events from the
+ * MiraiStore-compatible cloud API (ZK_STORE_API_BASE),
+ * with the local seeded index as fallback when the
+ * cloud is unreachable. Browsing is public; install,
+ * remove, publish and upload are bot-admin only, and
+ * every install passes the safety scan first.
  *
- * Usage: _goatstore                    store home
- *        _goatstore search <text>      search (reply number / next)
- *        _goatstore <number>           details
- *        _goatstore install <name>     install (bot admin)
- *        _goatstore installed          installed list
- *        _goatstore remove <name>      remove (bot admin)
- *        _goatstore publish <command>  publish own command (bot admin)
+ * Usage: _goatstore                    menu + notifications
+ *        _goatstore <query|id>         search / details
+ *        _goatstore search <text>      search commands
+ *        _goatstore -a <author>        by author
+ *        _goatstore -al <alias>        by alias
+ *        _goatstore -c <bucket|cat>    browse bucket/category
+ *        _goatstore -e <text>          search events
+ *        _goatstore list [page]        command list
+ *        _goatstore n                  today's updates
+ *        _goatstore trend              trending
+ *        _goatstore like <id>          like a file
+ *        _goatstore install <id>       install (bot admin)
+ *        _goatstore upload <file>      upload (bot admin)
+ *        Reply "in" / "in <id>"        install from a result
  */
 
 const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
@@ -23,7 +31,7 @@ const store = require("./assets/zkGoatStore.js");
 
 const TITLE = "GoatStore";
 const SESSION_TTL_MS = 10 * 60 * 1000;
-const sessions = new Map(); // threadID:senderID -> { results, query, page, at }
+const sessions = new Map(); // threadID:senderID -> { results, offset, query, page, filters, mode, at }
 
 function sessionKey(event) {
   return `${event.threadID}:${event.senderID}`;
@@ -60,61 +68,79 @@ function registerReply(sent, event, data) {
 
 function entryLine(entry, index, offset = 0) {
   const desc = entry.desc ? ` — ${entry.desc.slice(0, 60)}` : "";
-  return `${offset + index + 1}. ${entry.name} (${entry.category}) by ${entry.author}${desc}`;
+  const id = entry.id ? ` [ID ${entry.id}]` : "";
+  const kind = entry.kind === "event" ? " (event)" : "";
+  return `${offset + index + 1}. ${entry.name}${id}${kind} (${entry.category}) by ${entry.author}${desc}`;
 }
 
-function formatHome(entries) {
+function formatHome(entries, cloud = {}) {
   const cats = store.categories(entries);
   const feat = store.featured(entries, 5);
-  const sections = [
-    {
-      heading: "Categories",
-      lines: cats.length
-        ? cats.map((c) => `${c.name}: ${c.count}`)
-        : ["Store is empty."]
+  const sections = [];
+  if (cloud.online) {
+    const lines = [`Today's updates: ${cloud.today.length}`];
+    for (const e of cloud.today.slice(0, 3)) lines.push(`• ${e.name} [ID ${e.id}]`);
+    sections.push({ heading: "Notifications", lines });
+    if (cloud.trending.length) {
+      sections.push({
+        heading: "Trending",
+        lines: cloud.trending.map((e, i) => entryLine(e, i))
+      });
     }
-  ];
+  }
+  sections.push({
+    heading: "Categories",
+    lines: cats.length ? cats.map((c) => `${c.name}: ${c.count}`) : ["Store is empty."]
+  });
   if (feat.length) {
-    sections.push({
-      heading: "Featured",
-      lines: feat.map((e, i) => entryLine(e, i))
-    });
+    sections.push({ heading: "Featured", lines: feat.map((e, i) => entryLine(e, i)) });
   }
   sections.push({
     heading: "Usage",
     lines: [
-      `_goatstore search <text>`,
-      `_goatstore <number> — details`,
-      `_goatstore install <name> (admin)`,
+      `_goatstore <query> — search`,
+      `_goatstore list — command list`,
+      `_goatstore n — today's updates`,
+      `_goatstore trend — trending`,
+      `_goatstore install <id> (admin)`,
       `Total commands: ${entries.length}`
     ]
   });
   return zkBox({ title: TITLE, sections });
 }
 
-function formatSearch(result) {
+function formatSearch(result, title) {
   const offset = (result.page - 1) * result.pageSize;
   const lines = result.results.map((e, i) => entryLine(e, i, offset));
   lines.push(`Page ${result.page}/${result.pages} • ${result.total} found`);
-  lines.push(`Reply a number for details${result.page < result.pages ? ", or next for more" : ""}.`);
+  lines.push(`Reply a number for details, "in <id>" to install (admin)${result.page < result.pages ? ", or next for more" : ""}.`);
+  if (result.source === "local-fallback") lines.push("Cloud store unreachable — showing local store.");
   return zkBox({
-    title: result.query ? `Search: ${result.query}` : TITLE,
+    title: title || (result.query ? `Search: ${result.query}` : TITLE),
     sections: [{ lines }]
   });
 }
 
 function formatDetails(entry, deps = {}) {
-  const url = store.resolveRawUrl(entry, deps);
+  const url = store.resolveRawUrl(entry, deps) || entry.url || "";
   const lines = [
-    `Name: ${entry.name}`,
+    `Name: ${entry.displayName || entry.name}`,
     `Author: ${entry.author}`,
     `Version: ${entry.version}`,
-    `Category: ${entry.category}`
+    `Category: ${entry.category}`,
+    `Type: ${entry.kind === "event" ? "event" : "command"}`
   ];
+  if (entry.id) lines.push(`ID: ${entry.id}`);
+  if (entry.framework) lines.push(`Framework: ${entry.framework}`);
   if (entry.aliases.length) lines.push(`Aliases: ${entry.aliases.join(", ")}`);
   if (entry.desc) lines.push(`About: ${entry.desc}`);
+  if (entry.likes || entry.views || entry.installs) {
+    lines.push(`Likes: ${entry.likes} • Views: ${entry.views} • Installs: ${entry.installs}`);
+  }
+  if (entry.uploadDate) lines.push(`Upload: ${new Date(entry.uploadDate).toDateString()}`);
   lines.push(url ? `Raw link: ${url}` : "Raw link: pending");
-  lines.push(`Install: _goatstore install ${entry.name} (bot admin)`);
+  lines.push(`Install: _goatstore install ${entry.id || entry.name} (bot admin)`);
+  lines.push(`Reply "in" to install (bot admin).`);
   return zkBox({ title: TITLE, sections: [{ lines }] });
 }
 
@@ -123,7 +149,7 @@ function formatInstalled(registry) {
   if (!list.length) {
     return simpleBox(TITLE, [
       "No store commands installed yet.",
-      "Use _goatstore install <name> (bot admin)."
+      "Use _goatstore install <id> (bot admin)."
     ]);
   }
   return zkBox({
@@ -131,9 +157,34 @@ function formatInstalled(registry) {
     sections: [
       {
         heading: "Installed",
-        lines: list.map((e, i) => `${i + 1}. ${e.name} v${e.version} by ${e.author}`)
+        lines: list.map(
+          (e, i) => `${i + 1}. ${e.name} v${e.version} by ${e.author}${e.kind === "event" ? " (event)" : ""}${e.id ? ` [ID ${e.id}]` : ""}`
+        )
       }
     ]
+  });
+}
+
+function formatTrending(entries) {
+  if (!entries.length) return simpleBox(TITLE, ["No trending files right now."], "❌");
+  return zkBox({
+    title: "Trending",
+    sections: [
+      {
+        lines: entries.map(
+          (e, i) => `${i + 1}. ${e.name} [ID ${e.id}] — Likes: ${e.likes} • Views: ${e.views}`
+        )
+      },
+      { lines: [`Install: _goatstore install <id> (bot admin)`] }
+    ]
+  });
+}
+
+function formatToday(entries) {
+  if (!entries.length) return simpleBox(TITLE, ["No updates today."], "⏳");
+  return zkBox({
+    title: "Today's updates",
+    sections: [{ lines: entries.map((e, i) => entryLine(e, i)) }]
   });
 }
 
@@ -141,36 +192,109 @@ function isBotAdmin(role) {
   return Number(role) >= 2;
 }
 
+function sessionEntry(session, n) {
+  if (!session || !Array.isArray(session.results)) return null;
+  const byId = session.results.find((e) => e.id && e.id === String(n));
+  if (byId && session.preferId) return byId;
+  const offset = Number(session.offset) || 0;
+  const idx = n > offset ? n - offset - 1 : n - 1;
+  return session.results[idx] || session.results[n - 1] || null;
+}
+
 function resolveToken(entries, token, event, deps) {
   const text = String(token || "").trim();
   if (/^\d+$/.test(text)) {
-    const n = Number(text);
     const session = getSession(event, deps);
-    if (session && session.results && session.results[n - 1]) return session.results[n - 1];
+    const hit = sessionEntry(session, Number(text));
+    if (hit) return hit;
     const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
-    return sorted[n - 1] || null;
+    return sorted[Number(text) - 1] || null;
   }
   return store.findEntry(entries, text);
 }
 
-async function sendSearch(ctx, entries, query, page, deps) {
-  const { message, event } = ctx;
-  const result = store.searchIndex(entries, query, page);
-  if (!result.total) {
-    return message.reply(simpleBox(TITLE, [`No commands found for "${query}".`], "❌"));
-  }
-  setSession(event, { results: result.all, query: result.query, page: result.page }, deps);
-  const sent = await message.reply(formatSearch(result));
-  registerReply(sent, event, { type: "search", query: result.query, page: result.page, results: result.all });
+async function sendDetails(ctx, entry, deps) {
+  const sent = await ctx.message.reply(formatDetails(entry, deps));
+  registerReply(sent, ctx.event, {
+    type: "details",
+    singleId: entry.id || "",
+    results: [entry],
+    offset: 0,
+    kind: entry.kind,
+    page: 1,
+    totalPages: 1
+  });
   return sent;
 }
 
-async function run(ctx, deps = {}) {
-  const { args = [], message, event, role } = ctx;
-  const sub = String(args[0] || "").toLowerCase();
-  const rest = args.slice(1).join(" ").trim();
-  const coreDeps = {
+async function sendResultList(ctx, result, meta, deps) {
+  const { message, event } = ctx;
+  if (!result.total) {
+    return message.reply(simpleBox(TITLE, [`No commands found${meta.query ? ` for "${meta.query}"` : ""}.`], "❌"));
+  }
+  const offset = (result.page - 1) * result.pageSize;
+  const data = {
+    type: "search",
+    mode: meta.mode || "search",
+    query: meta.query || "",
+    filters: meta.filters || {},
+    kind: meta.kind || (meta.filters && meta.filters.kind) || "command",
+    page: result.page,
+    totalPages: result.pages,
+    offset,
+    results: result.results,
+    all: result.all || result.results
+  };
+  setSession(event, data, deps);
+  const sent = await message.reply(formatSearch(result, meta.title));
+  registerReply(sent, event, data);
+  return sent;
+}
+
+async function doInstall(ctx, target, deps, kindOverride) {
+  const { message, role } = ctx;
+  if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
+  try {
+    let done;
+    if (target && typeof target === "object") {
+      done = await store.installEntry(target, { ...deps, kind: kindOverride || target.kind });
+    } else if (/^\d+$/.test(String(target)) && store.cloudEnabled(deps)) {
+      done = await store.installCloudId(String(target), { ...deps, kind: kindOverride });
+    } else {
+      const entries = await store.getIndex(deps);
+      let entry = resolveToken(entries, target, ctx.event, deps);
+      if (!entry && store.cloudEnabled(deps)) {
+        const found = await store.searchCloud(String(target), { limit: 5, kind: kindOverride || "command", senderID: ctx.event.senderID }, deps);
+        entry = found.entries.find((e) => e.name === String(target).toLowerCase()) || found.entries[0] || null;
+      }
+      if (!entry) return message.reply(errorBox(TITLE, `Command not found: ${target}`));
+      done = await store.installEntry(entry, { ...deps, kind: kindOverride || entry.kind });
+    }
+    return message.reply(simpleBox(TITLE, [
+      `Installed: ${done.name} v${done.config.version} by ${done.config.author}${done.id ? ` [ID ${done.id}]` : ""}`,
+      done.hotLoaded
+        ? done.kind === "event"
+          ? "Event loaded."
+          : `Loaded — try it: _${done.name}`
+        : "Saved — restart the bot to load it."
+    ], "✅"));
+  } catch (err) {
+    return message.reply(errorBox(TITLE, String((err && err.message) || err)));
+  }
+}
+
+function parseCategoryFilters(token) {
+  const lower = String(token || "").toLowerCase();
+  const bucket = store.bucketFilters(lower);
+  if (bucket) return { bucket: lower, ...bucket };
+  if (["goat", "mirai", "other", "discord", "telegram"].includes(lower)) return { framework: lower };
+  return { category: token };
+}
+
+function coreDepsFor(ctx, deps) {
+  return {
     ...deps,
+    senderID: ctx.event && ctx.event.senderID,
     loadCtx: {
       api: ctx.api,
       log: ctx.log,
@@ -187,32 +311,124 @@ async function run(ctx, deps = {}) {
       ...(deps.loadCtx || {})
     }
   };
+}
+
+async function run(ctx, deps = {}) {
+  const { args = [], message, event, role } = ctx;
+  const sub = String(args[0] || "").toLowerCase();
+  const rest = args.slice(1).join(" ").trim();
+  const coreDeps = coreDepsFor(ctx, deps);
 
   try {
     if (!sub) {
       const entries = await store.getIndex(coreDeps);
+      const cloud = await store.homeCloudData(coreDeps);
       const feat = store.featured(entries, 5);
-      setSession(event, { results: feat, query: "", page: 1 }, deps);
-      const sent = await message.reply(formatHome(entries));
-      registerReply(sent, event, { type: "search", query: "", page: 1, results: feat });
+      setSession(event, { results: feat, offset: 0, query: "", page: 1, mode: "search", filters: {} }, deps);
+      const sent = await message.reply(formatHome(entries, cloud));
+      registerReply(sent, event, { type: "search", mode: "search", query: "", page: 1, totalPages: 1, offset: 0, results: feat, filters: {} });
       return sent;
     }
 
+    if (sub === "n" || sub === "today" || sub === "updates" || sub === "new") {
+      if (!store.cloudEnabled(coreDeps)) return message.reply(errorBox(TITLE, "Cloud store is disabled."));
+      try {
+        const today = await store.todayCloud(coreDeps);
+        const sent = await message.reply(formatToday(today));
+        if (today.length) {
+          registerReply(sent, event, { type: "search", mode: "today", query: "", page: 1, totalPages: 1, offset: 0, results: today, filters: {} });
+          setSession(event, { results: today, offset: 0, query: "", page: 1, mode: "today", filters: {} }, deps);
+        }
+        return sent;
+      } catch (err) {
+        return message.reply(errorBox(TITLE, String((err && err.message) || err)));
+      }
+    }
+
+    if (sub === "trend" || sub === "trending") {
+      let entries = [];
+      if (store.cloudEnabled(coreDeps)) {
+        try {
+          entries = await store.trendingCloud(5, coreDeps);
+        } catch {
+          entries = [];
+        }
+      }
+      if (!entries.length) entries = store.featured(await store.getIndex(coreDeps), 5);
+      const sent = await message.reply(formatTrending(entries));
+      registerReply(sent, event, { type: "search", mode: "trend", query: "", page: 1, totalPages: 1, offset: 0, results: entries, filters: {} });
+      setSession(event, { results: entries, offset: 0, query: "", page: 1, mode: "trend", filters: {} }, deps);
+      return sent;
+    }
+
+    if (sub === "like") {
+      if (!rest || !/^\d+$/.test(rest)) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore like <id>"]));
+      try {
+        const liked = await store.likeCloud(rest, coreDeps);
+        return message.reply(simpleBox(TITLE, [
+          liked.alreadyLiked ? "Already liked." : `Liked! Total likes: ${liked.likes}`
+        ], liked.alreadyLiked ? "⏳" : "✅"));
+      } catch (err) {
+        return message.reply(errorBox(TITLE, String((err && err.message) || err)));
+      }
+    }
+
     if (sub === "search" || sub === "find") {
-      const entries = await store.getIndex(coreDeps);
-      return sendSearch(ctx, entries, rest, 1, deps);
+      const result = await store.searchStore(rest, { kind: "command", page: 1 }, coreDeps);
+      return sendResultList(ctx, result, { query: rest, filters: { kind: "command" }, mode: "search" }, deps);
     }
 
-    if (sub === "all" || sub === "list" || sub === "browse") {
-      const entries = await store.getIndex(coreDeps);
-      return sendSearch(ctx, entries, "", 1, deps);
+    if (sub === "-a" || sub === "--author" || sub === "author") {
+      if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -a <author>"]));
+      const result = await store.searchStore("", { author: rest, page: 1 }, coreDeps);
+      return sendResultList(ctx, result, { query: rest, filters: { author: rest }, mode: "search", title: `Author: ${rest}` }, deps);
     }
 
-    if (sub === "cat" || sub === "category") {
-      const entries = await store.getIndex(coreDeps);
-      const inCat = entries.filter((e) => e.category === rest.toLowerCase());
-      if (!inCat.length) return message.reply(errorBox(TITLE, `No commands in category "${rest}".`));
-      return sendSearch(ctx, inCat, "", 1, deps);
+    if (sub === "-al" || sub === "--alias" || sub === "alias") {
+      if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -al <alias>"]));
+      const result = await store.searchStore(rest, { alias: true, kind: "command", page: 1 }, coreDeps);
+      return sendResultList(ctx, result, { query: rest, filters: { alias: true, kind: "command" }, mode: "search", title: `Alias: ${rest}` }, deps);
+    }
+
+    if (sub === "-c" || sub === "--cat" || sub === "--category" || sub === "cat" || sub === "category") {
+      const token = args[1];
+      if (!token) {
+        return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -c <goat|goatcmd|goatevent|mirai|miraicmd|miraievent|category>"]));
+      }
+      const filters = parseCategoryFilters(token);
+      const query = args.slice(2).join(" ").trim();
+      const result = await store.searchStore(query, { ...filters, page: 1 }, coreDeps);
+      return sendResultList(ctx, result, { query, filters, mode: "search", title: `Category: ${token}` }, deps);
+    }
+
+    if (sub === "-e" || sub === "--event" || sub === "event" || sub === "events") {
+      const action = String(args[1] || "").toLowerCase();
+      if (action === "install") {
+        if (!args[2]) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -e install <id>"]));
+        return doInstall(ctx, args[2], coreDeps, "event");
+      }
+      if (action === "upload") {
+        if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
+        if (!args[2]) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -e upload <fileName>"]));
+        return uploadReply(ctx, args[2], "event", coreDeps);
+      }
+      if (action === "remove" || action === "uninstall") {
+        if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
+        return removeReply(ctx, args.slice(2).join(" "), "event", coreDeps);
+      }
+      const query = args.slice(1).join(" ").trim();
+      const result = query
+        ? await store.searchStore(query, { kind: "event", page: 1 }, coreDeps)
+        : await store.listStore({ kind: "event", page: 1 }, coreDeps);
+      return sendResultList(ctx, result, { query, filters: { kind: "event" }, kind: "event", mode: query ? "search" : "list", title: "Events" }, deps);
+    }
+
+    if (sub === "all" || sub === "list" || sub === "ls" || sub === "browse") {
+      const isEvent = String(args[1] || "").toLowerCase() === "event";
+      const page = Math.max(1, Number(isEvent ? args[2] : args[1]) || 1);
+      const kind = isEvent ? "event" : "command";
+      const result = await store.listStore({ kind, page }, coreDeps);
+      return sendResultList(ctx, result, { query: "", filters: { kind }, kind, mode: "list", title: isEvent ? "Events" : "Commands" }, deps);
     }
 
     if (sub === "installed") {
@@ -220,36 +436,22 @@ async function run(ctx, deps = {}) {
     }
 
     if (sub === "install" || sub === "get") {
-      if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
-      if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore install <name>"]));
-      const entries = await store.getIndex(coreDeps);
-      const entry = resolveToken(entries, rest, event, deps);
-      if (!entry) return message.reply(errorBox(TITLE, `Command not found: ${rest}`));
-      try {
-        const done = await store.installEntry(entry, coreDeps);
-        return message.reply(simpleBox(TITLE, [
-          `Installed: ${done.name} v${done.config.version} by ${done.config.author}`,
-          done.hotLoaded
-            ? `Loaded — try it: _${done.name}`
-            : "Saved — restart the bot to load it."
-        ], "✅"));
-      } catch (err) {
-        return message.reply(errorBox(TITLE, String((err && err.message) || err)));
-      }
+      if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore install <id>"]));
+      return doInstall(ctx, rest, coreDeps, null);
     }
 
     if (sub === "remove" || sub === "uninstall" || sub === "del") {
       if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
       if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore remove <name>"]));
-      try {
-        const done = store.removeInstalled(rest, coreDeps);
-        return message.reply(simpleBox(TITLE, [
-          `Removed: ${done.name}`,
-          done.unloaded ? "Unloaded from the bot." : "File deleted — restart clears it fully."
-        ], "✅"));
-      } catch (err) {
-        return message.reply(errorBox(TITLE, String((err && err.message) || err)));
-      }
+      return removeReply(ctx, rest, null, coreDeps);
+    }
+
+    if (sub === "upload") {
+      if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
+      const isEvent = String(args[1] || "").toLowerCase() === "event";
+      const fileName = isEvent ? args[2] : args[1];
+      if (!fileName) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore upload <fileName>"]));
+      return uploadReply(ctx, fileName, isEvent ? "event" : "command", coreDeps);
     }
 
     if (sub === "publish") {
@@ -267,72 +469,173 @@ async function run(ctx, deps = {}) {
     }
 
     if (sub === "info" || sub === "details" || sub === "view") {
-      const entries = await store.getIndex(coreDeps);
-      const entry = resolveToken(entries, rest, event, deps);
+      const entry = await resolveDetails(rest, ctx, coreDeps, deps);
       if (!entry) return message.reply(errorBox(TITLE, `Command not found: ${rest}`));
-      return message.reply(formatDetails(entry, coreDeps));
+      return sendDetails(ctx, entry, coreDeps);
     }
 
-    // Bare number or name → details.
-    const entries = await store.getIndex(coreDeps);
-    const entry = resolveToken(entries, args.join(" ").trim(), event, deps);
-    if (!entry) {
+    // Bare number → session details, else cloud id details.
+    // Bare text → cloud search (single hit shows details).
+    const bare = args.join(" ").trim();
+    if (/^\d+$/.test(bare)) {
+      const session = getSession(event, deps);
+      const hit = sessionEntry(session, Number(bare));
+      if (hit) return sendDetails(ctx, hit, coreDeps);
+      const entry = await resolveDetails(bare, ctx, coreDeps, deps);
+      if (!entry) return message.reply(errorBox(TITLE, `Command not found: ${bare}`));
+      return sendDetails(ctx, entry, coreDeps);
+    }
+    const result = await store.searchStore(bare, { kind: "command", page: 1 }, coreDeps);
+    if (!result.total) {
       return message.reply(simpleBox(TITLE, [
-        `Command not found: ${args.join(" ").trim()}`,
+        `Command not found: ${bare}`,
         "Try _goatstore search <text>"
       ], "❌"));
     }
-    return message.reply(formatDetails(entry, coreDeps));
+    if (result.total === 1) return sendDetails(ctx, result.results[0], coreDeps);
+    return sendResultList(ctx, result, { query: bare, filters: { kind: "command" }, mode: "search" }, deps);
   } catch (err) {
     return message.reply(errorBox(TITLE, "Store error — try again in a bit."));
   }
 }
 
+async function resolveDetails(token, ctx, coreDeps, deps) {
+  const text = String(token || "").trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text) && store.cloudEnabled(coreDeps)) {
+    try {
+      const cloud = await store.fetchCloudEntry(text, coreDeps);
+      if (cloud) return cloud;
+    } catch {
+      // fall back to local below
+    }
+  }
+  const entries = await store.getIndex(coreDeps);
+  const local = resolveToken(entries, text, ctx.event, deps);
+  if (local) return local;
+  if (store.cloudEnabled(coreDeps)) {
+    try {
+      const found = await store.searchCloud(text, { limit: 5, kind: "command", senderID: ctx.event.senderID }, coreDeps);
+      return found.entries.find((e) => e.name === text.toLowerCase()) || found.entries[0] || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function uploadReply(ctx, fileName, kind, coreDeps) {
+  try {
+    const done = await store.uploadCloudFile(fileName, { kind }, coreDeps);
+    if (done.pending) {
+      return ctx.message.reply(simpleBox(TITLE, [
+        `Submitted for review: ${done.name} v${done.version}`,
+        "It will appear in the store once approved."
+      ], "⏳"));
+    }
+    return ctx.message.reply(simpleBox(TITLE, [
+      `${done.updated ? "Updated" : "Uploaded"}: ${done.name} v${done.version}${done.id ? ` [ID ${done.id}]` : ""}`,
+      done.url ? `• ${done.url}` : "Store saved the file."
+    ], "✅"));
+  } catch (err) {
+    return ctx.message.reply(errorBox(TITLE, String((err && err.message) || err)));
+  }
+}
+
+async function removeReply(ctx, name, kind, coreDeps) {
+  try {
+    const done = store.removeInstalled(name, { ...coreDeps, kind: kind || undefined });
+    return ctx.message.reply(simpleBox(TITLE, [
+      `Removed: ${done.name}${done.kind === "event" ? " (event)" : ""}`,
+      done.unloaded ? "Unloaded from the bot." : "File deleted — restart clears it fully."
+    ], "✅"));
+  } catch (err) {
+    return ctx.message.reply(errorBox(TITLE, String((err && err.message) || err)));
+  }
+}
+
+async function fetchPage(ctx, meta, page, deps) {
+  const coreDeps = coreDepsFor(ctx, deps);
+  if (meta.mode === "list") {
+    return store.listStore({ kind: meta.kind || "command", page }, coreDeps);
+  }
+  return store.searchStore(meta.query || "", { ...(meta.filters || {}), page }, coreDeps);
+}
+
 async function onReplyRun(ctx, deps = {}) {
-  const { event, message, Reply } = ctx;
+  const { event, message, Reply, role } = ctx;
   if (!Reply) return;
   if (Reply.at && Date.now() - Reply.at > SESSION_TTL_MS) {
     return message.reply(simpleBox(TITLE, ["This list has expired — search again."], "⏳"));
   }
-  const body = String(event.body || "").trim().toLowerCase();
+  const body = String(event.body || "").trim();
+  const lower = body.toLowerCase();
   const results = Reply.results || [];
-  if (body === "next") {
-    const entries = await store.getIndex(deps);
-    const query = Reply.query || "";
-    const pool = query ? entries : results.length ? entries : entries;
-    const result = store.searchIndex(pool, query, (Reply.page || 1) + 1);
-    if (result.page === Reply.page) {
+  const coreDeps = coreDepsFor(ctx, deps);
+
+  const inMatch = lower.match(/^in(?:\s+(\S+))?$/);
+  if (inMatch) {
+    if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
+    const token = inMatch[1];
+    if (token) {
+      const byId = results.find((e) => e.id && e.id === token);
+      if (byId) return doInstall(ctx, byId, coreDeps, byId.kind);
+      return doInstall(ctx, token, coreDeps, Reply.kind || null);
+    }
+    const single =
+      (Reply.singleId && results.find((e) => e.id === Reply.singleId)) ||
+      (results.length === 1 ? results[0] : null);
+    if (single) return doInstall(ctx, single, coreDeps, single.kind);
+    return message.reply(simpleBox(TITLE, ["Reply \"in <id>\" to install a file from this list."], "❌"));
+  }
+
+  if (Reply.author && event.senderID && String(event.senderID) !== String(Reply.author)) {
+    return message.reply(simpleBox(TITLE, ["This list belongs to another user — run _goatstore yourself."], "❌"));
+  }
+
+  const pageMatch = lower.match(/^(?:page|p)\s*(\d+)$/);
+  if (lower === "next" || pageMatch) {
+    const target = pageMatch ? Number(pageMatch[1]) : (Reply.page || 1) + 1;
+    if (target < 1 || (Reply.totalPages && target > Reply.totalPages)) {
       return message.reply(simpleBox(TITLE, ["No more pages."], "⏳"));
     }
-    setSession(event, { results: result.all, query, page: result.page }, deps);
-    const sent = await message.reply(formatSearch(result));
-    registerReply(sent, event, { type: "search", query, page: result.page, results: result.all });
-    return sent;
+    const result = await fetchPage(ctx, Reply, target, deps);
+    if (result.page === Reply.page && target !== Reply.page) {
+      return message.reply(simpleBox(TITLE, ["No more pages."], "⏳"));
+    }
+    return sendResultList(ctx, result, {
+      query: Reply.query || "",
+      filters: Reply.filters || {},
+      kind: Reply.kind || "command",
+      mode: Reply.mode || "search"
+    }, deps);
   }
+
   const n = Number(body);
-  if (Number.isInteger(n) && n >= 1 && results[n - 1]) {
-    return message.reply(formatDetails(results[n - 1], deps));
+  if (Number.isInteger(n) && n >= 1) {
+    const entry = sessionEntry({ results, offset: Reply.offset || 0 }, n);
+    if (entry) return sendDetails(ctx, entry, coreDeps);
   }
-  return message.reply(simpleBox(TITLE, ["Reply a number for details, or next for more."], "❌"));
+  return message.reply(simpleBox(TITLE, ["Reply a number for details, \"in <id>\" to install, or next for more."], "❌"));
 }
 
 module.exports = {
   config: {
     name: "goatstore",
     aliases: ["gs", "cmdstore"],
-    version: "1.0",
+    version: "2.0",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,
     description: {
-      en: "Public command store — search and install commands"
+      en: "Cloud command store — search and install commands"
     },
-    shortDescription: "Public command store",
+    shortDescription: "Cloud command store",
     longDescription:
-      "Browse and search the public GoatStore command index, view command details, and let the bot admin install commands after a safety scan. Publish your own commands to the store.",
+      "Browse the public cloud GoatStore (MiraiStore-compatible API): search by name, author or alias, browse categories and events, see today's updates and trending files, like files, and let the bot admin install commands/events after a safety scan or upload local files. The local seeded index is the fallback when the cloud is unreachable.",
     category: "utility",
     guide: {
-      en: "{pn} — store home\n{pn} search <text> — search commands\n{pn} <number> — details\n{pn} install <name> — install (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\n{pn} publish <command> — publish (bot admin)"
+      en: "{pn} — menu + notifications\n{pn} <query|id> — search / details\n{pn} search <text> — search commands\n{pn} -a <author> — by author\n{pn} -al <alias> — by alias\n{pn} -c <goatcmd|goatevent|category> — browse\n{pn} -e <text> — search events\n{pn} list [page] — command list\n{pn} n — today's updates\n{pn} trend — trending\n{pn} like <id> — like\n{pn} install <id> — install (bot admin)\n{pn} upload <file> — upload (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\nReply \"in\" / \"in <id>\" — install from a result"
     }
   },
 
@@ -344,5 +647,5 @@ module.exports = {
     return onReplyRun(ctx);
   },
 
-  _test: { run, onReplyRun, formatHome, formatSearch, formatDetails, formatInstalled, sessions }
+  _test: { run, onReplyRun, formatHome, formatSearch, formatDetails, formatInstalled, formatTrending, formatToday, sessions }
 };

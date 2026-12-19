@@ -19,9 +19,17 @@
  * (dpaste.org did this in Messenger's in-app browser)
  * is rejected and the next service is tried:
  *   1. ZK_PASTE_URL env override (POST text, URL back)
- *   2. paste.rs   (POST https://paste.rs/)
+ *   2. paste.rs   (POST https://paste.rs/; one retry
+ *      after 2s on HTTP 400 — live 2026-12-19 a second
+ *      upload 16s after a success hit paste.rs 400)
  *   3. ix.io      (POST https://ix.io/ f:1)
- *   4. 0x0.st     (POST https://0x0.st file)
+ *   4. sprunge.us (POST sprunge=<text>)
+ *   5. hastebin   (POST /documents → /raw/<key>)
+ *   6. 0x0.st     (POST https://0x0.st file)
+ * Per-service failures log the HTTP status. The cache
+ * is two-layer (in-memory + file, key path+sha256) so
+ * an unchanged file always hits on the same instance
+ * even if the file write is lost (ephemeral disk).
  *
  * Safety: only .js/.md/.json files under scripts/ and
  * fb-chat-api/ can be shared. account.txt, *.session.json,
@@ -119,25 +127,65 @@ function resolveFile(input, deps = {}) {
   return null;
 }
 
+// In-memory cache layer, keyed by store path + relPath +
+// sha256. The file cache alone missed live on 2026-12-19
+// (second _raw 16s after a success re-uploaded): on an
+// ephemeral disk a lost/failed file write must not cost
+// a re-upload on the same instance.
+const memoryCache = new Map();
+
+function memoryKey(deps, relPath, hash) {
+  return `${storePath(deps)}|${relPath}|${hash}`;
+}
+
+function rememberEntry(deps, entry) {
+  if (!entry || !entry.relPath || !entry.hash) return;
+  memoryCache.set(memoryKey(deps, entry.relPath, entry.hash), entry);
+}
+
+function recallEntry(deps, relPath, hash) {
+  return memoryCache.get(memoryKey(deps, relPath, hash)) || null;
+}
+
+function forgetEntry(deps, relPath) {
+  const prefix = `${storePath(deps)}|${relPath}|`;
+  for (const key of [...memoryCache.keys()]) {
+    if (key.startsWith(prefix)) memoryCache.delete(key);
+  }
+}
+
 function loadStore(deps = {}) {
+  let entries = {};
   try {
     const raw = fs.readFileSync(storePath(deps), "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object") {
-      return { version: 1, entries: parsed.entries };
+      entries = parsed.entries;
     }
   } catch {
-    // missing or corrupt store → start empty
+    // missing or corrupt store → memory layer still applies
   }
-  return { version: 1, entries: {} };
+  // Merge this instance's memory entries over the file.
+  const prefix = `${storePath(deps)}|`;
+  for (const [key, entry] of memoryCache.entries()) {
+    if (key.startsWith(prefix) && entry && entry.relPath) entries[entry.relPath] = entry;
+  }
+  return { version: 1, entries };
 }
 
 function saveStore(store, deps = {}) {
+  for (const entry of Object.values(store.entries || {})) rememberEntry(deps, entry);
   const target = storePath(deps);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, target);
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, target);
+    return true;
+  } catch (err) {
+    console.log(`[ZK Raw] cache save failed (memory cache kept): ${err && err.message ? err.message : err}`);
+    return false;
+  }
 }
 
 function listEntries(deps = {}) {
@@ -153,6 +201,7 @@ function deleteEntry(input, deps = {}) {
   const key = hit ? hit.relPath : null;
   if (key && store.entries[key]) {
     delete store.entries[key];
+    forgetEntry(deps, key);
     saveStore(store, deps);
     return { deleted: true, name: hit.name };
   }
@@ -161,6 +210,7 @@ function deleteEntry(input, deps = {}) {
   for (const [k, entry] of Object.entries(store.entries)) {
     if (String(entry.name || "").toLowerCase() === wanted || k.toLowerCase() === wanted) {
       delete store.entries[k];
+      forgetEntry(deps, k);
       saveStore(store, deps);
       return { deleted: true, name: entry.name };
     }
@@ -185,11 +235,17 @@ async function postWithTimeout(fetchImpl, url, options, timeoutMs) {
 
 async function readUrlResponse(res, service) {
   if (!res || (typeof res.ok === "boolean" && !res.ok)) {
-    throw new Error(`${service} answered HTTP ${res ? res.status : "?"}`);
+    const err = new Error(`${service} answered HTTP ${res ? res.status : "?"}`);
+    err.status = res ? res.status : 0;
+    throw err;
   }
   const text = typeof res.text === "function" ? await res.text() : "";
   const url = extractUrl(text);
-  if (!url) throw new Error(`${service} returned no URL`);
+  if (!url) {
+    const err = new Error(`${service} returned no URL`);
+    err.status = res && typeof res.status === "number" ? res.status : 0;
+    throw err;
+  }
   return url;
 }
 
@@ -232,6 +288,47 @@ const SERVICES = [
     }
   },
   {
+    id: "sprunge.us",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const form = new FormData();
+      form.append("sprunge", content);
+      const res = await postWithTimeout(fetchImpl, "https://sprunge.us", {
+        method: "POST",
+        body: form
+      }, timeoutMs);
+      return readUrlResponse(res, "sprunge.us");
+    }
+  },
+  {
+    id: "hastebin",
+    async upload(content, fileName, { fetchImpl, timeoutMs }) {
+      const res = await postWithTimeout(fetchImpl, "https://hastebin.com/documents", {
+        method: "POST",
+        headers: { "content-type": "text/plain; charset=utf-8" },
+        body: content
+      }, timeoutMs);
+      if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+        const err = new Error(`hastebin answered HTTP ${res ? res.status : "?"}`);
+        err.status = res ? res.status : 0;
+        throw err;
+      }
+      const text = typeof res.text === "function" ? await res.text() : "";
+      let key = "";
+      try {
+        key = JSON.parse(text).key || "";
+      } catch {
+        const m = text.match(/"key"\s*:\s*"([^"]+)"/);
+        key = m ? m[1] : "";
+      }
+      if (!key) {
+        const err = new Error("hastebin returned no key");
+        err.status = typeof res.status === "number" ? res.status : 0;
+        throw err;
+      }
+      return `https://hastebin.com/raw/${encodeURIComponent(key)}`;
+    }
+  },
+  {
     id: "0x0.st",
     async upload(content, fileName, { fetchImpl, timeoutMs }) {
       const form = new FormData();
@@ -257,7 +354,9 @@ async function verifyRawUrl(url, content, { fetchImpl, timeoutMs }) {
     headers: { accept: "text/plain, */*" }
   }, timeoutMs);
   if (!res || (typeof res.ok === "boolean" && !res.ok)) {
-    throw new Error(`verify answered HTTP ${res ? res.status : "?"}`);
+    const err = new Error(`verify answered HTTP ${res ? res.status : "?"}`);
+    err.status = res ? res.status : 0;
+    throw err;
   }
   const contentType = res.headers && typeof res.headers.get === "function"
     ? String(res.headers.get("content-type") || "")
@@ -277,6 +376,11 @@ async function verifyRawUrl(url, content, { fetchImpl, timeoutMs }) {
   return true;
 }
 
+function sleepRaw(ms, deps = {}) {
+  if (typeof deps.sleepImpl === "function") return deps.sleepImpl(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function uploadRaw(content, fileName, deps = {}) {
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== "function") throw new Error("No fetch available");
@@ -285,14 +389,27 @@ async function uploadRaw(content, fileName, deps = {}) {
   const failures = [];
   for (const service of services) {
     if (service.id === "env" && !process.env.ZK_PASTE_URL && !deps.services) continue;
-    try {
-      const url = await service.upload(content, fileName, { fetchImpl, timeoutMs });
-      await verifyRawUrl(url, content, { fetchImpl, timeoutMs });
-      console.log(`[ZK Raw] uploaded file=${fileName} service=${service.id} verify=ok`);
-      return { url, service: service.id };
-    } catch (err) {
-      failures.push(`${service.id}: ${err && err.message ? err.message : err}`);
-      console.log(`[ZK Raw] service=${service.id} failed: ${err && err.message ? err.message : err}`);
+    const maxAttempts = service.id === "paste.rs" ? 2 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const url = await service.upload(content, fileName, { fetchImpl, timeoutMs });
+        await verifyRawUrl(url, content, { fetchImpl, timeoutMs });
+        console.log(`[ZK Raw] uploaded file=${fileName} service=${service.id} verify=ok`);
+        return { url, service: service.id };
+      } catch (err) {
+        const status = err && typeof err.status === "number" ? err.status : 0;
+        const reason = err && err.message ? err.message : String(err);
+        console.log(`[ZK Raw] service=${service.id} attempt=${attempt} failed status=${status || "-"} reason=${reason}`);
+        // paste.rs intermittently answers 400 right after
+        // a successful upload (live 2026-12-19) — one
+        // retry after a short pause before falling through.
+        if (service.id === "paste.rs" && status === 400 && attempt < maxAttempts) {
+          await sleepRaw(deps.retryDelayMs ?? 2000, deps);
+          continue;
+        }
+        failures.push(`${service.id}: ${reason}`);
+        break;
+      }
     }
   }
   const err = new Error("All paste services failed. Try again in a bit.");
@@ -320,6 +437,13 @@ async function getRawLink(input, deps = {}) {
   }
 
   const hash = crypto.createHash("sha256").update(content).digest("hex");
+  // Memory layer first: same instance + unchanged file
+  // must hit even if the file cache write was lost.
+  const memoryHit = recallEntry(deps, hit.relPath, hash);
+  if (memoryHit && memoryHit.url && !String(memoryHit.url).includes("dpaste.org")) {
+    console.log(`[ZK Raw] cache hit file=${hit.name} layer=memory`);
+    return { name: hit.name, relPath: hit.relPath, url: memoryHit.url, service: memoryHit.service || "", cached: true };
+  }
   const store = loadStore(deps);
   const cached = store.entries[hit.relPath];
   // Cached dpaste.org links land on a bot-check page in
@@ -327,12 +451,15 @@ async function getRawLink(input, deps = {}) {
   const cachedUsable = cached && cached.hash === hash && cached.url
     && !String(cached.url).includes("dpaste.org");
   if (cachedUsable) {
-    console.log(`[ZK Raw] cache hit file=${hit.name}`);
+    rememberEntry(deps, cached);
+    console.log(`[ZK Raw] cache hit file=${hit.name} layer=file`);
     return { name: hit.name, relPath: hit.relPath, url: cached.url, service: cached.service || "", cached: true };
   }
+  const missReason = !cached ? "no-entry" : cached.hash !== hash ? "hash-mismatch" : !cached.url ? "no-url" : "dpaste-link";
+  console.log(`[ZK Raw] cache miss file=${hit.name} reason=${missReason}`);
 
   const { url, service } = await uploadRaw(content, hit.name, deps);
-  store.entries[hit.relPath] = {
+  const entry = {
     name: hit.name,
     relPath: hit.relPath,
     hash,
@@ -340,7 +467,10 @@ async function getRawLink(input, deps = {}) {
     service,
     updatedAt: new Date().toISOString()
   };
-  saveStore(store, deps);
+  rememberEntry(deps, entry);
+  store.entries[hit.relPath] = entry;
+  const saved = saveStore(store, deps);
+  console.log(`[ZK Raw] cache saved file=${hit.name} layer=${saved ? "file+memory" : "memory-only"}`);
   return { name: hit.name, relPath: hit.relPath, url, service, cached: false };
 }
 
@@ -356,5 +486,5 @@ module.exports = {
   looksLikeSecrets,
   normalizeInput,
   SERVICES,
-  _test: { extractUrl, checkCandidate, verifyRawUrl, MAX_BYTES }
+  _test: { extractUrl, checkCandidate, verifyRawUrl, MAX_BYTES, memoryCache, recallEntry }
 };

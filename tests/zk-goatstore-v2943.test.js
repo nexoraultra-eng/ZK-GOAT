@@ -55,7 +55,9 @@ function fixture(entries) {
     rootDir: root,
     indexPath,
     installedPath: path.join(root, "database/zk-goatstore-installed.json"),
-    cmdsDir: path.join(root, "scripts/cmds")
+    cmdsDir: path.join(root, "scripts/cmds"),
+    eventsDir: path.join(root, "scripts/events"),
+    cloud: false // v2.9.43 tests cover the local store; cloud is v2945
   };
 }
 
