@@ -13,7 +13,15 @@
 
 const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
 const rawStore = require("./assets/zkRawStore.js");
-const { formatRawBox } = require("./raw.js")._test;
+
+// Same simple three-line box the raw command uses.
+function formatRawBox(result) {
+  return [
+    "╭─「 Raw 」",
+    `│ 📄 File: ${result.name}`,
+    `╰─ ${result.url}`
+  ].join("\n");
+}
 
 function formatListBox(entries) {
   if (!entries.length) {
@@ -96,5 +104,5 @@ module.exports = {
     return run(ctx);
   },
 
-  _test: { run, formatListBox }
+  _test: { run, formatListBox, formatRawBox }
 };

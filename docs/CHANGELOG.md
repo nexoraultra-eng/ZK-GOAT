@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.59 — Raw: ZK Zihad's raw.js adopted verbatim (2026-12-19)
+
+- **Why:** ZK Zihad corrected v2.9.58 at 16:44 +06: "Are Ami jeita raw file code dichi oita dibi code change korba nah oita Amar author file name dewa ache kintu bolci design simple thakbe" — use the code I gave, do not change it; my author name is on it; only the design stays simple. v2.9.58 had re-implemented his file's features in our code with English texts — that was the mistake.
+- **Command (`scripts/cmds/raw.js`):** his file verbatim — same functions (`viaVercel`, `viaBpa`, `viaDpaste`, `viaPasteRs`, `uploadRaw`), same Vercel → bpa.st → dpaste → paste.rs chain with the 3s backup stagger, same Bengali guide/messages, same config (name `raw`, version 4.0, author `Zihad`, countDown 3, role 2, category `owner`), and his `VERCEL_URL` / `API_KEY` placeholders left as-is for him to fill. Only two changes, both his asks: aliases `["rw", "rawlink"]`, and the final reply simplified to the three-line box — `╭─「 Raw 」`, `│ 📄 File: <title>`, `╰─ <link>`.
+- **Knock-on:** `raw.js` no longer uses `zkRawStore` (his chain replaces it). The `zkRawStore` asset stays — `_store`, GoatStore publish, and the self-hosted `/raw/<path>` route in `bot/healthServer.js` still use it, untouched. `_store` (`scripts/cmds/store.js`) previously imported `formatRawBox` from `raw.js._test`; it now defines the same three-line box locally.
+- **Tests:** new `tests/zk-raw-v2959.test.js` (his config + aliases, chain functions and endpoints present, Vercel placeholders intact, Bengali texts untouched, simple design lines with his old glyphs gone, no zkRawStore/`_test` in raw.js, usage + not-found replies, store.js decoupled). `tests/zk-raw-v2958.test.js` removed (asserted the re-implementation); `zk-rawstore-v2942` raw-command tests updated to his file's behavior. Full suite green; `node --check` clean.
+- **Live test:** `!raw music` → simple box with link; reply to code with `!raw` → link; `!rw const x = 1;` → link; `!raw nope` → his Bengali not-found.
+
 ## v2.9.58 — Raw upgrade: ZK Zihad's raw.js (reply/typed code) (2026-12-19)
 
 - **Why:** ZK Zihad shared his own `raw.js` (author Zihad) at 16:36 +06 — "eita Amar raw file add Koro r design simple Hobe r aliases rw,raw" — add this as my raw file, simple design, aliases `rw` + `raw`. His file's features are adopted in our code with English texts.
