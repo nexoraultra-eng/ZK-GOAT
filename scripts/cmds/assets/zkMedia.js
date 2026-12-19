@@ -328,8 +328,19 @@ function isRetryableDownloadError(err) {
   return true; // network/timeout style failures deserve a fresh-URL retry
 }
 
+// v2.9.65: fetch-failure class ("network problem") — the
+// mass SG-egress failure mode where the request never got
+// an HTTP answer at all. Shared by shortReason and the
+// instance retry-once below.
+function isNetworkProblemError(err) {
+  if (errorStatus(err)) return false;
+  const msg = String(err?.message || err || "");
+  return /fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg);
+}
+
 function shortReason(err) {
   const status = errorStatus(err);
+  if (status === 400) return "server rejected the request (400)";
   if (status === 403) return "server blocked the request (403)";
   if (status === 404) return "link not found (404)";
   if (status === 410) return "link has expired (410)";
@@ -696,10 +707,31 @@ function raceInstances(source, instances, tryOne, deps = {}) {
     let failures = 0;
     let lastErr;
     let done = false;
-    instances.forEach((base) => {
+    instances.forEach((base, instanceIndex) => {
       const startedAt = Date.now();
+      // v2.9.65: mass "network problem" fetch failures from
+      // SG hit most instances at once; the top-2 ranked
+      // instances (the ones that usually answer) get ONE
+      // retry after 400ms on a fetch-failure error — a
+      // transient egress hiccup should not park cmf/darkness
+      // for 5 minutes. Only the final outcome feeds health.
+      const attempt = async () => {
+        try {
+          return await tryOne(base, controller.signal);
+        } catch (err) {
+          const retryable = instanceIndex < 2 && !deps.disableInstanceRetry &&
+            !done && !controller.signal.aborted && isNetworkProblemError(err);
+          if (!retryable) throw err;
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, deps.instanceRetryDelayMs ?? 400);
+            if (typeof timer.unref === "function") timer.unref();
+          });
+          if (done || controller.signal.aborted) throw err;
+          return tryOne(base, controller.signal);
+        }
+      };
       Promise.resolve()
-        .then(() => tryOne(base, controller.signal))
+        .then(attempt)
         .then((results) => {
           if (done) return;
           recordInstanceResult(source, base, true, Date.now() - startedAt, deps);
@@ -1215,6 +1247,12 @@ function pickPipedVideoPair(data, opts = {}) {
   return {
     videoUrl: videos[0].url,
     audioUrl: audios[0].url,
+    // v2.9.65: itags ride along so the fast builder can
+    // offer latest_version proxy URLs for formats that
+    // actually exist in this response (companion 400s on
+    // absent itags).
+    videoItag: videos[0].itag || null,
+    audioItag: audios[0].itag || null,
     height: videos[0].height || 0,
     videoBitrate: Number(videos[0].bitrate) || 0,
     audioBitrate: Number(audios[0].bitrate) || 0,
@@ -1260,6 +1298,12 @@ function pickInvidiousVideoPair(data, opts = {}) {
   return {
     videoUrl: videos[0].url,
     audioUrl: audios[0].url,
+    // v2.9.65: itags ride along so the fast builder can
+    // offer latest_version proxy URLs for formats that
+    // actually exist in this response (companion 400s on
+    // absent itags).
+    videoItag: videos[0].itag || null,
+    audioItag: audios[0].itag || null,
     height: videos[0].height || 0,
     videoBitrate: Number(videos[0].bitrate) || 0,
     audioBitrate: Number(audios[0].bitrate) || 0,
@@ -1870,6 +1914,38 @@ function urlKindOf(url, source) {
   if (source === "cobalt") return "proxy";
   if (/pipedproxy|latest_version|local=true|tunnel/i.test(u)) return "proxy";
   return "direct";
+}
+
+// v2.9.65: Piped proxy URL shape, verified live against
+// pipedapi.cmf.sh /streams (2026-12-19): stream URLs come
+// back on the pipedproxy host with the original googlevideo
+// host moved into a `host=` query param, e.g.
+// https://pipedproxy.cmf.sh/videoplayback?...&host=rr1---sn-*.googlevideo.com
+// Instances that return raw googlevideo URLs get the same
+// rewrite here (api host pipedapi.* -> pipedproxy.*); the
+// original URL is kept as the candidate's direct fallback.
+function pipedProxyUrl(url, base) {
+  const raw = String(url || "");
+  if (!raw) return raw;
+  let parsed;
+  try { parsed = new URL(raw); } catch (_) { return raw; }
+  if (/pipedproxy/i.test(parsed.hostname)) return raw;
+  if (!/googlevideo\.com$/i.test(parsed.hostname)) return raw;
+  let baseHost = "";
+  try { baseHost = new URL(String(base || "")).hostname; } catch (_) { return raw; }
+  if (!/pipedapi/i.test(baseHost)) return raw;
+  const proxyHost = baseHost.replace(/pipedapi/i, "pipedproxy");
+  const sep = parsed.search ? "&" : "?";
+  return `https://${proxyHost}${parsed.pathname}${parsed.search}${sep}host=${parsed.hostname}`;
+}
+
+// Rewrite a piped stream URL to its proxied form when the
+// instance returned a direct googlevideo URL; returns
+// { url, directUrl, urlKind } for candidate building.
+function pipedStreamUrls(url, base) {
+  const proxied = pipedProxyUrl(url, base);
+  if (proxied !== url) return { url: proxied, directUrl: url, urlKind: "proxy" };
+  return { url, directUrl: null, urlKind: urlKindOf(url, "piped") };
 }
 
 function linkAbort(controller, parentSignal) {
@@ -3478,9 +3554,13 @@ function buildPipedFastCandidates(data, base) {
     .filter((s) => s?.url && !s.videoOnly && !/mpegurl|hls/i.test(s.mimeType || ""));
   for (const s of muxed.slice(0, 3)) {
     const height = qualityHeight(s.quality) || (Number(s.itag) === 22 ? 720 : Number(s.itag) === 18 ? 360 : 0);
+    // v2.9.65: cmf already returns pipedproxy URLs; instances
+    // returning raw googlevideo get the proxy rewrite, with
+    // the direct URL kept for the HTTP-400 fallback.
+    const urls = pipedStreamUrls(s.url, base);
     candidates.push(fastCandidate({
       source: "piped", label: "Piped server", kind: "single", title, instance: base,
-      url: s.url, probeUrl: s.url, height,
+      url: urls.url, probeUrl: urls.url, directUrl: urls.directUrl, urlKind: urls.urlKind, height,
       estBytes: estBytesFromBitrate(s.bitrate, durationSeconds),
       format: s.mimeType || "video/mp4"
     }));
@@ -3490,10 +3570,14 @@ function buildPipedFastCandidates(data, base) {
     const pair = pickPipedVideoPair(data, { maxHeight: cap });
     if (!pair || seen.has(pair.videoUrl)) continue;
     seen.add(pair.videoUrl);
+    const videoUrls = pipedStreamUrls(pair.videoUrl, base);
+    const audioUrls = pipedStreamUrls(pair.audioUrl, base);
     candidates.push(fastCandidate({
       source: "piped", label: "Piped server", kind: "pair", title, instance: base,
-      videoUrl: pair.videoUrl, audioUrl: pair.audioUrl,
-      probeUrl: pair.videoUrl, audioProbeUrl: pair.audioUrl,
+      videoUrl: videoUrls.url, audioUrl: audioUrls.url,
+      directVideoUrl: videoUrls.directUrl, directAudioUrl: audioUrls.directUrl,
+      urlKind: videoUrls.urlKind,
+      probeUrl: videoUrls.url, audioProbeUrl: audioUrls.url,
       height: pair.height,
       videoEstBytes: estBytesFromBitrate(pair.videoBitrate, durationSeconds),
       audioEstBytes: estBytesFromBitrate(pair.audioBitrate, durationSeconds),
@@ -3518,23 +3602,29 @@ function buildInvidiousFastCandidates(data, base, videoId) {
       format: f.type || "video/mp4"
     }));
   }
-  // v2.9.27 candidate guarantee: whenever the instance returned
-  // any formats at all, also offer the /latest_version itag-18
-  // single (the same last resort the legacy picker uses), so an
-  // Invidious resolve can never silently yield zero candidates
-  // just because formatStreams was empty and the pair pick
-  // missed.
+  // v2.9.65: latest_version proxy shape verified against the
+  // Invidious Companion handler: GET /latest_version?id=&itag=
+  // &local=true redirects to the instance-proxied stream, and
+  // the companion answers HTTP 400 when the requested itag is
+  // absent from YouTube's response (live SG: the unconditional
+  // itag-22 candidate 400'd — most videos have no 720p muxed
+  // format). Proxy candidates are therefore built ONLY for
+  // itags present in this API response, each carrying its
+  // direct URL for the HTTP-400 fallback retry.
   const hasAnyFormat =
     (Array.isArray(data?.adaptiveFormats) && data.adaptiveFormats.length > 0) ||
     (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
   if (base && videoId && hasAnyFormat) {
-    // v2.9.62: local=true → the instance proxies the stream
-    // (SG-reachable); proxied candidates are attempted first.
-    for (const [itag, height] of [[18, 360], [22, 720]]) {
+    for (const f of muxed) {
+      const itag = Number(f.itag);
+      if (itag !== 18 && itag !== 22) continue;
       const url = `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`;
+      const height = qualityHeight(f.qualityLabel || f.resolution) || (itag === 22 ? 720 : 360);
       candidates.push(fastCandidate({
         source: "invidious", label: "Invidious server", kind: "single", title, instance: base,
-        url, probeUrl: url, height, estBytes: 0, format: "video/mp4", urlKind: "proxy"
+        url, probeUrl: url, directUrl: f.url, height,
+        estBytes: estBytesFromBitrate(f.bitrate, durationSeconds),
+        format: f.type || "video/mp4", urlKind: "proxy"
       }));
     }
   }
@@ -3552,6 +3642,38 @@ function buildInvidiousFastCandidates(data, base, videoId) {
       audioEstBytes: estBytesFromBitrate(pair.audioBitrate, durationSeconds),
       estBytes: estBytesFromBitrate(pair.videoBitrate + pair.audioBitrate, durationSeconds),
       format: pair.format
+    }));
+    // Proxied twin of the same pair (both itags exist in the
+    // response by construction) — attempted before the
+    // direct pair from SG, direct URLs kept for 400 retry.
+    if (base && videoId && pair.videoItag && pair.audioItag) {
+      // (itag fields come from pickInvidiousVideoPair)
+      const videoUrl = `${base}/latest_version?id=${videoId}&itag=${pair.videoItag}&local=true`;
+      const audioUrl = `${base}/latest_version?id=${videoId}&itag=${pair.audioItag}&local=true`;
+      candidates.push(fastCandidate({
+        source: "invidious", label: "Invidious server", kind: "pair", title, instance: base,
+        videoUrl, audioUrl,
+        directVideoUrl: pair.videoUrl, directAudioUrl: pair.audioUrl,
+        probeUrl: videoUrl, audioProbeUrl: audioUrl,
+        height: pair.height,
+        videoEstBytes: estBytesFromBitrate(pair.videoBitrate, durationSeconds),
+        audioEstBytes: estBytesFromBitrate(pair.audioBitrate, durationSeconds),
+        estBytes: estBytesFromBitrate(pair.videoBitrate + pair.audioBitrate, durationSeconds),
+        format: pair.format, urlKind: "proxy"
+      }));
+    }
+  }
+  // v2.9.27 candidate guarantee, kept: an Invidious resolve
+  // that returned formats must never yield zero candidates.
+  // Last resort is the itag-18 latest_version single — the
+  // companion resolves itag 18 fresh from YouTube (the
+  // universal muxed itag; the live 400 was itag 22, which
+  // is no longer offered unconditionally).
+  if (!candidates.length && base && videoId && hasAnyFormat) {
+    const url = `${base}/latest_version?id=${videoId}&itag=18&local=true`;
+    candidates.push(fastCandidate({
+      source: "invidious", label: "Invidious server", kind: "single", title, instance: base,
+      url, probeUrl: url, height: 360, estBytes: 0, format: "video/mp4", urlKind: "proxy"
     }));
   }
   return candidates;
@@ -3695,8 +3817,15 @@ async function resolveFastCandidates(videoId, deps = {}) {
     const { candidates } = await raceInstances(source, instances, async (base, signal) => {
       const startedAt = Date.now();
       try {
+        // v2.9.65: piped round-2 per-instance cap 4s — cmf
+        // answered search in ~2.3s live while its resolve
+        // timed out at the generic 8s round-2 clock; a
+        // tighter per-instance cap lets the race move on.
+        const instanceTimeoutMs = source === "piped" && round === 2
+          ? (rdeps.round2PipedTimeoutMs ?? 4000)
+          : (rdeps.resolveTimeoutMs ?? perResolverMs);
         const data = await getJson(pathFor(base), {
-          timeoutMs: rdeps.resolveTimeoutMs ?? perResolverMs,
+          timeoutMs: instanceTimeoutMs,
           signal: signal || rdeps.signal
         });
         const candidates = buildCandidates(data, base);
@@ -4072,9 +4201,54 @@ async function ffprobeVideo(dest, deps = {}) {
 }
 
 // Download the winning candidate (single / pair / yt-dlp).
+// v2.9.65: a proxied candidate that the proxy rejects with
+// HTTP 400 (Invidious companion: itag absent / verify check;
+// pipedproxy: stale host param) retries ONCE on the same
+// candidate's direct URL inside the same attempt deadline,
+// instead of burning the attempt. The proxy status is
+// logged so the next live run shows which shape failed.
+function fastDirectVariant(candidate) {
+  if (candidate.kind === "pair") {
+    if (!candidate.directVideoUrl && !candidate.directAudioUrl) return null;
+    return {
+      ...candidate,
+      videoUrl: candidate.directVideoUrl || candidate.videoUrl,
+      audioUrl: candidate.directAudioUrl || candidate.audioUrl,
+      probeUrl: candidate.directVideoUrl || candidate.probeUrl,
+      audioProbeUrl: candidate.directAudioUrl || candidate.audioProbeUrl,
+      urlKind: "direct",
+      probe: undefined
+    };
+  }
+  if (!candidate.directUrl) return null;
+  return {
+    ...candidate,
+    url: candidate.directUrl,
+    probeUrl: candidate.directUrl,
+    urlKind: "direct",
+    probe: undefined
+  };
+}
+
 async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = {}) {
+  try {
+    return await downloadFastCandidateInner(candidate, videoId, dest, deps, ctx);
+  } catch (err) {
+    const status = errorStatus(err);
+    const direct = status === 400 && candidate.urlKind === "proxy" && !ctx._directRetried
+      ? fastDirectVariant(candidate)
+      : null;
+    if (!direct) throw err;
+    const log = ctx.log || deps.log || ((line) => console.log(line));
+    log(`[ZK FastVideo] proxy HTTP 400 source=${candidate.source} kind=${candidate.kind} height=${candidate.height || "?"} retrying direct`);
+    return downloadFastCandidateInner(direct, videoId, dest, deps, { ...ctx, _directRetried: true });
+  }
+}
+
+async function downloadFastCandidateInner(candidate, videoId, dest, deps = {}, ctx = {}) {
   if (candidate.download) return candidate.download(dest, ctx);
   const validate = deps.validateFile || validateMediaFile;
+  const rangeDownload = deps.downloadRangeParallel || downloadRangeParallel;
   const deadlineMs = ctx.deadlineMs ?? 20000;
   const attemptStartedAt = Date.now();
   if (candidate.kind === "ytdlp") {
@@ -4111,7 +4285,7 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
       : { probeMbps: candidate.probe?.mbps || 0, stallCheckMs: ctx.stallCheckMs ?? STALL_CHECK_MS, stallMinRatio: ctx.stallMinRatio ?? STALL_MIN_RATIO };
     try {
       await Promise.all([
-        downloadRangeParallel(candidate.videoUrl, videoDest, MAX_VIDEO_SIZE, deps, {
+        rangeDownload(candidate.videoUrl, videoDest, MAX_VIDEO_SIZE, deps, {
           firstChunk: candidate.probe?.firstChunk || null,
           totalBytes: candidate.probe?.videoTotalBytes || 0,
           rangeSupported: candidate.probe?.rangeSupported,
@@ -4119,7 +4293,7 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
           signal: ctx.signal,
           ...collapseOpts
         }),
-        downloadRangeParallel(candidate.audioUrl, audioDest, MAX_AUDIO_SIZE, deps, {
+        rangeDownload(candidate.audioUrl, audioDest, MAX_AUDIO_SIZE, deps, {
           firstChunk: candidate.probe?.audioFirstChunk || null,
           totalBytes: candidate.probe?.audioTotalBytes || 0,
           rangeSupported: candidate.probe?.audioRangeSupported,
@@ -4155,7 +4329,7 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
   }
   // single
   try {
-    await downloadRangeParallel(candidate.url, dest, MAX_VIDEO_SIZE, deps, {
+    await rangeDownload(candidate.url, dest, MAX_VIDEO_SIZE, deps, {
       firstChunk: candidate.probe?.firstChunk || null,
       totalBytes: candidate.probe?.totalBytes || 0,
       rangeSupported: candidate.probe?.rangeSupported,
@@ -4182,19 +4356,24 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
 async function downloadFastVideo(videoId, dest, deps = {}) {
   const log = deps.log || ((line) => console.log(line));
   const startedAt = Date.now();
-  // v2.9.61: hard outer race per round — even if an inner
-  // await ignores its abort signal, the round settles at
-  // budget + 500ms grace instead of stretching (live sing
-  // round 2 hit 31.9s against a 15s budget).
+  // v2.9.65: hard outer REJECTING race per round (ref'd
+  // timer) — even if an inner await ignores its abort
+  // signal or the loop is CPU-starved, the round settles
+  // at budget + 500ms grace instead of stretching (live
+  // sing round 2 hit 34.1s against a 12s budget).
   const resolveRound = (round) => {
     const budgetMs = round === 2
       ? (deps.round2ResolveBudgetMs ?? ROUND2_RESOLVE_BUDGET_MS)
       : (deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS);
-    return withTimeout(
-      resolveFastCandidates(videoId, { ...deps, log, resolveRound: round }),
+    return withHardCap(
+      withTimeout(
+        resolveFastCandidates(videoId, { ...deps, log, resolveRound: round }),
+        budgetMs + 500,
+        `Fast resolve round ${round}`,
+        deps.signal
+      ),
       budgetMs + 500,
-      `Fast resolve round ${round}`,
-      deps.signal
+      `Fast resolve round ${round}`
     ).catch((err) => ({
       candidates: [],
       failures: [{ source: "fast", label: "Fast video", reason: shortReason(err) }],
@@ -5094,6 +5273,12 @@ const SING_FIRST_BYTE_TIMEOUT_MS = 3000;
 // immediately. The whole sing command fails fast at 30s
 // total instead of the 2-minute live wait.
 const SING_OPEN_CAP_MS = 4000;
+// v2.9.65: at most 3 candidate opens per resolve ROUND
+// (was 3 per resolver — live round 2 burned its budget on
+// 9 invidious opens and stretched to 34.1s). Opens draw
+// from the round's remaining budget, round-robin across
+// settled resolvers, so legacy always keeps its slice.
+const SING_MAX_OPENS_PER_ROUND = 3;
 const SING_TOTAL_BUDGET_MS = 30000;
 const VIDEO_TOTAL_BUDGET_MS = 45000;
 const CHUNK_TIMEOUT_MS = 6000;
@@ -5185,17 +5370,30 @@ async function resolveSingViaPiped(videoId, deps = {}) {
     .slice(0, deps.singInstanceSlice ?? 4);
   return raceInstances("piped", instances, async (base, signal) => {
     const data = await getJson(`${base}/streams/${videoId}`, {
-      timeoutMs: deps.singResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS,
+      // v2.9.65: round-2 piped per-instance cap 4s (cmf
+      // search answered in ~2.3s live; its resolve timed
+      // out at the generic clock).
+      timeoutMs: deps.singRound === 2
+        ? (deps.round2PipedTimeoutMs ?? 4000)
+        : (deps.singResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS),
       signal: signal || deps.signal
     });
     const candidates = (Array.isArray(data?.audioStreams) ? data.audioStreams : [])
       .filter((s) => s?.url)
-      .map((s) => ({
-        url: s.url,
-        bitrate: s.bitrate,
-        format: s.mimeType || s.codec || "audio",
-        contentLength: Number(s.contentLength || s.size || 0)
-      }));
+      .map((s) => {
+        // cmf returns pipedproxy URLs already; rewrite raw
+        // googlevideo URLs to the proxy shape, keeping the
+        // direct URL for the HTTP-400 fallback.
+        const urls = pipedStreamUrls(s.url, base);
+        return {
+          url: urls.url,
+          directUrl: urls.directUrl,
+          urlKind: urls.urlKind,
+          bitrate: s.bitrate,
+          format: s.mimeType || s.codec || "audio",
+          contentLength: Number(s.contentLength || s.size || 0)
+        };
+      });
     if (!candidates.length) throw new Error("No suitable format found");
     return { title: data.title || null, durationSeconds: Number(data.duration || 0), candidates, instance: base };
   }, deps);
@@ -5221,21 +5419,25 @@ async function resolveSingViaInvidious(videoId, deps = {}) {
     const hasAnyFormat = candidates.length > 0 ||
       (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
     if (hasAnyFormat) {
-      // v2.9.62: local=true makes the instance proxy the
+      // v2.9.65: local=true makes the instance proxy the
       // stream — reachable from SG where direct googlevideo
-      // times out. Proxied candidates rank first.
-      candidates.push({
-        url: `${base}/latest_version?id=${videoId}&itag=140&local=true`,
-        bitrate: 128000,
-        format: "audio/mp4",
-        urlKind: "proxy"
-      });
-      for (const f of (Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [])) {
-        if (!f?.itag || !/^audio\//i.test(f.type || "")) continue;
+      // times out. The companion 400s on absent itags, so
+      // proxy candidates are built only for audio itags in
+      // this response (140 included when present), each
+      // carrying its direct URL for the HTTP-400 fallback.
+      const audioFormats = (Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [])
+        .filter((f) => f?.url && /^audio\//i.test(f.type || ""));
+      const byItag = new Map(audioFormats.filter((f) => f.itag).map((f) => [Number(f.itag), f]));
+      const bestAudio = [...audioFormats].sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0];
+      const proxyItags = [...byItag.keys()];
+      if (!byItag.has(140) && bestAudio) proxyItags.unshift(140);
+      for (const itag of proxyItags) {
+        const match = byItag.get(itag) || bestAudio;
         candidates.push({
-          url: `${base}/latest_version?id=${videoId}&itag=${f.itag}&local=true`,
-          bitrate: f.bitrate,
-          format: f.type,
+          url: `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`,
+          directUrl: match?.url || null,
+          bitrate: Number(match?.bitrate) || 128000,
+          format: match?.type || "audio/mp4",
           urlKind: "proxy"
         });
       }
@@ -5578,8 +5780,88 @@ async function runSingResolveRound(videoId, deps, opts, round) {
     ).then((value) => ({ i, ok: true, value }), (err) => ({ i, ok: false, err })));
   });
 
+  // v2.9.65: opens are a ROUND-level budget, not per
+  // resolver. Live round 2 (18:38 +06): invidious settled
+  // with 9 candidates and its opens consumed the round —
+  // resolveMs=34099 against a 12000 budget, legacy left
+  // with budgetMs=0. Now: at most SING_MAX_OPENS_PER_ROUND
+  // opens per round, round-robin across settled resolvers
+  // (best candidate of each first), every open capped at
+  // min(4s, remaining round budget), and the whole round
+  // additionally wrapped in an outer rejecting race by
+  // resolveSingAudio. A proxy open rejected with HTTP 400
+  // retries the candidate's direct URL once inside the
+  // same open slot.
+  const maxOpens = deps.singMaxOpensPerRound ?? SING_MAX_OPENS_PER_ROUND;
+  let opensUsed = 0;
+  const openQueue = [];
+  const doOpen = (candidate, capMs) => withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
+    ...deps,
+    signal,
+    singOpenBudgetMs: capMs,
+    singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, capMs),
+    singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, capMs)
+  }), capMs, "Sing stream open", deps.signal), capMs, "Sing stream open");
+  const tryOpenCandidate = async (entry) => {
+    const { resolver, value, durationSeconds } = entry;
+    const candidate = entry.ranked[entry.idx];
+    const openAttempts = resolver.id === "cobalt" ? 2 : 1;
+    for (let attempt = 1; attempt <= openAttempts; attempt++) {
+      const remainingMs = remainingBudget(startedAt, deadlineMs);
+      if (remainingMs <= 0) return null;
+      const capMs = Math.min(deps.singOpenCapMs ?? SING_OPEN_CAP_MS, remainingMs);
+      try {
+        let effective = candidate;
+        let opened;
+        try {
+          opened = await doOpen(candidate, capMs);
+        } catch (openErr) {
+          const status = errorStatus(openErr);
+          if (status !== 400 || !candidate.directUrl || candidate.directUrl === candidate.url) throw openErr;
+          slog(`resolve proxy HTTP 400 source=${resolver.id} retrying direct`);
+          const retryRemainingMs = remainingBudget(startedAt, deadlineMs);
+          if (retryRemainingMs <= 0) throw openErr;
+          effective = { ...candidate, url: candidate.directUrl, urlKind: "direct" };
+          opened = await doOpen(effective, Math.min(capMs, retryRemainingMs));
+        }
+        const resolveMs = Date.now() - startedAt;
+        slog(`resolve round=${round} winner=${resolver.id} kind=${effective.urlKind} bitrateKbps=${effective.bitrateKbps || "?"} estMB=${effective.estBytes ? (effective.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size} opensUsed=${opensUsed}`);
+        return {
+          source: resolver.id,
+          label: resolver.label,
+          title: value.title || null,
+          durationSeconds,
+          candidate: effective,
+          stream: opened.stream,
+          tee: opened.tee,
+          streamStartedAt: opened.streamStartedAt,
+          resolveMs,
+          streamMs: opened.streamMs,
+          failures
+        };
+      } catch (err) {
+        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
+        slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)}`);
+      }
+    }
+    return null;
+  };
+
   try {
-    while (pending.size) {
+    while (pending.size || openQueue.length) {
+      if (openQueue.length && opensUsed < maxOpens) {
+        const entry = openQueue.shift();
+        opensUsed++;
+        const won = await tryOpenCandidate(entry);
+        if (won) return won;
+        entry.idx++;
+        if (entry.idx < entry.ranked.length && opensUsed < maxOpens) openQueue.push(entry);
+        // Let timers fire between opens — CPU-heavy resolver
+        // work (decipher) must not starve the round clocks.
+        await yieldLoop();
+        continue;
+      }
+      if (!pending.size) break;
       const remaining = deadlineMs - (Date.now() - startedAt);
       if (remaining <= 0) {
         slog(`resolve deadline round=${round} pending=${[...pending.keys()].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
@@ -5610,54 +5892,13 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       const value = settled.value || {};
       slog(`resolver round=${round} ${resolver.id} ok candidates=${Array.isArray(value.candidates) ? value.candidates.length : 0} ms=${resolverMs}`);
       const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
-      // v2.9.62: try up to 3 candidates from this resolver,
-      // proxied first. Each open is hard-capped at 4s by a
-      // rejecting race (live SG: one cobalt open hung ~45s
-      // and ate the whole round); a rejected open moves to
-      // the next candidate immediately. Cobalt tunnels get
-      // one open retry — a fresh tunnel connection often
-      // succeeds where the first stalled.
       const ranked = rankSingCandidates(value.candidates, durationSeconds, resolver.id)
         .slice(0, deps.singMaxOpenCandidates ?? 3);
       if (!ranked.length) {
         failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
         continue;
       }
-      for (const candidate of ranked) {
-        const openAttempts = resolver.id === "cobalt" ? 2 : 1;
-        for (let attempt = 1; attempt <= openAttempts; attempt++) {
-          const remainingMs = remainingBudget(startedAt, deadlineMs);
-          if (remainingMs <= 0) break;
-          const capMs = Math.min(deps.singOpenCapMs ?? SING_OPEN_CAP_MS, remainingMs);
-          try {
-            const opened = await withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
-              ...deps,
-              signal,
-              singOpenBudgetMs: capMs,
-              singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, capMs),
-              singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, capMs)
-            }), capMs, "Sing stream open", deps.signal), capMs, "Sing stream open");
-            const resolveMs = Date.now() - startedAt;
-            slog(`resolve round=${round} winner=${resolver.id} kind=${candidate.urlKind} bitrateKbps=${candidate.bitrateKbps || "?"} estMB=${candidate.estBytes ? (candidate.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size}`);
-            return {
-              source: resolver.id,
-              label: resolver.label,
-              title: value.title || null,
-              durationSeconds,
-              candidate,
-              stream: opened.stream,
-              tee: opened.tee,
-              streamStartedAt: opened.streamStartedAt,
-              resolveMs,
-              streamMs: opened.streamMs,
-              failures
-            };
-          } catch (err) {
-            failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
-            slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)}`);
-          }
-        }
-      }
+      openQueue.push({ resolver, value, durationSeconds, ranked, idx: 0 });
     }
   } finally {
     slog(`resolve budget round=${round} resolveBudgetMs=${deadlineMs} perResolverMs=${perResolverMs} abortedResolvers=${pending.size} resolveMs=${Date.now() - startedAt}`);
@@ -5691,11 +5932,20 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
     // failures recorded so far still reach the error merge.
     const failuresRef = [];
     try {
-      return await withAbortTimeout(
-        (signal) => runSingResolveRound(videoId, { ...deps, signal }, { ...opts, failuresRef }, round),
-        deadlineMs,
-        `Sing resolve round ${round}`,
-        deps.signal
+      // v2.9.65: the WHOLE round (resolve + candidate
+      // opens) settles inside one outer rejecting race at
+      // the round budget (+250ms grace) — live round 2
+      // logged resolveMs=34099 against 12000 because the
+      // opens loop could outlive the inner deadline race.
+      return await withHardCap(
+        withAbortTimeout(
+          (signal) => runSingResolveRound(videoId, { ...deps, signal }, { ...opts, failuresRef }, round),
+          deadlineMs,
+          `Sing resolve round ${round}`,
+          deps.signal
+        ),
+        deadlineMs + 250,
+        `Sing resolve round ${round}`
       );
     } catch (err) {
       if (!err.singFailures?.length && failuresRef.length) err.singFailures = failuresRef.slice();
@@ -5710,7 +5960,10 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
     const refreshStartedAt = Date.now();
     await withTimeout(
       refreshInstanceLists(deps),
-      deps.instanceListTimeoutMs ?? 3000,
+      // v2.9.65: refresh capped at 2s so the sing total
+      // (search ~1s + round 1 6s + refresh 2s + round 2
+      // 12s = 21s) always leaves legacy >=8s of the 30s.
+      deps.instanceListTimeoutMs ?? 2000,
       "Instance list refresh",
       deps.signal
     ).catch(() => {});
@@ -6300,12 +6553,16 @@ module.exports = {
   ROUND2_SING_PER_RESOLVER_TIMEOUT_MS,
   LEGACY_AUDIO_BUDGET_MS,
   SING_OPEN_CAP_MS,
+  SING_MAX_OPENS_PER_ROUND,
   SING_TOTAL_BUDGET_MS,
   VIDEO_TOTAL_BUDGET_MS,
   CHUNK_TIMEOUT_MS,
   CHUNK_ATTEMPTS,
   withHardCap,
   urlKindOf,
+  pipedProxyUrl,
+  isNetworkProblemError,
+  fastDirectVariant,
   rankSingCandidates,
   orderFastCandidates,
   LEGACY_VIDEO_BUDGET_MS,

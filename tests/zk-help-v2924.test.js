@@ -1,12 +1,12 @@
 "use strict";
 
 /**
- * ZK Bot v2.9.24 — compact two-column help list.
+ * ZK Bot v2.9.24 — help list (redesigned v2.9.64).
  *
- * Covers: two commands per line with category-based padding,
- * the 34-character mobile width cap (including long-name
- * fallbacks), one-message output with every command present,
- * full list for every role (v2.9.40), and the real command set fitting the cap.
+ * Covers: one box per category with names joined by " • ",
+ * the 34-character mobile width cap, one-message output
+ * with every command present, full list for every role
+ * (v2.9.40), and the real command set fitting the cap.
  *
  * Run: node --test tests/zk-help-v2924.test.js
  */
@@ -84,55 +84,57 @@ function assertWidthCap(text) {
   }
 }
 
-test("formatCategoryRows pairs two commands with category padding", () => {
+test("formatCategoryBox joins names with • inside one category box", () => {
   const help = loadHelp(fakeCommands());
   assert.equal(help._test.MAX_HELP_LINE_WIDTH, 34);
-  assert.deepEqual(help._test.formatCategoryRows(["quote", "fact", "joke", "meme"]), [
-    "│ fact   joke",
-    "│ meme   quote"
-  ]);
-  assert.deepEqual(help._test.formatCategoryRows(["ytb", "tiktok"]), [
-    "│ tiktok  ytb"
-  ]);
-  assert.deepEqual(help._test.formatCategoryRows(["fact", "joke", "meme"]), [
-    "│ fact  joke",
-    "│ meme"
-  ]);
+  assert.equal(
+    help._test.formatCategoryBox("FUN", ["quote", "fact", "joke", "meme"]),
+    ["╭─『 FUN 』", "│ fact • joke • meme • quote", "╰─◇"].join("\n")
+  );
+  assert.equal(
+    help._test.formatCategoryBox("DOWNLOAD", ["ytb", "tiktok"]),
+    ["╭─『 DOWNLOAD 』", "│ tiktok • ytb", "╰─◇"].join("\n")
+  );
 });
 
-test("formatCategoryRows keeps long-name pairs inside the width cap", () => {
+test("formatCategoryBox wraps flowing names inside the width cap", () => {
   const help = loadHelp(fakeCommands());
-  const swapped = help._test.formatCategoryRows([
+  const box = help._test.formatCategoryBox("BOX CHAT", [
     "all",
     "antichangeinfobox",
     "autosetname",
     "badwords"
   ]);
-  assert.match(swapped[0], /^│ antichangeinfobox\s+all$/);
-  for (const line of swapped) assert.ok(line.length <= 34, line);
+  const lines = box.split("\n");
+  assert.equal(lines[0], "╭─『 BOX CHAT 』");
+  assert.equal(lines[lines.length - 1], "╰─◇");
+  for (const line of lines) assert.ok(line.length <= 34, line);
+  assert.match(box, /all • antichangeinfobox/);
+  assert.match(box, /autosetname • badwords/);
 
-  const split = help._test.formatCategoryRows([
+  const split = help._test.formatCategoryBox("X", [
     "abcdefghijklmnop",
     "qrstuvwxyzabcdef"
   ]);
-  assert.deepEqual(split, ["│ abcdefghijklmnop", "│ qrstuvwxyzabcdef"]);
+  assert.deepEqual(split.split("\n"), [
+    "╭─『 X 』",
+    "│ abcdefghijklmnop",
+    "│ qrstuvwxyzabcdef",
+    "╰─◇"
+  ]);
 });
 
-test("help list is short, two-column, full for every role, and one message", async () => {
+test("help list is category boxes, full for every role, and one message", async () => {
   const commands = fakeCommands();
   const help = loadHelp(commands);
   // v2.9.40: role 0 sees the full list, admin commands too.
   const text = await runHelp(help, 0);
 
-  assert.match(text, /^╭─「 ZK Bot Help 」/);
-  assert.match(text, /DOWNLOAD ⬡/);
-  assert.match(text, /│ tiktok\s+ytb/);
-  assert.match(text, /FUN ⬡/);
-  assert.match(text, /│ emojimix\s+fact\n│ joke\s+meme\n│ quote\s+sticker/);
-  assert.match(text, /INFO ⬡/);
-  assert.match(text, /│ namaz\s+ping\n│ uptime/);
-  assert.match(text, /OWNER ⬡ ─+\n│ guard/);
-  assert.match(text, /╰─ Total: 12 commands$/);
+  assert.match(text, /^╭─『 DOWNLOAD 』\n│ tiktok • ytb\n╰─◇/);
+  assert.match(text, /╭─『 FUN 』\n│ emojimix • fact • joke • meme\n│ quote • sticker\n╰─◇/);
+  assert.match(text, /╭─『 INFO 』\n│ namaz • ping • uptime\n╰─◇/);
+  assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇/);
+  assert.match(text, /\n\nTotal commands: 12$/);
   assertWidthCap(text);
 
   for (const name of commands.keys()) assertTokenPresent(text, name);
@@ -164,6 +166,6 @@ test("help list contains every real command and fits the width cap", async () =>
   const help = loadHelp(commands);
   const text = await runHelp(help, 2);
   for (const name of commands.keys()) assertTokenPresent(text, name);
-  assert.match(text, new RegExp(`╰─ Total: ${commands.size} commands$`));
+  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
   assertWidthCap(text);
 });

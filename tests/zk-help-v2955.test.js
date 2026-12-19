@@ -166,7 +166,7 @@ test("details: no old tree-box glyphs remain", async () => {
   assert.match(text, /│ 🔢 Version: 1\.0/);
 });
 
-test("list: full _help list is unchanged (compact, no emoji fields, no blank lines)", async () => {
+test("list: full _help list is category boxes (no emoji fields)", async () => {
   const commands = new Map([
     ["ping", mk("ping", "info")],
     ["sing", mk("sing", "media")],
@@ -174,12 +174,10 @@ test("list: full _help list is unchanged (compact, no emoji fields, no blank lin
   ]);
   const help = loadHelp(commands);
   const text = await runHelp(help, []);
-  assert.match(text, /^╭─「 ZK Bot Help 」/);
-  assert.match(text, /INFO ⬡/);
-  assert.match(text, /OWNER ⬡/);
-  assert.match(text, /╰─ Total: 3 commands$/);
+  assert.match(text, /^╭─『 INFO 』\n│ ping\n╰─◇/);
+  assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇/);
+  assert.match(text, /Total commands: 3$/);
   assert.doesNotMatch(text, /📌|📝|🔤|✒️|🔢|✍️|👤|⏱️/);
-  assert.ok(!text.split("\n").some(line => line.trim() === ""), "list must have no blank lines");
 });
 
 test("details: unknown command reply is unchanged", async () => {

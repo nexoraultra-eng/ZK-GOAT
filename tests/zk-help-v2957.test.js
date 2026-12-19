@@ -143,7 +143,7 @@ test("details: real sing and goatstore configs show Author + Version, still no l
   assert.doesNotMatch(storeText, /http/i);
 });
 
-test("list: full _help list unchanged (no emoji fields incl. Author/Version emojis)", async () => {
+test("list: full _help list is category boxes (no emoji fields incl. Author/Version emojis)", async () => {
   const commands = new Map([
     ["ping", mk("ping", "info")],
     ["sing", mk("sing", "media")],
@@ -151,8 +151,7 @@ test("list: full _help list unchanged (no emoji fields incl. Author/Version emoj
   ]);
   const help = loadHelp(commands);
   const text = await runHelp(help, []);
-  assert.match(text, /^╭─「 ZK Bot Help 」/);
-  assert.match(text, /╰─ Total: 3 commands$/);
+  assert.match(text, /^╭─『 INFO 』\n│ ping\n╰─◇/);
+  assert.match(text, /Total commands: 3$/);
   assert.doesNotMatch(text, /📌|📝|🔤|✒️|🔢|✍️|👤|⏱️/);
-  assert.ok(!text.split("\n").some(line => line.trim() === ""), "list must have no blank lines");
 });

@@ -2,70 +2,69 @@ const { getPrefix } = global.utils;
 const { commands, aliases } = global.GoatBot;
 
 const MAX_HELP_LINE_WIDTH = 34;
+const MAX_HELP_MESSAGE_CHARS = 3500;
 
-// Category headers are dash-heavy, and Messenger renders
-// box-drawing dashes wider than letters: a 34-char header
-// wraps onto a second visual line, leaving what looks like
-// a blank spacer line under every category. 28 chars keeps
-// the whole header — dashes + label + dashes — on ONE
-// continuous line in the chat bubble.
-const HEADER_WIDTH = 28;
-
-// One global column width for every category: the longest
-// command name overall + 2 spaces, capped so a paired line
-// ("│ " + column + right name) can stay inside the mobile
-// width cap. Every category pads its left column to this
-// same width, so the right column starts at the same
-// position everywhere — no ragged, uneven columns.
-function computeColumnWidth(allNames) {
-	const longest = allNames.reduce((max, name) => Math.max(max, name.length), 0);
-	return Math.min(longest + 2, MAX_HELP_LINE_WIDTH - 3);
-}
-
-// Category header centered on ONE continuous line: the
-// "CATEGORY ⬡" label sits in the middle with dashes merged
-// on both sides, no gaps, e.g. "├───────── INFO ⬡ ──────────".
-function formatCategoryHeader(cat) {
-	const label = ` ${cat} ⬡ `;
-	const inner = HEADER_WIDTH - 1; // width after "├"
-	if (label.length + 2 > inner)
-		return `├─ ${cat} ⬡`.slice(0, HEADER_WIDTH);
-	const dashes = inner - label.length;
-	const left = Math.floor(dashes / 2);
-	const right = dashes - left;
-	return `├${"─".repeat(left)}${label}${"─".repeat(right)}`;
-}
-
-// Two commands per line, left column padded to the shared
-// global column width. If a pair would exceed the mobile
-// width cap, the longer name moves left; if it still cannot
-// fit, the pair falls back to two single lines.
-function formatCategoryRows(names, columnWidth = computeColumnWidth(names)) {
+// v2.9.64: the list is one box per category, the style ZK
+// Zihad pointed at in his screenshot (2026-12-19 18:44
+// +06): a "╭─『 CATEGORY 』" header, the category's command
+// names flowing joined with " • " (no columns), and a
+// "╰─◇" footer. Names wrap onto the next "│ " line only
+// when a line would pass the mobile width cap, so every
+// line stays inside the chat bubble.
+function formatCategoryBox(cat, names) {
 	const list = [...names].sort();
-	const leftWidth = columnWidth;
-	const rows = [];
+	const lines = [`╭─『 ${cat} 』`];
 
-	for (let i = 0; i < list.length; i += 2) {
-		let left = list[i];
-		let right = list[i + 1];
-		if (!right) {
-			rows.push(`│ ${left}`);
-			continue;
-		}
-
-		let line = `│ ${left.padEnd(leftWidth)}${right}`;
-		if (line.length > MAX_HELP_LINE_WIDTH && right.length > left.length) {
-			[left, right] = [right, left];
-			line = `│ ${left.padEnd(leftWidth)}${right}`;
-		}
-		if (line.length > MAX_HELP_LINE_WIDTH) {
-			rows.push(`│ ${left}`, `│ ${right}`);
+	let line = "";
+	for (const name of list) {
+		const candidate = line ? `${line} • ${name}` : `│ ${name}`;
+		if (line && candidate.length > MAX_HELP_LINE_WIDTH) {
+			lines.push(line);
+			line = `│ ${name}`;
 		}
 		else {
-			rows.push(line);
+			line = candidate;
 		}
 	}
-	return rows;
+	if (line) lines.push(line);
+	lines.push("╰─◇");
+	return lines.join("\n");
+}
+
+// Boxes joined with one blank line between them, the total
+// as the final line. When the whole list is too long for
+// one Messenger message, boxes pack into as few messages
+// as fit (a box is never split across messages); the total
+// line closes the last message.
+function buildHelpMessages(categories) {
+	const catNames = Object.keys(categories).sort();
+	let total = 0;
+	const boxes = catNames.map(cat => {
+		total += categories[cat].length;
+		return formatCategoryBox(cat, categories[cat]);
+	});
+	const totalLine = `Total commands: ${total}`;
+
+	const messages = [];
+	let current = "";
+	for (const box of boxes) {
+		const candidate = current ? `${current}\n\n${box}` : box;
+		if (current && candidate.length > MAX_HELP_MESSAGE_CHARS) {
+			messages.push(current);
+			current = box;
+		}
+		else {
+			current = candidate;
+		}
+	}
+	const withTotal = current ? `${current}\n\n${totalLine}` : totalLine;
+	if (current && withTotal.length > MAX_HELP_MESSAGE_CHARS) {
+		messages.push(current, totalLine);
+	}
+	else {
+		messages.push(withTotal);
+	}
+	return messages;
 }
 
 const ROLE_LABELS = ["Everyone", "Group admin", "Bot admin"];
@@ -86,7 +85,7 @@ function roleLabel(role) {
 // guide line containing a link is dropped. Empty fields
 // are omitted (Author/Version only when truly absent);
 // aliases show "—" when the command has none. The full
-// two-column list above stays compact and emoji-free.
+// category-box list above stays emoji-free.
 function formatCommandDetails(cfg, prefix) {
 	const rawDescription = typeof cfg.description === "string"
 		? cfg.description
@@ -126,7 +125,7 @@ function formatCommandDetails(cfg, prefix) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.7",
+		version: "2.8",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -158,21 +157,13 @@ module.exports = {
 				categories[cat].push(name);
 			}
 
-			let total = 0;
-			const catNames = Object.keys(categories).sort();
-			const columnWidth = computeColumnWidth(catNames.flatMap(cat => categories[cat]));
-			const lines = ["╭─「 ZK Bot Help 」"];
-
-			for (const cat of catNames) {
-				const list = categories[cat].sort();
-				total += list.length;
-				lines.push(formatCategoryHeader(cat), ...formatCategoryRows(list, columnWidth));
-			}
-			lines.push(`╰─ Total: ${total} command${total === 1 ? "" : "s"}`);
-
-			// No blank/spacer lines anywhere: header, then its
-			// command rows immediately, then the next header.
-			return message.reply(lines.filter(line => line.trim().length > 0).join("\n"));
+			// One box per category; a long list splits into a
+			// few messages at box boundaries, sent in order.
+			const messages = buildHelpMessages(categories);
+			let last;
+			for (const text of messages)
+				last = await message.reply(text);
+			return last;
 		}
 
 		// ===== নির্দিষ্ট কমান্ডের ডিটেইলস =====
@@ -185,5 +176,5 @@ module.exports = {
 		return message.reply(formatCommandDetails(command.config, prefix));
 	},
 
-	_test: { formatCategoryRows, formatCategoryHeader, computeColumnWidth, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, HEADER_WIDTH }
+	_test: { formatCategoryBox, buildHelpMessages, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, MAX_HELP_MESSAGE_CHARS }
 };

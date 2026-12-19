@@ -1,14 +1,13 @@
 "use strict";
 
 /**
- * ZK Bot v2.9.31 — help: no blank lines, one-line headers.
+ * ZK Bot v2.9.31 — help list (redesigned v2.9.64).
  *
- * The live screenshot showed blank-looking spacer lines
- * between categories: the dash-heavy 34-char headers wrapped
- * in Messenger onto a second visual line. Headers are now
- * one continuous 28-char line (dashes + label + dashes,
- * no gaps), followed immediately by command rows, and the
- * output contains no empty lines at all.
+ * The list is one box per category: a "╭─『 CATEGORY 』"
+ * header, the names flowing joined with " • ", and a
+ * "╰─◇" footer. Boxes are separated by exactly one blank
+ * line; inside a box there are no blank lines, and the
+ * header touches its first name line.
  *
  * Run: node --test tests/zk-help-v2931.test.js
  */
@@ -76,55 +75,51 @@ async function runHelp(help, role = 0) {
   return replies[0];
 }
 
-function assertNoBlankLines(text) {
-  assert.ok(!text.includes("\n\n"), "output must not contain blank lines");
-  for (const line of text.split("\n")) {
-    assert.ok(line.trim().length > 0, `blank line in help output: ${JSON.stringify(line)}`);
+// v2.9.64 box design: exactly one blank line BETWEEN boxes
+// (and before the total), never inside a box, never doubled.
+function assertBoxSpacing(text) {
+  assert.ok(!text.includes("\n\n\n"), "no doubled blank lines");
+  assert.ok(!text.startsWith("\n") && !text.endsWith("\n"), "no blank line at the edges");
+  for (const chunk of text.split("\n\n")) {
+    assert.ok(chunk.trim().length > 0, "empty chunk between blank lines");
+    for (const line of chunk.split("\n")) {
+      assert.ok(line.trim().length > 0, `blank line inside a box: ${JSON.stringify(line)}`);
+    }
   }
 }
 
-test("header is one continuous merged line, centered, no gaps", () => {
+test("box header is one line naming the category", () => {
   const help = loadHelp(fakeCommands());
-  const { formatCategoryHeader, HEADER_WIDTH, MAX_HELP_LINE_WIDTH } = help._test;
+  const { formatCategoryBox, MAX_HELP_LINE_WIDTH } = help._test;
 
-  assert.equal(HEADER_WIDTH, 28);
-  assert.ok(HEADER_WIDTH < MAX_HELP_LINE_WIDTH, "header narrower than rows so Messenger never wraps it");
-
+  assert.equal(MAX_HELP_LINE_WIDTH, 34);
   for (const cat of ["INFO", "MEDIA", "OTHER", "DOWNLOAD", "CONTACTS ADMIN", "FUN"]) {
-    const header = formatCategoryHeader(cat);
-    // single line: no newline, no double spaces, dashes merged with the label
-    assert.ok(!header.includes("\n"), `header must be one line: ${header}`);
-    assert.ok(!header.includes("  "), `header must have no gaps: ${header}`);
-    const match = header.match(/^├(─+) ([A-Z ]+) ⬡ (─+)$/);
-    assert.ok(match, `continuous header shape: ${header}`);
-    assert.equal(match[2], cat);
-    assert.equal(header.length, HEADER_WIDTH, `header fills its width: ${header}`);
-    assert.ok(Math.abs(match[1].length - match[3].length) <= 1, `label centered: ${header}`);
+    const box = formatCategoryBox(cat, ["ping"]);
+    const header = box.split("\n")[0];
+    assert.equal(header, `╭─『 ${cat} 』`, `box header: ${header}`);
+    assert.ok(header.length <= MAX_HELP_LINE_WIDTH, `header inside the cap: ${header}`);
   }
-
-  assert.equal(formatCategoryHeader("INFO"), `├${"─".repeat(9)} INFO ⬡ ${"─".repeat(10)}`);
 });
 
-test("help output has no blank lines and headers touch their rows", async () => {
+test("help output: boxes separated by one blank line, headers touch their names", async () => {
   const help = loadHelp(fakeCommands());
   const text = await runHelp(help, 2);
-  assertNoBlankLines(text);
+  assertBoxSpacing(text);
 
   const lines = text.split("\n");
   let headers = 0;
   for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].startsWith("├")) continue;
+    if (!lines[i].startsWith("╭─『")) continue;
     headers++;
-    // header is one continuous line and the very next line is a command row
-    assert.match(lines[i], /^├─+ .+ ⬡ ─+$/, `continuous header: ${lines[i]}`);
+    assert.match(lines[i], /^╭─『 [A-Z ]+ 』$/, `box header: ${lines[i]}`);
     assert.ok(lines[i + 1] && lines[i + 1].startsWith("│ "), `no gap under header: ${lines[i]}`);
   }
-  assert.ok(headers >= 5, `expected several category headers, got ${headers}`);
-  assert.match(text, /^╭─「 ZK Bot Help 」\n├/);
-  assert.match(text, /╰─ Total: 12 commands$/);
+  assert.ok(headers >= 5, `expected several category boxes, got ${headers}`);
+  assert.match(text, /^╭─『 DOWNLOAD 』\n│ tiktok\n╰─◇/);
+  assert.match(text, /\n\nTotal commands: 12$/);
 });
 
-test("real command set: no blank lines, continuous headers, uniform columns", async () => {
+test("real command set: category boxes, capped lines, total", async () => {
   const cmdsDir = path.join(FORK, "scripts/cmds");
   const commands = new Map();
   for (const file of fs.readdirSync(cmdsDir)) {
@@ -142,26 +137,22 @@ test("real command set: no blank lines, continuous headers, uniform columns", as
 
   const help = loadHelp(commands);
   const text = await runHelp(help, 2);
-  assertNoBlankLines(text);
-  assert.match(text, new RegExp(`╰─ Total: ${commands.size} commands$`));
+  assertBoxSpacing(text);
+  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
 
-  const longest = Math.max(...[...commands.keys()].map(name => name.length));
-  const expectedStart = 2 + Math.min(longest + 2, 34 - 3);
   const lines = text.split("\n");
-  let pairedRows = 0;
+  let headers = 0;
+  let footers = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     assert.ok(line.length <= 34, `line exceeds 34 chars: ${line}`);
-    if (line.startsWith("├")) {
-      assert.equal(line.length, 28, `header one continuous line: ${line}`);
-      assert.match(line, /^├─+ .+ ⬡ ─+$/, `continuous header: ${line}`);
+    if (line.startsWith("╭─『")) {
+      headers++;
+      assert.match(line, /^╭─『 .+ 』$/, `box header: ${line}`);
       assert.ok(lines[i + 1] && lines[i + 1].startsWith("│ "), `no gap under header: ${line}`);
     }
-    const row = line.match(/^│ (\S+)(\s+)(\S+)$/);
-    if (row) {
-      pairedRows++;
-      assert.equal(2 + row[1].length + row[2].length, expectedStart, `right column ragged: ${line}`);
-    }
+    if (line === "╰─◇") footers++;
   }
-  assert.ok(pairedRows >= 20, `expected many paired rows, got ${pairedRows}`);
+  assert.ok(headers >= 5, `expected several category boxes, got ${headers}`);
+  assert.equal(footers, headers, "every box closes with ╰─◇");
 });
