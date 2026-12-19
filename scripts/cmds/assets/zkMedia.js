@@ -573,7 +573,11 @@ async function searchYouTubeScrape(keyword, limit = 6, deps = {}) {
 // query + limit. Only successful non-empty results are cached,
 // and the cache is bypassed when test deps inject fake sources
 // (unless deps.useSearchCache is set) so unit tests stay isolated.
+// v2.9.47: the TTL is per-call overridable (deps.searchCacheTtlMs)
+// — _sing keeps results for 30 minutes like _music (v2.9.46).
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const SING_SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
+const SING_SEARCH_TIMEOUT_MS = 1500;
 const SEARCH_CACHE_MAX = 200;
 const searchCache = new Map();
 
@@ -653,7 +657,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
       const oldest = searchCache.keys().next().value;
       searchCache.delete(oldest);
     }
-    searchCache.set(key, { results, expiresAt: now() + SEARCH_CACHE_TTL_MS });
+    searchCache.set(key, { results, expiresAt: now() + (deps.searchCacheTtlMs ?? SEARCH_CACHE_TTL_MS) });
   }
   return results;
 }
@@ -4308,6 +4312,613 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   }
 }
 
+// ---------- fast sing: resolve race + streamed send (v2.9.47) ----------
+// ZK Zihad: "_sing file ta full song dey ... sing file ta 5 sec
+// speed Koro" — _sing keeps the FULL song (never a 30s preview;
+// that is _music's job) but must land in ~5s. The legacy audio
+// race downloads the whole file from up to 5 sources at once
+// (they split one pipe five ways), then uploads it — download
+// and upload run back-to-back. This path inverts it like the
+// v2.9.41/46 music rounds:
+//   1) RESOLVE race: Piped / Invidious / Innertube / Cobalt /
+//      DavidCyril resolve in parallel; the first source that
+//      yields a downloadable full-song URL whose stream opens
+//      and sniffs as real media wins immediately (losers are
+//      aborted). No full download is raced.
+//   2) BITRATE pick: ~128kbps preferred (a 4-minute song is
+//      ~3.8MB); when the estimate passes the ~15MB soft cap a
+//      lower bitrate is chosen instead. The 26MB Messenger cap
+//      stays the hard limit, and long songs are never rejected
+//      for being long — only the bitrate adapts.
+//   3) STREAMED send: the response body streams into the
+//      Messenger upload at headers (download and upload
+//      overlap), teed to a temp file on the side.
+//   4) Send-first-verify-later (v2.9.46 music pattern): the
+//      ack returns at once; the fetch-back verify runs in the
+//      background and only a confirmed-invisible verdict
+//      resends (teed file -> legacy download -> caption floor).
+// Any pre-ack failure falls through to the legacy race +
+// sequential fallback in fetchAndSend, so resilience is
+// unchanged. ZK_FAST_SING=0 disables the fast path.
+const SING_TARGET_BITRATE_KBPS = 128;
+const SING_SOFT_MAX_BYTES = 15 * 1024 * 1024;
+const SING_RESOLVE_DEADLINE_MS = 7000;
+const SING_STREAM_TIMEOUT_MS = 60000;
+const SING_SEND_TIMEOUT_MS = 25000;
+const SING_VERIFY_TIMEOUT_MS = 800;
+
+function slog(line) {
+  try { console.log(`[ZK Sing] ${line}`); } catch (_) { /* logging must never break a send */ }
+}
+
+function parseDurationToSeconds(value) {
+  if (Number.isFinite(value)) return Math.max(0, Math.round(value));
+  const parts = String(value || "").trim().split(":").map((p) => Number(p));
+  if (!parts.length || parts.some((p) => !Number.isFinite(p))) return 0;
+  return parts.reduce((acc, p) => acc * 60 + p, 0);
+}
+
+function normalizeBitrateKbps(value) {
+  const n = Number(value) || 0;
+  if (n <= 0) return 0;
+  return n > 1000 ? Math.round(n / 1000) : Math.round(n);
+}
+
+function singEstBytes(candidate, durationSeconds) {
+  const declared = Number(candidate?.contentLength || candidate?.estBytes || 0);
+  if (declared > 0) return declared;
+  const kbps = normalizeBitrateKbps(candidate?.bitrateKbps ?? candidate?.bitrate);
+  const dur = Number(durationSeconds) || 0;
+  return kbps > 0 && dur > 0 ? Math.round(kbps * 125 * dur) : 0;
+}
+
+// Pick the full-song candidate closest to ~128kbps that fits
+// the ~15MB soft cap (a lower bitrate wins for long songs).
+// Unknown bitrate/size scores neutrally — it never beats a
+// known-good 128kbps candidate, but it is still usable.
+// Candidates whose known size passes the 26MB Messenger cap
+// are dropped. Duration never disqualifies a candidate:
+// _sing is the full song, however long it runs.
+function pickSingCandidate(candidates, durationSeconds = 0) {
+  const usable = (Array.isArray(candidates) ? candidates : [])
+    .filter((c) => c && c.url)
+    .map((c) => {
+      const bitrateKbps = normalizeBitrateKbps(c.bitrateKbps ?? c.bitrate);
+      const estBytes = singEstBytes(c, durationSeconds);
+      const mp4a = /mp4a|audio\/mp4|m4a/i.test(`${c.format || ""} ${c.mimeType || ""} ${c.codec || ""}`);
+      const fitsSoft = estBytes === 0 || estBytes <= SING_SOFT_MAX_BYTES;
+      const closeness = bitrateKbps > 0 ? Math.abs(bitrateKbps - SING_TARGET_BITRATE_KBPS) : 45;
+      return { ...c, bitrateKbps, estBytes, score: (fitsSoft ? 0 : 1000) + closeness - (mp4a ? 10 : 0) };
+    })
+    .filter((c) => c.estBytes === 0 || c.estBytes <= MAX_AUDIO_SIZE)
+    .sort((a, b) => a.score - b.score);
+  return usable[0] || null;
+}
+
+function sniffMediaHead(buf) {
+  if (!buf || buf.length < 4) return false;
+  const head = buf.subarray(0, Math.min(buf.length, 16));
+  const ascii = head.toString("latin1");
+  const isFtyp = head.length >= 8 && ascii.slice(4, 8) === "ftyp";
+  const isMp3 = ascii.startsWith("ID3") || (head[0] === 0xff && (head[1] & 0xe0) === 0xe0);
+  const isOgg = ascii.startsWith("OggS");
+  const isWebm = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+  const isRiff = ascii.startsWith("RIFF");
+  return isFtyp || isMp3 || isOgg || isWebm || isRiff;
+}
+
+function fastSingEnabled(deps = {}) {
+  if (deps.fastSing === false) return false;
+  if (deps.fastSing === true) return true;
+  if (process.env.ZK_FAST_SING === "0") return false;
+  // A downloadWithSources seam means a caller/test owns the
+  // download step — never bypass it with the streamed path.
+  if (deps.downloadWithSources) return false;
+  return true;
+}
+
+// --- sing resolvers: each yields full-song candidates ---
+
+async function resolveSingViaPiped(videoId, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+  return raceInstances("piped", instances, async (base) => {
+    const data = await getJson(`${base}/streams/${videoId}`, {
+      timeoutMs: deps.singResolveTimeoutMs ?? 2500,
+      signal: deps.signal
+    });
+    const candidates = (Array.isArray(data?.audioStreams) ? data.audioStreams : [])
+      .filter((s) => s?.url)
+      .map((s) => ({
+        url: s.url,
+        bitrate: s.bitrate,
+        format: s.mimeType || s.codec || "audio",
+        contentLength: Number(s.contentLength || s.size || 0)
+      }));
+    if (!candidates.length) throw new Error("No suitable format found");
+    return { title: data.title || null, durationSeconds: Number(data.duration || 0), candidates, instance: base };
+  }, deps);
+}
+
+async function resolveSingViaInvidious(videoId, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+  return raceInstances("invidious", instances, async (base) => {
+    const data = await getJson(
+      `${base}/api/v1/videos/${videoId}?fields=title,lengthSeconds,adaptiveFormats,formatStreams`,
+      { timeoutMs: deps.singResolveTimeoutMs ?? 2500, signal: deps.signal }
+    );
+    const candidates = (Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [])
+      .filter((f) => f?.url && /^audio\//i.test(f.type || ""))
+      .map((f) => ({
+        url: f.url,
+        bitrate: f.bitrate,
+        format: f.type,
+        contentLength: Number(f.contentLength || f.clen || 0)
+      }));
+    const hasAnyFormat = candidates.length > 0 ||
+      (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
+    if (hasAnyFormat) {
+      candidates.push({
+        url: `${base}/latest_version?id=${videoId}&itag=140`,
+        bitrate: 128000,
+        format: "audio/mp4"
+      });
+    }
+    if (!candidates.length) throw new Error("No suitable format found");
+    return { title: data.title || null, durationSeconds: Number(data.lengthSeconds || 0), candidates, instance: base };
+  }, deps);
+}
+
+function singCandidatesFromInnertube(resolved) {
+  const adaptive = Array.isArray(resolved?.adaptive) ? resolved.adaptive : [];
+  const fromAdaptive = adaptive
+    .filter((f) => f && f.url && f.hasAudio && !f.hasVideo)
+    .map((f) => ({
+      url: f.url,
+      bitrate: f.bitrate,
+      format: f.mimeType || "audio",
+      contentLength: Number(f.contentLength || 0)
+    }));
+  if (fromAdaptive.length) return fromAdaptive;
+  return (Array.isArray(resolved?.candidates) ? resolved.candidates : [])
+    .filter((c) => c && c.url && c.kind === "audio")
+    .map((c) => ({ url: c.url, bitrate: c.bitrate || 0, format: c.format || "audio" }));
+}
+
+async function resolveSingViaInnertube(videoId, deps = {}) {
+  const timeoutMs = deps.singInnertubeTimeoutMs ?? 4000;
+  if (deps.innertubeResolve) {
+    const resolved = await withTimeout(deps.innertubeResolve(videoId, "audio"), timeoutMs, "Innertube resolve");
+    const candidates = singCandidatesFromInnertube(resolved);
+    if (!candidates.length) throw new Error("No suitable format found");
+    return { title: resolved.title || null, durationSeconds: Number(resolved.durationSeconds || 0), candidates, instance: null };
+  }
+  const clients = (deps.innertubeClients || INNERTUBE_CLIENTS).slice(0, 2);
+  let lastErr;
+  for (const clientType of clients) {
+    if (deps.signal?.aborted) break;
+    try {
+      const resolved = await withTimeout(innertubeResolveClient(clientType, videoId, "audio", deps), timeoutMs, "Innertube resolve");
+      const candidates = singCandidatesFromInnertube(resolved);
+      if (!candidates.length) throw new Error("No suitable format found");
+      return { title: resolved.title || null, durationSeconds: Number(resolved.durationSeconds || 0), candidates, instance: null };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Innertube resolve failed");
+}
+
+async function resolveSingViaCobalt(videoId, deps = {}) {
+  const getJson = deps.fetchJson || fetchJson;
+  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
+  let lastErr;
+  for (const base of instances) {
+    if (deps.signal?.aborted) break;
+    const startedAt = Date.now();
+    try {
+      const data = await getJson(`${base}/`, {
+        method: "POST",
+        body: {
+          url: `https://www.youtube.com/watch?v=${videoId}`,
+          downloadMode: "audio",
+          audioFormat: "mp3",
+          audioBitrate: String(SING_TARGET_BITRATE_KBPS)
+        },
+        headers: { "Content-Type": "application/json" },
+        timeoutMs: deps.singCobaltTimeoutMs ?? 6000,
+        signal: deps.signal
+      });
+      let url = data?.url || null;
+      if (!url && Array.isArray(data?.picker)) url = data.picker.find((p) => p?.url)?.url || null;
+      if (!url) throw new Error(data?.error?.code || "API did not return a download link");
+      recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
+      const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
+      return {
+        title,
+        durationSeconds: 0,
+        candidates: [{ url, bitrateKbps: SING_TARGET_BITRATE_KBPS, format: "audio/mpeg" }],
+        instance: base
+      };
+    } catch (err) {
+      lastErr = err;
+      if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
+    }
+  }
+  throw lastErr || new Error("Cobalt download failed");
+}
+
+async function resolveSingViaApi(videoId, deps = {}) {
+  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: deps.singApiTimeoutMs ?? 4000 }));
+  const apiResult = await resolveApi(videoUrl, "audio");
+  if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
+  return {
+    title: apiResult.title || null,
+    durationSeconds: 0,
+    candidates: [{ url: apiResult.downloadUrl, bitrateKbps: 0, format: "audio/mpeg" }],
+    instance: null
+  };
+}
+
+const SING_RESOLVERS = [
+  { id: "piped", label: "Piped server", run: resolveSingViaPiped },
+  { id: "invidious", label: "Invidious server", run: resolveSingViaInvidious },
+  { id: "innertube", label: "YouTube server", run: resolveSingViaInnertube },
+  { id: "cobalt", label: "Cobalt server", run: resolveSingViaCobalt },
+  { id: "api", label: "Song server (MP3 API)", run: resolveSingViaApi }
+];
+
+// Open the winner's stream: headers land, the first bytes are
+// sniffed as real media (an HTML bot page can never be sent
+// as a song), and every chunk is teed to a temp file so the
+// async-verify resend can reuse the exact bytes.
+async function openSingStream(candidate, deps = {}) {
+  const fetchStreamImpl = deps.fetchStreamImpl || require("./zkWeb.js").fetchStream;
+  const streamStartedAt = Date.now();
+  const { stream } = await fetchStreamImpl(candidate.url, {
+    maxBytes: MAX_AUDIO_SIZE,
+    timeoutMs: deps.singStreamTimeoutMs ?? SING_STREAM_TIMEOUT_MS,
+    label: "Sing audio",
+    headers: { ...browserHeaders(candidate.url), Range: "bytes=0-" },
+    filenamePrefix: "zk-sing",
+    fallbackExt: /mpeg|mp3/i.test(candidate.format || "") ? ".mp3" : ".m4a",
+    fallbackContentType: /mpeg|mp3/i.test(candidate.format || "") ? "audio/mpeg" : "audio/mp4",
+    fetchImpl: deps.fetchImpl
+  });
+  await fs.ensureDir(TMP_DIR);
+  const teePath = path.join(TMP_DIR, `zk_sing_tee_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp3`);
+  const tee = { path: teePath, bytes: 0, complete: false, doneAt: null, startedAt: streamStartedAt };
+  let resolveTee;
+  tee.done = new Promise((resolve) => { resolveTee = resolve; });
+  const finishTee = (complete) => {
+    if (tee.doneAt !== null) return;
+    tee.complete = complete;
+    tee.doneAt = Date.now();
+    resolveTee(tee);
+  };
+
+  const { Readable } = require("stream");
+  const writeStream = fs.createWriteStream(teePath);
+  writeStream.on("error", () => { tee.complete = false; });
+  const writeChunk = (chunk) =>
+    new Promise((resolve) => {
+      try {
+        if (!writeStream.write(chunk)) writeStream.once("drain", resolve);
+        else resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+
+  // Prime the stream BEFORE the resolver may win: pull the
+  // first bytes now and sniff them, so an HTML bot page or a
+  // dead URL rejects this candidate immediately instead of
+  // failing mid-upload. Primed chunks are yielded first.
+  const iterator = stream[Symbol.asyncIterator]();
+  const pending = [];
+  let head = Buffer.alloc(0);
+  let streamDone = false;
+  try {
+    while (head.length < 16) {
+      const next = await withTimeout(iterator.next(), deps.singFirstByteTimeoutMs ?? 4000, "Sing first byte");
+      if (next.done) {
+        streamDone = true;
+        break;
+      }
+      const buf = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      tee.bytes += buf.length;
+      if (tee.bytes > MAX_AUDIO_SIZE) throw new Error("File too large for Messenger");
+      await writeChunk(buf);
+      pending.push(buf);
+      head = Buffer.concat([head, buf]);
+    }
+    if (head.length === 0 || !sniffMediaHead(head)) {
+      throw new Error(head.length === 0 ? "Downloaded file is empty" : "Server returned invalid media (not audio/video)");
+    }
+  } catch (err) {
+    writeStream.destroy();
+    finishTee(false);
+    if (typeof stream.destroy === "function") stream.destroy();
+    await fs.remove(teePath).catch(() => {});
+    throw err;
+  }
+
+  async function* teeGen() {
+    let completed = false;
+    try {
+      for (const p of pending) yield p;
+      if (!streamDone) {
+        for (;;) {
+          const next = await iterator.next();
+          if (next.done) break;
+          const buf = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+          tee.bytes += buf.length;
+          if (tee.bytes > MAX_AUDIO_SIZE) throw new Error("File too large for Messenger");
+          await writeChunk(buf);
+          yield buf;
+        }
+      }
+      completed = true;
+    } finally {
+      // Runs on completion, on error, and when the consumer
+      // destroys the stream early — tee.done always settles.
+      if (completed) writeStream.end();
+      else writeStream.destroy();
+      finishTee(completed);
+    }
+  }
+
+  const wrapped = Readable.from(teeGen());
+  wrapped.filename = stream.filename || "zk-sing.mp3";
+  wrapped.contentType = stream.contentType || "audio/mpeg";
+  // streamMs covers headers + first-byte sniff: the moment
+  // the upload can actually start.
+  return { stream: wrapped, tee, streamMs: Date.now() - streamStartedAt, streamStartedAt };
+}
+
+// Resolve race: every resolver starts at once; completions are
+// consumed in finish order and the first whose picked
+// candidate opens as a real media stream wins (losers are
+// aborted). A dead/slow winner URL never blocks the next
+// finished resolver.
+async function resolveSingAudio(videoId, deps = {}, opts = {}) {
+  const resolvers = deps.singResolvers || SING_RESOLVERS;
+  const deadlineMs = deps.singResolveDeadlineMs ?? SING_RESOLVE_DEADLINE_MS;
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const raceDeps = { ...deps, signal: deps.signal || controller.signal };
+  const failures = [];
+  const pending = new Map();
+  resolvers.forEach((resolver, i) => {
+    pending.set(i, Promise.resolve()
+      .then(() => resolver.run(videoId, raceDeps))
+      .then((value) => ({ i, ok: true, value }), (err) => ({ i, ok: false, err })));
+  });
+
+  try {
+    while (pending.size) {
+      const remaining = deadlineMs - (Date.now() - startedAt);
+      if (remaining <= 0) break;
+      const settled = await Promise.race([
+        ...pending.values(),
+        new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(null), remaining);
+          if (typeof timer.unref === "function") timer.unref();
+        })
+      ]);
+      if (!settled) break;
+      pending.delete(settled.i);
+      const resolver = resolvers[settled.i];
+      if (!settled.ok) {
+        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
+        continue;
+      }
+      const value = settled.value || {};
+      const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
+      const candidate = pickSingCandidate(value.candidates, durationSeconds);
+      if (!candidate) {
+        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
+        continue;
+      }
+      try {
+        const opened = await openSingStream(candidate, deps);
+        const resolveMs = Date.now() - startedAt;
+        slog(`resolve winner=${resolver.id} bitrateKbps=${candidate.bitrateKbps || "?"} estMB=${candidate.estBytes ? (candidate.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs}`);
+        return {
+          source: resolver.id,
+          label: resolver.label,
+          title: value.title || null,
+          durationSeconds,
+          candidate,
+          stream: opened.stream,
+          tee: opened.tee,
+          streamStartedAt: opened.streamStartedAt,
+          resolveMs,
+          streamMs: opened.streamMs,
+          failures
+        };
+      } catch (err) {
+        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
+        slog(`resolve candidate rejected source=${resolver.id} reason=${shortReason(err)}`);
+      }
+    }
+  } finally {
+    controller.abort(new Error("Sing resolve settled"));
+  }
+  const err = aggregateSourceError(
+    failures.length ? failures : [{ source: "sing", label: "Song sources", reason: "network timeout" }],
+    "All sing resolve sources failed"
+  );
+  err.singFailures = failures;
+  throw err;
+}
+
+async function verifySingVisible(api, threadID, messageID, stage, deps = {}) {
+  if (!api || typeof api.zkVerifySent !== "function" || !messageID) return null;
+  let verdict;
+  try {
+    verdict = await withTimeout(
+      api.zkVerifySent(String(threadID), String(messageID)),
+      deps.singVerifyTimeoutMs ?? SING_VERIFY_TIMEOUT_MS,
+      "Sing verify"
+    );
+  } catch (err) {
+    slog(`${stage} verify unavailable reason=${String((err && err.message) || err).slice(0, 80)}`);
+    return null;
+  }
+  if (verdict === true) {
+    slog(`${stage} verify=visible messageID=${messageID}`);
+    return true;
+  }
+  if (verdict === null) {
+    slog(`${stage} verify=unavailable messageID=${messageID}`);
+    return null;
+  }
+  slog(`${stage} verify=not-visible messageID=${messageID}`);
+  return false;
+}
+
+function singSendTimeout(promise, deps = {}) {
+  return withTimeout(promise, deps.singSendTimeoutMs ?? SING_SEND_TIMEOUT_MS, "Sing audio send");
+}
+
+// Streamed full-song send. Returns on the send ack; the
+// fetch-back verify continues in the background
+// (result.pendingVerify) and only a confirmed-invisible
+// verdict resends — teed file first, legacy download next,
+// caption text as the guaranteed-visible floor.
+async function sendSingFast({ videoId, title, channel, message, event, api, searchMs = 0, durationSeconds = 0 }, deps = {}) {
+  const startedAt = Date.now();
+  const resolved = await resolveSingAudio(videoId, deps, { durationSeconds });
+  const finalTitle = resolved.title || title || "Unknown title";
+  const caption = mediaCaption("audio", finalTitle, channel);
+  const teePath = resolved.tee.path;
+  let legacyDest = null;
+
+  const sendFileRoute = async () => {
+    let filePath = null;
+    const tee = await Promise.race([
+      resolved.tee.done,
+      new Promise((resolve) => setTimeout(() => resolve(resolved.tee), deps.singTeeWaitMs ?? 3000))
+    ]);
+    if (tee.complete && tee.bytes > 0) {
+      filePath = teePath;
+    } else {
+      legacyDest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.mp3`);
+      const download = deps.downloadWithSources || downloadWithSources;
+      const result = await download({ videoId, type: "audio", dest: legacyDest }, deps);
+      filePath = result.sendPath;
+    }
+    const sent = await singSendTimeout(
+      message.reply({ body: caption, attachment: fs.createReadStream(filePath) }),
+      deps
+    );
+    slog(`audio-file sent messageID=${(sent && sent.messageID) || "?"} source=${resolved.source}`);
+    return sent;
+  };
+
+  const captionFloor = async () => {
+    const sent = await singSendTimeout(message.reply(caption), deps);
+    slog(`caption floor sent messageID=${(sent && sent.messageID) || "?"}`);
+    return sent;
+  };
+
+  const scheduleVerify = (messageID, stage, onInvisible) => {
+    const p = (async () => {
+      const verdict = await verifySingVisible(api, event.threadID, messageID, stage, deps);
+      if (verdict === false) {
+        slog(`${stage} async resend start`);
+        return onInvisible();
+      }
+      return verdict;
+    })()
+      .catch((err) => {
+        slog(`${stage} async verify FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
+        return null;
+      })
+      .finally(async () => {
+        await fs.remove(teePath).catch(() => {});
+        if (legacyDest) await fs.remove(legacyDest).catch(() => {});
+      });
+    return p;
+  };
+
+  const form = {
+    body: caption,
+    attachment: resolved.stream,
+    effect: "magic",
+    text_effect_id: "5",
+    text_effect_ids: ["5"]
+  };
+  const sendStartedAt = Date.now();
+  let sent;
+  try {
+    sent = await singSendTimeout(message.reply(form), deps);
+  } catch (sendErr) {
+    // Streamed send failed before ack: the teed file (when
+    // complete) is the alternate route; anything else goes
+    // back to the legacy chain in fetchAndSend.
+    const tee = await Promise.race([
+      resolved.tee.done,
+      new Promise((resolve) => setTimeout(() => resolve(resolved.tee), deps.singTeeWaitMs ?? 3000))
+    ]);
+    if (!tee.complete || tee.bytes === 0) {
+      await fs.remove(teePath).catch(() => {});
+      throw sendErr;
+    }
+    sent = await sendFileRoute();
+    const uploadMs = Date.now() - sendStartedAt;
+    const downloadMs = Math.max(0, (resolved.tee.doneAt || Date.now()) - resolved.streamStartedAt);
+    const totalMs = (searchMs || 0) + (Date.now() - startedAt);
+    slog(`timing searchMs=${searchMs || 0} resolveMs=${resolved.resolveMs} streamMs=${resolved.streamMs} downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${totalMs} winner=${resolved.source} via=audio-file`);
+    const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-file", captionFloor);
+    return {
+      ...sent,
+      via: "audio-file",
+      source: resolved.source,
+      timing: { searchMs: searchMs || 0, resolveMs: resolved.resolveMs, streamMs: resolved.streamMs, downloadMs, uploadMs, totalMs, winner: resolved.source },
+      pendingVerify
+    };
+  }
+  const uploadMs = Date.now() - sendStartedAt;
+  const downloadMs = Math.max(0, (resolved.tee.doneAt || Date.now()) - resolved.streamStartedAt);
+  const totalMs = (searchMs || 0) + (Date.now() - startedAt);
+  const sizeMB = resolved.tee.bytes ? (resolved.tee.bytes / 1048576).toFixed(1) : "?";
+  slog(`timing searchMs=${searchMs || 0} resolveMs=${resolved.resolveMs} streamMs=${resolved.streamMs} downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${totalMs} winner=${resolved.source} bitrateKbps=${resolved.candidate.bitrateKbps || "?"} sizeMB=${sizeMB}`);
+  const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-stream", async () => {
+    const resent = await sendFileRoute();
+    const verdict = await verifySingVisible(api, event.threadID, resent && resent.messageID, "audio-file", deps);
+    if (verdict === false) return captionFloor();
+    return verdict;
+  });
+  return {
+    ...sent,
+    via: "audio-stream",
+    source: resolved.source,
+    timing: { searchMs: searchMs || 0, resolveMs: resolved.resolveMs, streamMs: resolved.streamMs, downloadMs, uploadMs, totalMs, winner: resolved.source },
+    pendingVerify
+  };
+}
+
+// _sing argument shape (same flow as _music): a bare query
+// sends the best match directly; -c/--count/count <n> shows
+// the numbered list (clamped 1-10, default 5).
+function parseSingArgs(args) {
+  const rest = (Array.isArray(args) ? args : []).slice();
+  let count = 0;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "-c" || rest[i] === "--count" || rest[i] === "count") {
+      const parsed = parseInt(rest[i + 1], 10);
+      count = Number.isNaN(parsed) ? 5 : Math.min(Math.max(parsed, 1), 10);
+      rest.splice(i, 2);
+      break;
+    }
+  }
+  return { count, query: rest.join(" ").trim() };
+}
+
 // ---------- main flow ----------
 
 // Thumbnail fetch for the cover-card helper below (buildCoverFile),
@@ -4362,7 +4973,7 @@ function mediaCaption(type, title, artist) {
   return `${icon} ${cleanTitle}`;
 }
 
-async function fetchAndSend({ type, videoId, title, channel, message, event, api }, deps = {}) {
+async function fetchAndSend({ type, videoId, title, channel, message, event, api, searchMs = 0, durationSeconds = 0 }, deps = {}) {
   const isAudio = type === "audio";
   const ext = isAudio ? "mp3" : "mp4";
   const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.${ext}`);
@@ -4383,6 +4994,16 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
   }
 
   return withReactionFeedback({ message, api, event }, async () => {
+    // v2.9.47 fast sing: resolve race + streamed full-song
+    // send (~5s). Any pre-ack failure falls through to the
+    // legacy race/fallback below with its English error box.
+    if (isAudio && fastSingEnabled(deps)) {
+      try {
+        return await sendSingFast({ videoId, title, channel, message, event, api, searchMs, durationSeconds }, deps);
+      } catch (fastErr) {
+        slog(`fast path FAIL reason=${shortReason(fastErr)} — legacy route`);
+      }
+    }
     let sendPath = dest;
     try {
       const result = await download({ videoId, type, dest }, deps);
@@ -4419,18 +5040,37 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       // the 6-minute live case hid a 31s send of a 28MB file;
       // the 480p cap shrinks this directly.
       const sendStartedAt = Date.now();
+      let sent;
       try {
-        await message.reply(form);
+        sent = await message.reply(form);
       } catch (sendErr) {
         // Effect/attachment combo fail hole plain file pathao
-        await message.reply({
+        sent = await message.reply({
           body: caption,
           attachment: fs.createReadStream(sendPath)
         });
       }
+      const uploadMs = Date.now() - sendStartedAt;
       console.log(
-        `[ZK Media] send ${type} ${videoId} sizeMB=${(stat.size / 1048576).toFixed(1)} sendMs=${Date.now() - sendStartedAt} source=${result.source || "?"}`
+        `[ZK Media] send ${type} ${videoId} sizeMB=${(stat.size / 1048576).toFixed(1)} sendMs=${uploadMs} source=${result.source || "?"}`
       );
+      if (isAudio) {
+        const downloadMs = result.timing?.totalMs ?? 0;
+        slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${(searchMs || 0) + downloadMs + uploadMs} winner=${result.source || "?"} via=legacy-file`);
+      }
+      return {
+        ...sent,
+        via: "legacy-file",
+        source: result.source || null,
+        timing: {
+          searchMs: searchMs || 0,
+          downloadMs: result.timing?.totalMs ?? 0,
+          uploadMs,
+          totalMs: (searchMs || 0) + (result.timing?.totalMs ?? 0) + uploadMs,
+          winner: result.source || null
+        },
+        pendingVerify: Promise.resolve(null)
+      };
     } finally {
       await fs.remove(dest).catch(() => {});
       if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
@@ -4439,13 +5079,20 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
 }
 
 async function handleRequest({ type, args, message, event, commandName, api }, deps = {}) {
-  const query = args.join(" ").trim();
   const isAudio = type === "audio";
+  // v2.9.47: _sing follows the _music flow — a bare query
+  // sends the best match's full song DIRECTLY; only
+  // `-c <count>` shows the numbered list. _video keeps the
+  // list-first flow.
+  const { count, query } = isAudio
+    ? parseSingArgs(args)
+    : { count: 0, query: args.join(" ").trim() };
   const cmdName = isAudio ? "sing" : "video";
 
   if (!query) {
     return message.reply(simpleBox("Usage", [
       `/${cmdName} <${isAudio ? "song name" : "video name"}>`,
+      ...(isAudio ? [`/${cmdName} -c 5 <song name> — choose from a list`] : []),
       `/${cmdName} <YouTube link>`
     ], "💡"));
   }
@@ -4455,21 +5102,52 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
     const videoId = extractVideoId(query);
     if (!videoId) return message.reply(simpleBox(isAudio ? "Sing" : "Video", ["Invalid YouTube link. Please give a valid link."], "❌"));
     try {
-      return await fetchAndSend({ type, videoId, title: null, message, event, api });
+      return await fetchAndSend({ type, videoId, title: null, message, event, api }, deps);
     } catch (err) {
       return message.reply(downloadErrorBox(type, err));
     }
   }
 
-  // Search by name
+  // Search by name. _sing caps the search phase at ~1.5s and
+  // caches for 30 minutes (v2.9.47 speed round).
+  const searchDeps = isAudio
+    ? {
+        ...deps,
+        searchTimeoutMs: deps.searchTimeoutMs ?? SING_SEARCH_TIMEOUT_MS,
+        searchCacheTtlMs: deps.searchCacheTtlMs ?? SING_SEARCH_CACHE_TTL_MS
+      }
+    : deps;
+  const limit = isAudio ? (count || 6) : 6;
   let results;
+  const searchStartedAt = Date.now();
   try {
-    results = await (deps.searchYouTube || searchYouTube)(query, 6, deps);
+    results = await (deps.searchYouTube || searchYouTube)(query, limit, searchDeps);
   } catch (err) {
     return message.reply(searchErrorBox(type, err));
   }
+  const searchMs = Date.now() - searchStartedAt;
   if (!results.length) {
     return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`"${query}" — nothing found. Try another name.`], "⭕"));
+  }
+
+  // _sing bare query: best match's full song, directly.
+  if (isAudio && !count) {
+    const picked = results[0];
+    try {
+      return await fetchAndSend({
+        type,
+        videoId: picked.id,
+        title: picked.title,
+        channel: picked.channel,
+        message,
+        event,
+        api,
+        searchMs,
+        durationSeconds: parseDurationToSeconds(picked.time)
+      }, deps);
+    } catch (err) {
+      return message.reply(downloadErrorBox(type, err));
+    }
   }
 
   // User request: list shows ONLY numbered names — no URLs,
@@ -4479,7 +5157,7 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
     icon: "🔍",
     sections: [
       { lines: results.map((r, i) => `${i + 1}. ${r.title}`) },
-      { lines: ["👉 Reply with a number (1-6), or type anything else to cancel."] }
+      { lines: [`👉 Reply with a number (1-${results.length}), or type anything else to cancel.`] }
     ]
   });
 
@@ -4487,8 +5165,10 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
   // the old sequential loop could add 6 slow round-trips before
   // the result list appeared. A missing thumbnail never blocks
   // the list; the text results are what the user acts on.
+  // v2.9.47: the _sing list is names-only text (no thumbnail
+  // round-trips in the ~5s budget); _video keeps thumbnails.
   const attachments = [];
-  if (typeof global.utils?.getStreamFromURL === "function") {
+  if (!isAudio && typeof global.utils?.getStreamFromURL === "function") {
     const capped = (p) =>
       Promise.race([
         Promise.resolve(p).catch(() => null),
@@ -4512,12 +5192,13 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
       messageID: sent.messageID,
       author: event.senderID,
       type,
-      results
+      results,
+      searchMs
     });
   }
 }
 
-async function handleReply({ type, event, message, Reply, api }) {
+async function handleReply({ type, event, message, Reply, api }, deps = {}) {
   if (event.senderID !== Reply.author) return;
 
   const choice = parseInt((event.body || "").trim(), 10);
@@ -4531,7 +5212,17 @@ async function handleReply({ type, event, message, Reply, api }) {
 
   const picked = results[choice - 1];
   try {
-    await fetchAndSend({ type, videoId: picked.id, title: picked.title, channel: picked.channel, message, event, api });
+    await fetchAndSend({
+      type,
+      videoId: picked.id,
+      title: picked.title,
+      channel: picked.channel,
+      message,
+      event,
+      api,
+      searchMs: Reply.searchMs || 0,
+      durationSeconds: parseDurationToSeconds(picked.time)
+    }, deps);
   } catch (err) {
     return message.reply(downloadErrorBox(type, err));
   }
@@ -4603,6 +5294,31 @@ module.exports = {
   raceSources,
   raceThirdParty,
   raceInstances,
+  // v2.9.47 fast sing (resolve race + streamed send)
+  resolveSingAudio,
+  resolveSingViaPiped,
+  resolveSingViaInvidious,
+  resolveSingViaInnertube,
+  resolveSingViaCobalt,
+  resolveSingViaApi,
+  pickSingCandidate,
+  singCandidatesFromInnertube,
+  openSingStream,
+  sendSingFast,
+  fastSingEnabled,
+  parseSingArgs,
+  parseDurationToSeconds,
+  normalizeBitrateKbps,
+  sniffMediaHead,
+  SING_RESOLVERS,
+  SING_SEARCH_TIMEOUT_MS,
+  SING_SEARCH_CACHE_TTL_MS,
+  SING_TARGET_BITRATE_KBPS,
+  SING_SOFT_MAX_BYTES,
+  SING_RESOLVE_DEADLINE_MS,
+  SING_STREAM_TIMEOUT_MS,
+  SING_SEND_TIMEOUT_MS,
+  SING_VERIFY_TIMEOUT_MS,
   clearSearchCache,
   searchCache,
   SEARCH_TIMEOUT_MS,

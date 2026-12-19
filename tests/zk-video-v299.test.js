@@ -231,6 +231,8 @@ test("downloadViaInnertube: resolver formats → chunked pair download + mux", a
 // ---------- list format + aliases ----------
 
 test("search list shows only numbered names (no URLs, no time/channel lines)", async () => {
+  // v2.9.47: a bare _sing query sends the best match directly;
+  // the numbered list is the -c flow (flag after the query here).
   global.GoatBot = global.GoatBot || { onReply: new Map() };
   const captured = [];
   const message = {
@@ -239,7 +241,7 @@ test("search list shows only numbered names (no URLs, no time/channel lines)", a
   };
   const event = { senderID: "u1", threadID: "t1", messageID: "e1" };
   await zkMedia.handleRequest(
-    { type: "audio", args: ["test", "song"], message, event, commandName: "sing", api: {} },
+    { type: "audio", args: ["test", "song", "-c", "5"], message, event, commandName: "sing", api: {} },
     {
       searchYouTube: async () => ([
         { id: "a1", title: "First Song", time: "3:22", channel: "Chan A", thumbnail: "" },
