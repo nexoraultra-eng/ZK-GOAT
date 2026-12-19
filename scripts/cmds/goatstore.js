@@ -10,7 +10,7 @@
  * remove, publish and upload are bot-admin only, and
  * every install passes the safety scan first.
  *
- * Usage: _goatstore                    menu + notifications
+ * Usage: _goatstore                    short menu
  *        _goatstore <query|id>         search / details
  *        _goatstore search <text>      search commands
  *        _goatstore -a <author>        by author
@@ -74,39 +74,19 @@ function entryLine(entry, index, offset = 0) {
 }
 
 function formatHome(entries, cloud = {}) {
-  const cats = store.categories(entries);
-  const feat = store.featured(entries, 5);
-  const sections = [];
-  if (cloud.online) {
-    const lines = [`Today's updates: ${cloud.today.length}`];
-    for (const e of cloud.today.slice(0, 3)) lines.push(`• ${e.name} [ID ${e.id}]`);
-    sections.push({ heading: "Notifications", lines });
-    if (cloud.trending.length) {
-      sections.push({
-        heading: "Trending",
-        lines: cloud.trending.map((e, i) => entryLine(e, i))
-      });
-    }
-  }
-  sections.push({
-    heading: "Categories",
-    lines: cats.length ? cats.map((c) => `${c.name}: ${c.count}`) : ["Store is empty."]
-  });
-  if (feat.length) {
-    sections.push({ heading: "Featured", lines: feat.map((e, i) => entryLine(e, i)) });
-  }
-  sections.push({
-    heading: "Usage",
-    lines: [
-      `_goatstore <query> — search`,
-      `_goatstore list — command list`,
-      `_goatstore n — today's updates`,
-      `_goatstore trend — trending`,
-      `_goatstore install <id> (admin)`,
-      `Total commands: ${entries.length}`
-    ]
-  });
-  return zkBox({ title: TITLE, sections });
+  const cloudTotal = Number(cloud && cloud.total);
+  const total = cloud && cloud.online && Number.isFinite(cloudTotal) && cloudTotal > 0
+    ? cloudTotal
+    : entries.length;
+  return [
+    "╭─「 GoatStore 」",
+    "│ _goatstore <query> — search",
+    "│ _goatstore list — command list",
+    "│ _goatstore n — today's updates",
+    "│ _goatstore trend — trending",
+    "│ _goatstore install <id> (admin)",
+    `╰─ Total commands: ${total}`
+  ].join("\n");
 }
 
 function formatSearch(result, title) {
@@ -323,11 +303,7 @@ async function run(ctx, deps = {}) {
     if (!sub) {
       const entries = await store.getIndex(coreDeps);
       const cloud = await store.homeCloudData(coreDeps);
-      const feat = store.featured(entries, 5);
-      setSession(event, { results: feat, offset: 0, query: "", page: 1, mode: "search", filters: {} }, deps);
-      const sent = await message.reply(formatHome(entries, cloud));
-      registerReply(sent, event, { type: "search", mode: "search", query: "", page: 1, totalPages: 1, offset: 0, results: feat, filters: {} });
-      return sent;
+      return message.reply(formatHome(entries, cloud));
     }
 
     if (sub === "n" || sub === "today" || sub === "updates" || sub === "new") {
@@ -623,7 +599,7 @@ module.exports = {
   config: {
     name: "goatstore",
     aliases: ["gs", "cmdstore"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,
@@ -635,7 +611,7 @@ module.exports = {
       "Browse the public cloud GoatStore (MiraiStore-compatible API): search by name, author or alias, browse categories and events, see today's updates and trending files, like files, and let the bot admin install commands/events after a safety scan or upload local files. The local seeded index is the fallback when the cloud is unreachable.",
     category: "utility",
     guide: {
-      en: "{pn} — menu + notifications\n{pn} <query|id> — search / details\n{pn} search <text> — search commands\n{pn} -a <author> — by author\n{pn} -al <alias> — by alias\n{pn} -c <goatcmd|goatevent|category> — browse\n{pn} -e <text> — search events\n{pn} list [page] — command list\n{pn} n — today's updates\n{pn} trend — trending\n{pn} like <id> — like\n{pn} install <id> — install (bot admin)\n{pn} upload <file> — upload (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\nReply \"in\" / \"in <id>\" — install from a result"
+      en: "{pn} — short menu\n{pn} <query|id> — search / details\n{pn} search <text> — search commands\n{pn} -a <author> — by author\n{pn} -al <alias> — by alias\n{pn} -c <goatcmd|goatevent|category> — browse\n{pn} -e <text> — search events\n{pn} list [page] — command list\n{pn} n — today's updates\n{pn} trend — trending\n{pn} like <id> — like\n{pn} install <id> — install (bot admin)\n{pn} upload <file> — upload (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\nReply \"in\" / \"in <id>\" — install from a result"
     }
   },
 

@@ -197,8 +197,8 @@ test.beforeEach(() => {
   global.GoatBot = { onReply: new Map() };
 });
 
-test("config: cloud guide, version 2.0, browse stays role 0", () => {
-  assert.equal(goatCmd.config.version, "2.0");
+test("config: cloud guide, version 2.1, browse stays role 0", () => {
+  assert.equal(goatCmd.config.version, "2.1");
   assert.equal(goatCmd.config.role, 0);
   assert.match(goatCmd.config.guide.en, /install <id>/);
   assert.match(goatCmd.config.guide.en, /upload <file>/);
@@ -404,17 +404,25 @@ test("API down: searchStore falls back to local index", async () => {
   assert.ok(result.cloudError);
 });
 
-test("command: home notifications + trending, cloud search, reply in installs (admin only)", async () => {
+test("command: short home uses cloud total, cloud search, reply in installs (admin only)", async () => {
   const deps = fixture([localEntry("music", { featured: true })]);
-  const { fetchImpl } = mockApi();
+  const { fetchImpl, calls } = mockApi();
   const loadScriptsImpl = () => ({ status: "success" });
 
   const home = fakeCtx({ args: [] });
   await goatCmd._test.run(home, { ...deps, fetchImpl });
-  assert.match(home.replies[0], /NOTIFICATIONS/);
-  assert.match(home.replies[0], /Today's updates: 1/);
-  assert.match(home.replies[0], /TRENDING/);
-  assert.match(home.replies[0], /cloudcmd/);
+  assert.equal(home.replies[0], [
+    "╭─「 GoatStore 」",
+    "│ _goatstore <query> — search",
+    "│ _goatstore list — command list",
+    "│ _goatstore n — today's updates",
+    "│ _goatstore trend — trending",
+    "│ _goatstore install <id> (admin)",
+    "╰─ Total commands: 2"
+  ].join("\n"));
+  assert.doesNotMatch(home.replies[0], /NOTIFICATIONS|TRENDING|FEATURED|CATEGORIES|cloudcmd|Today's updates: 1/);
+  assert.equal(global.GoatBot.onReply.size, 0, "short home registers no featured reply session");
+  assert.ok(calls.some((c) => c.path === "/miraistore/list" && c.params.get("limit") === "1" && c.params.get("kind") === "command"));
 
   const search = fakeCtx({ args: ["search", "cloud"] });
   await goatCmd._test.run(search, { ...deps, fetchImpl });

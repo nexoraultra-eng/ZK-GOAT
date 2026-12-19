@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.50 — GoatStore home simplification (2026-12-19)
+
+- **Why:** ZK Zihad's 15:22 +06 screenshot marked the long `_goatstore` home (categories + featured + usage) and asked for only the red-marked usage block + total.
+- **Short home (`scripts/cmds/goatstore.js` config 2.1):** bare `_goatstore` now sends exactly seven lines — title, the five usage lines (search/list/n/trend/install), and `Total commands`. Categories, featured, notifications, and trending sections are gone from home, and home no longer registers a featured reply session. Every subcommand (`search`, `list`, `n`, `trend`, `install`, `-a`, `-al`, `-c`, `-e`, `like`, `upload`, `installed`, `remove`, `publish`) is unchanged.
+- **Total (`scripts/cmds/assets/zkGoatStore.js`):** `homeCloudData` makes one light `GET /miraistore/list?limit=1&kind=command` call and returns the cloud total; the home box uses it when the cloud answers with a positive total, otherwise the local index count.
+- **Tests:** new `tests/zk-goatstore-v2950.test.js` (exact short box, cloud-total vs local fallback, one-call home data + offline shape, no home reply session, `n`/`trend`/`list`/`search` still working). Home expectations updated in `zk-goatstore-v2943`/`zk-goatstore-v2945`. Full suite green; `node --check` clean.
+- **Live test:** `!goatstore` → only the short usage box + total; `!goatstore search music`, `!goatstore n`, `!goatstore trend` unchanged.
+
 ## v2.9.49 — Video sources round: runtime instance discovery + two-round resolve (2026-12-19)
 
 - **Why:** ZK Zihad at 13:30 +06 sent the live failure screenshot — "Deri Hoye Aber error ache": the video error box listed Piped 500, Invidious 403, and Cobalt/YouTube/yt-dlp/MP4 API/direct all network-timeout. Every hardcoded instance was down from Singapore at once, and the v2.9.48 budgets (correctly) stopped waiting — but the bot had nowhere else to go.

@@ -315,9 +315,16 @@ test("command: home, search + reply details/next, install admin-only", async () 
 
   const home = fakeCtx({ args: [] });
   await goatCmd._test.run(home, deps);
-  assert.match(home.replies[0], /GoatStore/);
-  assert.match(home.replies[0], /FEATURED/);
-  assert.match(home.replies[0], /Total commands: 14/);
+  assert.equal(home.replies[0], [
+    "╭─「 GoatStore 」",
+    "│ _goatstore <query> — search",
+    "│ _goatstore list — command list",
+    "│ _goatstore n — today's updates",
+    "│ _goatstore trend — trending",
+    "│ _goatstore install <id> (admin)",
+    "╰─ Total commands: 14"
+  ].join("\n"));
+  assert.doesNotMatch(home.replies[0], /FEATURED|CATEGORIES|NOTIFICATIONS|TRENDING|music \(info\)/);
 
   const search = fakeCtx({ args: ["search", "filler"] });
   await goatCmd._test.run(search, deps);

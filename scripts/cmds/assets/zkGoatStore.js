@@ -780,18 +780,12 @@ async function listStore(opts = {}, deps = {}) {
 }
 
 async function homeCloudData(deps = {}) {
-  if (!cloudEnabled(deps)) return { online: false, today: [], trending: [] };
+  if (!cloudEnabled(deps)) return { online: false, total: 0, today: [], trending: [] };
   try {
-    const trending = await trendingCloud(3, deps);
-    let today = [];
-    try {
-      today = await todayCloud(deps);
-    } catch {
-      today = [];
-    }
-    return { online: true, today, trending };
+    const list = await listCloud({ limit: 1, kind: "command" }, deps);
+    return { online: true, total: list.total, today: [], trending: [] };
   } catch (err) {
-    return { online: false, today: [], trending: [], error: err };
+    return { online: false, total: 0, today: [], trending: [], error: err };
   }
 }
 
