@@ -5,7 +5,7 @@
  * and one uniform two-column width across all categories.
  *
  * Covers: header centering (label in the middle, dashes on
- * both sides, full 34-char width), the global column width
+ * both sides, one continuous 28-char line), the global column width
  * (longest name overall + 2, capped), the right column
  * starting at the same position in every category, the
  * 34-character width cap, and every real command present.
@@ -89,11 +89,11 @@ function assertWidthCap(text) {
 
 test("formatCategoryHeader centers the label with dashes on both sides", () => {
   const help = loadHelp(fakeCommands());
-  const { formatCategoryHeader, MAX_HELP_LINE_WIDTH } = help._test;
+  const { formatCategoryHeader, HEADER_WIDTH } = help._test;
 
   for (const cat of ["INFO", "MEDIA", "OTHER", "DOWNLOAD", "CONTACTS ADMIN", "FUN"]) {
     const header = formatCategoryHeader(cat);
-    assert.equal(header.length, MAX_HELP_LINE_WIDTH, `header must fill the box width: ${header}`);
+    assert.equal(header.length, HEADER_WIDTH, `header must be one continuous line: ${header}`);
     const match = header.match(/^├(─+) ([A-Z ]+) ⬡ (─+)$/);
     assert.ok(match, `header shape: ${header}`);
     assert.equal(match[2], cat);
@@ -103,10 +103,10 @@ test("formatCategoryHeader centers the label with dashes on both sides", () => {
     assert.ok(left >= 1 && right >= 1, `dashes on both sides: ${header}`);
   }
 
-  // exact sample: INFO label sits in the middle of the 34-char line
+  // exact sample: INFO label sits in the middle of the 28-char line
   assert.equal(
     formatCategoryHeader("INFO"),
-    `├${"─".repeat(12)} INFO ⬡ ${"─".repeat(13)}`
+    `├${"─".repeat(9)} INFO ⬡ ${"─".repeat(10)}`
   );
 });
 
@@ -151,7 +151,7 @@ test("help list: right column starts at the same position in every category", as
 
   // headers centered, tree borders and total kept
   for (const line of text.split("\n")) {
-    if (line.startsWith("├")) assert.equal(line.length, 34, line);
+    if (line.startsWith("├")) assert.equal(line.length, 28, line);
   }
   assert.match(text, /^╭─「 ZK Bot Help 」/);
   assert.match(text, /╰─ Total: 13 commands$/);
@@ -186,7 +186,7 @@ test("help list contains every real command, centered headers, uniform columns",
   let pairedRows = 0;
   for (const line of text.split("\n")) {
     if (line.startsWith("├")) {
-      assert.equal(line.length, 34, `header must fill the box width: ${line}`);
+      assert.equal(line.length, 28, `header must be one continuous line: ${line}`);
       const match = line.match(/^├(─+) .+ ⬡ (─+)$/);
       assert.ok(match, `header shape: ${line}`);
       assert.ok(Math.abs(match[1].length - match[2].length) <= 1, `header not centered: ${line}`);

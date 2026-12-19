@@ -222,7 +222,7 @@ function buildMusicCaption(track) {
   if (t.album) lines.push(`💿 ${t.album}`);
   const dur = formatDuration(t.durationMs);
   if (dur) lines.push(`⏱️ ${dur}`);
-  if (t.previewUrl) lines.push("▶️ preview (30s) — audio te tap kore shuno");
+  if (t.previewUrl) lines.push("▶️ preview (30s) — tap the audio to listen");
   // v2.8.9: no "ZK Bot • by ZK Zihad" footer in replies (ZK Zihad).
   return lines.join("\n");
 }
@@ -408,6 +408,44 @@ function createMusic(session, http, graphql, sender, deps = {}) {
   void http;
   const fetchImpl = deps.fetchImpl || null;
   const lsTask = typeof deps.lsTask === "function" ? deps.lsTask : null;
+  // v2.9.30: fetch-back verification. verifySent(threadID,
+  // messageID) resolves true (message exists + renderable),
+  // false (missing or attachment-less), or null (verify
+  // unavailable — caller decides how much to trust the ack).
+  const verifySent = typeof deps.verifySent === "function" ? deps.verifySent : null;
+  const log = typeof deps.log === "function" ? deps.log : ((line) => console.log(line));
+  const mlog = (line) => { try { log(`[ZK Music] ${line}`); } catch (_) { /* logging must never break a send */ } };
+  const verifyDelayMs = Number(deps.verifyDelayMs) >= 0 ? Number(deps.verifyDelayMs) : 1500;
+
+  async function verifyVisible(threadID, messageID, stage) {
+    if (!verifySent || !messageID) return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0 && verifyDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
+      }
+      let verdict;
+      try {
+        verdict = await withTimeout(
+          verifySent(String(threadID), String(messageID)),
+          6000,
+          "Music send verify"
+        );
+      } catch (err) {
+        mlog(`${stage} verify unavailable reason=${errorText(err).slice(0, 80)}`);
+        return null;
+      }
+      if (verdict === true) {
+        mlog(`${stage} verify=visible messageID=${messageID}`);
+        return true;
+      }
+      if (verdict === null) {
+        mlog(`${stage} verify=unavailable messageID=${messageID}`);
+        return null;
+      }
+      mlog(`${stage} verify=not-visible attempt=${attempt + 1} messageID=${messageID}`);
+    }
+    return false;
+  }
   const fbSearchTimeoutMs = Number(deps.fbSearchTimeoutMs) > 0
     ? Number(deps.fbSearchTimeoutMs)
     : FB_SEARCH_TIMEOUT_MS;
@@ -468,13 +506,28 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     // an ack timeout: skip further native attempts, land
     // the fallback.
     const ack = await withTimeout(lsTask(attempt.lsTaskOpts), LS_TASK_TIMEOUT_MS, "Music sticker LS task");
-    const messageID =
-      (ack && (ack.messageID || ack.messageId || ack.mid)) || attempt.otid;
+    const ackMessageID = ack && (ack.messageID || ack.messageId || ack.mid);
+    const messageID = ackMessageID || attempt.otid;
+    mlog(`native ${attempt.kind} ack messageID=${messageID} ackId=${ackMessageID ? "real" : "otid-fallback"}`);
+    // v2.9.30: an ack alone no longer proves visibility —
+    // the 2026-12-19 live failure acked cleanly and rendered
+    // nothing. Fetch the message back: only a verified
+    // renderable message ends the chain here. verify=false
+    // throws a typed error so the caller tries the next
+    // native shape, then the visible fallback.
+    const verdict = await verifyVisible(threadID, messageID, `native-${attempt.kind}`);
+    if (verdict === false) {
+      const err = new Error(`Native music ${attempt.kind} acked but not visible in thread`);
+      err.zkErrorClass = "network";
+      err.code = "ZK_NOT_VISIBLE";
+      throw err;
+    }
     return {
       threadID: String(threadID),
       messageID: String(messageID),
       timestamp: Date.now(),
-      via: attempt.kind === "sticker" ? "music-sticker-ls" : "music-media-ls"
+      via: attempt.kind === "sticker" ? "music-sticker-ls" : "music-media-ls",
+      verified: verdict === true
     };
   }
 
@@ -489,7 +542,15 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       ? () => sender.OldMessage(form, threadID, null, reply, opts.isSingleUser)
       : () => sender.sendMessage(form, threadID, null, reply, opts.isSingleUser);
     const result = await send();
-    return { ...result, via: "music-sticker" };
+    mlog(`native sender-sticker ack messageID=${(result && result.messageID) || "?"}`);
+    const verdict = await verifyVisible(threadID, result && result.messageID, "native-sender-sticker");
+    if (verdict === false) {
+      const err = new Error("Sender music sticker acked but not visible in thread");
+      err.zkErrorClass = "network";
+      err.code = "ZK_NOT_VISIBLE";
+      throw err;
+    }
+    return { ...result, via: "music-sticker", verified: verdict === true };
   }
 
   async function sendMusicStickerImpl(track, threadID, opts = {}) {
@@ -499,6 +560,7 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const normalized = normalizeTrack(track, track && track.source);
     if (!normalized) throw validationError("Please pass a track from searchMusic");
     const tid = String(threadID);
+    mlog(`send start title="${normalized.title}" artist="${normalized.artist}" fbMusicId=${normalized.fbMusicId ? "yes" : "no"} cover=${normalized.coverUrl ? "yes" : "no"} preview=${normalized.previewUrl ? "yes" : "no"}`);
 
     if (normalized.fbMusicId && !opts.forceFallback) {
       let nativeTimedOut = false;
@@ -537,25 +599,57 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       err.zkErrorClass = "network";
       throw err;
     }
-    const form = buildMusicFallbackMessage(normalized);
-    try {
+    // v2.9.30: split fallback sends. The 2026-12-19 live
+    // failure sent cover + preview as TWO mixed attachments
+    // in one MQTT send: upload 2/2 ok, send acked, nothing
+    // rendered. Single-attachment sends are the proven shape
+    // (photo sends and audio sends each work alone), so the
+    // fallback now sends cover+caption first, then the
+    // preview audio as its own message, verifying each when
+    // a verifier is available.
+    const caption = buildMusicCaption(normalized);
+    const parts = [];
+    let anyVerified = false;
+    let anySent = false;
+    const sendPart = async (form, stage) => {
       const result = await sender.sendMessage(form, tid, null, opts.replyToMessage || null, opts.isSingleUser);
-      return { ...result, via: "fallback" };
-    } catch (err) {
-      if (isSessionDead(err)) throw err;
-      if (!form.attachment) throw err;
-      // Attachment send failed (bad cover/preview URL is the
-      // usual cause) — the caption alone must still go out so
-      // _music never ends in silence.
-      const result = await sender.sendMessage(
-        { body: form.body },
-        tid,
-        null,
-        opts.replyToMessage || null,
-        opts.isSingleUser
-      );
-      return { ...result, via: "fallback-text" };
+      anySent = true;
+      const verdict = await verifyVisible(tid, result && result.messageID, stage);
+      if (verdict === true) anyVerified = true;
+      parts.push({ stage, messageID: (result && result.messageID) || null, verified: verdict === true });
+      mlog(`${stage} sent messageID=${(result && result.messageID) || "?"} verified=${verdict === true}`);
+      return result;
+    };
+    if (normalized.coverUrl) {
+      try {
+        await sendPart({ body: caption, attachment: normalized.coverUrl }, "fallback-cover");
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        mlog(`fallback-cover FAIL reason=${errorText(err).slice(0, 80)}`);
+      }
     }
+    if (normalized.previewUrl) {
+      try {
+        await sendPart({ body: normalized.coverUrl ? "" : caption, attachment: normalized.previewUrl }, "fallback-audio");
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        mlog(`fallback-audio FAIL reason=${errorText(err).slice(0, 80)}`);
+      }
+    }
+    if (anySent) {
+      return { threadID: tid, messageID: parts[0].messageID, via: "fallback", verified: anyVerified, parts };
+    }
+    // No attachment landed — the caption alone must still go
+    // out so _music never ends in silence.
+    const result = await sender.sendMessage(
+      { body: caption },
+      tid,
+      null,
+      opts.replyToMessage || null,
+      opts.isSingleUser
+    );
+    mlog(`fallback-text sent messageID=${(result && result.messageID) || "?"}`);
+    return { ...result, via: "fallback-text", verified: false, parts };
   }
 
   function sendMusicSticker(track, threadID, opts, callback) {

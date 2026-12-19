@@ -3,6 +3,14 @@ const { commands, aliases } = global.GoatBot;
 
 const MAX_HELP_LINE_WIDTH = 34;
 
+// Category headers are dash-heavy, and Messenger renders
+// box-drawing dashes wider than letters: a 34-char header
+// wraps onto a second visual line, leaving what looks like
+// a blank spacer line under every category. 28 chars keeps
+// the whole header — dashes + label + dashes — on ONE
+// continuous line in the chat bubble.
+const HEADER_WIDTH = 28;
+
 // One global column width for every category: the longest
 // command name overall + 2 spaces, capped so a paired line
 // ("│ " + column + right name) can stay inside the mobile
@@ -14,15 +22,14 @@ function computeColumnWidth(allNames) {
 	return Math.min(longest + 2, MAX_HELP_LINE_WIDTH - 3);
 }
 
-// Category header centered in the box width: the
-// "CATEGORY ⬡" label sits in the middle with dashes on
-// both sides filling the line out to the full width,
-// e.g. "├──────────── INFO ⬡ ─────────────".
+// Category header centered on ONE continuous line: the
+// "CATEGORY ⬡" label sits in the middle with dashes merged
+// on both sides, no gaps, e.g. "├───────── INFO ⬡ ──────────".
 function formatCategoryHeader(cat) {
 	const label = ` ${cat} ⬡ `;
-	const inner = MAX_HELP_LINE_WIDTH - 1; // width after "├"
+	const inner = HEADER_WIDTH - 1; // width after "├"
 	if (label.length + 2 > inner)
-		return `├─ ${cat} ⬡`.slice(0, MAX_HELP_LINE_WIDTH);
+		return `├─ ${cat} ⬡`.slice(0, HEADER_WIDTH);
 	const dashes = inner - label.length;
 	const left = Math.floor(dashes / 2);
 	const right = dashes - left;
@@ -64,7 +71,7 @@ function formatCategoryRows(names, columnWidth = computeColumnWidth(names)) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.2",
+		version: "2.3",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -105,7 +112,9 @@ module.exports = {
 			}
 			lines.push(`╰─ Total: ${total} command${total === 1 ? "" : "s"}`);
 
-			return message.reply(lines.join("\n"));
+			// No blank/spacer lines anywhere: header, then its
+			// command rows immediately, then the next header.
+			return message.reply(lines.filter(line => line.trim().length > 0).join("\n"));
 		}
 
 		// ===== নির্দিষ্ট কমান্ডের ডিটেইলস =====
@@ -143,5 +152,5 @@ module.exports = {
 		return message.reply(msg);
 	},
 
-	_test: { formatCategoryRows, formatCategoryHeader, computeColumnWidth, MAX_HELP_LINE_WIDTH }
+	_test: { formatCategoryRows, formatCategoryHeader, computeColumnWidth, MAX_HELP_LINE_WIDTH, HEADER_WIDTH }
 };

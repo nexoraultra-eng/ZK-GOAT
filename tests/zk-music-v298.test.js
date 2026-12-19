@@ -156,11 +156,13 @@ test("LS ack timeout skips further native attempts and sends cover + preview", a
   const music = musicEngine.createMusic(fakeSession(), null, null, sender, { lsTask });
   const result = await music.sendMusicSticker(FB_TRACK, "t1");
   assert.equal(result.via, "fallback");
-  assert.equal(sent.length, 1, "no sender-sticker retry after an LS timeout");
-  assert.deepEqual(sent[0].form.attachment, ["https://img.example/c.jpg", "https://audio.example/p.m4a"]);
+  // v2.9.30: split sends — cover+caption, then preview audio.
+  assert.equal(sent.length, 2, "no sender-sticker retry after an LS timeout");
+  assert.equal(sent[0].form.attachment, "https://img.example/c.jpg");
   assert.match(sent[0].form.body, /Tumi Robe Nirobe/);
   assert.match(sent[0].form.body, /Rabindra Sangeet/);
   assert.match(sent[0].form.body, /▶️ preview/);
+  assert.equal(sent[1].form.attachment, "https://audio.example/p.m4a");
 });
 
 test("LS hard failures fall to sender sticker, then to cover + preview", async () => {
@@ -179,7 +181,8 @@ test("LS hard failures fall to sender sticker, then to cover + preview", async (
   const result = await music.sendMusicSticker(FB_TRACK, "t1");
   assert.equal(result.via, "fallback");
   assert.equal(sent[0].form.sticker, "987654321");
-  assert.deepEqual(sent[1].form.attachment, ["https://img.example/c.jpg", "https://audio.example/p.m4a"]);
+  assert.equal(sent[1].form.attachment, "https://img.example/c.jpg");
+  assert.equal(sent[2].form.attachment, "https://audio.example/p.m4a");
 });
 
 test("fallback attachment failure degrades to caption-only, never silence", async () => {
@@ -197,8 +200,9 @@ test("fallback attachment failure degrades to caption-only, never silence", asyn
     "t1"
   );
   assert.equal(result.via, "fallback-text");
-  assert.match(sent[1].form.body, /Song/);
-  assert.match(sent[1].form.body, /▶️ preview/);
+  // v2.9.30: cover send, audio send, then caption text.
+  assert.match(sent[2].form.body, /Song/);
+  assert.match(sent[2].form.body, /▶️ preview/);
 });
 
 test("native auth failure is authoritative (no fallback masking)", async () => {
@@ -368,11 +372,11 @@ test("nx adapter: lsTask failure falls back to cover+preview streams with previe
   zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "image/jpeg") }, "nx");
   const result = await api.sendMusicSticker(FB_TRACK, "t1", { replyToMessage: "e1" });
   assert.equal(result.via, "fallback");
-  assert.equal(captured.length, 1);
-  const atts = Array.isArray(captured[0].attachment) ? captured[0].attachment : [captured[0].attachment];
-  assert.equal(atts.length, 2, "both cover and preview uploaded");
-  for (const att of atts) {
-    assert.ok(att && typeof att.pipe === "function", "fallback attachments are streams");
+  // v2.9.30: split sends — cover+caption, then preview audio.
+  assert.equal(captured.length, 2);
+  for (const form of captured) {
+    const att = form.attachment;
+    assert.ok(att && typeof att.pipe === "function", "fallback attachments are single streams");
     await drainStream(att);
   }
   assert.match(String(captured[0].body), /Tumi Robe Nirobe/);
@@ -415,11 +419,14 @@ test("music command: native failure downloads BOTH cover and preview with previe
       }
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-    assert.equal(captured.length, 1);
-    const atts = Array.isArray(captured[0].attachment) ? captured[0].attachment : [captured[0].attachment];
-    assert.equal(atts.length, 2, "cover + preview both attached");
+    // v2.9.30: split sends — cover+caption, then preview audio.
+    assert.equal(captured.length, 2);
     const bodies = [];
-    for (const att of atts) bodies.push((await drainStream(att)).toString());
+    for (const form of captured) {
+      const att = form.attachment;
+      assert.ok(att && typeof att.pipe === "function", "single stream attachment per message");
+      bodies.push((await drainStream(att)).toString());
+    }
     assert.ok(bodies.includes("cover-jpeg"), "cover bytes sent");
     assert.ok(bodies.includes("preview-audio"), "preview audio bytes sent");
     assert.match(String(captured[0].body), /Mehbooba/);

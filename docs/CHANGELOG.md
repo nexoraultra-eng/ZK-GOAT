@@ -1,5 +1,22 @@
 # ZK Bot Changelog
 
+## v2.9.31 — Help: no blank lines, one-line category headers (2026-12-19)
+
+- **Why:** the live `_help` screenshot showed blank-looking spacer lines between categories. The dash-heavy 34-char category headers wrap in Messenger (box-drawing dashes render wider than letters), spilling their right-hand dashes onto a second visual line under every category. ZK Zihad asked for the empty lines gone and the header as one merged line.
+- **One continuous header line:** category headers are now 28 chars (`HEADER_WIDTH`) — dashes + centered label + dashes merged with no gaps (e.g. `├───────── INFO ⬡ ──────────`) — narrow enough to stay on a single visual line in the chat bubble, and command rows follow immediately underneath.
+- **No blank lines:** the help list is joined with an explicit empty-line filter, so the output can never contain a blank/spacer line. Centered labels, the uniform two-column width, tree borders, the total line, one-message output, role filtering and `_help <command>` details are unchanged. Help config version 2.2 → 2.3, author ZK Zihad.
+- **Tests:** 3 new in `tests/zk-help-v2931.test.js` (continuous centered header shape incl. exact INFO sample, no blank lines + header touches its rows, real command set: no blanks + continuous headers + uniform columns); `tests/zk-help-v2929.test.js` header-width expectations updated to 28.
+
+## v2.9.30 — _music silent-failure fix: verify-after-send + split fallback (2026-12-19)
+
+- **Why:** live `_music saiyara` (09:45 +06) showed only the ✅ reaction — upload 2/2 ok, MQTT send acked in 6.2s, and nothing visible in chat. The send took the engine fallback path (iTunes track, no Facebook music id): cover + 30s preview went out as **two mixed attachments in one MQTT send**, which acked but never rendered. An ack is not visibility, and no stage logged anything, so the failure was silent and undiagnosable.
+- **Fetch-back verification everywhere:** new `verifySent` hook in the ZK music core (`fb-chat-api/zk-fca/music.js`), wired in `fb-chat-api/zkEngine.js` to `getThreadHistory` (also exposed as `api.zkVerifySent`): after every send stage the bot fetches the thread back and confirms its message exists with a renderable attachment (2 attempts, 1.5s apart). Native LS sticker/media tasks and the sender-sticker path only end the chain on a verified message; a confirmed-invisible ack (`ZK_NOT_VISIBLE`) falls through to the next shape and finally the visible fallback. When history is unavailable the native LS ack (real messageID from the task ack) is still trusted at engine level, but the command layer re-verifies and runs its visible path for any unconfirmed engine-fallback result.
+- **Split fallback sends:** cover+caption and preview audio now go as separate single-attachment messages (engine and command level) — the proven shape (photo sends and audio sends each work alone; the mixed pair did not). If attachments are confirmed invisible, a plain caption text goes out as the guaranteed-visible floor; total failure still ends in the English error box, never a bare ✅.
+- **Stage logging:** `[ZK Music]` lines for search results/source, chosen track (fbMusicId yes/no), native ack + verify verdicts, fallback downloads/sends, and final via — the next failure will be diagnosable from logs alone.
+- **Watchdog:** visible-reply watchdog 15s → 40s so verify+fallback stages cannot be cut off mid-flight (the ⏳ reaction covers the wait).
+- **English-only:** engine fallback caption's preview line is now English ("tap the audio to listen").
+- **Tests:** 9 new in `tests/zk-music-v2930.test.js` (native verify-ok ends chain, verify-fail falls to split fallback, verify-unavailable trusts native ack, invisible fallback parts reported, command-level invisible-engine → split path, verified native sends nothing extra, invisible attachments → caption floor, verifier verdict mapping); split-send expectations updated in `tests/zk-music-v298.test.js`.
+
 ## v2.9.29 — Help polish: centered headers, uniform columns (2026-12-19)
 
 - **Why:** in the live `_help` screenshot the category headers (INFO/MEDIA/OTHER…) sat at the left edge and the two columns were padded per category, so the right column started at a different position in every category — a ragged, uneven look. ZK Zihad asked for the headers in the middle and both sides even.

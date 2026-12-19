@@ -329,10 +329,12 @@ test("sendMusicSticker falls back to cover + preview when native send fails", as
   );
   assert.equal(result.via, "fallback");
   assert.equal(sent[0].form.sticker, "fb9", "native sticker attempted first");
-  assert.deepEqual(sent[1].form.attachment, ["https://img.example/c.jpg", "https://audio.example/p.m4a"]);
+  // v2.9.30: split sends — cover+caption, then preview audio.
+  assert.equal(sent[1].form.attachment, "https://img.example/c.jpg");
   assert.match(sent[1].form.body, /FB Song/);
   assert.match(sent[1].form.body, /FB Artist/);
   assert.match(sent[1].form.body, /▶️ preview/);
+  assert.equal(sent[2].form.attachment, "https://audio.example/p.m4a");
 });
 
 test("sendMusicSticker native success reports music-sticker via", async () => {
@@ -617,9 +619,10 @@ test("nx adapter: sendMusicSticker fallback sends cover+preview as streams (v2.9
     { replyToMessage: "e1" }
   );
   assert.equal(result.via, "fallback");
-  const atts = Array.isArray(captured[0].attachment) ? captured[0].attachment : [captured[0].attachment];
-  assert.equal(atts.length, 2);
-  for (const att of atts) {
+  // v2.9.30: split sends — one stream attachment per message.
+  assert.equal(captured.length, 2);
+  for (const form of captured) {
+    const att = form.attachment;
     assert.ok(att && typeof att.pipe === "function", "every fallback attachment is a stream");
     await drainStream(att);
   }

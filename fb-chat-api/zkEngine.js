@@ -1018,6 +1018,30 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	const rawSendMusicSticker = typeof api.sendMusicSticker === "function" ? api.sendMusicSticker : null;
 	const rawLsTask = typeof api.lsTask === "function" ? api.lsTask : null;
 	const rawMusicHttpPost = typeof api.httpPost === "function" ? api.httpPost : null;
+	const rawGetThreadHistory = typeof api.getThreadHistory === "function" ? api.getThreadHistory : null;
+
+	// v2.9.30: fetch-back verifier for music sends. An acked
+	// send rendered nothing live (2026-12-19), so the music
+	// core now confirms our message exists in the thread
+	// with a renderable attachment before claiming success.
+	// Resolves true/false, or null when history is
+	// unavailable (missing API or fetch error) — never
+	// throws into the send path.
+	async function verifyMusicSent(threadID, messageID) {
+		if (!rawGetThreadHistory || !messageID) return null;
+		let history;
+		try {
+			history = await rawGetThreadHistory.call(api, String(threadID), 15, null);
+		} catch (_) {
+			return null;
+		}
+		if (!Array.isArray(history)) return null;
+		const mine = history.find((m) => m && String(m.messageID) === String(messageID));
+		if (!mine) return false;
+		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
+		return attachments.length > 0;
+	}
+	api.zkVerifySent = verifyMusicSent;
 
 	function musicGraphqlShim() {
 		if (!rawMusicHttpPost) return null;
@@ -1079,6 +1103,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			sharedMusic = createMusic({}, null, musicGraphqlShim(), musicSender, {
 				fetchImpl: deps.fetchImpl || null,
 				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
+				verifySent: verifyMusicSent,
 				musicSearchDocId: deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || ""
 			});
 		}
