@@ -130,11 +130,11 @@ test("help list is category boxes, full for every role, and one message", async 
   // v2.9.40: role 0 sees the full list, admin commands too.
   const text = await runHelp(help, 0);
 
-  assert.match(text, /^╭─『 DOWNLOAD 』\n│ tiktok • ytb\n╰─◇/);
+  assert.match(text, /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: \d+\n╰─◇\n\n╭─『 DOWNLOAD 』\n│ tiktok • ytb\n╰─◇/);
   assert.match(text, /╭─『 FUN 』\n│ emojimix • fact • joke • meme\n│ quote • sticker\n╰─◇/);
   assert.match(text, /╭─『 INFO 』\n│ namaz • ping • uptime\n╰─◇/);
   assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇/);
-  assert.match(text, /\n\nTotal commands: 12$/);
+  assert.match(text, /│ Prefix: _ • Commands: 12\n/);
   assertWidthCap(text);
 
   for (const name of commands.keys()) assertTokenPresent(text, name);
@@ -166,6 +166,6 @@ test("help list contains every real command and fits the width cap", async () =>
   const help = loadHelp(commands);
   const text = await runHelp(help, 2);
   for (const name of commands.keys()) assertTokenPresent(text, name);
-  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
+  assert.match(text, new RegExp(`Prefix: _ • Commands: ${commands.size}\\n`));
   assertWidthCap(text);
 });

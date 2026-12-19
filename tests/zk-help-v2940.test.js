@@ -69,7 +69,7 @@ test("help list: role 0 sees admin commands too (full list)", async () => {
   const text = await runHelp(help, [], 0);
   assert.match(text, /╭─『 OWNER 』\n│ guard • wl\n╰─◇/);
   assert.match(text, /╭─『 GROUP 』\n│ kick\n╰─◇/);
-  assert.match(text, /Total commands: 5$/);
+  assert.match(text, /Prefix: _ • Commands: 5\n/);
 });
 
 test("help list: members and admins get the identical full list", async () => {
@@ -135,7 +135,7 @@ test("real help list: role 0 gets every command, admin ones included", async () 
   const text = await runHelp(help, [], 0);
   for (const name of commands.keys())
     assert.match(text, new RegExp(`(^|\\s)${name}(\\s|$)`, "m"), `help list missing ${name}`);
-  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
+  assert.match(text, new RegExp(`Prefix: _ • Commands: ${commands.size}\\n`));
 
   // Execution gates unchanged: admin commands keep their
   // role in config, so the handler still refuses members.

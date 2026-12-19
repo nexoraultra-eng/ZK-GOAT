@@ -112,13 +112,14 @@ test("help list: one box per category, names joined with •", async () => {
   const text = await runHelp(help, 2);
 
   const boxes = text.split("\n\n");
-  // 4 category boxes + the total line
+  // ZK BOT header + 4 category boxes
   assert.equal(boxes.length, 5, text);
-  for (const box of boxes.slice(0, 4)) {
+  assert.equal(boxes[0], "╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 13\n╰─◇");
+  for (const box of boxes.slice(1)) {
     assert.match(box, /^╭─『 [A-Z ]+ 』\n│ [\s\S]+\n╰─◇$/, `box shape: ${box}`);
   }
   assert.match(text, /╭─『 OWNER 』\n│ antichangeinfobox • guard\n╰─◇/);
-  assert.equal(boxes[4], "Total commands: 13");
+  assert.doesNotMatch(text, /Total commands:/);
   assertWidthCap(text);
   for (const name of commands.keys()) assertTokenPresent(text, name);
 });
@@ -142,7 +143,7 @@ test("help list contains every real command in category boxes", async () => {
   const help = loadHelp(commands);
   const text = await runHelp(help, 2);
   for (const name of commands.keys()) assertTokenPresent(text, name);
-  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
+  assert.match(text, new RegExp(`Prefix: _ • Commands: ${commands.size}\\n`));
   assertWidthCap(text);
 
   // every category of the real set gets its own box
@@ -151,5 +152,5 @@ test("help list contains every real command in category boxes", async () => {
     assert.ok(text.includes(`╭─『 ${cat} 』`), `missing box for ${cat}`);
   }
   const footers = text.split("\n").filter(line => line === "╰─◇").length;
-  assert.equal(footers, cats.size, "one ╰─◇ footer per category box");
+  assert.equal(footers, cats.size + 1, "one ╰─◇ footer per category box + the ZK BOT header");
 });

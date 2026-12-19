@@ -14,7 +14,7 @@
  *
  * Covers: exact box format, " • " join with wrapping at
  * the 34-char cap, every category present, the final
- * "Total commands: <n>" line, multi-message splitting at
+ * ZK BOT header (v2.9.66), multi-message splitting at
  * box boundaries past ~3500 chars, full list for every
  * role, and _help <command> details unchanged.
  *
@@ -110,13 +110,17 @@ test("box format: 『 CATEGORY 』 header, • join, ╰─◇ footer", () => {
   );
 });
 
-test("list: one box per category, uppercase names, total at the end", async () => {
+test("list: ZK BOT header on top, one box per category, uppercase names", async () => {
   const help = loadHelp(fakeCommands());
   const replies = await runHelp(help);
   assert.equal(replies.length, 1, "small list stays one message");
   const text = replies[0];
 
   assert.equal(text, [
+    "╭─「 ZK BOT 」",
+    "│ Prefix: _ • Commands: 10",
+    "╰─◇",
+    "",
     "╭─『 BOX CHAT 』",
     "│ adduser • all",
     "│ antichangeinfobox • autosetname",
@@ -133,10 +137,9 @@ test("list: one box per category, uppercase names, total at the end", async () =
     "",
     "╭─『 OWNER 』",
     "│ guard",
-    "╰─◇",
-    "",
-    "Total commands: 10"
+    "╰─◇"
   ].join("\n"));
+  assert.doesNotMatch(text, /Total commands:/);
 
   // old two-column glyphs are gone
   assert.doesNotMatch(text, /⬡|ZK Bot Help|╰─ Total/);
@@ -167,7 +170,7 @@ test("list: long lists split into messages at box boundaries", async () => {
   for (const reply of replies) {
     assert.ok(reply.length <= help._test.MAX_HELP_MESSAGE_CHARS, `message too long: ${reply.length}`);
     // no box is split across messages: headers and footers pair up
-    const headers = reply.split("\n").filter(line => line.startsWith("╭─『")).length;
+    const headers = reply.split("\n").filter(line => line.startsWith("╭─")).length;
     const footers = reply.split("\n").filter(line => line === "╰─◇").length;
     assert.equal(footers, headers, `unpaired box in message: ${reply.slice(0, 80)}`);
   }
@@ -175,7 +178,7 @@ test("list: long lists split into messages at box boundaries", async () => {
   for (const name of commands.keys()) {
     assert.match(joined, new RegExp(`(^|\\s)${name}(\\s|$)`, "m"), `missing ${name}`);
   }
-  assert.match(replies[replies.length - 1], /Total commands: 480$/);
+  assert.match(replies[0], /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 480\n╰─◇/);
 });
 
 test("buildHelpMessages packs boxes under the message cap", () => {
@@ -183,13 +186,13 @@ test("buildHelpMessages packs boxes under the message cap", () => {
   const { buildHelpMessages, MAX_HELP_MESSAGE_CHARS } = help._test;
   assert.equal(MAX_HELP_MESSAGE_CHARS, 3500);
 
-  const messages = buildHelpMessages({ INFO: ["ping"], MEDIA: ["sing"] });
+  const messages = buildHelpMessages({ INFO: ["ping"], MEDIA: ["sing"] }, "!");
   assert.deepEqual(messages, [
-    "╭─『 INFO 』\n│ ping\n╰─◇\n\n╭─『 MEDIA 』\n│ sing\n╰─◇\n\nTotal commands: 2"
+    "╭─「 ZK BOT 」\n│ Prefix: ! • Commands: 2\n╰─◇\n\n╭─『 INFO 』\n│ ping\n╰─◇\n\n╭─『 MEDIA 』\n│ sing\n╰─◇"
   ]);
 
-  // empty list still answers with the total
-  assert.deepEqual(buildHelpMessages({}), ["Total commands: 0"]);
+  // empty list still answers with the header
+  assert.deepEqual(buildHelpMessages({}), ["╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 0\n╰─◇"]);
 });
 
 test("details: _help <command> emoji box unchanged (Author/Version kept)", async () => {
@@ -234,6 +237,6 @@ test("real command set: every category boxed, every command listed", async () =>
   }
   const cats = new Set([...commands.values()].map(cmd => (cmd.config.category || "OTHER").toUpperCase()));
   for (const cat of cats) assert.ok(text.includes(`╭─『 ${cat} 』`), `missing box for ${cat}`);
-  assert.match(replies[replies.length - 1], new RegExp(`Total commands: ${commands.size}$`));
+  assert.match(replies[0], new RegExp(`^╭─「 ZK BOT 」\\n│ Prefix: _ • Commands: ${commands.size}\\n╰─◇`));
   for (const line of text.split("\n")) assert.ok(line.length <= 34, `line exceeds 34 chars: ${line}`);
 });

@@ -31,39 +31,46 @@ function formatCategoryBox(cat, names) {
 	return lines.join("\n");
 }
 
-// Boxes joined with one blank line between them, the total
-// as the final line. When the whole list is too long for
-// one Messenger message, boxes pack into as few messages
-// as fit (a box is never split across messages); the total
-// line closes the last message.
-function buildHelpMessages(categories) {
+// v2.9.66: ZK Zihad asked where "ZK BOT" is on top of the
+// help file ("Help file er upore ZK BOT koi?") — the list
+// now opens with a ZK BOT header carrying the thread
+// prefix and the command total, so the old end total line
+// is gone (no duplication).
+function formatHelpHeader(prefix, total) {
+	return [
+		"╭─「 ZK BOT 」",
+		`│ Prefix: ${prefix} • Commands: ${total}`,
+		"╰─◇"
+	].join("\n");
+}
+
+// Header first, then the category boxes joined with one
+// blank line between them. When the whole list is too
+// long for one Messenger message, boxes pack into as few
+// messages as fit (a box is never split across messages);
+// the header rides at the top of the first message.
+function buildHelpMessages(categories, prefix = "_") {
 	const catNames = Object.keys(categories).sort();
 	let total = 0;
 	const boxes = catNames.map(cat => {
 		total += categories[cat].length;
 		return formatCategoryBox(cat, categories[cat]);
 	});
-	const totalLine = `Total commands: ${total}`;
+	const blocks = [formatHelpHeader(prefix, total), ...boxes];
 
 	const messages = [];
 	let current = "";
-	for (const box of boxes) {
-		const candidate = current ? `${current}\n\n${box}` : box;
+	for (const block of blocks) {
+		const candidate = current ? `${current}\n\n${block}` : block;
 		if (current && candidate.length > MAX_HELP_MESSAGE_CHARS) {
 			messages.push(current);
-			current = box;
+			current = block;
 		}
 		else {
 			current = candidate;
 		}
 	}
-	const withTotal = current ? `${current}\n\n${totalLine}` : totalLine;
-	if (current && withTotal.length > MAX_HELP_MESSAGE_CHARS) {
-		messages.push(current, totalLine);
-	}
-	else {
-		messages.push(withTotal);
-	}
+	messages.push(current);
 	return messages;
 }
 
@@ -125,7 +132,7 @@ function formatCommandDetails(cfg, prefix) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.8",
+		version: "2.9",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -159,7 +166,7 @@ module.exports = {
 
 			// One box per category; a long list splits into a
 			// few messages at box boundaries, sent in order.
-			const messages = buildHelpMessages(categories);
+			const messages = buildHelpMessages(categories, prefix);
 			let last;
 			for (const text of messages)
 				last = await message.reply(text);
@@ -176,5 +183,5 @@ module.exports = {
 		return message.reply(formatCommandDetails(command.config, prefix));
 	},
 
-	_test: { formatCategoryBox, buildHelpMessages, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, MAX_HELP_MESSAGE_CHARS }
+	_test: { formatCategoryBox, formatHelpHeader, buildHelpMessages, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, MAX_HELP_MESSAGE_CHARS }
 };

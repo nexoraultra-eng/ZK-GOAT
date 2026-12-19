@@ -151,7 +151,7 @@ test("list: full _help list is category boxes (no emoji fields incl. Author/Vers
   ]);
   const help = loadHelp(commands);
   const text = await runHelp(help, []);
-  assert.match(text, /^╭─『 INFO 』\n│ ping\n╰─◇/);
-  assert.match(text, /Total commands: 3$/);
+  assert.match(text, /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: \d+\n╰─◇\n\n╭─『 INFO 』\n│ ping\n╰─◇/);
+  assert.match(text, /Prefix: _ • Commands: 3\n/);
   assert.doesNotMatch(text, /📌|📝|🔤|✒️|🔢|✍️|👤|⏱️/);
 });

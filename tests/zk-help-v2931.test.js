@@ -115,8 +115,8 @@ test("help output: boxes separated by one blank line, headers touch their names"
     assert.ok(lines[i + 1] && lines[i + 1].startsWith("│ "), `no gap under header: ${lines[i]}`);
   }
   assert.ok(headers >= 5, `expected several category boxes, got ${headers}`);
-  assert.match(text, /^╭─『 DOWNLOAD 』\n│ tiktok\n╰─◇/);
-  assert.match(text, /\n\nTotal commands: 12$/);
+  assert.match(text, /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: \d+\n╰─◇\n\n╭─『 DOWNLOAD 』\n│ tiktok\n╰─◇/);
+  assert.match(text, /│ Prefix: _ • Commands: 12\n/);
 });
 
 test("real command set: category boxes, capped lines, total", async () => {
@@ -138,7 +138,7 @@ test("real command set: category boxes, capped lines, total", async () => {
   const help = loadHelp(commands);
   const text = await runHelp(help, 2);
   assertBoxSpacing(text);
-  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
+  assert.match(text, new RegExp(`Prefix: _ • Commands: ${commands.size}\\n`));
 
   const lines = text.split("\n");
   let headers = 0;
@@ -154,5 +154,5 @@ test("real command set: category boxes, capped lines, total", async () => {
     if (line === "╰─◇") footers++;
   }
   assert.ok(headers >= 5, `expected several category boxes, got ${headers}`);
-  assert.equal(footers, headers, "every box closes with ╰─◇");
+  assert.equal(footers, headers + 1, "every box closes with ╰─◇ (header box included)");
 });

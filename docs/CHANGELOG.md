@@ -1,5 +1,12 @@
 # ZK Bot Changelog
 
+## v2.9.66 — Help list: ZK BOT header on top (2026-12-19)
+
+- **Why:** ZK Zihad's screenshot at 19:02 +06 showed the new category-box help list with "Help file er upore ZK BOT koi?" — where is ZK BOT on top of the help file?
+- **List (`scripts/cmds/help.js`, config 2.9):** the list now opens with a header box — `╭─「 ZK BOT 」`, `│ Prefix: <thread prefix> • Commands: <total>`, `╰─◇` — followed by the category boxes as before. The old end `Total commands: <n>` line is removed so the count is not duplicated; the header carries it. On a list that splits into several messages the header rides at the top of the first message only. `_help <command>` details are unchanged.
+- **Tests:** new `tests/zk-help-v2966.test.js` (exact header box, header first with the thread prefix + no end total, header only in the first split message, details unchanged). List expectations updated in `zk-help-v2964`, `zk-help-v2924`, `zk-help-v2929`, `zk-help-v2931`, `zk-help-v2940`, `zk-help-v2955`, `zk-help-v2956`, `zk-help-v2957`, `zk-box`, `zk-commands-v270`. Full suite green; `node --check` clean.
+- **Live test:** `!help` → ZK BOT header with prefix + total on top, then the category boxes; `!help sing` → same emoji details as before.
+
 ## v2.9.65 — Sing/video round 3: round-level open budget, proxy 400→direct, instance retry-once (2026-12-19)
 
 - **Why:** live logs 2026-12-19 18:38–18:40 +06, after v2.9.62: sing round 2 invidious settled with 9 candidates but its opens consumed the round (`resolveMs=34099` vs the 12000 budget, legacy left with `budgetMs=0`) → fail at ~1 minute. Video: invidious darkness candidates resolved, proxy 360 "network problem", proxy 720 "Download failed (HTTP 400)"; piped cmf search answered (2353ms) but piped resolve timed out; mass "network problem" fetch failures to most instances from Singapore.

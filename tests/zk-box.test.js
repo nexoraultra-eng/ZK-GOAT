@@ -149,10 +149,10 @@ test("help: list is one box per category, full list for every role", async () =>
   // v2.9.40: members see the FULL list too, admin commands
   // included (execution role checks still apply when run).
   const text = await runHelp(help, [], 0);
-  assert.match(text, /^╭─『 INFO 』\n│ namaz • ping\n╰─◇/);
+  assert.match(text, /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: \d+\n╰─◇\n\n╭─『 INFO 』\n│ namaz • ping\n╰─◇/);
   assert.match(text, /╭─『 MEDIA 』\n│ sing\n╰─◇/);
   assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇/); // role-2 command visible to role 0
-  assert.match(text, /Total commands: 4$/);
+  assert.match(text, /Prefix: _ • Commands: 4\n/);
 
   const adminText = await runHelp(help, [], 2);
   assert.equal(adminText, text); // identical full list for admins
@@ -180,7 +180,7 @@ test("help: list covers every real command file name", async () => {
   for (const name of commands.keys()) {
     assert.match(text, new RegExp(`(^|\\s)${name}(\\s|$)`, "m"), `help list missing ${name}`);
   }
-  assert.match(text, new RegExp(`Total commands: ${commands.size}$`));
+  assert.match(text, new RegExp(`Prefix: _ • Commands: ${commands.size}\\n`));
 });
 
 test("help: command details use the emoji box", async () => {
