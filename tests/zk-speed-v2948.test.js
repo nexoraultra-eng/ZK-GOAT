@@ -104,11 +104,13 @@ test("v2.9.48 budgets: 3s per resolver, 6s resolve, 2s probe, piped-first race o
   assert.equal(zkMedia.STALL_MIN_RATIO, 0.10);
   assert.equal(zkMedia.SING_RESOLVE_DEADLINE_MS, 6000);
   assert.equal(zkMedia.SING_HEADER_TIMEOUT_MS, 3000);
-  assert.deepEqual(zkMedia.RACE_ORDER, ["piped", "cobalt", "invidious", "innertube", "ytdlp"]);
+  // v2.9.67 evidence order: piped cmf proxy → invidious
+  // direct → … → cobalt last (empty tunnel evidence).
+  assert.deepEqual(zkMedia.RACE_ORDER, ["piped", "invidious", "innertube", "ytdlp", "cobalt"]);
   assert.equal(zkMedia.RACE_ORDER_VIDEO[0], "piped");
-  assert.equal(zkMedia.RACE_ORDER_VIDEO[zkMedia.RACE_ORDER_VIDEO.length - 1], "ytdlp");
+  assert.equal(zkMedia.RACE_ORDER_VIDEO[zkMedia.RACE_ORDER_VIDEO.length - 1], "cobalt");
   assert.equal(zkMedia.SING_RESOLVERS[0].id, "piped");
-  assert.equal(zkMedia.SING_RESOLVERS[1].id, "cobalt");
+  assert.equal(zkMedia.SING_RESOLVERS[1].id, "invidious");
 });
 
 test("orderInstances: cmf.sh leads piped even when EWMA favors a 500-ing instance", () => {

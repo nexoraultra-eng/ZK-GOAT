@@ -139,11 +139,11 @@ test("video race: ytdl and API join the race; ytdl win skips fallback", async ()
   }
 });
 
-test("video race: API racer can win; piped leads both races, yt-dlp last", async () => {
-  // v2.9.48 live-evidence order: piped (cmf.sh) first, yt-dlp
-  // last and delayed.
-  assert.deepEqual(zkMedia.RACE_ORDER, ["piped", "cobalt", "invidious", "innertube", "ytdlp"]);
-  assert.deepEqual(zkMedia.RACE_ORDER_VIDEO, ["piped", "cobalt", "invidious", "innertube", "ytdl", "api", "ytdlp"]);
+test("video race: API racer can win; piped leads both races, cobalt last", async () => {
+  // v2.9.67 evidence order: piped (cmf.sh proxy) first,
+  // invidious direct second, cobalt last (empty tunnel).
+  assert.deepEqual(zkMedia.RACE_ORDER, ["piped", "invidious", "innertube", "ytdlp", "cobalt"]);
+  assert.deepEqual(zkMedia.RACE_ORDER_VIDEO, ["piped", "invidious", "innertube", "ytdl", "api", "ytdlp", "cobalt"]);
 
   const dest = tmpDest("mp4");
   const deps = {

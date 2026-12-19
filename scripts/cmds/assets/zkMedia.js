@@ -41,7 +41,19 @@ const axios = require("axios");
 const fs = require("fs-extra");
 const path = require("path");
 const { zkBox, simpleBox } = require("./zkBox.js");
+const zkWeb = require("./zkWeb.js");
 const zkHeavy = require("../../../bot/handler/zkHeavy.js");
+
+// v2.9.67: every media fetch rides IPv4 (undici Agent
+// connect family 4 via zkWeb). An injected deps.fetchImpl
+// owns its transport, so the dispatcher is added only for
+// the real global fetch — or when opts.dispatcher is set
+// explicitly (fresh-connection stall retry).
+function mediaFetch(url, opts = {}, deps = {}) {
+  const impl = deps.fetchImpl || fetch;
+  const dispatcher = opts.dispatcher || (deps.fetchImpl ? undefined : zkWeb.getIpv4Dispatcher());
+  return impl(url, dispatcher ? { ...opts, dispatcher } : opts);
+}
 
 const API_BASE = "https://apis.davidcyril.name.ng";
 
@@ -234,11 +246,18 @@ async function refreshInstanceLists(deps = {}) {
   if (instanceListInflight && !deps.instanceListFetch) return instanceListInflight;
   const now = (deps.now || Date.now)();
   const fetchText = deps.instanceListFetch ||
-    ((url) => httpGetText(url, deps.instanceListTimeoutMs ?? 5000));
+    ((url) => httpGetText(url, deps.instanceListTimeoutMs ?? 2000));
   const run = (async () => {
     await Promise.all(Object.keys(INSTANCE_LIST_PARSERS).map(async (source) => {
       try {
-        const raw = await fetchText(INSTANCE_LIST_URLS[source]);
+        // v2.9.67: hard 2s rejecting race per list — a hung
+        // list fetch must never hold the refresh (live
+        // refreshMs=21204 against a 2s cap).
+        const raw = await withHardCap(
+          Promise.resolve().then(() => fetchText(INSTANCE_LIST_URLS[source])),
+          deps.instanceListTimeoutMs ?? 2000,
+          "Instance list fetch"
+        );
         const data = source === "invidious" && typeof raw === "string" ? JSON.parse(raw) : raw;
         const list = INSTANCE_LIST_PARSERS[source](data);
         if (list.length) instanceListCache.set(source, { at: now, list });
@@ -261,8 +280,8 @@ function clearInstanceListCache() {
 
 // The instance pool every resolver walks: caller override >
 // operator env pin > static seed merged with the discovered
-// list. Stale lists refresh in the background (round-2 resolve
-// awaits a refresh explicitly before it starts).
+// list. Stale lists refresh in the background; no refresh
+// ever blocks a resolve round (v2.9.67).
 function instancePool(source, deps = {}) {
   const override = deps[`${source}Instances`];
   if (Array.isArray(override) && override.length) return override;
@@ -338,6 +357,24 @@ function isNetworkProblemError(err) {
   return /fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg);
 }
 
+// v2.9.67: surface the real network error code
+// (ENOTFOUND/ETIMEDOUT/ECONNRESET/UND_ERR_…) behind the
+// plain reason — "network problem" alone could not
+// distinguish DNS stalls from resets in the SG logs.
+// Internal ZK_* codes stay hidden.
+function networkErrorCode(err) {
+  const seen = new Set();
+  let cur = err;
+  while (cur && typeof cur === "object" && !seen.has(cur)) {
+    seen.add(cur);
+    const code = cur.code;
+    if (typeof code === "string" && /^[A-Z][A-Z0-9_]{2,}$/.test(code) && !code.startsWith("ZK_")) return code;
+    cur = cur.cause;
+  }
+  const m = String(err?.message || err || "").match(/\b(ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|EPIPE|UND_ERR_[A-Z_]+|ERR_[A-Z_]+)\b/);
+  return m ? m[1] : null;
+}
+
 function shortReason(err) {
   const status = errorStatus(err);
   if (status === 400) return "server rejected the request (400)";
@@ -347,11 +384,13 @@ function shortReason(err) {
   if (status === 429) return "rate limited by the server (429)";
   if (status && status >= 500) return `server error (${status})`;
   const msg = String(err?.message || err || "unknown error");
+  const netCode = networkErrorCode(err);
+  const withCode = (reason) => (netCode ? `${reason} (${netCode})` : reason);
   if (/too large/i.test(msg)) return "file is too large for Messenger";
   if (/speed collapsed/i.test(msg)) return "download speed collapsed";
   if (/stalled|stall\b/i.test(msg)) return "download stalled";
-  if (/timed?\s*out|timeout|abort/i.test(msg)) return "network timeout";
-  if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return "network problem";
+  if (/timed?\s*out|timeout|abort/i.test(msg)) return withCode("network timeout");
+  if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return withCode("network problem");
   if (/no suitable format|no format|requested format is not available/i.test(msg)) return "No suitable format found";
   if (/yt-dlp not available|downloader not available/i.test(msg)) return "downloader not available on this host";
   if (/did not return a download link/i.test(msg)) return "no download link returned";
@@ -545,20 +584,23 @@ function recordInstanceResult(source, base, ok, ms, deps = {}) {
 
 async function httpGetText(url, timeoutMs = 3000) {
   if (typeof fetch === "function") {
-    const res = await fetch(url, {
+    const res = await mediaFetch(url, {
       headers: { "User-Agent": UA },
       signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.text();
   }
-  const res = await axios.get(url, { headers: { "User-Agent": UA }, timeout: timeoutMs });
+  const res = await axios.get(url, {
+    headers: { "User-Agent": UA }, timeout: timeoutMs,
+    httpsAgent: zkWeb.ipv4HttpsAgent, httpAgent: zkWeb.ipv4HttpAgent
+  });
   return String(res.data);
 }
 
 async function httpGetJson(url, timeoutMs = 3000) {
   if (typeof fetch === "function") {
-    const res = await fetch(url, {
+    const res = await mediaFetch(url, {
       headers: { "User-Agent": UA },
       signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
     });
@@ -572,7 +614,10 @@ async function httpGetJson(url, timeoutMs = 3000) {
     if (!res.ok) throw new Error(data?.message || `HTTP ${res.status}`);
     return data;
   }
-  const res = await axios.get(url, { headers: { "User-Agent": UA }, timeout: timeoutMs });
+  const res = await axios.get(url, {
+    headers: { "User-Agent": UA }, timeout: timeoutMs,
+    httpsAgent: zkWeb.ipv4HttpsAgent, httpAgent: zkWeb.ipv4HttpAgent
+  });
   return res.data;
 }
 
@@ -588,6 +633,8 @@ async function fetchJson(url, { method = "GET", body, headers = {}, timeoutMs = 
       timeout: timeoutMs,
       signal,
       headers: { "User-Agent": UA, Accept: "application/json", ...headers },
+      httpsAgent: zkWeb.ipv4HttpsAgent,
+      httpAgent: zkWeb.ipv4HttpAgent,
       validateStatus: () => true
     });
     if (res.status < 200 || res.status >= 300) {
@@ -606,7 +653,7 @@ async function fetchJson(url, { method = "GET", body, headers = {}, timeoutMs = 
     else signal.addEventListener("abort", onAbort, { once: true });
   }
   try {
-    const res = await fetch(url, {
+    const res = await mediaFetch(url, {
       method,
       headers: { "User-Agent": UA, Accept: "application/json", ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -691,6 +738,10 @@ function parseInvidiousSearchItems(data, limit = 6, base = "") {
 // instance's outcome still feeds the health table. SEARCH_TIMEOUT_MS
 // caps each attempt so a hung instance cannot stall the list.
 const SEARCH_TIMEOUT_MS = 3000;
+// v2.9.67: per-source HARD cap — a rejecting race at 2.5s
+// settles each search source even when its inner abort
+// clocks are starved/ignored (live: a 27.9s search line).
+const SEARCH_SOURCE_CAP_MS = 2500;
 
 // Race one source's instances: tryOne(base) resolves with results
 // or throws. Resolves with the first success; rejects with the
@@ -896,8 +947,11 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
     let done = false;
     sources.forEach((source) => {
       const sourceStartedAt = Date.now();
-      Promise.resolve()
-        .then(source.run)
+      withHardCap(
+        Promise.resolve().then(source.run),
+        deps.searchCapMs ?? SEARCH_SOURCE_CAP_MS,
+        "Search source"
+      )
         .then((found) => {
           if (done) return;
           if (found?.length) {
@@ -1063,13 +1117,17 @@ async function downloadPairAndMux(pair, dest, deps = {}, opts = {}) {
 // per-chunk retries. Falls back to downloadToFile when the
 // server ignores Range (200 instead of 206).
 async function downloadRangeChunks(url, dest, maxSize, deps = {}, opts = {}) {
-  const fetchImpl = deps.fetchImpl || fetch;
   // 1MB chunks: googlevideo intermittently 403s larger/parallel
   // Range requests from datacenter IPs (live-verified 2026-12-18);
   // small sequential chunks with retries ride through it.
   // pipedproxy is the exception: it serves big ranges happily, so
   // 4MB chunks cut its round-trips (v2.9.21 speed).
   const chunkSize = deps.chunkSize ?? (/pipedproxy/i.test(url) ? 4 * 1024 * 1024 : 1024 * 1024);
+  // v2.9.67: the first 2MB ride 256KB chunks — a stalled
+  // pipe is detected in one small chunk instead of one
+  // 4MB chunk, and first bytes land fast.
+  const firstChunkBytes = deps.firstChunkBytes ?? FIRST_CHUNK_BYTES;
+  const sizeFor = (start) => (start < FIRST_CHUNK_REGION_BYTES ? Math.min(firstChunkBytes, chunkSize) : chunkSize);
   const totalTimeoutMs = opts.totalTimeoutMs ?? 40000;
   const startedAt = Date.now();
   const headers = browserHeaders(url);
@@ -1092,7 +1150,13 @@ async function downloadRangeChunks(url, dest, maxSize, deps = {}, opts = {}) {
   for (let attempt = 1; attempt <= 4; attempt++) {
     const probeCtl = signalWithTimeout(opts.firstByteTimeoutMs ?? 3000);
     try {
-      probe = await fetchImpl(url, { headers: { ...headers, Range: `bytes=0-${chunkSize - 1}` }, redirect: "follow", signal: probeCtl.signal });
+      probe = await mediaFetch(url, {
+        headers: { ...headers, Range: `bytes=0-${sizeFor(0) - 1}` },
+        redirect: "follow",
+        signal: probeCtl.signal,
+        // v2.9.67: probe retries ride a fresh connection.
+        ...(attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
+      }, deps);
       if (probe.status === 206) firstChunk = Buffer.from(await probe.arrayBuffer());
     } finally {
       probeCtl.done();
@@ -1127,20 +1191,23 @@ async function downloadRangeChunks(url, dest, maxSize, deps = {}, opts = {}) {
     });
   try {
     await writeBuf(firstChunk);
-    for (let start = firstChunk.length; start < total; start += chunkSize) {
+    for (let start = firstChunk.length; start < total;) {
       if (opts.signal?.aborted) throw new Error("Download aborted");
       if (Date.now() - startedAt > totalTimeoutMs) throw new Error("Download timeout");
-      const end = Math.min(total - 1, start + chunkSize - 1);
+      const end = Math.min(total - 1, start + sizeFor(start) - 1);
       let chunk = null;
       let lastErr;
       for (let attempt = 1; attempt <= 3 && !chunk; attempt++) {
         const ctl = signalWithTimeout(Math.min(5000, Math.max(1000, totalTimeoutMs - (Date.now() - startedAt))));
         try {
-          const res = await fetchImpl(url, {
+          const res = await mediaFetch(url, {
             headers: { ...headers, Range: `bytes=${start}-${end}` },
             redirect: "follow",
-            signal: ctl.signal
-          });
+            signal: ctl.signal,
+            // v2.9.67: a stalled chunk retries on a fresh
+            // connection, never the pooled socket that hung.
+            ...(attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
+          }, deps);
           if (res.status !== 206 && !res.ok) throw httpError(res.status);
           chunk = Buffer.from(await res.arrayBuffer());
           if (!chunk.length) throw new Error("Downloaded file is empty");
@@ -1153,6 +1220,7 @@ async function downloadRangeChunks(url, dest, maxSize, deps = {}, opts = {}) {
       }
       if (!chunk) throw lastErr || new Error("Download failed");
       await writeBuf(chunk);
+      start = end + 1;
     }
     await new Promise((resolve, reject) => {
       out.end(resolve);
@@ -1908,12 +1976,24 @@ function withHardCap(promise, ms, label) {
 // v2.9.62: proxied stream URLs (Piped proxy, Invidious local
 // proxy, Cobalt tunnels) are reachable from Singapore while
 // direct googlevideo often is not — candidates carry their
-// URL kind so proxied ones are always tried first.
+// URL kind so ordering can prefer the reachable surface.
+// v2.9.67: only local=true latest_version counts as proxy —
+// a bare latest_version is a redirect to direct googlevideo.
 function urlKindOf(url, source) {
   const u = String(url || "");
   if (source === "cobalt") return "proxy";
-  if (/pipedproxy|latest_version|local=true|tunnel/i.test(u)) return "proxy";
+  if (/pipedproxy|local=true|tunnel/i.test(u)) return "proxy";
   return "direct";
+}
+
+// v2.9.67 per-source kind preference from the VM evidence:
+// piped's proxy is the winner (proxy first); invidious
+// direct googlevideo verified working while its local
+// proxy is broken on darkness (direct first).
+function kindRankOf(candidate) {
+  const kind = candidate?.urlKind || urlKindOf(candidate?.url || candidate?.videoUrl || "", candidate?.source);
+  if (candidate?.source === "invidious") return kind === "direct" ? 0 : 1;
+  return kind === "proxy" ? 0 : 1;
 }
 
 // v2.9.65: Piped proxy URL shape, verified live against
@@ -2203,6 +2283,8 @@ function buildYtDlpArgs({ videoId, type, outTemplate, client = null, maxSize, he
     // it may use the whole pipe.
     "-N", "16",
     "--concurrent-fragments", "16",
+    // v2.9.67: IPv4 everywhere in media paths.
+    "--force-ipv4",
     "--socket-timeout", "5",
     "--retries", "1",
     "--fragment-retries", "1",
@@ -2435,6 +2517,7 @@ function buildYtDlpDumpArgs({ videoId, client = null }) {
     "--no-warnings",
     "-J",
     "--js-runtimes", `node:${process.execPath}`,
+    "--force-ipv4",
     "--socket-timeout", "5"
   ];
   if (client) args.push("--extractor-args", `youtube:player_client=${client}`);
@@ -2824,8 +2907,16 @@ async function downloadToFile(url, dest, maxSize, opts = {}) {
 
   try {
     if (typeof fetch === "function") {
-      const res = await fetch(url, { headers, redirect: "follow", signal: controller.signal });
+      const res = await mediaFetch(url, {
+        headers, redirect: "follow", signal: controller.signal,
+        ...(opts.dispatcher ? { dispatcher: opts.dispatcher } : {})
+      });
       if (!res.ok || !res.body) throw httpError(res.status);
+      // v2.9.67: Content-Length: 0 = dead tunnel (Cobalt
+      // evidence) — reject at headers, never stream air.
+      if (String(res.headers.get("content-length") || "").trim() === "0") {
+        throw new Error("Downloaded file is empty");
+      }
       const total = Number(res.headers.get("content-length") || 0);
       if (total && total > maxSize) {
         throw new Error(`File too large (${(total / 1048576).toFixed(1)}MB)`);
@@ -2842,8 +2933,14 @@ async function downloadToFile(url, dest, maxSize, opts = {}) {
       timeout: firstByteTimeoutMs,
       signal: controller.signal,
       headers,
+      httpsAgent: zkWeb.ipv4HttpsAgent,
+      httpAgent: zkWeb.ipv4HttpAgent,
       maxRedirects: 5
     });
+    if (String(res.headers["content-length"] || "").trim() === "0") {
+      res.data.destroy();
+      throw new Error("Downloaded file is empty");
+    }
     const total = Number(res.headers["content-length"] || 0);
     if (total && total > maxSize) {
       res.data.destroy();
@@ -2856,6 +2953,18 @@ async function downloadToFile(url, dest, maxSize, opts = {}) {
     // Partial file rekhe next source ke confuse koro na.
     await fs.remove(dest).catch(() => {});
     if (err?.response?.status && !err.status) err.status = err.response.status;
+    // v2.9.67: a proxied download that stalls (or never
+    // starts) gets ONE fresh-connection retry of the same
+    // URL — the pooled socket that hung is never reused.
+    const stallish = /stalled|first byte timeout/i.test(String(err?.message || err || ""));
+    if (stallish && !opts._freshRetried && opts.freshRetry !== false &&
+        urlKindOf(url) === "proxy" && !opts.signal?.aborted) {
+      return downloadToFile(url, dest, maxSize, {
+        ...opts,
+        dispatcher: zkWeb.freshIpv4Dispatcher(),
+        _freshRetried: true
+      });
+    }
     throw err;
   } finally {
     if (firstByteTimer) clearTimeout(firstByteTimer);
@@ -3104,7 +3213,11 @@ const FIRST_CANDIDATE_GRACE_MS = 150;
 const LOW_PRIORITY_GRACE_MS = 1200;
 const STALL_CHECK_MS = 3000;
 const STALL_MIN_RATIO = 0.10;
-const RESOLVER_PRIORITY = { piped: 0, cobalt: 1, invidious: 2, innertube: 3, ytdl: 4, api: 5, ytdlp: 6 };
+// v2.9.67 evidence order (VM API evidence 2026-12-19):
+// Piped cmf proxy downloaded fast and full; Invidious
+// direct googlevideo works slower; Cobalt's tunnel
+// returned 0 bytes — cobalt is last resort now.
+const RESOLVER_PRIORITY = { piped: 0, invidious: 1, innertube: 2, ytdl: 3, api: 4, ytdlp: 5, cobalt: 6 };
 const FAST_RESOLVE_DEADLINE_MS = RESOLVE_BUDGET_MS;
 const FAST_RESOLVE_HARD_DEADLINE_MS = RESOLVE_BUDGET_MS;
 const FAST_SIZE_TARGET_BYTES = 12 * 1024 * 1024;
@@ -3114,6 +3227,10 @@ const FAST_COLLAPSE_WINDOW_MS = 5000;
 const FAST_COLLAPSE_GRACE_MS = 5000;
 const FAST_PARALLEL_CONCURRENCY = 8;
 const FAST_CHUNK_BYTES = 1024 * 1024;
+// v2.9.67: first-2MB chunking — 256KB chunks until 2MB
+// downloaded, then the normal chunk size.
+const FIRST_CHUNK_BYTES = 256 * 1024;
+const FIRST_CHUNK_REGION_BYTES = 2 * 1024 * 1024;
 const FAST_MAX_CANDIDATES = 14;
 const FAST_MAX_ATTEMPTS = 3;
 const FAST_BUDGET_MS = 25000; // fast path gives up to the old chain after this
@@ -3140,7 +3257,6 @@ function mbpsOf(bytes, ms) {
 // byte (excluding connect/TTFB), which ranks candidates
 // correctly without burning the whole budget on probes.
 async function probeRangeUrl(url, deps = {}, opts = {}) {
-  const fetchImpl = deps.fetchImpl || fetch;
   const probeBytes = opts.probeBytes ?? FAST_PROBE_BYTES;
   const timeoutMs = opts.timeoutMs ?? FAST_PROBE_TIMEOUT_MS;
   const softMs = opts.softTimeoutMs ?? 800;
@@ -3192,11 +3308,11 @@ async function probeRangeUrl(url, deps = {}, opts = {}) {
     return { buf, mbps: mbpsOf(buf.length, Math.max(1, now() - startedAt)) };
   };
   try {
-    const res = await fetchImpl(url, {
+    const res = await mediaFetch(url, {
       headers: { ...browserHeaders(url), Range: `bytes=0-${probeBytes - 1}` },
       redirect: "follow",
       signal: controller.signal
-    });
+    }, deps);
     if (res.status === 206) {
       const { buf, mbps } = await readProbe(res);
       const ms = Math.max(1, now() - startedAt);
@@ -3348,8 +3464,11 @@ function makeCollapseMonitor(opts = {}) {
 // deadline. Falls back to the plain stream (collapse-watched)
 // when the server ignores Range.
 async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
-  const fetchImpl = deps.fetchImpl || fetch;
   const chunkSize = opts.chunkSize ?? deps.chunkSize ?? FAST_CHUNK_BYTES;
+  // v2.9.67: first 2MB in 256KB chunks (fast stall
+  // detection + quick first bytes), then full chunks.
+  const firstChunkBytes = opts.firstChunkBytes ?? deps.firstChunkBytes ?? FIRST_CHUNK_BYTES;
+  const sizeFor = (start) => (start < FIRST_CHUNK_REGION_BYTES ? Math.min(firstChunkBytes, chunkSize) : chunkSize);
   const concurrency = Math.max(1, Math.min(16, opts.concurrency ?? deps.parallelConcurrency ?? FAST_PARALLEL_CONCURRENCY));
   const headers = browserHeaders(url);
   let total = opts.totalBytes || 0;
@@ -3358,7 +3477,7 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
 
   if (!total) {
     const probe = await (deps.probeRangeUrl || probeRangeUrl)(url, deps, {
-      probeBytes: chunkSize,
+      probeBytes: sizeFor(0),
       timeoutMs: opts.firstByteTimeoutMs ?? 3000,
       signal: opts.signal
     });
@@ -3410,11 +3529,14 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
       if (ctl.signal.aborted) chunkCtl.abort(ctl.signal.reason);
       else ctl.signal.addEventListener("abort", onCtlAbort, { once: true });
       try {
-        const res = await fetchImpl(url, {
+        const res = await mediaFetch(url, {
           headers: { ...headers, Range: `bytes=${start}-${end}` },
           redirect: "follow",
-          signal: chunkCtl.signal
-        });
+          signal: chunkCtl.signal,
+          // v2.9.67: the retry rides a fresh connection —
+          // a stalled pooled socket is never reused.
+          ...(attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
+        }, deps);
         if (res.status === 200) {
           const err = new Error("Server ignored Range request");
           err.code = "ZK_NO_RANGE";
@@ -3454,7 +3576,7 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
       while (!abortErr) {
         const start = nextOffset;
         if (start >= total) return;
-        const end = Math.min(total - 1, start + chunkSize - 1);
+        const end = Math.min(total - 1, start + sizeFor(start) - 1);
         nextOffset = end + 1;
         const buf = await fetchRange(start, end);
         await handle.write(buf, 0, buf.length, start);
@@ -3532,16 +3654,17 @@ function fastCandidate(base) {
   };
 }
 
-// v2.9.62 attempt order: proxied URLs first (reachable from
-// SG), then resolver priority, then 360p before 480p
-// (smaller file wins the race against SG egress), then
-// estimated size.
+// v2.9.67 attempt order (VM evidence 2026-12-19): source
+// evidence rank first (piped cmf proxy → invidious direct
+// → … → cobalt last), then the per-source kind preference
+// (piped proxy first, invidious direct first), then 360p
+// before 480p, then estimated size.
 function orderFastCandidates(candidates) {
   const band = (c) => (c.height > 0 && c.height <= 360 ? 0 : c.height === 480 ? 1 : c.height > 480 ? 3 : 2);
   const priorityOf = (c) => RESOLVER_PRIORITY[c.source] ?? 9;
   return [...candidates].sort((a, b) =>
-    (a.urlKind === "proxy" ? 0 : 1) - (b.urlKind === "proxy" ? 0 : 1) ||
     priorityOf(a) - priorityOf(b) ||
+    kindRankOf(a) - kindRankOf(b) ||
     band(a) - band(b) ||
     (a.estBytes || Infinity) - (b.estBytes || Infinity));
 }
@@ -3588,6 +3711,21 @@ function buildPipedFastCandidates(data, base) {
   return candidates;
 }
 
+// v2.9.67: invidious.darkness.services' local=true proxy
+// is broken — its companion redirect strips the host
+// (Location: //videoplayback?...) so every proxied
+// attempt fails before a byte moves (VM evidence
+// 2026-12-19). Darkness serves direct googlevideo fine,
+// so only its local-proxy candidates are disabled.
+const INVIDIOUS_LOCAL_PROXY_DISABLED_HOSTS = new Set(["invidious.darkness.services"]);
+function invidiousLocalProxyEnabled(base) {
+  try {
+    return !INVIDIOUS_LOCAL_PROXY_DISABLED_HOSTS.has(new URL(String(base || "")).hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
 function buildInvidiousFastCandidates(data, base, videoId) {
   const title = data?.title || null;
   const durationSeconds = Number(data?.lengthSeconds || 0);
@@ -3614,7 +3752,8 @@ function buildInvidiousFastCandidates(data, base, videoId) {
   const hasAnyFormat =
     (Array.isArray(data?.adaptiveFormats) && data.adaptiveFormats.length > 0) ||
     (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
-  if (base && videoId && hasAnyFormat) {
+  const localProxy = invidiousLocalProxyEnabled(base);
+  if (base && videoId && hasAnyFormat && localProxy) {
     for (const f of muxed) {
       const itag = Number(f.itag);
       if (itag !== 18 && itag !== 22) continue;
@@ -3644,9 +3783,10 @@ function buildInvidiousFastCandidates(data, base, videoId) {
       format: pair.format
     }));
     // Proxied twin of the same pair (both itags exist in the
-    // response by construction) — attempted before the
-    // direct pair from SG, direct URLs kept for 400 retry.
-    if (base && videoId && pair.videoItag && pair.audioItag) {
+    // response by construction) — direct URLs kept for 400
+    // retry. Skipped where the local proxy is broken
+    // (darkness, v2.9.67).
+    if (base && videoId && localProxy && pair.videoItag && pair.audioItag) {
       // (itag fields come from pickInvidiousVideoPair)
       const videoUrl = `${base}/latest_version?id=${videoId}&itag=${pair.videoItag}&local=true`;
       const audioUrl = `${base}/latest_version?id=${videoId}&itag=${pair.audioItag}&local=true`;
@@ -3668,12 +3808,18 @@ function buildInvidiousFastCandidates(data, base, videoId) {
   // Last resort is the itag-18 latest_version single — the
   // companion resolves itag 18 fresh from YouTube (the
   // universal muxed itag; the live 400 was itag 22, which
-  // is no longer offered unconditionally).
+  // is no longer offered unconditionally). Where the local
+  // proxy is broken (darkness), the same latest_version
+  // URL without local=true redirects to direct googlevideo
+  // instead — the verified-working surface.
   if (!candidates.length && base && videoId && hasAnyFormat) {
-    const url = `${base}/latest_version?id=${videoId}&itag=18&local=true`;
+    const url = localProxy
+      ? `${base}/latest_version?id=${videoId}&itag=18&local=true`
+      : `${base}/latest_version?id=${videoId}&itag=18`;
     candidates.push(fastCandidate({
       source: "invidious", label: "Invidious server", kind: "single", title, instance: base,
-      url, probeUrl: url, height: 360, estBytes: 0, format: "video/mp4", urlKind: "proxy"
+      url, probeUrl: url, height: 360, estBytes: 0, format: "video/mp4",
+      urlKind: localProxy ? "proxy" : "direct"
     }));
   }
   return candidates;
@@ -4393,14 +4539,17 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // refresh the discovered instance lists, then resolve
   // wider (more instances, client rotations, 15s budget).
   log(`[ZK FastVideo] round 1 zero candidates — refreshing instance lists for round 2`);
+  // v2.9.67: background refresh under a hard 2s rejecting
+  // race — round 2 starts on the cached lists instead of
+  // waiting on a list fetch (live refreshMs=21204).
   const refreshStartedAt = Date.now();
-  await withTimeout(
+  withHardCap(
     refreshInstanceLists(deps),
-    deps.instanceListTimeoutMs ?? 3000,
-    "Instance list refresh",
-    deps.signal
-  ).catch(() => {});
-  log(`[ZK FastVideo] instance refresh round=2 refreshMs=${Date.now() - refreshStartedAt}`);
+    deps.instanceListTimeoutMs ?? 2000,
+    "Instance list refresh"
+  ).then(() => {
+    log(`[ZK FastVideo] instance refresh round=2 refreshMs=${Date.now() - refreshStartedAt}`);
+  }).catch(() => {});
   const round2 = await resolveRound(2);
   round2.failures = [...(round1.failures || []), ...(round2.failures || [])];
   return attemptFastCandidates(round2, 2);
@@ -4934,8 +5083,8 @@ const RACER_IMPLS = {
 // v2.9.48 live-evidence order: piped (cmf.sh) first, cobalt,
 // invidious (darkness), innertube (3s), ytdl/api, yt-dlp last
 // and delayed — it only joins when nothing faster delivered.
-const RACE_ORDER = ["piped", "cobalt", "invidious", "innertube", "ytdlp"];
-const RACE_ORDER_VIDEO = ["piped", "cobalt", "invidious", "innertube", "ytdl", "api", "ytdlp"];
+const RACE_ORDER = ["piped", "invidious", "innertube", "ytdlp", "cobalt"];
+const RACE_ORDER_VIDEO = ["piped", "invidious", "innertube", "ytdl", "api", "ytdlp", "cobalt"];
 const RACE_DELAY_MS = { ytdlp: 1500 };
 
 // One racer: download into its own temp file (losers can never
@@ -5333,7 +5482,10 @@ function rankSingCandidates(candidates, durationSeconds = 0, source = null) {
       return { ...c, bitrateKbps, estBytes, urlKind: c.urlKind || urlKindOf(c.url, source), score: (fitsSoft ? 0 : 1000) + closeness - (mp4a ? 10 : 0) };
     })
     .filter((c) => c.estBytes === 0 || c.estBytes <= MAX_AUDIO_SIZE)
-    .sort((a, b) => (a.urlKind === "proxy" ? 0 : 1) - (b.urlKind === "proxy" ? 0 : 1) || a.score - b.score);
+    // v2.9.67: per-source kind preference — piped proxy
+    // first (evidence winner), invidious direct first
+    // (its local proxy is broken on darkness).
+    .sort((a, b) => kindRankOf({ ...a, source }) - kindRankOf({ ...b, source }) || a.score - b.score);
 }
 
 function pickSingCandidate(candidates, durationSeconds = 0) {
@@ -5418,7 +5570,10 @@ async function resolveSingViaInvidious(videoId, deps = {}) {
       }));
     const hasAnyFormat = candidates.length > 0 ||
       (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
-    if (hasAnyFormat) {
+    // v2.9.67: darkness' local=true proxy redirect strips
+    // the host (guaranteed failure) — its direct candidates
+    // above carry the resolve there.
+    if (hasAnyFormat && invidiousLocalProxyEnabled(base)) {
       // v2.9.65: local=true makes the instance proxy the
       // stream — reachable from SG where direct googlevideo
       // times out. The companion 400s on absent itags, so
@@ -5556,15 +5711,17 @@ async function resolveSingViaApi(videoId, deps = {}) {
   };
 }
 
-// v2.9.48 live-evidence order: piped first, cobalt second,
-// then invidious, innertube, api — all under the same 3s
-// per-resolver / 6s total budgets as video.
+// v2.9.67 evidence order: piped (cmf proxy) first,
+// invidious direct second, innertube/api next, cobalt
+// last (its tunnel returned 0 bytes in the VM evidence)
+// — all under the same 3s per-resolver / 6s total budgets
+// as video.
 const SING_RESOLVERS = [
   { id: "piped", label: "Piped server", run: resolveSingViaPiped },
-  { id: "cobalt", label: "Cobalt server", run: resolveSingViaCobalt },
   { id: "invidious", label: "Invidious server", run: resolveSingViaInvidious },
   { id: "innertube", label: "YouTube server", run: resolveSingViaInnertube },
-  { id: "api", label: "Song server (MP3 API)", run: resolveSingViaApi }
+  { id: "api", label: "Song server (MP3 API)", run: resolveSingViaApi },
+  { id: "cobalt", label: "Cobalt server", run: resolveSingViaCobalt }
 ];
 
 // v2.9.49 round-2 sing resolver: yt-dlp's format dump gives
@@ -5596,8 +5753,9 @@ async function resolveSingViaYtDlp(videoId, deps = {}) {
 }
 
 const SING_RESOLVERS_ROUND2 = [
-  ...SING_RESOLVERS,
-  { id: "ytdlp", label: "YouTube (yt-dlp)", run: resolveSingViaYtDlp }
+  ...SING_RESOLVERS.filter((r) => r.id !== "cobalt"),
+  { id: "ytdlp", label: "YouTube (yt-dlp)", run: resolveSingViaYtDlp },
+  ...SING_RESOLVERS.filter((r) => r.id === "cobalt")
 ];
 
 // Open the winner's stream: headers land, the first bytes are
@@ -5605,7 +5763,7 @@ const SING_RESOLVERS_ROUND2 = [
 // as a song), and every chunk is teed to a temp file so the
 // async-verify resend can reuse the exact bytes.
 async function openSingStream(candidate, deps = {}) {
-  const fetchStreamImpl = deps.fetchStreamImpl || require("./zkWeb.js").fetchStream;
+  const fetchStreamImpl = deps.fetchStreamImpl || zkWeb.fetchStream;
   const streamStartedAt = Date.now();
   // v2.9.61: the whole open (headers + priming sniff) draws
   // from ONE open budget. Before, each priming chunk re-armed
@@ -5626,7 +5784,10 @@ async function openSingStream(candidate, deps = {}) {
     filenamePrefix: "zk-sing",
     fallbackExt: /mpeg|mp3/i.test(candidate.format || "") ? ".mp3" : ".m4a",
     fallbackContentType: /mpeg|mp3/i.test(candidate.format || "") ? "audio/mpeg" : "audio/mp4",
-    fetchImpl: deps.fetchImpl
+    fetchImpl: deps.fetchImpl,
+    // v2.9.67: fresh-connection stall retry rides its own
+    // dispatcher (zkWeb.fetchWithTimeout honors it).
+    ...(deps.dispatcher ? { dispatcher: deps.dispatcher } : {})
   }), headerTimeoutMs + 500, "Sing stream headers", deps.signal);
   await fs.ensureDir(TMP_DIR);
   const teePath = path.join(TMP_DIR, `zk_sing_tee_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp3`);
@@ -5795,17 +5956,29 @@ async function runSingResolveRound(videoId, deps, opts, round) {
   const maxOpens = deps.singMaxOpensPerRound ?? SING_MAX_OPENS_PER_ROUND;
   let opensUsed = 0;
   const openQueue = [];
-  const doOpen = (candidate, capMs) => withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
+  const doOpen = (candidate, capMs, extraDeps = {}) => withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
     ...deps,
+    ...extraDeps,
     signal,
     singOpenBudgetMs: capMs,
     singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, capMs),
     singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, capMs)
   }), capMs, "Sing stream open", deps.signal), capMs, "Sing stream open");
+  // v2.9.67: a stalled proxied open (timeout / fetch
+  // failure, not an HTTP answer, not empty/invalid media)
+  // earns ONE fresh-connection retry inside the same open
+  // slot; a dead/empty tunnel never revives, so those
+  // break immediately.
+  const isStallishOpenError = (err) => {
+    if (errorStatus(err)) return false;
+    const msg = String(err?.message || err || "");
+    if (/empty|invalid media|too large/i.test(msg)) return false;
+    return /stall|timed?\s*out|timeout|abort|fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg);
+  };
   const tryOpenCandidate = async (entry) => {
     const { resolver, value, durationSeconds } = entry;
     const candidate = entry.ranked[entry.idx];
-    const openAttempts = resolver.id === "cobalt" ? 2 : 1;
+    const openAttempts = candidate.urlKind === "proxy" ? 2 : 1;
     for (let attempt = 1; attempt <= openAttempts; attempt++) {
       const remainingMs = remainingBudget(startedAt, deadlineMs);
       if (remainingMs <= 0) return null;
@@ -5814,7 +5987,7 @@ async function runSingResolveRound(videoId, deps, opts, round) {
         let effective = candidate;
         let opened;
         try {
-          opened = await doOpen(candidate, capMs);
+          opened = await doOpen(candidate, capMs, attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {});
         } catch (openErr) {
           const status = errorStatus(openErr);
           if (status !== 400 || !candidate.directUrl || candidate.directUrl === candidate.url) throw openErr;
@@ -5842,15 +6015,62 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       } catch (err) {
         failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
         slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)}`);
+        if (!isStallishOpenError(err)) break;
       }
     }
     return null;
   };
 
+  // One settled resolver -> failures entry or open-queue
+  // entry. Extracted so the loop can drain every resolver
+  // that settled during a long open before picking the
+  // next open (v2.9.67 evidence-rank pick needs the full
+  // settled set, not just the first processed).
+  const processSettled = (settled) => {
+    pending.delete(settled.i);
+    const resolver = resolvers[settled.i];
+    const resolverMs = Date.now() - (resolverStartedAt.get(settled.i) || startedAt);
+    if (!settled.ok) {
+      // v2.9.61: per-resolver outcome at info level — a
+      // failed round 1 now says exactly which sources
+      // failed and why, instead of one aggregate line.
+      slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)}`);
+      failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
+      return;
+    }
+    const value = settled.value || {};
+    slog(`resolver round=${round} ${resolver.id} ok candidates=${Array.isArray(value.candidates) ? value.candidates.length : 0} ms=${resolverMs}`);
+    const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
+    const ranked = rankSingCandidates(value.candidates, durationSeconds, resolver.id)
+      .slice(0, deps.singMaxOpenCandidates ?? 3);
+    if (!ranked.length) {
+      failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
+      return;
+    }
+    openQueue.push({ resolver, value, durationSeconds, ranked, idx: 0 });
+  };
+
   try {
     while (pending.size || openQueue.length) {
+      // v2.9.67: drain resolvers that settled while the
+      // previous open was in flight, so the evidence-rank
+      // pick below sees every settled candidate.
+      for (const [i, p] of [...pending]) {
+        const s = await Promise.race([p, Promise.resolve(null)]);
+        if (s) processSettled(s);
+      }
       if (openQueue.length && opensUsed < maxOpens) {
-        const entry = openQueue.shift();
+        // v2.9.67: opens go to the best evidence-ranked
+        // settled resolver first (piped cmf proxy →
+        // invidious direct → … → cobalt last), FIFO within
+        // a rank — settle order alone let a fast-settling
+        // weak source burn the round's opens.
+        let pickIdx = 0;
+        for (let qi = 1; qi < openQueue.length; qi++) {
+          const rankOf = (e) => RESOLVER_PRIORITY[e.resolver.id] ?? 9;
+          if (rankOf(openQueue[qi]) < rankOf(openQueue[pickIdx])) pickIdx = qi;
+        }
+        const [entry] = openQueue.splice(pickIdx, 1);
         opensUsed++;
         const won = await tryOpenCandidate(entry);
         if (won) return won;
@@ -5878,27 +6098,7 @@ async function runSingResolveRound(videoId, deps, opts, round) {
         slog(`resolve deadline round=${round} pending=${[...pending.keys()].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
         break;
       }
-      pending.delete(settled.i);
-      const resolver = resolvers[settled.i];
-      const resolverMs = Date.now() - (resolverStartedAt.get(settled.i) || startedAt);
-      if (!settled.ok) {
-        // v2.9.61: per-resolver outcome at info level — a
-        // failed round 1 now says exactly which sources
-        // failed and why, instead of one aggregate line.
-        slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)}`);
-        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
-        continue;
-      }
-      const value = settled.value || {};
-      slog(`resolver round=${round} ${resolver.id} ok candidates=${Array.isArray(value.candidates) ? value.candidates.length : 0} ms=${resolverMs}`);
-      const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
-      const ranked = rankSingCandidates(value.candidates, durationSeconds, resolver.id)
-        .slice(0, deps.singMaxOpenCandidates ?? 3);
-      if (!ranked.length) {
-        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
-        continue;
-      }
-      openQueue.push({ resolver, value, durationSeconds, ranked, idx: 0 });
+      processSettled(settled);
     }
   } finally {
     slog(`resolve budget round=${round} resolveBudgetMs=${deadlineMs} perResolverMs=${perResolverMs} abortedResolvers=${pending.size} resolveMs=${Date.now() - startedAt}`);
@@ -5957,17 +6157,19 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
   } catch (round1Err) {
     if (deps.disableRound2 || deps.signal?.aborted) throw round1Err;
     slog(`round 1 resolve failed — refreshing instance lists for round 2`);
+    // v2.9.67: refresh runs in the BACKGROUND under a hard
+    // 2s rejecting race — round 2 starts immediately on
+    // the cached lists (live refreshMs=21204 against a 2s
+    // cap must not recur), and the refreshed pool serves
+    // the next request.
     const refreshStartedAt = Date.now();
-    await withTimeout(
+    withHardCap(
       refreshInstanceLists(deps),
-      // v2.9.65: refresh capped at 2s so the sing total
-      // (search ~1s + round 1 6s + refresh 2s + round 2
-      // 12s = 21s) always leaves legacy >=8s of the 30s.
       deps.instanceListTimeoutMs ?? 2000,
-      "Instance list refresh",
-      deps.signal
-    ).catch(() => {});
-    slog(`instance refresh round=2 refreshMs=${Date.now() - refreshStartedAt}`);
+      "Instance list refresh"
+    ).then(() => {
+      slog(`instance refresh round=2 refreshMs=${Date.now() - refreshStartedAt}`);
+    }).catch(() => {});
     try {
       const result = await runRound(2);
       result.failures = [...(round1Err.singFailures || []), ...(result.failures || [])];
@@ -6154,10 +6356,10 @@ function parseSingArgs(args) {
 async function fetchThumbBuffer(videoId, deps = {}) {
   if (deps.fetchThumb) return deps.fetchThumb(videoId);
   try {
-    const thumbRes = await fetch(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, {
+    const thumbRes = await mediaFetch(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, {
       headers: { "User-Agent": UA },
       signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
-    });
+    }, deps);
     if (thumbRes.ok) return Buffer.from(await thumbRes.arrayBuffer());
   } catch (_) {}
   return null;
@@ -6560,6 +6762,13 @@ module.exports = {
   CHUNK_ATTEMPTS,
   withHardCap,
   urlKindOf,
+  kindRankOf,
+  mediaFetch,
+  networkErrorCode,
+  invidiousLocalProxyEnabled,
+  SEARCH_SOURCE_CAP_MS,
+  FIRST_CHUNK_BYTES,
+  FIRST_CHUNK_REGION_BYTES,
   pipedProxyUrl,
   isNetworkProblemError,
   fastDirectVariant,

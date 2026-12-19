@@ -13,6 +13,59 @@
 
 const fs = require("fs-extra");
 const path = require("path");
+const dns = require("dns");
+const http = require("http");
+const https = require("https");
+
+// ---------- IPv4 egress (v2.9.67) ----------
+// Live Singapore failures ("network problem" mass fetch
+// failures) match Happy-Eyeballs/AAAA stalls: the host
+// resolves AAAA first and the IPv6 connect hangs until a
+// long timeout. VM evidence (2026-12-19) could not prove
+// the SG IPv6 hypothesis, but forcing IPv4 on every media
+// request removes that stall class defensively. Fetch
+// paths get an undici Agent with connect family 4; axios
+// paths get shared keep-alive agents with a family-4 DNS
+// lookup (falling back to the default lookup only when a
+// host has no A record at all).
+function ipv4Lookup(hostname, options, callback) {
+  if (typeof options === "function") {
+    callback = options;
+    options = {};
+  }
+  const opts = { ...(options || {}), family: 4 };
+  dns.lookup(hostname, opts, (err, address, family) => {
+    if (err) return dns.lookup(hostname, options || {}, callback);
+    return callback(null, address, family);
+  });
+}
+
+const ipv4HttpsAgent = new https.Agent({ keepAlive: true, family: 4, lookup: ipv4Lookup });
+const ipv4HttpAgent = new http.Agent({ keepAlive: true, family: 4, lookup: ipv4Lookup });
+
+let ipv4DispatcherCache; // undefined = untried, null = undici unavailable
+function getIpv4Dispatcher() {
+  if (ipv4DispatcherCache !== undefined) return ipv4DispatcherCache;
+  try {
+    const { Agent } = require("undici");
+    ipv4DispatcherCache = new Agent({ connect: { family: 4 } });
+  } catch (_) {
+    ipv4DispatcherCache = null;
+  }
+  return ipv4DispatcherCache;
+}
+
+// A brand-new single-connection dispatcher: a stall retry
+// on this can never reuse the pooled socket that just
+// stalled (v2.9.67 fresh-connection retry).
+function freshIpv4Dispatcher() {
+  try {
+    const { Agent } = require("undici");
+    return new Agent({ connect: { family: 4 }, connections: 1 });
+  } catch (_) {
+    return null;
+  }
+}
 
 const APP_UA = "ZKBot/2.7 (https://github.com/ventronai/zk-bot)";
 const BROWSER_UA =
@@ -53,7 +106,13 @@ function isCloudflareText(text) {
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 30000, fetchImpl) {
   const fetchFn = getFetch(fetchImpl);
-  const { headerTimeoutMs, signal: callerSignal, ...fetchOptions } = options;
+  const { headerTimeoutMs, signal: callerSignal, dispatcher: optDispatcher, ...fetchOptions } = options;
+  // v2.9.67: IPv4 dispatcher on real fetches. An injected
+  // fetchImpl owns its own transport (tests), so the
+  // dispatcher is only added for the global fetch or when
+  // the caller passes one explicitly (fresh-connection
+  // retry).
+  const dispatcher = optDispatcher || (fetchImpl ? undefined : getIpv4Dispatcher());
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timer = controller
     ? setTimeout(() => controller.abort(), timeoutMs)
@@ -78,6 +137,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 30000, fetchImpl)
   try {
     const res = await fetchFn(url, {
       ...fetchOptions,
+      ...(dispatcher ? { dispatcher } : {}),
       signal: controller?.signal
     });
     if (headerTimer) clearTimeout(headerTimer);
@@ -170,6 +230,17 @@ function contentLengthOf(res) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+// v2.9.67: a 200 with Content-Length: 0 is a dead tunnel
+// (live evidence: Cobalt liubquanti tunnel answered 200
+// with 0 bytes) — reject at headers instead of streaming
+// an empty body into the send path.
+function assertNonEmptyDeclared(res, label = "Download") {
+  const raw = headerGet(res.headers, "content-length");
+  if (raw !== null && raw !== undefined && String(raw).trim() === "0") {
+    throw makeError(`${label} returned an empty file`, "ZK_EMPTY");
+  }
+}
+
 function tooLargeError(size, maxBytes) {
   return makeError(
     `File is larger than Messenger's limit (${formatBytes(size)} > ${formatBytes(maxBytes)})`,
@@ -193,6 +264,7 @@ async function fetchBuffer(url, options = {}) {
     redirect: "follow"
   }, timeoutMs, fetchImpl);
   await assertOk(res, label);
+  assertNonEmptyDeclared(res, label);
 
   const declared = contentLengthOf(res);
   if (declared && declared > maxBytes) throw tooLargeError(declared, maxBytes);
@@ -283,6 +355,7 @@ async function downloadToTemp(url, options = {}) {
     redirect: "follow"
   }, timeoutMs, fetchImpl);
   await assertOk(res, label);
+  assertNonEmptyDeclared(res, label);
 
   const declared = contentLengthOf(res);
   if (declared && declared > maxBytes) throw tooLargeError(declared, maxBytes);
@@ -375,6 +448,7 @@ async function fetchStream(url, options = {}) {
     redirect: "follow"
   }, timeoutMs, fetchImpl);
   await assertOk(res, label);
+  assertNonEmptyDeclared(res, label);
 
   const declared = contentLengthOf(res);
   if (declared && declared > maxBytes) throw tooLargeError(declared, maxBytes);
@@ -503,6 +577,11 @@ module.exports = {
   BROWSER_UA,
   LIMITS,
   TMP_DIR,
+  ipv4Lookup,
+  ipv4HttpsAgent,
+  ipv4HttpAgent,
+  getIpv4Dispatcher,
+  freshIpv4Dispatcher,
   fetchWithTimeout,
   fetchJson,
   fetchText,
@@ -521,5 +600,5 @@ module.exports = {
   safeErrorMessage,
   extensionFromContentType,
   extensionFromUrl,
-  _test: { buildUrl, isCloudflareText, headerGet, contentLengthOf, tooLargeError }
+  _test: { buildUrl, isCloudflareText, headerGet, contentLengthOf, tooLargeError, assertNonEmptyDeclared }
 };

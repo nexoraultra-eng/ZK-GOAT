@@ -45,6 +45,7 @@ test("constants: 3 opens per round max", () => {
 
 test("round settles at budget with 9 hanging candidates; opens capped at 3 per round", async () => {
   let opens = 0;
+  const openedUrls = new Set();
   const resolvers = [
     {
       id: "invidious", label: "Invidious server",
@@ -74,7 +75,7 @@ test("round settles at budget with 9 hanging candidates; opens capped at 3 per r
   await assert.rejects(
     zkMedia.resolveSingAudio("x", {
       singResolvers: resolvers,
-      fetchStreamImpl: () => { opens++; return hang(); },
+      fetchStreamImpl: (url) => { opens++; openedUrls.add(url); return hang(); },
       singResolveDeadlineMs: 1500,
       round2SingResolveDeadlineMs: 1500,
       singOpenCapMs: 400,
@@ -86,8 +87,13 @@ test("round settles at budget with 9 hanging candidates; opens capped at 3 per r
   // Two rounds at 1500ms + refresh cap 2000 (discovery off
   // → instant) + grace: well under the old 34s stretch.
   assert.ok(elapsed < 4500, `settled in ${elapsed}ms`);
-  // 3 opens per round × 2 rounds, never 9+3.
-  assert.ok(opens <= 6, `opens=${opens} (max 3 per round)`);
+  // 3 open SLOTS per round × 2 rounds, never 9+3
+  // candidates. v2.9.67: a stalled proxy slot may spend
+  // one fresh-connection retry inside the slot, so raw
+  // attempts can reach 2 per slot — candidates opened
+  // stays ≤3 per round.
+  assert.ok(openedUrls.size <= 6, `candidates opened=${openedUrls.size} (max 3 per round)`);
+  assert.ok(opens <= 12, `attempts=${opens} (max 2 per slot)`);
   assert.ok(opens >= 3, `opens=${opens} (round actually tried)`);
 });
 
@@ -176,7 +182,10 @@ test("invidious video proxy candidates only for itags present (no unconditional 
       { url: "https://rr.googlevideo.com/videoplayback?itag=140", itag: 140, type: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000 }
     ]
   };
-  const candidates = zkMedia.buildInvidiousFastCandidates(data, "https://invidious.darkness.services", "Vaox-s0SR1Y");
+  // v2.9.67: darkness' local proxy is disabled (broken
+  // companion redirect) — proxy-shape assertions run on a
+  // proxy-enabled instance; darkness is covered in v2967.
+  const candidates = zkMedia.buildInvidiousFastCandidates(data, "https://yt.chocolatemoo53.com", "Vaox-s0SR1Y");
   const proxySingles = candidates.filter((c) => c.kind === "single" && c.urlKind === "proxy");
   assert.equal(proxySingles.length, 1);
   assert.match(proxySingles[0].url, /itag=18&local=true/);
@@ -266,7 +275,9 @@ test("instance retry-once does not retry HTTP errors or lower-ranked instances",
 
 test("sing invidious proxy candidates carry directUrl fallbacks", async () => {
   const result = await zkMedia.resolveSingViaInvidious("x", {
-    invidiousInstances: ["https://invidious.darkness.services"],
+    // v2.9.67: proxy-enabled instance (darkness proxy is
+    // disabled — covered in v2967).
+    invidiousInstances: ["https://yt.chocolatemoo53.com"],
     disableInstanceDiscovery: true,
     fetchJson: async () => ({
       title: "Song", lengthSeconds: 200,
