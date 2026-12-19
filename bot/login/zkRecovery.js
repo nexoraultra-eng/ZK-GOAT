@@ -23,9 +23,15 @@
  *     account every hour only deepens the block.
  *   - network-class failures keep the faster 1m -> 3m -> 10m
  *     ladder — a transport hiccup is not an account problem.
- *   - at most 4 re-login attempts per rolling hour across all
- *     classes; a schedule that would break the cap is deferred
- *     until the oldest attempt leaves the window.
+ *   - at most 2 re-login attempts per rolling hour across all
+ *     classes (v2.9.28: tightened from 4 after the 2026-12-19
+ *     overnight suspension — every full login from a
+ *     datacenter IP is scored, so the budget is deliberately
+ *     small); a schedule that would break the cap is deferred
+ *     until the oldest attempt leaves the window. The cap is
+ *     seeded from the persisted login history
+ *     (account.session.json) so a restart loop cannot reset
+ *     the budget.
  *   - a healthy listen (FCA "zk_listen_healthy") resets the
  *     backoff counters and closes the episode. Attempt
  *     timestamps are kept for the hourly cap — recovery does
@@ -46,7 +52,7 @@ const NETWORK_DELAYS_MS = Object.freeze([1, 3, 10].map(m => m * 60 * 1000));
 // v2.8.2: checkpoint = quiet mode, not a retry ladder.
 const { quietMsFromEnv } = require("./zkCheckpointQuiet.js");
 const CHECKPOINT_QUIET_MS = quietMsFromEnv();
-const MAX_ATTEMPTS_PER_HOUR = 4;
+const MAX_ATTEMPTS_PER_HOUR = 2;
 const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
 // v2.8.9: plain re-listen (stop_listen transport failures) also
 // backs off gently. Live 2026-12-18: the ZK FCA test churned
@@ -60,10 +66,19 @@ const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
 const RELISTEN_DELAYS_MS = Object.freeze([30 * 1000, 2 * 60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000]);
 const MAX_RELISTEN_ATTEMPTS = 5;
 
-/** Delay before re-listen attempt N (0-based consecutive stops). */
-function nextRelistenDelayMs(consecutiveStops) {
+/**
+ * Delay before re-listen attempt N (0-based consecutive stops).
+ * v2.9.28: ±20% jitter so reconnect cadence is never
+ * metronomic (a fixed 30.000s reconnect rhythm is itself an
+ * automation signal). `randomFn` injectable for tests; pass
+ * () => 0.5 for the exact ladder value.
+ */
+function nextRelistenDelayMs(consecutiveStops, randomFn) {
 	const n = Number.isFinite(consecutiveStops) && consecutiveStops > 0 ? Math.floor(consecutiveStops) : 0;
-	return RELISTEN_DELAYS_MS[Math.min(n, RELISTEN_DELAYS_MS.length - 1)];
+	const base = RELISTEN_DELAYS_MS[Math.min(n, RELISTEN_DELAYS_MS.length - 1)];
+	const rand = typeof randomFn === "function" ? randomFn : Math.random;
+	const factor = 0.8 + rand() * 0.4; // 0.8 .. 1.2
+	return Math.round(base * factor);
 }
 
 /** True when consecutive re-listens should escalate to re-login recovery. */
@@ -106,7 +121,15 @@ function createSessionRecovery(options = {}) {
 	let lastErrorClass = null;
 	let lastDelayMs = null;
 	let nextRetryAtMs = null;
-	const attemptTimestamps = []; // executed re-login times (rolling-hour cap)
+	// v2.9.28: seed the rolling-hour cap from the persisted
+	// login history so process restarts cannot reset the
+	// login budget (restart-loop churn is exactly what the
+	// cap exists to stop).
+	const attemptTimestamps = (Array.isArray(options.initialAttemptTimestamps) ? options.initialAttemptTimestamps : [])
+		.map(Number)
+		.filter(t => Number.isFinite(t) && t > 0)
+		.sort((a, b) => a - b);
+	pruneAttemptWindow(now());
 
 	function cancelTimer() {
 		if (timer !== null) {

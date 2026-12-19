@@ -507,6 +507,9 @@ function createHttpClient(session, deps = {}) {
 				if (!hasHeader(headers, "user-agent")) {
 					headers["User-Agent"] = (session && session.options && session.options.userAgent) || "Mozilla/5.0";
 				}
+				// v2.9.28: one consistent en-US language profile
+				// (zkFingerprint) on every Facebook request.
+				if (!hasHeader(headers, "accept-language")) headers["Accept-Language"] = "en-US,en;q=0.9";
 				if (!hasHeader(headers, "connection")) headers.Connection = "keep-alive";
 				if (!hasHeader(headers, "accept-encoding")) headers["Accept-Encoding"] = "gzip, deflate";
 				if (session && session.region && !hasHeader(headers, "x-msgr-region")) {

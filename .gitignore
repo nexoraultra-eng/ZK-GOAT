@@ -25,3 +25,6 @@ scripts/events/tmp/*
 scripts/events/data/leaveAttachment
 scripts/events/data/welcomeAttachment
 !scripts/events/tmp/.gitkeep
+# ZK Bot session files (contain live cookies — never commit)
+account.session.json
+database/zk-session-backups/

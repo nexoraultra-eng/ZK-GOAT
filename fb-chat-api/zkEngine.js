@@ -71,6 +71,16 @@ const zkErrors = require("./src/zkErrors");
 const zkForensics = require("./src/zkForensics");
 const { getTextEffectId, resolveEffectInfo, getEffectInfo } = require("./src/zkTextEffects");
 const { scrubString } = require("../logger/zkSanitize.js");
+// v2.9.28 anti-suspension: one canonical desktop fingerprint +
+// human-like send pacing at the single send choke point.
+let zkFingerprint = null;
+let zkSendPacing = null;
+let zkAntiSuspend = null;
+try { zkFingerprint = require("../bot/login/zkFingerprint.js"); } catch (_) { zkFingerprint = null; }
+try { zkSendPacing = require("../bot/login/zkSendPacing.js"); } catch (_) { zkSendPacing = null; }
+try { zkAntiSuspend = require("../bot/login/zkAntiSuspend.js"); } catch (_) { zkAntiSuspend = null; }
+const ZK_CANONICAL_UA = zkFingerprint ? zkFingerprint.ZK_USER_AGENT
+	: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 // v2.9.7: avatar effects removed. Text effects map to the
 // verified fca-nx power-up ids (LOVE=1, GIFT_WRAP=2,
@@ -237,8 +247,13 @@ function mapNxOptions(options, env = process.env) {
 	for (const key of ["online", "selfListen", "selfListenEvent", "listenEvents", "listenTyping", "updatePresence", "forceLogin", "autoMarkRead"]) {
 		if (typeof src[key] === "boolean") out[key] = src[key];
 	}
-	if (typeof src.userAgent === "string" && src.userAgent) out.userAgent = src.userAgent;
 	if (typeof src.proxy === "string" && src.proxy) out.proxy = src.proxy;
+	// v2.9.28: ONE consistent desktop User-Agent on every
+	// engine path (zkFingerprint). A divergent config UA (the
+	// old Android string) is replaced, never rotated — a
+	// session whose UA changes between requests reads as
+	// automation to Facebook.
+	out.userAgent = ZK_CANONICAL_UA;
 	// ZK recovery (bot/login/zkRecovery.js) owns re-login backoff;
 	// fca-nx internal reconnect would double-drive recovery.
 	out.autoReconnect = env && env.ZK_FCA_AUTO_RECONNECT === "1" ? Boolean(src.autoReconnect) : false;
@@ -256,7 +271,9 @@ function mapZkOptions(options, env = process.env) {
 	]) {
 		if (typeof src[key] === "boolean") out[key] = src[key];
 	}
-	if (typeof src.userAgent === "string" && src.userAgent) out.userAgent = src.userAgent;
+	// v2.9.28: same canonical desktop UA as the nx path (see
+	// mapNxOptions) — engine flips must not change fingerprint.
+	out.userAgent = ZK_CANONICAL_UA;
 	if (typeof src.proxy === "string" && src.proxy) out.proxy = src.proxy;
 	if (typeof src.logLevel === "string" && src.logLevel) out.logLevel = src.logLevel;
 	if (src.pageID != null && String(src.pageID) !== "") out.pageID = String(src.pageID);
@@ -355,6 +372,22 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	const rawSetOptions = typeof api.setOptions === "function" ? api.setOptions : null;
 	const rawTyping = typeof api.sendTypingIndicator === "function" ? api.sendTypingIndicator : null;
 	const rawGetCurrentUserID = typeof api.getCurrentUserID === "function" ? api.getCurrentUserID : null;
+
+	// v2.9.28 send pacing: created lazily on first send so the
+	// bot config (antiSuspend.sendPacing) is loaded by then.
+	// deps.sendPacer injects a pacer for tests.
+	let sendPacer = deps.sendPacer || null;
+	function getSendPacer() {
+		if (sendPacer) return sendPacer;
+		if (!zkSendPacing) return null;
+		try {
+			sendPacer = zkSendPacing.createSendPacer({ config: global.GoatBot && global.GoatBot.config });
+		} catch (_) {
+			sendPacer = null;
+		}
+		return sendPacer;
+	}
+	api.__zkSendPacer = getSendPacer;
 
 	const state = {
 		activeCallback: null,
@@ -762,6 +795,26 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				return fresh;
 			};
 		}
+		// v2.9.28 anti-suspension send pacing: shape bursts
+		// (≥800ms between sends per thread, ~20 sends/minute
+		// globally, queueing) while a lone reply still goes
+		// immediately. For slow commands, show the typing
+		// indicator first so the wait reads as a human
+		// composing, not a bot bursting. Typing is best-effort
+		// and never blocks or breaks the send.
+		try {
+			const commandName = zkAntiSuspend && typeof zkAntiSuspend.currentCommand === "function"
+				? zkAntiSuspend.currentCommand()
+				: null;
+			if (commandName && zkAntiSuspend.isSlowCommand(commandName) && rawTyping && threadID) {
+				const p = rawTyping.call(api, threadID, true, { duration: 3000, autoStop: false }, () => {});
+				if (p && typeof p.catch === "function") p.catch(() => {});
+			}
+		} catch (_) { /* typing must never break a send */ }
+		try {
+			const pacer = getSendPacer();
+			if (pacer) await pacer.acquire(threadID);
+		} catch (_) { /* pacing must never break a send */ }
 		try {
 			return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta);
 		} finally {
@@ -1575,6 +1628,7 @@ module.exports = {
 	normalizeGetAppState,
 	mapNxOptions,
 	mapZkOptions,
+	ZK_CANONICAL_UA,
 	resolveNxEffect,
 	NX_WIRE_IDS,
 	resolveZkEffectId,

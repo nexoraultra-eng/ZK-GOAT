@@ -40,7 +40,7 @@ const headers = {
 	"sec-fetch-site": "none",
 	"sec-fetch-user": "?1",
 	"upgrade-insecure-requests": "1",
-	"user-agent": "Mozilla/5.0 (Linux; Android 12; M2102J20SG) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.0.0 Mobile Safari/537.36"
+	"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 };
 
 async function checkAndSaveCookies(jar, headers, request) {

@@ -7,7 +7,7 @@
  * mid-run (login_blocked, checkpoint on the credential path)
  * after several deploys/logins in one evening from a datacenter
  * IP. These tests pin the gentler policy: slower auth backoff,
- * a 4-logins/hour cap, a 6h credential pause on checkpoint,
+ * a 2-logins/hour cap (v2.9.28), a 6h credential pause on checkpoint,
  * atomic session persistence with backup preference, honest
  * /uptime session states, and human-like reply jitter.
  * No real Facebook connection; no real credentials.
@@ -69,11 +69,16 @@ test("network failures keep the faster 1m/3m/10m ladder", async () => {
 	r = recovery.reportSessionDead("network");
 	assert.deepEqual([r.delayMs, r.attempt], [180000, 2]);
 	await ft.timers[1].fn();
+	// v2.9.28: the 2/hour login cap now binds first — two
+	// logins already executed this hour, so the 10m ladder
+	// step is deferred until the oldest attempt ages out.
 	r = recovery.reportSessionDead("network");
-	assert.deepEqual([r.delayMs, r.attempt], [600000, 3]);
+	assert.equal(r.attempt, 3);
+	assert.ok(r.delayMs > 600000 && r.delayMs <= 3600000, `hourly cap defers 3rd network login (${r.delayMs}ms)`);
 	await ft.timers[2].fn();
 	r = recovery.reportSessionDead("network");
-	assert.deepEqual([r.delayMs, r.attempt], [600000, 4], "10m cap holds");
+	assert.equal(r.attempt, 4);
+	assert.ok(r.delayMs > 600000 && r.delayMs <= 3600000, `hourly cap still defers (${r.delayMs}ms)`);
 });
 
 test("auth and network backoff counters are independent", async () => {
@@ -87,13 +92,17 @@ test("auth and network backoff counters are independent", async () => {
 	assert.deepEqual([r.delayMs, r.attempt], [60000, 1], "network starts at its own first step");
 	await ft.timers[1].fn();
 	r = recovery.reportSessionDead("auth");
-	assert.deepEqual([r.delayMs, r.attempt], [900000, 2], "auth resumes at its second step");
+	// Auth ladder resumes at its second step (attempt 2), but
+	// the v2.9.28 2/hour cap defers execution: one auth + one
+	// network login already ran this hour.
+	assert.equal(r.attempt, 2, "auth counter resumes at its second step");
+	assert.ok(r.delayMs > 900000 && r.delayMs <= 3600000, `hourly cap defers (${r.delayMs}ms)`);
 	const state = recovery.getState();
 	assert.equal(state.authAttempt, 2);
 	assert.equal(state.networkAttempt, 1);
 });
 
-test("at most 4 re-logins per rolling hour; the 5th is deferred", async () => {
+test("at most 2 re-logins per rolling hour; the 3rd is deferred", async () => {
 	const ft = fakeTimers();
 	const logs = [];
 	let t = 1000000;
@@ -104,18 +113,18 @@ test("at most 4 re-logins per rolling hour; the 5th is deferred", async () => {
 		...ft
 	});
 
-	// Four network attempts executed at t.
-	for (let i = 0; i < 4; i++) {
+	// Two network attempts executed at t (v2.9.28 cap).
+	for (let i = 0; i < 2; i++) {
 		recovery.reportSessionDead("network");
 		await ft.timers[ft.timers.length - 1].fn();
 	}
-	assert.equal(recovery.getState().attemptsInWindow, 4);
+	assert.equal(recovery.getState().attemptsInWindow, 2);
 
-	// 5th: ladder says 10m, but the cap pushes execution to t+60m.
+	// 3rd: ladder says 10m, but the cap pushes execution to t+60m.
 	const r = recovery.reportSessionDead("network");
 	assert.equal(r.delayMs, 3600000, "deferred until the oldest attempt leaves the window");
 	assert.equal(r.nextRetryAt, t + 3600000);
-	assert.ok(logs.some(l => l.includes("Login-attempt cap reached (4/hour)")));
+	assert.ok(logs.some(l => l.includes("Login-attempt cap reached (2/hour)")));
 	assert.equal(recovery.getState().nextRetryAt, t + 3600000);
 
 	// After the window slides past, the ladder delay applies again.
@@ -266,6 +275,7 @@ test("persistAppState writes account.txt + latest.json atomically, filtered", ()
 	const result = zkSessionStore.persistAppState({
 		accountFile,
 		backupFile,
+		sessionFile: path.join(dir, "account.session.json"),
 		appState: [...FAKE_APPSTATE, { key: "unwanted", value: "x" }],
 		filterFn: (items) => items.filter(i => ["c_user", "xs", "datr"].includes(i.key))
 	});
@@ -287,6 +297,7 @@ test("persistAppState refuses a structurally invalid appstate", () => {
 	const result = zkSessionStore.persistAppState({
 		accountFile: path.join(dir, "account.txt"),
 		backupFile: path.join(dir, "latest.json"),
+		sessionFile: path.join(dir, "account.session.json"),
 		appState: [{ key: "c_user", value: "1000" }] // no xs
 	});
 	assert.deepEqual([result.accountWritten, result.backupWritten], [false, false]);
@@ -307,7 +318,7 @@ test("chooseAppStateSource prefers the newer valid backup", () => {
 	const backupFile = path.join(dir, "latest.json");
 	writeWithMtime(accountFile, JSON.stringify(FAKE_APPSTATE), 1000000);
 	writeWithMtime(backupFile, JSON.stringify(FAKE_APPSTATE), 2000000);
-	const choice = zkSessionStore.chooseAppStateSource({ accountFile, backupFile });
+	const choice = zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") });
 	assert.equal(choice.source, "backup");
 	assert.ok(zkSessionStore.isStructurallyValidAppState(choice.appState));
 	assert.ok(!choice.reason.includes("fake-xs-value"), "reason never carries cookie values");
@@ -320,7 +331,7 @@ test("chooseAppStateSource keeps account.txt when it is newer", () => {
 	const backupFile = path.join(dir, "latest.json");
 	writeWithMtime(backupFile, JSON.stringify(FAKE_APPSTATE), 1000000);
 	writeWithMtime(accountFile, JSON.stringify(FAKE_APPSTATE), 2000000);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "account");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "account");
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -331,13 +342,13 @@ test("chooseAppStateSource falls back to backup when account.txt is invalid or e
 	writeWithMtime(backupFile, JSON.stringify(FAKE_APPSTATE), 1000000);
 
 	writeWithMtime(accountFile, "[broken json", 3000000);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "backup", "invalid account loses even when newer");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "backup", "invalid account loses even when newer");
 
 	writeWithMtime(accountFile, "", 3000000);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "backup", "empty account loses");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "backup", "empty account loses");
 
 	fs.rmSync(accountFile);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "backup", "missing account loses");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "backup", "missing account loses");
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -348,10 +359,10 @@ test("chooseAppStateSource never overrides operator formats (token/credentials)"
 	writeWithMtime(backupFile, JSON.stringify(FAKE_APPSTATE), 9000000);
 
 	writeWithMtime(accountFile, "EAAAAfake-token-value", 1000000);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "account", "token format wins");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "account", "token format wins");
 
 	writeWithMtime(accountFile, "bot@example.com\nfake-password", 1000000);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "account", "credential lines win");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "account", "credential lines win");
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -361,11 +372,11 @@ test("chooseAppStateSource: cookie-string account vs newer backup; none when bot
 	const backupFile = path.join(dir, "latest.json");
 	writeWithMtime(accountFile, "c_user=1000; xs=fake-xs-value; datr=fake-datr-value", 1000000);
 	writeWithMtime(backupFile, JSON.stringify(FAKE_APPSTATE), 2000000);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "backup");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "backup");
 
 	fs.rmSync(accountFile);
 	fs.rmSync(backupFile);
-	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile }).source, "none");
+	assert.equal(zkSessionStore.chooseAppStateSource({ accountFile, backupFile, sessionFile: path.join(dir, "account.session.json") }).source, "none");
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 

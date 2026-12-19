@@ -155,7 +155,7 @@ test("nx login success: appstate normalised, options mapped, api adapted", async
 	assert.equal(calls.nxOptions.listenEvents, true);
 	assert.equal(calls.nxOptions.autoReconnect, false, "zkRecovery owns reconnect");
 	assert.equal(calls.nxOptions.emitReady, true);
-	assert.equal(calls.nxOptions.userAgent, "UA/1");
+	assert.equal(calls.nxOptions.userAgent, require(path.join(FORK, "bot/login/zkFingerprint.js")).ZK_USER_AGENT, "v2.9.28: canonical desktop UA forced, config UA replaced");
 	assert.ok(!("logLevel" in calls.nxOptions), "fca-nx rejects unknown options");
 	assert.equal(api.zkEngine, "nx");
 	assert.equal(api.getCurrentUserID(), "100000000000001");

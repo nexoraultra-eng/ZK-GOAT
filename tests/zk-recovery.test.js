@@ -231,9 +231,9 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	assert.equal(recovery.getState().attempt, 0);
 	assert.equal(timers[timers.length - 1].cleared, true, "pending timer cancelled on healthy");
 	r = recovery.reportSessionDead("auth");
-	// Backoff counter reset (attempt 1), but the v2.4.0 hourly
-	// cap still defers: 4 logins already executed within the
-	// rolling hour, so the next runs ~60m out, not at 5m.
+	// Backoff counter reset (attempt 1), but the hourly cap
+	// (v2.9.28: 2/hour) still defers: logins already executed
+	// within the rolling hour, so the next runs ~60m out.
 	assert.equal(r.attempt, 1, "backoff counter reset after healthy listen");
 	assert.ok(r.delayMs > 300000 && r.delayMs <= 3600000, `hourly cap defers post-recovery retry (${r.delayMs}ms)`);
 });

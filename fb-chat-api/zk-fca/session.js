@@ -13,6 +13,9 @@
  * a value; keyNames() exposes names only.
  */
 
+// Canonical fingerprint: bot/login/zkFingerprint.js owns the
+// one desktop UA for the whole bot (v2.9.28). This copy exists
+// so ZK FCA stays standalone; tests assert the strings match.
 const DEFAULT_USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";

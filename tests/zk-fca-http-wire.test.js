@@ -98,7 +98,7 @@ test("wire shape: legacy headers, no sec-fetch-mode, full cookie jar", async () 
 		assert.equal(h["accept-encoding"], "gzip, deflate");
 		assert.equal(h["user-agent"], UA);
 		assert.equal(h.accept, undefined, "legacy sends no Accept");
-		assert.equal(h["accept-language"], undefined, "legacy sends no Accept-Language");
+		assert.equal(h["accept-language"], "en-US,en;q=0.9", "v2.9.28: consistent en-US fingerprint header");
 		assert.ok(h.cookie.includes("c_user=61590000000000"));
 		assert.ok(h.cookie.includes("xs=44%3Aabcdef"), "xs sent verbatim, not re-encoded");
 		assert.ok(!h.cookie.includes("dbln="));

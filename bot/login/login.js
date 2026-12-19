@@ -51,6 +51,7 @@ const { createSessionRecovery, nextRelistenDelayMs, shouldEscalateRelisten, MAX_
 const { createCredentialFallback, hasCredentials } = require("./zkCredentialFallback.js");
 const { createSessionStatusTracker } = require("./zkSessionStatus.js");
 const zkSessionStore = require("./zkSessionStore.js");
+const zkFingerprint = require("./zkFingerprint.js");
 const { effectiveMqttRestartMs } = require("./zkAntiSuspend.js");
 const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
@@ -319,6 +320,9 @@ function setSessionOnline() {
  * checkpoint/recovery status with the next retry time.
  */
 function setSessionDeadStatus(errorClass) {
+	// v2.9.28: a dead session must not be persisted over the
+	// last warm one.
+	stopSessionPersister();
 	const scheduled = getSessionRecovery().reportSessionDead(errorClass);
 	zkSessionStatus.setSessionDead(errorClass, {
 		nextRetryAtMs: scheduled.nextRetryAt,
@@ -387,7 +391,10 @@ let dashBoardIsRunning = false;
 
 
 async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { } }, facebookAccount) {
-	const { password, userAgent, proxy } = facebookAccount;
+	const { password, proxy } = facebookAccount;
+	// v2.9.28: credential login carries the same canonical
+	// desktop fingerprint as every other path (zkFingerprint).
+	const userAgent = zkFingerprint.ZK_USER_AGENT;
 	// ZK Bot v2.3.4: Facebook accepts an email OR a phone number as
 	// the login identifier — pass it through unchanged (outer trim
 	// only) and log only its type, never the value.
@@ -597,14 +604,18 @@ async function getAppStateToLogin(loginWithEmail) {
 	// cookie. Token/credential/Netscape account.txt formats and
 	// FB_COOKIE env writes always stay authoritative (see
 	// zkSessionStore.chooseAppStateSource).
+	// v2.9.28: account.session.json (the warm session refreshed
+	// via Set-Cookie during the previous run) is preferred the
+	// same way when it is valid and newer than account.txt —
+	// boot reuses a warm session instead of a cold login.
 	const sourceChoice = zkSessionStore.chooseAppStateSource({ accountFile: dirAccount });
-	if (sourceChoice.source === "backup" && sourceChoice.appState) {
-		log.info("LOGIN FACEBOOK", `Session source: backup (${sourceChoice.reason}) — reusing the freshest saved session (values not logged). (ZK Bot)`);
+	if ((sourceChoice.source === "backup" || sourceChoice.source === "session") && sourceChoice.appState) {
+		log.info("LOGIN FACEBOOK", `Session source: ${sourceChoice.source} (${sourceChoice.reason}) — reusing the freshest saved session (values not logged). (ZK Bot)`);
 		const backupKeys = sourceChoice.appState.map(i => i.key).filter(Boolean);
 		log.info("LOGIN FACEBOOK", `Cookie keys present: ${backupKeys.join(", ") || "(none)"} (values not logged).`);
 		let backupPreCheck = { status: "unknown", detail: "pre-check skipped" };
 		try {
-			backupPreCheck = await checkLiveCookie(sourceChoice.appState.map(i => i.key + "=" + i.value).join("; "), facebookAccount.userAgent);
+			backupPreCheck = await checkLiveCookie(sourceChoice.appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
 		} catch (_) { /* pre-check must never block login */ }
 		log.info("LOGIN FACEBOOK", `Cookie pre-check: ${backupPreCheck.status} — ${backupPreCheck.detail}. Attempting real Facebook login anyway.`);
 		return sourceChoice.appState;
@@ -712,7 +723,7 @@ async function getAppStateToLogin(loginWithEmail) {
 			log.info("LOGIN FACEBOOK", `Cookie keys present: ${cookieKeys.join(", ") || "(none)"} (values not logged).`);
 			let preCheck = { status: "unknown", detail: "pre-check skipped" };
 			try {
-				preCheck = await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), facebookAccount.userAgent);
+				preCheck = await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
 			} catch (_) { /* pre-check must never block login */ }
 			log.info("LOGIN FACEBOOK", `Cookie pre-check: ${preCheck.status} — ${preCheck.detail}. Attempting real Facebook login anyway.`);
 			if (preCheck.status === "checkpoint")
@@ -899,16 +910,67 @@ async function ensureDashboardOrStatusServer(apiForDashboard) {
 // stopped and the full login flow re-runs with the current (refreshed)
 // fbstate from account.txt. v2.4.0 gentle policy: auth/checkpoint
 // backoff 5m -> 15m -> 30m -> 60m, network 1m -> 3m -> 10m, at most
-// 4 re-logins per rolling hour — login churn itself trips Facebook
-// checkpoints. A healthy MQTT listen resets the backoff. One
-// controller for the whole process so backoff state survives
-// startBot() re-entry.
+// 2 re-logins per rolling hour (v2.9.28, tightened from 4) — login
+// churn itself trips Facebook checkpoints. A healthy MQTT listen
+// resets the backoff. One controller for the whole process so
+// backoff state survives startBot() re-entry.
 let sessionRecovery = null;
+let pendingLoginKind = null; // v2.9.28: kind for the next recorded login
+
+// v2.9.28 warm-session persister: while the listener is
+// healthy, periodically persist the live cookie set whenever
+// Facebook rotated it via Set-Cookie (xs/fr refresh). A
+// restart then reuses this warm session (account.session.json)
+// instead of cold-logging-in from the exported cookie —
+// fewer full logins, fewer checkpoint triggers. Change-only
+// (one-way fingerprint compare), ±20% jitter, skipped unless
+// the session is verified online; values are never logged.
+let sessionPersisterTimer = null;
+let lastPersistedSessionFingerprint = null;
+const SESSION_PERSIST_INTERVAL_MS = 30 * 60 * 1000;
+function scheduleSessionPersist(api) {
+	if (sessionPersisterTimer) return;
+	const jitter = 0.8 + Math.random() * 0.4;
+	sessionPersisterTimer = setTimeout(() => {
+		sessionPersisterTimer = null;
+		try {
+			const status = zkSessionStatus.getStatus();
+			if (status && status.sessionState === "live" && api && typeof api.getAppState === "function") {
+				const appState = filterKeysAppState(api.getAppState() || []);
+				const fingerprint = zkCheckpointQuiet.appStateFingerprint(appState);
+				if (fingerprint && fingerprint !== lastPersistedSessionFingerprint) {
+					const result = persistFbstate(appState);
+					if (result.sessionWritten || result.accountWritten) {
+						lastPersistedSessionFingerprint = fingerprint;
+						log.info("LOGIN FACEBOOK", "[ZK Session] Warm session refreshed (cookie set changed) — persisted to account.session.json for restart reuse. (ZK Bot)");
+					}
+				}
+			}
+		} catch (_) { /* persistence must never disturb the session */ }
+		scheduleSessionPersist(api);
+	}, Math.round(SESSION_PERSIST_INTERVAL_MS * jitter));
+	if (sessionPersisterTimer && typeof sessionPersisterTimer.unref === "function")
+		sessionPersisterTimer.unref();
+}
+function stopSessionPersister() {
+	if (sessionPersisterTimer) {
+		clearTimeout(sessionPersisterTimer);
+		sessionPersisterTimer = null;
+	}
+}
 function getSessionRecovery() {
 	if (!sessionRecovery) {
+		// v2.9.28: seed the hourly cap from persisted login
+		// history so restarts cannot reset the login budget.
+		let initialAttemptTimestamps = [];
+		try {
+			initialAttemptTimestamps = zkSessionStore.getLoginHistory().map(entry => entry.at);
+		} catch (_) { initialAttemptTimestamps = []; }
 		sessionRecovery = createSessionRecovery({
+			initialAttemptTimestamps,
 			log: (line) => log.warn("ZK RECOVERY", line.replace(/^\[ZK Recovery\] /, "")),
 			relogin: async () => {
+				pendingLoginKind = "relogin";
 				clearInterval(global.intervalRestartListenMqtt);
 				await stopListening();
 				// ZK Bot v2.3.2: a recovery re-login starts a fresh
@@ -1121,6 +1183,20 @@ async function startBot(loginWithEmail) {
 		}
 	}
 	// ——————————————————— LOGIN ———————————————————— //
+	// v2.9.28 login-frequency guard: record this full login in
+	// the persisted history (account.session.json) and log the
+	// 24h count, so login churn is visible and the recovery
+	// hourly cap (2/hour) survives restarts. Session reuse is
+	// the norm — a boot that reuses the warm session still
+	// performs one login handshake, counted here.
+	(function recordLoginAttemptForBoot() {
+		try {
+			const kind = pendingLoginKind || (loginWithEmail ? "credential" : "boot");
+			pendingLoginKind = null;
+			const rec = zkSessionStore.recordLoginAttempt({ kind });
+			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last hour: ${rec.lastHour} (cap 2/hour). Session reuse keeps this number low. (ZK Bot)`);
+		} catch (_) { /* counting must never block login */ }
+	})();
 	(function loginBot(appState) {
 		global.GoatBot.commands = new Map();
 		global.GoatBot.eventCommands = new Map();
@@ -1575,6 +1651,9 @@ async function startBot(loginWithEmail) {
 				if (event?.type === "zk_listen_healthy") {
 					getSessionRecovery().reportHealthy();
 					getCredentialFallback().reportHealthy();
+					// v2.9.28: keep the warm session persisted
+					// while healthy (Set-Cookie refresh capture).
+					scheduleSessionPersist(api);
 					isSendNotiErrorMessage = false;
 					return;
 				}

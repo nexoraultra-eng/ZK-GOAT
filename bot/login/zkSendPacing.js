@@ -1,0 +1,150 @@
+"use strict";
+
+/**
+ * ZK Bot — human-like send pacing (by ZK Zihad).
+ *
+ * v2.9.28 anti-suspension hardening. A human does not send 30
+ * messages in one second across ten chats; burst sending is
+ * one of the behaviours Facebook's anti-spam systems score.
+ * This pacer sits in front of the engine's sendMessage (the
+ * single choke point in fb-chat-api/zkEngine.js) and shapes
+ * bursts without slowing normal use:
+ *
+ *   - per thread: sends are serialized with at least
+ *     perThreadMinMs (default 800ms) between send starts;
+ *   - globally: a token bucket allows perMinute sends
+ *     (default 20) with a small burst capacity (default 5),
+ *     refilling continuously — excess sends queue instead of
+ *     firing;
+ *   - a lone send (the normal case: one command, one reply)
+ *     always proceeds immediately: tokens are available and
+ *     the thread is idle, so fast commands stay fast. Pacing
+ *     only ever delays bursts.
+ *
+ * The queue is FIFO per thread; different threads only
+ * contend on the global bucket. acquire() never rejects —
+ * pacing must not break a reply, it only orders it.
+ *
+ * Config: config.antiSuspend.sendPacing =
+ *   { enabled, perThreadMs, perMinute, burst }
+ * Clock and timers are injectable for tests.
+ */
+
+const DEFAULT_PER_THREAD_MS = 800;
+const DEFAULT_PER_MINUTE = 20;
+const DEFAULT_BURST = 5;
+
+function pacingConfig(config) {
+	const anti = config && typeof config === "object" && config.antiSuspend && typeof config.antiSuspend === "object"
+		? config.antiSuspend
+		: {};
+	const sp = anti.sendPacing && typeof anti.sendPacing === "object" ? anti.sendPacing : {};
+	const perThreadMs = Number(sp.perThreadMs);
+	const perMinute = Number(sp.perMinute);
+	const burst = Number(sp.burst);
+	return {
+		enabled: sp.enabled !== false,
+		perThreadMs: Number.isFinite(perThreadMs) && perThreadMs >= 0 ? perThreadMs : DEFAULT_PER_THREAD_MS,
+		perMinute: Number.isFinite(perMinute) && perMinute > 0 ? perMinute : DEFAULT_PER_MINUTE,
+		burst: Number.isFinite(burst) && burst >= 1 ? Math.floor(burst) : DEFAULT_BURST
+	};
+}
+
+function createSendPacer(options = {}) {
+	const cfg = pacingConfig(options.config);
+	const perThreadMs = Number.isFinite(options.perThreadMs) ? options.perThreadMs : cfg.perThreadMs;
+	const perMinute = Number.isFinite(options.perMinute) && options.perMinute > 0 ? options.perMinute : cfg.perMinute;
+	const burst = Number.isFinite(options.burst) && options.burst >= 1 ? Math.floor(options.burst) : cfg.burst;
+	const enabled = options.enabled !== undefined ? Boolean(options.enabled) : cfg.enabled;
+	const now = typeof options.now === "function" ? options.now : Date.now;
+	const setTimeoutFn = options.setTimeoutFn || setTimeout;
+
+	const refillPerMs = perMinute / 60000;
+	let tokens = burst;
+	let lastRefillAt = now();
+	const threadChains = new Map(); // threadID -> tail promise
+	const threadLastStartAt = new Map(); // threadID -> last send-start ms
+
+	function refill() {
+		const t = now();
+		const elapsed = t - lastRefillAt;
+		if (elapsed > 0) {
+			tokens = Math.min(burst, tokens + elapsed * refillPerMs);
+			lastRefillAt = t;
+		}
+	}
+
+	function wait(ms) {
+		if (!(ms > 0)) return Promise.resolve();
+		return new Promise((resolve) => {
+			const timer = setTimeoutFn(resolve, ms);
+			if (timer && typeof timer.unref === "function") timer.unref();
+		});
+	}
+
+	/**
+	 * Wait until one global token is available, then consume it.
+	 * Concurrent waiters are serialized through a promise chain
+	 * so tokens are handed out in arrival order.
+	 */
+	let tokenChain = Promise.resolve();
+	function takeToken() {
+		const take = tokenChain.then(async () => {
+			for (;;) {
+				refill();
+				if (tokens >= 1) {
+					tokens -= 1;
+					return;
+				}
+				const deficitMs = Math.ceil((1 - tokens) / refillPerMs);
+				await wait(Math.max(1, deficitMs));
+			}
+		});
+		// Keep the chain alive even if a waiter somehow fails.
+		tokenChain = take.catch(() => {});
+		return take;
+	}
+
+	/**
+	 * Acquire permission to start one send to `threadID`.
+	 * Resolves when the send may start. Never rejects.
+	 */
+	function acquire(threadID) {
+		if (!enabled) return Promise.resolve();
+		const key = String(threadID || "");
+		const previous = threadChains.get(key) || Promise.resolve();
+		const turn = previous.then(async () => {
+			const lastStart = threadLastStartAt.get(key) || 0;
+			const gapWait = lastStart + perThreadMs - now();
+			if (gapWait > 0) await wait(gapWait);
+			await takeToken();
+			threadLastStartAt.set(key, now());
+		});
+		// The stored tail never rejects, so one failed turn
+		// cannot wedge the thread queue.
+		threadChains.set(key, turn.catch(() => {}));
+		return turn.catch(() => {});
+	}
+
+	function getState() {
+		refill();
+		return {
+			enabled,
+			perThreadMs,
+			perMinute,
+			burst,
+			tokens: Math.floor(tokens * 100) / 100,
+			threadsTracked: threadChains.size
+		};
+	}
+
+	return { acquire, getState };
+}
+
+module.exports = {
+	createSendPacer,
+	pacingConfig,
+	DEFAULT_PER_THREAD_MS,
+	DEFAULT_PER_MINUTE,
+	DEFAULT_BURST
+};
