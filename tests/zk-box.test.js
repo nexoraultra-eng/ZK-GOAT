@@ -184,18 +184,22 @@ test("help: list covers every real command file name", async () => {
   assert.match(text, new RegExp(`╰─ Total: ${commands.size} commands$`));
 });
 
-test("help: command details use the tree box", async () => {
+test("help: command details use the emoji box", async () => {
   const help = loadHelp(fakeHelpCommands(), new Map([["p", "ping"]]));
   const text = await runHelp(help, ["ping"], 0);
-  assert.match(text, /^┌───── NAME ⬤\n│ ping/);
-  assert.match(text, /├───── INFO ⬡/);
-  assert.match(text, /│ Description: ping description/);
-  assert.match(text, /│ Role: 0 \(All users\)/);
-  assert.match(text, /│ Author: ZK Zihad/);
-  assert.match(text, /├───── USAGE ⬡\n│ _ping — usage\n└──────────⬤/);
+  assert.equal(text, [
+    "╭─「 ping 」",
+    "│ 📌 Name: ping",
+    "│ 📝 About: ping description",
+    "│ 🔤 Aliases: —",
+    "│ ✍️ Usage: _ping — usage",
+    "│ 👤 Role: Everyone",
+    "│ ⏱️ Cooldown: 3s",
+    "╰─ Category: info"
+  ].join("\n"));
 
   const viaAlias = await runHelp(help, ["p"], 0);
-  assert.match(viaAlias, /│ ping/);
+  assert.match(viaAlias, /│ 📌 Name: ping/);
 
   const missing = await runHelp(help, ["zzz"], 0);
   assert.match(missing, /❌ Command "zzz" not found\./);

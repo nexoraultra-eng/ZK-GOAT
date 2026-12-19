@@ -252,7 +252,7 @@ test("help: no-prefix thread list uses tree box with bare command names", async 
   // Details on a no-prefix thread show the bare command name.
   const detail = fakeMessage();
   await help.onStart({ message: detail, args: ["ping"], event: EVENT, role: 0 });
-  assert.match(replyText(detail), /│ ping — usage/);
+  assert.match(replyText(detail), /│ ✍️ Usage: ping — usage/);
   assert.doesNotMatch(replyText(detail), /_ping/);
 });
 

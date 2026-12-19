@@ -86,9 +86,9 @@ test("help list: members and admins get the identical full list", async () => {
 test("help details: role 0 can view an admin command's details", async () => {
   const help = loadHelp(fakeCommands());
   const text = await runHelp(help, ["guard"], 0);
-  assert.match(text, /^┌───── NAME ⬤\n│ guard/);
-  assert.match(text, /│ Role: 2 \(Bot admins\)/);
-  assert.match(text, /│ Description: guard description/);
+  assert.match(text, /^╭─「 guard 」\n│ 📌 Name: guard/);
+  assert.match(text, /│ 👤 Role: Bot admin/);
+  assert.match(text, /│ 📝 About: guard description/);
 });
 
 function loadRealCommands() {

@@ -68,10 +68,50 @@ function formatCategoryRows(names, columnWidth = computeColumnWidth(names)) {
 	return rows;
 }
 
+const ROLE_LABELS = ["Everyone", "Group admin", "Bot admin"];
+
+function roleLabel(role) {
+	return ROLE_LABELS[role] || `Role ${role}`;
+}
+
+// _help <command> details: one simple emoji line per field
+// (v2.9.55, ZK Zihad's ask). Empty fields are omitted;
+// aliases show "—" when the command has none. The full
+// two-column list above stays compact and emoji-free.
+function formatCommandDetails(cfg, prefix) {
+	const rawDescription = typeof cfg.description === "string"
+		? cfg.description
+		: (cfg.description?.en || "");
+	const description = rawDescription.replace(/\s*\n\s*/g, " ").trim();
+
+	let guide = cfg.guide?.en || cfg.guide || "";
+	if (typeof guide === "object") guide = guide.en || "";
+	guide = String(guide).replace(/\{pn\}/g, `${prefix}${cfg.name}`);
+	const usageLines = guide.split("\n").map(line => line.trim()).filter(Boolean);
+
+	const lines = [
+		`╭─「 ${cfg.name} 」`,
+		`│ 📌 Name: ${cfg.name}`
+	];
+	if (description)
+		lines.push(`│ 📝 About: ${description}`);
+	lines.push(`│ 🔤 Aliases: ${cfg.aliases?.length ? cfg.aliases.join(", ") : "—"}`);
+	if (usageLines.length === 1)
+		lines.push(`│ ✍️ Usage: ${usageLines[0]}`);
+	else if (usageLines.length > 1)
+		lines.push("│ ✍️ Usage:", ...usageLines.map(line => `│ ${line}`));
+	lines.push(
+		`│ 👤 Role: ${roleLabel(cfg.role)}`,
+		`│ ⏱️ Cooldown: ${cfg.countDown || 1}s`,
+		`╰─ Category: ${cfg.category || "other"}`
+	);
+	return lines.join("\n");
+}
+
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.4",
+		version: "2.5",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -127,33 +167,8 @@ module.exports = {
 		if (!command)
 			return message.reply(`❌ Command "${commandName}" not found.\nType ${prefix}help to see all commands.`);
 
-		const cfg = command.config;
-		const roleText = ["0 (All users)", "1 (Group admins)", "2 (Bot admins)"][cfg.role] || cfg.role;
-
-		const description = typeof cfg.description === "string"
-			? cfg.description
-			: (cfg.description?.en || "No description");
-
-		let guide = cfg.guide?.en || cfg.guide || "No guide";
-		if (typeof guide === "object") guide = guide.en || "No guide";
-		guide = guide.replace(/\{pn\}/g, `${prefix}${cfg.name}`);
-
-		const msg =
-			`┌───── NAME ⬤\n` +
-			`│ ${cfg.name}\n` +
-			`├───── INFO ⬡\n` +
-			`│ Description: ${description}\n` +
-			`│ Version: ${cfg.version || "1.0"}\n` +
-			`│ Role: ${roleText}\n` +
-			`│ Cooldown: ${cfg.countDown || 1}s\n` +
-			`│ Author: ${cfg.author || "Unknown"}\n` +
-			`│ Aliases: ${cfg.aliases?.length ? cfg.aliases.join(", ") : "None"}\n` +
-			`├───── USAGE ⬡\n` +
-			`│ ${guide.split("\n").join("\n│ ")}\n` +
-			`└──────────⬤`;
-
-		return message.reply(msg);
+		return message.reply(formatCommandDetails(command.config, prefix));
 	},
 
-	_test: { formatCategoryRows, formatCategoryHeader, computeColumnWidth, MAX_HELP_LINE_WIDTH, HEADER_WIDTH }
+	_test: { formatCategoryRows, formatCategoryHeader, computeColumnWidth, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, HEADER_WIDTH }
 };

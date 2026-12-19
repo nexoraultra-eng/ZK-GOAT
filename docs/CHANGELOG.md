@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.55 — Help details: simple emoji box (2026-12-19)
+
+- **Why:** ZK Zihad at 16:10 +06: "help file details info gula emoji moto shadiye Koro simple moto" — arrange the `_help <command>` details info with emojis, simple style.
+- **Details (`scripts/cmds/help.js` config 2.5):** the old NAME/INFO/USAGE tree box is replaced by one short emoji box — `╭─「 <name> 」`, then `📌 Name`, `📝 About`, `🔤 Aliases` (`—` when none), `✍️ Usage` (single-line inline; multi-line guides get a Usage header with one line each), `👤 Role` (Everyone / Group admin / Bot admin), `⏱️ Cooldown`, closing with `╰─ Category: <category>`. Empty About/Usage fields are omitted; the Version and Author lines are dropped to keep it short. Rendering lives in `formatCommandDetails` (exported via `_test` with `roleLabel`).
+- **List unchanged:** the full two-column `_help` list keeps its compact form — centered one-line category headers, no blank lines, full list for everyone (v2.9.40) — emoji applies to details only. Unknown-command reply unchanged.
+- **Tests:** new `tests/zk-help-v2955.test.js` (exact emoji render, role labels 0/1/2 + unknown, aliases dash/join, multi-line usage, empty-field omission + category fallback, legacy string description/guide via alias, no old glyphs, list unchanged with no emoji fields or blank lines). Details expectations updated in `zk-box` and `zk-help-v2940`. Full suite green; `node --check` clean.
+- **Live test:** `!help sing` → emoji details box; `!help` → same compact list as before.
+
 ## v2.9.54 — GoatStore design v3: branch blocks (2026-12-19)
 
 - **Why:** ZK Zihad at 15:56 +06 rejected the v2.9.52 ◆ design ("Valo lage nah") and sent a reference picture of the branch design he wants, simple.
