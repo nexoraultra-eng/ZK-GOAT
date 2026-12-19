@@ -145,7 +145,7 @@ test("resolveFastCandidates: hanging resolver is aborted at its 3s cap (scaled),
   assert.ok(elapsed < 1500, `resolve settled at the per-resolver cap, took ${elapsed}ms`);
   assert.equal(record.signal?.aborted, true, "hanging instance fetch was aborted");
   assert.ok(failures.some((f) => f.source === "piped" && f.reason === "network timeout"), "piped failure is a timeout, not a 42s hang");
-  assert.ok(logs.some((l) => /resolve budget resolveBudgetMs=5000 perResolverMs=200/.test(l)), "budget line logged");
+  assert.ok(logs.some((l) => /resolve budget round=1 resolveBudgetMs=5000 perResolverMs=200/.test(l)), "budget line logged");
 });
 
 test("resolveFastCandidates: total budget aborts every hanging resolver", async () => {
@@ -169,7 +169,7 @@ test("resolveFastCandidates: total budget aborts every hanging resolver", async 
   assert.equal(candidates.length, 0);
   assert.ok(elapsed < 2000, `budget held: resolve returned in ${elapsed}ms, not 42s`);
   assert.ok(abortedResolvers >= 6, `pending resolvers counted as aborted (got ${abortedResolvers})`);
-  assert.ok(logs.some((l) => /resolve budget resolveBudgetMs=600/.test(l)), "budget line logged");
+  assert.ok(logs.some((l) => /resolve budget round=1 resolveBudgetMs=600/.test(l)), "budget line logged");
 });
 
 test("resolveFastCandidates: first candidate finishes resolve — slow resolvers aborted, yt-dlp never launches", async () => {
@@ -414,8 +414,8 @@ test("resolveSingAudio: hanging resolver aborted at 3s cap (scaled), cobalt wins
     });
     assert.equal(resolved.source, "cobalt", "fast path succeeded via cobalt inside the budget");
     assert.equal(record.signal?.aborted, true, "hanging piped resolver was aborted");
-    assert.ok(lines.some((l) => /\[ZK Sing\] resolve budget resolveBudgetMs=2000 perResolverMs=200/.test(l)), "budget line logged");
-    assert.ok(lines.some((l) => /resolve winner=cobalt .*resolveBudgetMs=2000 abortedResolvers=/.test(l)), "winner line carries budget fields");
+    assert.ok(lines.some((l) => /\[ZK Sing\] resolve budget round=1 resolveBudgetMs=2000 perResolverMs=200/.test(l)), "budget line logged");
+    assert.ok(lines.some((l) => /resolve round=1 winner=cobalt .*resolveBudgetMs=2000 abortedResolvers=/.test(l)), "winner line carries budget fields");
     resolved.stream.destroy();
   } finally {
     console.log = originalLog;

@@ -97,6 +97,187 @@ const INVIDIOUS_INSTANCES = envInstances("ZK_INVIDIOUS_INSTANCES", [
 const COBALT_INSTANCES = envInstances("ZK_COBALT_INSTANCES", [
   "https://api.cobalt.liubquanti.click"
 ]);
+// ---------- runtime instance discovery (v2.9.49) ----------
+// Live 2026-12-19 Singapore failure: every hardcoded instance
+// was down at once (Piped 500, Invidious 403, Cobalt/YouTube
+// timeouts) and the bot had nowhere else to go. Instances now
+// rotate in from the public lists, refreshed every 6h:
+//   Piped     TeamPiped documentation public-instances table
+//             (docs.piped.video says to parse it dynamically;
+//             piped.video/api/v1/instances is a frontend 404)
+//   Invidious https://api.invidious.io/instances.json
+//   Cobalt    squairdev/cobalt.directory backend list
+//             (api,frontend,protocol lines)
+// Static/env lists stay as the seed and the fallback; a failed
+// list fetch never breaks a download. EWMA health (below)
+// ranks the merged pool by recent success, so dead instances
+// sink on their own.
+const INSTANCE_LIST_TTL_MS = 6 * 60 * 60 * 1000;
+const INSTANCE_LIST_URLS = {
+  piped: process.env.ZK_PIPED_LIST_URL ||
+    "https://raw.githubusercontent.com/TeamPiped/documentation/main/content/docs/public-instances/index.md",
+  invidious: process.env.ZK_INVIDIOUS_LIST_URL ||
+    "https://api.invidious.io/instances.json?sort_by=type,health",
+  cobalt: process.env.ZK_COBALT_LIST_URL ||
+    "https://raw.githubusercontent.com/squairdev/cobalt.directory/master/backend/instances"
+};
+const INSTANCE_ENV_NAMES = {
+  piped: "ZK_PIPED_INSTANCES",
+  invidious: "ZK_INVIDIOUS_INSTANCES",
+  cobalt: "ZK_COBALT_INSTANCES"
+};
+const instanceListCache = new Map(); // source -> { at, list }
+let instanceListInflight = null;
+
+function normalizeInstanceUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "https:") return null;
+    return u.origin;
+  } catch (_) {
+    return null;
+  }
+}
+
+function parsePipedInstanceList(input) {
+  const urls = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const origin = normalizeInstanceUrl(raw);
+    if (!origin || seen.has(origin)) return;
+    let host = "";
+    try { host = new URL(origin).hostname; } catch (_) { return; }
+    if (!/piped/i.test(host)) return;
+    // The docs site and the frontend itself are not APIs.
+    if (/(^|\.)docs\.piped\.video$/i.test(host)) return;
+    if (/^(www\.)?piped\.video$/i.test(host)) return;
+    seen.add(origin);
+    urls.push(origin);
+  };
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== "object") continue;
+      push(item.api_url || item.apiUrl || item.api || item.url);
+    }
+  } else {
+    const text = String(input || "");
+    for (const match of text.matchAll(/https:\/\/[^\s|)\]<"]+/g)) push(match[0]);
+  }
+  return urls.slice(0, 24);
+}
+
+function parseInvidiousInstanceList(input) {
+  const rows = Array.isArray(input) ? input : [];
+  const scored = [];
+  for (const row of rows) {
+    const meta = Array.isArray(row) ? row[1] : row;
+    if (!meta || meta.type !== "https") continue;
+    const uri = normalizeInstanceUrl(meta.uri);
+    if (!uri) continue;
+    if (meta.monitor && meta.monitor.down) continue;
+    scored.push({
+      uri,
+      api: meta.api === true,
+      uptime: Number(meta.monitor?.uptime ?? 0)
+    });
+  }
+  // API-enabled instances first (api:false ones 403 the API),
+  // then by monitored uptime.
+  scored.sort((a, b) => (b.api - a.api) || (b.uptime - a.uptime));
+  return [...new Set(scored.map((s) => s.uri))].slice(0, 16);
+}
+
+function parseCobaltInstanceList(input) {
+  const urls = [];
+  const seen = new Set();
+  const push = (api, protocol) => {
+    const host = String(api || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (!host || /[\s,]/.test(host)) return;
+    if (protocol && String(protocol).trim().toLowerCase() !== "https") return;
+    const origin = normalizeInstanceUrl(`https://${host}`);
+    if (!origin || seen.has(origin)) return;
+    seen.add(origin);
+    urls.push(origin);
+  };
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== "object") continue;
+      push(item.api || item.url, item.protocol || "https");
+    }
+  } else {
+    for (const line of String(input || "").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const parts = trimmed.split(",");
+      push(parts[0], parts[2] || "https");
+    }
+  }
+  // Official imput.net instances demand Turnstile/JWT — keep
+  // them as last-resort tail entries, community ones first.
+  return urls
+    .sort((a, b) => Number(/imput\.net$/i.test(a)) - Number(/imput\.net$/i.test(b)))
+    .slice(0, 24);
+}
+
+const INSTANCE_LIST_PARSERS = {
+  piped: parsePipedInstanceList,
+  invidious: parseInvidiousInstanceList,
+  cobalt: parseCobaltInstanceList
+};
+
+async function refreshInstanceLists(deps = {}) {
+  if (deps.disableInstanceDiscovery) return instanceListCache;
+  // Test seams that fake fetchJson own the network; without an
+  // explicit instanceListFetch seam a refresh would hit the
+  // real network from inside a test — skip it there.
+  if (!deps.instanceListFetch && deps.fetchJson) return instanceListCache;
+  if (instanceListInflight && !deps.instanceListFetch) return instanceListInflight;
+  const now = (deps.now || Date.now)();
+  const fetchText = deps.instanceListFetch ||
+    ((url) => httpGetText(url, deps.instanceListTimeoutMs ?? 5000));
+  const run = (async () => {
+    await Promise.all(Object.keys(INSTANCE_LIST_PARSERS).map(async (source) => {
+      try {
+        const raw = await fetchText(INSTANCE_LIST_URLS[source]);
+        const data = source === "invidious" && typeof raw === "string" ? JSON.parse(raw) : raw;
+        const list = INSTANCE_LIST_PARSERS[source](data);
+        if (list.length) instanceListCache.set(source, { at: now, list });
+      } catch (_) {
+        // List fetch failed: keep the previous list / static seed.
+      }
+    }));
+    return instanceListCache;
+  })();
+  if (!deps.instanceListFetch) {
+    instanceListInflight = run.finally(() => { instanceListInflight = null; });
+    return instanceListInflight;
+  }
+  return run;
+}
+
+function clearInstanceListCache() {
+  instanceListCache.clear();
+}
+
+// The instance pool every resolver walks: caller override >
+// operator env pin > static seed merged with the discovered
+// list. Stale lists refresh in the background (round-2 resolve
+// awaits a refresh explicitly before it starts).
+function instancePool(source, deps = {}) {
+  const override = deps[`${source}Instances`];
+  if (Array.isArray(override) && override.length) return override;
+  const statics = { piped: PIPED_INSTANCES, invidious: INVIDIOUS_INSTANCES, cobalt: COBALT_INSTANCES }[source] || [];
+  if (deps.disableInstanceDiscovery) return statics;
+  if (process.env[INSTANCE_ENV_NAMES[source]]) return statics;
+  const now = (deps.now || Date.now)();
+  const cached = instanceListCache.get(source);
+  if (!cached || now - cached.at > INSTANCE_LIST_TTL_MS) {
+    refreshInstanceLists(deps).catch(() => {});
+  }
+  if (!cached?.list?.length) return statics;
+  return [...new Set([...statics, ...cached.list])];
+}
+
 const MAX_AUDIO_SIZE = 26 * 1024 * 1024; // 26MB — Messenger audio limit
 const MAX_VIDEO_SIZE = 83 * 1024 * 1024; // 83MB — Messenger video limit
 const TMP_DIR = path.join(__dirname, "..", "tmp");
@@ -188,9 +369,20 @@ function sourceErrorBox(title, err, headline) {
   return simpleBox(title, [`${headline.replace(/:$/, "")}: ${shortReason(err)}`], "❌");
 }
 
+// v2.9.49: ZK Zihad asked for a simple error — one line,
+// no source list. The per-source reasons still land in the
+// server log for debugging.
 function downloadErrorBox(type, err) {
   const title = type === "audio" ? "Sing" : "Video";
-  return sourceErrorBox(title, err, "Download failed. Tried all sources:");
+  const detail = Array.isArray(err?.failures) && err.failures.length
+    ? err.failures.map((f) => `${f.label}: ${f.reason}`).join("; ")
+    : shortReason(err);
+  try { console.log(`[ZK Media] download failed type=${type} reasons=${detail}`); } catch (_) {}
+  return simpleBox(title, [
+    type === "audio"
+      ? "Song download failed. Try again in a bit."
+      : "Video download failed. Try again in a bit."
+  ], "❌");
 }
 
 function searchErrorBox(type, err) {
@@ -306,14 +498,17 @@ function orderInstances(source, instances, deps = {}) {
       i,
       rank: rank === -1 ? priority.length : rank,
       coolingDown: Boolean(h && h.failUntil > now),
-      // Unknown instances sit in the middle: proven-fast first,
-      // proven-slow last, new instances get a fair chance.
+      // v2.9.49: recent-success EWMA (0..1) ranks the pool —
+      // an instance that keeps failing sinks below a slower
+      // one that actually delivers. Unknown instances sit in
+      // the middle (0.5) and get a fair chance.
+      okScore: h && Number.isFinite(h.okEwma) ? h.okEwma : 0.5,
       score: h && Number.isFinite(h.ewmaMs) ? h.ewmaMs : 5000
     };
   });
   const healthy = scored.filter((s) => !s.coolingDown);
   const pool = healthy.length ? healthy : scored;
-  return pool.sort((a, b) => a.rank - b.rank || a.score - b.score || a.i - b.i).map((s) => s.base);
+  return pool.sort((a, b) => a.rank - b.rank || b.okScore - a.okScore || a.score - b.score || a.i - b.i).map((s) => s.base);
 }
 
 function recordInstanceResult(source, base, ok, ms, deps = {}) {
@@ -325,9 +520,11 @@ function recordInstanceResult(source, base, ok, ms, deps = {}) {
     const ewmaMs = Number.isFinite(prev.ewmaMs)
       ? Math.round(prev.ewmaMs * 0.6 + ms * 0.4)
       : Math.round(ms);
-    health.set(key, { ewmaMs, failUntil: 0, lastOkAt: now });
+    const okEwma = Number.isFinite(prev.okEwma) ? prev.okEwma * 0.7 + 0.3 : 1;
+    health.set(key, { ewmaMs, okEwma, failUntil: 0, lastOkAt: now });
   } else {
-    health.set(key, { ...prev, failUntil: now + INSTANCE_FAIL_COOLDOWN_MS, lastFailAt: now });
+    const okEwma = Number.isFinite(prev.okEwma) ? prev.okEwma * 0.7 : 0;
+    health.set(key, { ...prev, okEwma, failUntil: now + INSTANCE_FAIL_COOLDOWN_MS, lastFailAt: now });
   }
 }
 
@@ -528,7 +725,7 @@ function raceInstances(source, instances, tryOne, deps = {}) {
 
 async function searchViaPiped(keyword, limit, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+  const instances = orderInstances("piped", instancePool("piped", deps), deps);
   return raceInstances("piped", instances, async (base, signal) => {
     const data = await getJson(`${base}/search?q=${encodeURIComponent(keyword)}&filter=videos`, {
       timeoutMs: deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS,
@@ -542,7 +739,7 @@ async function searchViaPiped(keyword, limit, deps = {}) {
 
 async function searchViaInvidious(keyword, limit, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+  const instances = orderInstances("invidious", instancePool("invidious", deps), deps);
   return raceInstances("invidious", instances, async (base, signal) => {
     const data = await getJson(
       `${base}/api/v1/search?q=${encodeURIComponent(keyword)}&type=video&fields=type,title,videoId,lengthSeconds,author,videoThumbnails`,
@@ -1195,7 +1392,7 @@ function pickPipedStreams(data, type) {
 
 async function downloadViaPiped(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+  const instances = orderInstances("piped", instancePool("piped", deps), deps);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   let lastErr;
   for (const base of instances) {
@@ -1248,7 +1445,7 @@ async function downloadViaPiped(videoId, type, dest, deps = {}) {
 // downloadViaPiped remains the fallback with every candidate.
 async function racePiped(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps).slice(0, 3);
+  const instances = orderInstances("piped", instancePool("piped", deps), deps).slice(0, 3);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   let lastErr;
   for (const base of instances) {
@@ -1324,7 +1521,7 @@ function pickInvidiousFormats(data, type, videoId, base = "") {
 
 async function downloadViaInvidious(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+  const instances = orderInstances("invidious", instancePool("invidious", deps), deps);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   let lastErr;
   for (const base of instances) {
@@ -1377,7 +1574,7 @@ async function downloadViaInvidious(videoId, type, dest, deps = {}) {
 // the next instance starts; health parking keeps it last.
 async function raceInvidious(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps).slice(0, 3);
+  const instances = orderInstances("invidious", instancePool("invidious", deps), deps).slice(0, 3);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   let lastErr;
   for (const base of instances) {
@@ -1459,7 +1656,7 @@ async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, d
 }
 
 async function downloadViaCobalt(videoId, type, dest, deps = {}) {
-  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
+  const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps);
   let lastErr;
   for (const base of instances) {
     const startedAt = Date.now();
@@ -1501,7 +1698,7 @@ async function downloadViaCobalt(videoId, type, dest, deps = {}) {
 // same race clocks and never reuses the dead tunnel URL; all
 // other failures go straight to the sequential fallback.
 async function raceCobalt(videoId, type, dest, deps = {}) {
-  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps).slice(0, 3);
+  const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps).slice(0, 3);
   let lastErr;
   for (let i = 0; i < instances.length; i++) {
     const base = instances[i];
@@ -2138,6 +2335,31 @@ async function ytDlpDump(videoId, deps = {}) {
   return JSON.parse(String(stdout).slice(start));
 }
 
+// v2.9.49 round-2 yt-dlp dump: walk the player-client
+// rotation (tv -> mweb -> android_vr -> ios) under one total
+// cap; the first client whose dump parses wins. A missing
+// binary never recovers inside the rotation.
+async function ytDlpDumpWithClients(videoId, deps = {}, clients = ROUND2_YTDLP_CLIENTS, totalMs = ROUND2_YTDLP_RESOLVE_TIMEOUT_MS) {
+  const startedAt = Date.now();
+  let lastErr;
+  for (const client of clients) {
+    if (deps.signal?.aborted) break;
+    const remaining = remainingBudget(startedAt, totalMs);
+    if (remaining <= 0) break;
+    try {
+      return await ytDlpDump(videoId, {
+        ...deps,
+        ytDlpClient: client,
+        ytDlpDumpTimeoutMs: Math.min(deps.ytDlpClientTimeoutMs ?? 4000, remaining)
+      });
+    } catch (err) {
+      lastErr = err;
+      if (/yt-dlp not available/i.test(String(err?.message || err))) break;
+    }
+  }
+  throw lastErr || new Error("yt-dlp dump failed");
+}
+
 // Fast-video candidates from a yt-dlp dump: one pinned pair
 // per height band (480/360/720, avc + mp4a preferred) plus
 // muxed singles (itag 18/22). Probe URL = the video format's
@@ -2328,14 +2550,14 @@ async function getVideoInfo(videoId, deps = {}) {
   const timeoutMs = deps.infoTimeoutMs ?? SEARCH_TIMEOUT_MS;
 
   const pipedInfo = () =>
-    raceInstances("piped", orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps), async (base, signal) => {
+    raceInstances("piped", orderInstances("piped", instancePool("piped", deps), deps), async (base, signal) => {
       const data = await getJson(`${base}/streams/${videoId}`, { timeoutMs, signal: signal || deps.signal });
       if (!data?.title) throw new Error("Cannot get video info");
       return normalizePipedInfo(data, videoId);
     }, deps);
 
   const invidiousInfo = () =>
-    raceInstances("invidious", orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps), async (base, signal) => {
+    raceInstances("invidious", orderInstances("invidious", instancePool("invidious", deps), deps), async (base, signal) => {
       const data = await getJson(`${base}/api/v1/videos/${videoId}`, { timeoutMs, signal: signal || deps.signal });
       if (!data?.title) throw new Error("Cannot get video info");
       return normalizeInvidiousInfo(data, videoId, base);
@@ -2720,6 +2942,23 @@ const RESOLVE_BUDGET_MS = 6000;
 const PER_RESOLVER_TIMEOUT_MS = 3000;
 const YTDLP_RESOLVE_TIMEOUT_MS = 5000;
 const YTDLP_RESOLVE_DELAY_MS = 1000;
+// v2.9.49 two-round resolve: round 1 keeps the v2.9.48 fast
+// budgets; when it resolves ZERO candidates (live SG failure:
+// every hardcoded instance down at once), round 2 refreshes
+// the discovered instance lists and retries wider — 8s per
+// resolver inside a 15s budget, more instances per source,
+// Innertube client rotation raced at 4s each, and yt-dlp
+// launched immediately with its client rotation under a 10s
+// cap. Only a round-2 zero falls to the best-effort chain.
+const ROUND2_RESOLVE_BUDGET_MS = 15000;
+const ROUND2_PER_RESOLVER_TIMEOUT_MS = 8000;
+const ROUND2_YTDLP_RESOLVE_TIMEOUT_MS = 10000;
+const ROUND2_INNERTUBE_CLIENT_MS = 4000;
+const ROUND2_INNERTUBE_CLIENTS = ["ANDROID_VR", "TVHTML5", "WEB"];
+const ROUND2_YTDLP_CLIENTS = ["tv", "mweb", "android_vr", "ios"];
+const ROUND2_FAST_BUDGET_MS = 60000;
+const ROUND2_SING_RESOLVE_DEADLINE_MS = 15000;
+const ROUND2_SING_PER_RESOLVER_TIMEOUT_MS = 8000;
 const FIRST_CANDIDATE_GRACE_MS = 150;
 const LOW_PRIORITY_GRACE_MS = 1200;
 const STALL_CHECK_MS = 3000;
@@ -3343,10 +3582,20 @@ async function resolveFastCandidates(videoId, deps = {}) {
   const log = deps.log || (() => {});
   const getJson = deps.fetchJson || fetchJson;
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const budgetMs = deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS;
-  const perResolverMs = deps.perResolverTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS;
-  const ytdlpTimeoutMs = deps.ytDlpResolveTimeoutMs ?? YTDLP_RESOLVE_TIMEOUT_MS;
-  const ytdlpDelayMs = deps.ytDlpResolveDelayMs ?? YTDLP_RESOLVE_DELAY_MS;
+  const round = deps.resolveRound === 2 ? 2 : 1;
+  const budgetMs = round === 2
+    ? (deps.round2ResolveBudgetMs ?? ROUND2_RESOLVE_BUDGET_MS)
+    : (deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS);
+  const perResolverMs = round === 2
+    ? (deps.round2PerResolverTimeoutMs ?? ROUND2_PER_RESOLVER_TIMEOUT_MS)
+    : (deps.perResolverTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS);
+  const ytdlpTimeoutMs = round === 2
+    ? (deps.round2YtDlpResolveTimeoutMs ?? ROUND2_YTDLP_RESOLVE_TIMEOUT_MS)
+    : (deps.ytDlpResolveTimeoutMs ?? YTDLP_RESOLVE_TIMEOUT_MS);
+  const ytdlpDelayMs = round === 2 ? 0 : (deps.ytDlpResolveDelayMs ?? YTDLP_RESOLVE_DELAY_MS);
+  const instanceSlices = round === 2
+    ? { piped: deps.round2PipedSlice ?? 6, invidious: deps.round2InvidiousSlice ?? 4, cobalt: deps.round2CobaltSlice ?? 3 }
+    : { piped: 3, invidious: 2, cobalt: 2 };
   const graceMs = deps.firstCandidateGraceMs ?? FIRST_CANDIDATE_GRACE_MS;
   const lowGraceMs = deps.lowPriorityGraceMs ?? LOW_PRIORITY_GRACE_MS;
   const resolveStartedAt = Date.now();
@@ -3380,7 +3629,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
       id: "piped", label: "Piped server",
       run: (rdeps) => instanceResolver(
         "piped",
-        orderInstances("piped", rdeps.pipedInstances || PIPED_INSTANCES, rdeps).slice(0, 3),
+        orderInstances("piped", instancePool("piped", rdeps), rdeps).slice(0, instanceSlices.piped),
         (data, base) => buildPipedFastCandidates(data, base),
         (base) => `${base}/streams/${videoId}`
       )(rdeps)
@@ -3388,7 +3637,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
     {
       id: "cobalt", label: "Cobalt server",
       run: async (rdeps) => {
-        const instances = orderInstances("cobalt", rdeps.cobaltInstances || COBALT_INSTANCES, rdeps).slice(0, 2);
+        const instances = orderInstances("cobalt", instancePool("cobalt", rdeps), rdeps).slice(0, instanceSlices.cobalt);
         const startedAt = Date.now();
         let lastErr;
         for (const base of instances) {
@@ -3414,7 +3663,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
       id: "invidious", label: "Invidious server",
       run: (rdeps) => instanceResolver(
         "invidious",
-        orderInstances("invidious", rdeps.invidiousInstances || INVIDIOUS_INSTANCES, rdeps).slice(0, 2),
+        orderInstances("invidious", instancePool("invidious", rdeps), rdeps).slice(0, instanceSlices.invidious),
         (data, base) => buildInvidiousFastCandidates(data, base, videoId),
         (base) => `${base}/api/v1/videos/${videoId}?fields=title,lengthSeconds,adaptiveFormats,formatStreams`
       )(rdeps)
@@ -3432,6 +3681,35 @@ async function resolveFastCandidates(videoId, deps = {}) {
           const candidates = buildInnertubeFastCandidates(resolved, null);
           if (!candidates.length) throw new Error("No suitable format found");
           return candidates;
+        }
+        if (round === 2) {
+          // Round 2: race the client rotation in parallel,
+          // 4s each — one surface answering is enough.
+          const clients = rdeps.round2InnertubeClients || ROUND2_INNERTUBE_CLIENTS;
+          const clientMs = rdeps.round2InnertubeClientMs ?? ROUND2_INNERTUBE_CLIENT_MS;
+          const errors = [];
+          const attempts = clients.map((clientType) => {
+            const clientStartedAt = Date.now();
+            return withAbortTimeout(
+              (signal) => innertubeResolveClient(clientType, videoId, "video", { ...rdeps, signal, innertubeClientTimeoutMs: clientMs, innertubeInfoTimeoutMs: clientMs }),
+              clientMs,
+              `Innertube ${clientType} resolve`,
+              rdeps.signal
+            ).then((resolved) => {
+              const candidates = buildInnertubeFastCandidates(resolved, clientType);
+              if (!candidates.length) throw new Error("No suitable format found");
+              return candidates;
+            }).catch((err) => {
+              errors.push(err);
+              log(`[ZK FastVideo] resolver innertube client=${clientType} FAIL ms=${Date.now() - clientStartedAt} reason=${shortReason(err)}`);
+              throw err;
+            });
+          });
+          try {
+            return await Promise.any(attempts);
+          } catch (_) {
+            throw errors[errors.length - 1] || new Error("Innertube resolve failed");
+          }
         }
         const clients = (rdeps.innertubeClients || INNERTUBE_CLIENTS).slice(0, 2);
         const startedAt = Date.now();
@@ -3488,10 +3766,10 @@ async function resolveFastCandidates(videoId, deps = {}) {
     {
       id: "ytdlp", label: "YouTube (yt-dlp)",
       run: async (rdeps) => {
-        const dump = await ytDlpDump(videoId, {
-          ...rdeps,
-          ytDlpDumpTimeoutMs: Math.min(ytdlpTimeoutMs, remainingBudget(resolveStartedAt, budgetMs))
-        });
+        const dumpBudgetMs = Math.min(ytdlpTimeoutMs, remainingBudget(resolveStartedAt, budgetMs));
+        const dump = round === 2
+          ? await ytDlpDumpWithClients(videoId, rdeps, rdeps.round2YtDlpClients || ROUND2_YTDLP_CLIENTS, dumpBudgetMs)
+          : await ytDlpDump(videoId, { ...rdeps, ytDlpDumpTimeoutMs: dumpBudgetMs });
         const { title, candidates } = buildYtDlpFastCandidates(dump);
         if (!candidates.length) throw new Error("No suitable format found");
         return candidates.map((c) => fastCandidate({
@@ -3568,7 +3846,9 @@ async function resolveFastCandidates(videoId, deps = {}) {
         });
     }
     resolvers.forEach((resolver, i) => {
-      if (resolver.id !== "ytdlp") launch(i);
+      // Round 2 launches yt-dlp with everyone else: round 1
+      // already proved the fast sources are down.
+      if (resolver.id !== "ytdlp" || round === 2) launch(i);
     });
     ytdlpTimer = setTimeout(() => {
       if (okCount() === 0) launch(ytdlpIdx);
@@ -3597,8 +3877,8 @@ async function resolveFastCandidates(videoId, deps = {}) {
     }
   });
   const resolveMs = Date.now() - resolveStartedAt;
-  log(`[ZK FastVideo] resolve budget resolveBudgetMs=${budgetMs} perResolverMs=${perResolverMs} abortedResolvers=${settled.abortedResolvers} resolveMs=${resolveMs}`);
-  log(`[ZK FastVideo] resolve done candidates=${candidates.length} failures=${failures.map((f) => `${f.source}:${f.reason}`).join("; ") || "none"} resolveMs=${resolveMs} abortedResolvers=${settled.abortedResolvers}`);
+  log(`[ZK FastVideo] resolve budget round=${round} resolveBudgetMs=${budgetMs} perResolverMs=${perResolverMs} abortedResolvers=${settled.abortedResolvers} resolveMs=${resolveMs}`);
+  log(`[ZK FastVideo] resolve done round=${round} candidates=${candidates.length} failures=${failures.map((f) => `${f.source}:${f.reason}`).join("; ") || "none"} resolveMs=${resolveMs} abortedResolvers=${settled.abortedResolvers}`);
 
   // First-candidate order: resolver priority (piped first),
   // then 480p band, then smallest estimated file.
@@ -3612,7 +3892,8 @@ async function resolveFastCandidates(videoId, deps = {}) {
     failures,
     abortedResolvers: settled.abortedResolvers,
     resolveBudgetMs: budgetMs,
-    resolveMs
+    resolveMs,
+    round
   };
 }
 
@@ -3789,11 +4070,36 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
 async function downloadFastVideo(videoId, dest, deps = {}) {
   const log = deps.log || ((line) => console.log(line));
   const startedAt = Date.now();
-  const resolveResult = await resolveFastCandidates(videoId, { ...deps, log }).catch((err) => ({
+  const resolveRound = (round) => resolveFastCandidates(videoId, { ...deps, log, resolveRound: round }).catch((err) => ({
     candidates: [],
-    failures: [{ source: "fast", label: "Fast video", reason: shortReason(err) }]
+    failures: [{ source: "fast", label: "Fast video", reason: shortReason(err) }],
+    round
   }));
-  const resolveMs = Date.now() - startedAt;
+  const round1 = await resolveRound(1);
+  try {
+    return await attemptFastCandidates(round1, 1);
+  } catch (err) {
+    if (!err.fastZeroCandidates || deps.disableRound2) throw err;
+  }
+  // Round 2 (v2.9.49): round 1 resolved zero candidates —
+  // refresh the discovered instance lists, then resolve
+  // wider (more instances, client rotations, 15s budget).
+  log(`[ZK FastVideo] round 1 zero candidates — refreshing instance lists for round 2`);
+  await withTimeout(
+    refreshInstanceLists(deps),
+    deps.instanceListTimeoutMs ?? 5000,
+    "Instance list refresh",
+    deps.signal
+  ).catch(() => {});
+  const round2 = await resolveRound(2);
+  round2.failures = [...(round1.failures || []), ...(round2.failures || [])];
+  return attemptFastCandidates(round2, 2);
+
+  async function attemptFastCandidates(resolveResult, round) {
+  const resolveMs = resolveResult.resolveMs ?? (Date.now() - startedAt);
+  const effectiveBudgetMs = round === 2
+    ? (deps.round2FastBudgetMs ?? ROUND2_FAST_BUDGET_MS)
+    : (deps.fastBudgetMs ?? FAST_BUDGET_MS);
   const failures = resolveResult.failures || [];
   const abortedResolvers = resolveResult.abortedResolvers ?? 0;
   const resolveBudgetMs = resolveResult.resolveBudgetMs ?? (deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS);
@@ -3814,7 +4120,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     candidates.push(candidate);
     if (candidates.length >= (deps.fastMaxCandidates ?? FAST_MAX_CANDIDATES)) break;
   }
-  log(`[ZK FastVideo] ${videoId} resolved=${candidates.length} candidates resolveMs=${resolveMs} resolveBudgetMs=${resolveBudgetMs} abortedResolvers=${abortedResolvers}`);
+  log(`[ZK FastVideo] ${videoId} round=${round} resolved=${candidates.length} candidates resolveMs=${resolveMs} resolveBudgetMs=${resolveBudgetMs} abortedResolvers=${abortedResolvers}`);
   if (!candidates.length) {
     const err = new Error("No fast-video candidates resolved");
     err.fastFailures = failures;
@@ -3890,14 +4196,14 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   let lastErr;
   for (let i = 0; i < attempts.length; i++) {
     const candidate = attempts[i];
-    if (Date.now() - startedAt > (deps.fastBudgetMs ?? FAST_BUDGET_MS)) break;
+    if (Date.now() - startedAt > effectiveBudgetMs) break;
     if (!probedIds.has(candidate.id)) await runProbe(candidate);
     const etaDeadlineMs = candidate.etaSec
       ? Math.max(8000, Math.min(20000, Math.round(candidate.etaSec * 1500 + 4000)))
       : (deps.fastBypassDeadlineMs ?? 20000);
     const attemptDeadlineMs = Math.min(
       etaDeadlineMs,
-      Math.max(3000, (deps.fastBudgetMs ?? FAST_BUDGET_MS) - (Date.now() - startedAt))
+      Math.max(3000, effectiveBudgetMs - (Date.now() - startedAt))
     );
     const downloadStartedAt = Date.now();
     try {
@@ -3951,6 +4257,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   err.fastFailures = attemptFailures;
   err.fastProbes = probeTable();
   throw err;
+  }
 }
 
 
@@ -4041,7 +4348,7 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
 
   // 1) Piped — every instance, health order, 12s resolve.
   const pipedResult = await step("piped", "Piped server", async () => {
-    const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+    const instances = orderInstances("piped", instancePool("piped", deps), deps);
     let lastErr;
     for (const base of instances) {
       if (deps.signal?.aborted) break;
@@ -4068,7 +4375,7 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
 
   // 2) Invidious — every instance, 12s resolve.
   const invidiousResult = await step("invidious", "Invidious server", async () => {
-    const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+    const instances = orderInstances("invidious", instancePool("invidious", deps), deps);
     let lastErr;
     for (const base of instances) {
       if (deps.signal?.aborted) break;
@@ -4095,7 +4402,7 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
 
   // 3) Cobalt tunnel at 480p.
   const cobaltResult = await step("cobalt", "Cobalt server", async () => {
-    const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
+    const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps);
     const base = instances[0];
     const { url, title } = await cobaltResolveTunnel(base, videoId, "480", { ...deps, cobaltResolveTimeoutMs: deps.cobaltResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS });
     return attemptCandidates([fastCandidate({
@@ -4669,7 +4976,8 @@ function fastSingEnabled(deps = {}) {
 
 async function resolveSingViaPiped(videoId, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("piped", deps.pipedInstances || PIPED_INSTANCES, deps);
+  const instances = orderInstances("piped", instancePool("piped", deps), deps)
+    .slice(0, deps.singInstanceSlice ?? 4);
   return raceInstances("piped", instances, async (base, signal) => {
     const data = await getJson(`${base}/streams/${videoId}`, {
       timeoutMs: deps.singResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS,
@@ -4690,7 +4998,8 @@ async function resolveSingViaPiped(videoId, deps = {}) {
 
 async function resolveSingViaInvidious(videoId, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("invidious", deps.invidiousInstances || INVIDIOUS_INSTANCES, deps);
+  const instances = orderInstances("invidious", instancePool("invidious", deps), deps)
+    .slice(0, deps.singInstanceSlice ?? 4);
   return raceInstances("invidious", instances, async (base, signal) => {
     const data = await getJson(
       `${base}/api/v1/videos/${videoId}?fields=title,lengthSeconds,adaptiveFormats,formatStreams`,
@@ -4742,7 +5051,8 @@ async function resolveSingViaInnertube(videoId, deps = {}) {
     if (!candidates.length) throw new Error("No suitable format found");
     return { title: resolved.title || null, durationSeconds: Number(resolved.durationSeconds || 0), candidates, instance: null };
   }
-  const clients = (deps.innertubeClients || INNERTUBE_CLIENTS).slice(0, 2);
+  const clients = deps.singInnertubeClients ||
+    (deps.singRound === 2 ? ROUND2_INNERTUBE_CLIENTS : (deps.innertubeClients || INNERTUBE_CLIENTS).slice(0, 2));
   const startedAt = Date.now();
   let lastErr;
   for (const clientType of clients) {
@@ -4768,7 +5078,7 @@ async function resolveSingViaInnertube(videoId, deps = {}) {
 
 async function resolveSingViaCobalt(videoId, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
-  const instances = orderInstances("cobalt", deps.cobaltInstances || COBALT_INSTANCES, deps);
+  const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps);
   const cobaltBudgetMs = deps.singCobaltTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS;
   const cobaltStartedAt = Date.now();
   let lastErr;
@@ -4830,6 +5140,39 @@ const SING_RESOLVERS = [
   { id: "invidious", label: "Invidious server", run: resolveSingViaInvidious },
   { id: "innertube", label: "YouTube server", run: resolveSingViaInnertube },
   { id: "api", label: "Song server (MP3 API)", run: resolveSingViaApi }
+];
+
+// v2.9.49 round-2 sing resolver: yt-dlp's format dump gives
+// direct googlevideo audio URLs; the stream-open sniff in
+// resolveSingAudio still gates the win, so a dead URL can
+// never be sent as a song.
+async function resolveSingViaYtDlp(videoId, deps = {}) {
+  const dump = await ytDlpDumpWithClients(
+    videoId,
+    deps,
+    deps.round2YtDlpClients || ROUND2_YTDLP_CLIENTS,
+    deps.round2YtDlpResolveTimeoutMs ?? ROUND2_YTDLP_RESOLVE_TIMEOUT_MS
+  );
+  const candidates = (Array.isArray(dump?.formats) ? dump.formats : [])
+    .filter((f) => f?.url && f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"))
+    .map((f) => ({
+      url: f.url,
+      bitrate: Math.round(Number(f.abr || f.tbr || 0) * 1000),
+      format: f.mimeType || `audio/${f.ext || "mp4"}`,
+      contentLength: Number(f.filesize || f.filesize_approx || 0)
+    }));
+  if (!candidates.length) throw new Error("No suitable format found");
+  return {
+    title: dump.title || null,
+    durationSeconds: Number(dump.duration || 0),
+    candidates,
+    instance: null
+  };
+}
+
+const SING_RESOLVERS_ROUND2 = [
+  ...SING_RESOLVERS,
+  { id: "ytdlp", label: "YouTube (yt-dlp)", run: resolveSingViaYtDlp }
 ];
 
 // Open the winner's stream: headers land, the first bytes are
@@ -4949,10 +5292,22 @@ async function openSingStream(candidate, deps = {}) {
 // candidate opens as a real media stream wins (losers are
 // aborted). A dead/slow winner URL never blocks the next
 // finished resolver.
-async function resolveSingAudio(videoId, deps = {}, opts = {}) {
-  const resolvers = deps.singResolvers || SING_RESOLVERS;
-  const deadlineMs = deps.singResolveDeadlineMs ?? SING_RESOLVE_DEADLINE_MS;
-  const perResolverMs = deps.singPerResolverTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS;
+async function runSingResolveRound(videoId, deps, opts, round) {
+  const resolvers = deps.singResolvers || (round === 2 ? SING_RESOLVERS_ROUND2 : SING_RESOLVERS);
+  const deadlineMs = round === 2
+    ? (deps.round2SingResolveDeadlineMs ?? ROUND2_SING_RESOLVE_DEADLINE_MS)
+    : (deps.singResolveDeadlineMs ?? SING_RESOLVE_DEADLINE_MS);
+  const perResolverMs = round === 2
+    ? (deps.round2SingPerResolverTimeoutMs ?? ROUND2_SING_PER_RESOLVER_TIMEOUT_MS)
+    : (deps.singPerResolverTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS);
+  deps = {
+    ...deps,
+    singRound: round,
+    singInstanceSlice: round === 2 ? (deps.round2SingInstanceSlice ?? 8) : (deps.singInstanceSlice ?? 4),
+    singInnertubeTimeoutMs: round === 2
+      ? (deps.round2SingPerResolverTimeoutMs ?? ROUND2_SING_PER_RESOLVER_TIMEOUT_MS)
+      : deps.singInnertubeTimeoutMs
+  };
   const startedAt = Date.now();
   const controller = new AbortController();
   const link = linkAbort(controller, deps.signal);
@@ -5003,7 +5358,7 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
           singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, openBudgetMs)
         }), openBudgetMs, "Sing stream open", deps.signal);
         const resolveMs = Date.now() - startedAt;
-        slog(`resolve winner=${resolver.id} bitrateKbps=${candidate.bitrateKbps || "?"} estMB=${candidate.estBytes ? (candidate.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size}`);
+        slog(`resolve round=${round} winner=${resolver.id} bitrateKbps=${candidate.bitrateKbps || "?"} estMB=${candidate.estBytes ? (candidate.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size}`);
         return {
           source: resolver.id,
           label: resolver.label,
@@ -5023,7 +5378,7 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
       }
     }
   } finally {
-    slog(`resolve budget resolveBudgetMs=${deadlineMs} perResolverMs=${perResolverMs} abortedResolvers=${pending.size} resolveMs=${Date.now() - startedAt}`);
+    slog(`resolve budget round=${round} resolveBudgetMs=${deadlineMs} perResolverMs=${perResolverMs} abortedResolvers=${pending.size} resolveMs=${Date.now() - startedAt}`);
     controller.abort(new Error("Sing resolve settled"));
     link.unlink();
   }
@@ -5033,6 +5388,34 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
   );
   err.singFailures = failures;
   throw err;
+}
+
+// Two-round sing resolve (v2.9.49): round 1 keeps the ~5s
+// budgets; only when every resolver failed does round 2
+// refresh the instance lists and retry wider (8s/resolver,
+// 15s total, more instances, yt-dlp dump resolver added).
+async function resolveSingAudio(videoId, deps = {}, opts = {}) {
+  try {
+    return await runSingResolveRound(videoId, deps, opts, 1);
+  } catch (round1Err) {
+    if (deps.disableRound2 || deps.signal?.aborted) throw round1Err;
+    slog(`round 1 resolve failed — refreshing instance lists for round 2`);
+    await withTimeout(
+      refreshInstanceLists(deps),
+      deps.instanceListTimeoutMs ?? 5000,
+      "Instance list refresh",
+      deps.signal
+    ).catch(() => {});
+    try {
+      const result = await runSingResolveRound(videoId, deps, opts, 2);
+      result.failures = [...(round1Err.singFailures || []), ...(result.failures || [])];
+      result.round = 2;
+      return result;
+    } catch (round2Err) {
+      round2Err.singFailures = [...(round1Err.singFailures || []), ...(round2Err.singFailures || [])];
+      throw round2Err;
+    }
+  }
 }
 
 async function verifySingVisible(api, threadID, messageID, stage, deps = {}) {
@@ -5565,6 +5948,28 @@ module.exports = {
   PER_RESOLVER_TIMEOUT_MS,
   YTDLP_RESOLVE_TIMEOUT_MS,
   YTDLP_RESOLVE_DELAY_MS,
+  // v2.9.49 instance discovery + two-round resolve
+  parsePipedInstanceList,
+  parseInvidiousInstanceList,
+  parseCobaltInstanceList,
+  refreshInstanceLists,
+  clearInstanceListCache,
+  instancePool,
+  instanceListCache,
+  INSTANCE_LIST_TTL_MS,
+  INSTANCE_LIST_URLS,
+  ROUND2_RESOLVE_BUDGET_MS,
+  ROUND2_PER_RESOLVER_TIMEOUT_MS,
+  ROUND2_YTDLP_RESOLVE_TIMEOUT_MS,
+  ROUND2_INNERTUBE_CLIENT_MS,
+  ROUND2_INNERTUBE_CLIENTS,
+  ROUND2_YTDLP_CLIENTS,
+  ROUND2_FAST_BUDGET_MS,
+  ROUND2_SING_RESOLVE_DEADLINE_MS,
+  ROUND2_SING_PER_RESOLVER_TIMEOUT_MS,
+  ytDlpDumpWithClients,
+  resolveSingViaYtDlp,
+  SING_RESOLVERS_ROUND2,
   FIRST_CANDIDATE_GRACE_MS,
   STALL_CHECK_MS,
   STALL_MIN_RATIO,

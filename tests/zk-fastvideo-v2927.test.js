@@ -125,9 +125,9 @@ test("resolveFastCandidates: SG simulation — yt-dlp/Innertube dead, Piped/Invi
   assert.ok(logs.some((l) => /resolver piped instance=https:\/\/piped\.example ok candidates=[1-9]/.test(l)), "Piped instance success logged");
   assert.ok(logs.some((l) => /resolver invidious instance=https:\/\/inv\.example ok candidates=[1-9]/.test(l)), "Invidious instance success logged");
   assert.ok(logs.some((l) => /resolver piped ok candidates=/.test(l)), "Piped resolver summary logged");
-  assert.ok(logs.some((l) => /resolve done candidates=[1-9]/.test(l)), "resolve summary logged");
+  assert.ok(logs.some((l) => /resolve done round=1 candidates=[1-9]/.test(l)), "resolve summary logged");
   assert.ok(!failures.some((f) => f.source === "ytdlp"), "skipped yt-dlp is not a failure");
-  assert.ok(logs.some((l) => /resolve budget resolveBudgetMs=6000 perResolverMs=3000 abortedResolvers=\d+/.test(l)), "budget line logged");
+  assert.ok(logs.some((l) => /resolve budget round=1 resolveBudgetMs=6000 perResolverMs=3000 abortedResolvers=\d+/.test(l)), "budget line logged");
 });
 
 test("resolveFastCandidates: a resolver answering inside the 6s budget still lands its candidates", async () => {
@@ -156,7 +156,7 @@ test("resolveFastCandidates: a resolver answering inside the 6s budget still lan
   });
 
   assert.ok(candidates.some((c) => c.source === "piped"), "Piped candidates inside the budget are kept");
-  assert.ok(logs.some((l) => /resolve budget resolveBudgetMs=5000/.test(l)), "budget line logged");
+  assert.ok(logs.some((l) => /resolve budget round=1 resolveBudgetMs=5000/.test(l)), "budget line logged");
 });
 
 // ---------- relaxed pickers / candidate guarantees ----------

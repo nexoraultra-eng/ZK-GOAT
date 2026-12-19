@@ -205,12 +205,11 @@ test("downloadWithSources: all sources fail -> aggregate error with per-source E
       assert.match(err.message, /YouTube direct/);
       assert.match(err.message, /Video backup/);
       const box = zkMedia.downloadErrorBox("audio", err);
-      assert.match(box, /Tried all sources/);
-      assert.match(box, /Piped server/);
-      assert.match(box, /Invidious server/);
-      assert.match(box, /server blocked the request \(403\)/);
-      assert.match(box, /network problem/);
-      assert.match(box, /[Tt]ry again/);
+      // v2.9.49: simple one-line box; per-source reasons stay
+      // on err.failures / err.message for the server log.
+      assert.match(box, /Song download failed\. Try again in a bit\./);
+      assert.doesNotMatch(box, /Tried all sources/);
+      assert.doesNotMatch(box, /Piped server/);
       assert.doesNotMatch(box, /An error occurred/);
       return true;
     }
@@ -595,10 +594,9 @@ test("ytb: search 429 path and download all-fail both reply with English boxes",
       getLang
     });
     const box = replies.at(-1);
-    assert.match(box, /Download failed/);
-    assert.match(box, /Piped server/);
-    assert.match(box, /Invidious server/);
-    assert.match(box, /Cobalt server/);
+    // v2.9.49: simple one-line download error, no source list.
+    assert.match(box, /Song download failed\. Try again in a bit\./);
+    assert.doesNotMatch(box, /Piped server/);
     assert.doesNotMatch(box, /An error occurred/);
     assert.doesNotMatch(box, /HTTP 429/);
   } finally {
@@ -940,8 +938,8 @@ test("fetchAndSend: download failure sends nothing, reacts ❌, rethrows for the
   assert.equal(events.length, 0, "no progress/cover/media message on failure");
   assert.deepEqual(reactions, ["⏳", "❌"]);
   const box = zkMedia.downloadErrorBox("audio", caught);
-  assert.match(box, /Download failed/);
-  assert.match(box, /Piped server/);
+  assert.match(box, /Song download failed\. Try again in a bit\./);
+  assert.doesNotMatch(box, /Piped server/);
 });
 
 test("raceCobalt: empty tunnel gets one fresh-tunnel retry inside the race", async () => {
