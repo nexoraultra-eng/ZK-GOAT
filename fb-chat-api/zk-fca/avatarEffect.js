@@ -376,7 +376,9 @@ async function fetchAvatarBuffer(url, fetchImpl) {
 // ---------- animated WebP compositing ----------
 
 const FRAME_COUNT = 12;
-const FRAME_DELAY_MS = 90;
+// v2.9.39: 100ms/frame (~10fps) matches Messenger's own
+// avatar-effect cadence; the ANIM chunk loops forever.
+const FRAME_DELAY_MS = 100;
 const CANVAS_WIDTH = 400;
 const MAX_CANVAS_HEIGHT = 820;
 
@@ -498,7 +500,10 @@ function drawDecorations(ctx, effect, cx, cy, radius, phase) {
 		const y = cy + Math.sin(angle) * radius * distScale + bob;
 		const size = radius * sizeScale * (0.85 + 0.3 * Math.sin(local * Math.PI * 2));
 		const alpha = 0.55 + 0.45 * Math.sin(local * Math.PI);
-		if (effect.name === "love") drawHeart(ctx, x, y, size, "#ff5c8a", alpha);
+		// v2.9.39: love hearts float upward and fade, like
+		// Messenger's own avatar effect, instead of bobbing
+		// in place.
+		if (effect.name === "love") drawHeart(ctx, x, y - local * 36, size, "#ff5c8a", alpha * (1 - local * 0.35));
 		else if (effect.name === "cry") drawDrop(ctx, x, y + local * 26, size * 0.8, "#4da3ff", alpha);
 		else if (effect.name === "laugh") drawLaughFace(ctx, x, y, size * 0.85, alpha);
 		else drawEmber(ctx, x, y - local * 18, size, local, alpha);
@@ -857,6 +862,15 @@ function createAvatarEffect(session, http, graphql, sender, deps = {}) {
 	const lsTask = typeof deps.lsTask === "function" ? deps.lsTask : null;
 	const sendAvatarNative = typeof deps.sendAvatarNative === "function" ? deps.sendAvatarNative : null;
 	const verifySent = typeof deps.verifySent === "function" ? deps.verifySent : null;
+	// v2.9.39: history scan fallback. A native LS send can
+	// be accepted by Facebook while its ack is unusable
+	// (fca-nx rejects when its ack extraction finds no ids
+	// at the expected step positions), and the landed
+	// message id is then unknown. scanSent(threadID,
+	// sinceMs) looks for a recent bot-sent message with a
+	// renderable attachment and resolves { messageID } or
+	// null — it never throws into the send path.
+	const scanSent = typeof deps.scanSent === "function" ? deps.scanSent : null;
 	const buildWebp = typeof deps.buildWebp === "function" ? deps.buildWebp : buildAnimatedWebp;
 	const log = typeof deps.log === "function" ? deps.log : ((line) => console.log(line));
 	const alog = (line) => { try { log(`[ZK Avatar] ${line}`); } catch (_) { /* logging must never break a send */ } };
@@ -957,15 +971,87 @@ function createAvatarEffect(session, http, graphql, sender, deps = {}) {
 		return err;
 	}
 
+	// v2.9.39: scan thread history for the landed native
+	// message when the ack carried no usable id or the
+	// by-id verify came back negative. Two attempts with
+	// the verify delay between them (history can lag the
+	// ack by a beat). Resolves { messageID } or null.
+	async function scanLanded(threadID, sinceMs) {
+		if (!scanSent) return null;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt > 0 && verifyDelayMs > 0)
+				await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
+			let hit = null;
+			try {
+				hit = await withTimeout(scanSent(String(threadID), sinceMs), 6000, "Avatar send scan");
+			} catch (err) {
+				alog(`native scan unavailable reason=${errorText(err).slice(0, 80)}`);
+				return null;
+			}
+			if (hit && hit.messageID) {
+				alog(`native wire=ls-avatar verify=scan-visible messageID=${hit.messageID}`);
+				return hit;
+			}
+			alog(`native scan miss attempt=${attempt + 1}`);
+		}
+		return null;
+	}
+
 	async function sendNative(attachmentId, threadID, opts) {
 		if (lsTask) {
+			const startedAt = Date.now();
 			const { otid, lsTaskOpts } = buildAvatarLsTask(attachmentId, threadID, opts);
-			const ack = await withTimeout(lsTask(lsTaskOpts), LS_TASK_TIMEOUT_MS, "Avatar LS task");
+			let ack;
+			try {
+				ack = await withTimeout(lsTask(lsTaskOpts), LS_TASK_TIMEOUT_MS, "Avatar LS task");
+			} catch (err) {
+				if (isSessionDead(err) || isRateLimited(err)) throw err;
+				// v2.9.39: an unusable/rejected ack does not
+				// prove the send failed — Facebook may have
+				// accepted it (fca-nx rejects when its ack
+				// extraction finds no ids). Scan history
+				// before giving up on the native shape, so
+				// a landed native effect is never duplicated
+				// by the attachment fallback.
+				alog(`native ack FAIL reason=${errorText(err).slice(0, 80)} — scanning history`);
+				const hit = await scanLanded(threadID, startedAt);
+				if (hit) {
+					return {
+						threadID: String(threadID),
+						messageID: String(hit.messageID),
+						timestamp: Date.now(),
+						via: "avatar-ls",
+						verified: true
+					};
+				}
+				throw err;
+			}
 			const ackMessageID = ack && (ack.messageID || ack.messageId || ack.mid);
 			const messageID = ackMessageID || otid;
 			alog(`native ack messageID=${messageID} ackId=${ackMessageID ? "real" : "otid-fallback"} wire=ls-avatar send_type=${SEND_TYPE_AVATAR}`);
 			const verdict = await verifyVisible(threadID, messageID, "native");
-			if (verdict === false) throw notVisibleError("native");
+			if (verdict === true) {
+				alog(`native wire=ls-avatar verify=visible messageID=${messageID}`);
+			} else if (verdict === false) {
+				// By-id verify negative: the ack id may be
+				// an otid (history keys on mid.$ ids) or the
+				// landed attachment may format as an
+				// unknown type. Scan before falling back.
+				alog(`native wire=ls-avatar verify=invisible messageID=${messageID} — scanning history`);
+				const hit = await scanLanded(threadID, startedAt);
+				if (hit) {
+					return {
+						threadID: String(threadID),
+						messageID: String(hit.messageID),
+						timestamp: Date.now(),
+						via: "avatar-ls",
+						verified: true
+					};
+				}
+				throw notVisibleError("native");
+			} else {
+				alog(`native wire=ls-avatar verify=unavailable messageID=${messageID}`);
+			}
 			return {
 				threadID: String(threadID),
 				messageID: String(messageID),
@@ -975,17 +1061,52 @@ function createAvatarEffect(session, http, graphql, sender, deps = {}) {
 			};
 		}
 		if (sendAvatarNative) {
-			const result = await sendAvatarNative({
-				attachmentId: String(attachmentId),
-				threadID: String(threadID),
-				text: opts.truncated && opts.text ? String(opts.text) : "",
-				replyToMessage: opts.replyToMessage || null,
-				isSingleUser: opts.isSingleUser
-			});
+			const startedAt = Date.now();
+			let result;
+			try {
+				result = await sendAvatarNative({
+					attachmentId: String(attachmentId),
+					threadID: String(threadID),
+					text: opts.truncated && opts.text ? String(opts.text) : "",
+					replyToMessage: opts.replyToMessage || null,
+					isSingleUser: opts.isSingleUser
+				});
+			} catch (err) {
+				if (isSessionDead(err) || isRateLimited(err)) throw err;
+				alog(`native ack FAIL reason=${errorText(err).slice(0, 80)} — scanning history`);
+				const hit = await scanLanded(threadID, startedAt);
+				if (hit) {
+					return {
+						threadID: String(threadID),
+						messageID: String(hit.messageID),
+						timestamp: Date.now(),
+						via: "avatar-zk-mqtt",
+						verified: true
+					};
+				}
+				throw err;
+			}
 			const messageID = result && result.messageID;
 			alog(`native ack messageID=${messageID || "?"} wire=zk-mqtt-avatar send_type=${SEND_TYPE_AVATAR}`);
 			const verdict = await verifyVisible(threadID, messageID, "native");
-			if (verdict === false) throw notVisibleError("native");
+			if (verdict === true) {
+				alog(`native wire=zk-mqtt-avatar verify=visible messageID=${messageID}`);
+			} else if (verdict === false) {
+				alog(`native wire=zk-mqtt-avatar verify=invisible messageID=${messageID} — scanning history`);
+				const hit = await scanLanded(threadID, startedAt);
+				if (hit) {
+					return {
+						threadID: String(threadID),
+						messageID: String(hit.messageID),
+						timestamp: Date.now(),
+						via: "avatar-zk-mqtt",
+						verified: true
+					};
+				}
+				throw notVisibleError("native");
+			} else {
+				alog(`native wire=zk-mqtt-avatar verify=unavailable messageID=${messageID || "?"}`);
+			}
 			return {
 				...result,
 				threadID: String(threadID),
@@ -1147,5 +1268,6 @@ module.exports = {
 	SEND_TYPE_AVATAR,
 	AVATAR_SOURCE,
 	LS_SEND_LABEL,
-	FRAME_COUNT
+	FRAME_COUNT,
+	FRAME_DELAY_MS
 };

@@ -118,15 +118,46 @@ function buildApi(session, deps = {}) {
 		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
 		return attachments.length > 0;
 	}
+	// v2.9.39: same renderable rule as the nx adapter —
+	// an attachment object the formatter could not type
+	// (unknown-typename error object) still proves a real
+	// attachment landed; a bare file with no URL does not.
+	function isRenderableAvatarAttachment(a) {
+		if (!a || typeof a !== "object") return false;
+		if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
+		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
+		return false;
+	}
 	async function verifyAvatarSent(threadID, messageID) {
 		const mine = await fetchHistory(threadID, messageID);
 		if (mine == null || mine === false) return mine;
 		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
-		return attachments.some((a) => {
-			if (!a || typeof a !== "object") return false;
-			if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
-			return Boolean(a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl);
-		});
+		return attachments.some(isRenderableAvatarAttachment);
+	}
+	// v2.9.39: scan for a landed native avatar send whose
+	// ack id is unusable (newest bot message at/after
+	// sinceMs with a renderable attachment).
+	async function scanAvatarSent(threadID, sinceMs) {
+		let history;
+		try {
+			history = await info.getThreadHistory(String(threadID), 15, null);
+		} catch (_) {
+			return null;
+		}
+		if (!Array.isArray(history)) return null;
+		const botID = String(session.getCurrentUserID() || "");
+		const floor = (Number(sinceMs) || 0) - 5000;
+		for (const m of history) {
+			if (!m || !m.messageID) continue;
+			if (botID && String(m.senderID || "") !== botID) continue;
+			const ts = Number(m.timestamp);
+			if (Number.isFinite(ts) && ts > 0 && ts < floor) continue;
+			const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+			if (attachments.some(isRenderableAvatarAttachment))
+				return { messageID: String(m.messageID) };
+		}
+		return null;
 	}
 
 	const music = createMusic(session, http, graphql, sender, {
@@ -144,6 +175,7 @@ function buildApi(session, deps = {}) {
 		...deps,
 		lsTask,
 		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyAvatarSent,
+		scanSent: typeof deps.scanSent === "function" ? deps.scanSent : scanAvatarSent,
 		getCurrentUserID: () => session.getCurrentUserID(),
 		getUserInfo: info.getUserInfo,
 		sendAvatarNative: (args) => sender.sendAvatarAttachment(args)
@@ -377,6 +409,7 @@ function buildApi(session, deps = {}) {
 		lsTask,
 		zkVerifySent: verifyMusicSent,
 		zkVerifyAvatarSent: verifyAvatarSent,
+		zkScanAvatarSent: scanAvatarSent,
 
 		getUserInfo: info.getUserInfo,
 		getThreadInfo(threadID, callback) {

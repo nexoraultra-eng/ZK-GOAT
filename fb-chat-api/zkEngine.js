@@ -1184,11 +1184,31 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	const rawSendAvatarEffect = typeof api.sendAvatarEffect === "function" ? api.sendAvatarEffect : null;
 	const rawUploadAttachment = typeof api.uploadAttachment === "function" ? api.uploadAttachment : null;
 
+	// v2.9.39: is this history attachment renderable
+	// evidence for an avatar send? fca-nx's history
+	// formatter only knows MessageImage /
+	// MessageAnimatedImage / MessageVideo / MessageFile /
+	// MessageAudio; a native avatar send lands as a
+	// SelfieSticker typename it cannot format and comes
+	// back as { error: "Don't know about attachment type
+	// ..." }. That object still proves a real attachment
+	// landed — treating it as invisible discarded good
+	// native sends and duplicated them through the plain
+	// attachment fallback (the 2026-12-19 live failure).
+	// A bare file attachment with no URL stays
+	// non-renderable (it is not an avatar effect).
+	function isRenderableAvatarAttachment(a) {
+		if (!a || typeof a !== "object") return false;
+		if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
+		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
+		return false;
+	}
+
 	// Fetch-back verifier for avatar sends: the message
-	// must exist with a renderable attachment (animated
-	// image / photo / sticker, or any attachment carrying
-	// a media URL). Resolves true/false, or null when
-	// history is unavailable — never throws into the send.
+	// must exist with a renderable attachment. Resolves
+	// true/false, or null when history is unavailable —
+	// never throws into the send.
 	async function verifyAvatarSent(threadID, messageID) {
 		if (!rawGetThreadHistory || !messageID) return null;
 		let history;
@@ -1201,13 +1221,38 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		const mine = history.find((m) => m && String(m.messageID) === String(messageID));
 		if (!mine) return false;
 		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
-		return attachments.some((a) => {
-			if (!a || typeof a !== "object") return false;
-			if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
-			return Boolean(a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl);
-		});
+		return attachments.some(isRenderableAvatarAttachment);
 	}
 	api.zkVerifyAvatarSent = verifyAvatarSent;
+
+	// v2.9.39: history scan for a landed native avatar
+	// send whose ack id is unusable. Finds the newest
+	// bot-sent message at/after sinceMs (5s clock slack)
+	// carrying a renderable attachment. Resolves
+	// { messageID } or null — never throws.
+	async function scanAvatarSent(threadID, sinceMs) {
+		if (!rawGetThreadHistory) return null;
+		let history;
+		try {
+			history = await rawGetThreadHistory.call(api, String(threadID), 15, null);
+		} catch (_) {
+			return null;
+		}
+		if (!Array.isArray(history)) return null;
+		const botID = typeof api.getCurrentUserID === "function" ? String(api.getCurrentUserID() || "") : "";
+		const floor = (Number(sinceMs) || 0) - 5000;
+		for (const m of history) {
+			if (!m || !m.messageID) continue;
+			if (botID && String(m.senderID || "") !== botID) continue;
+			const ts = Number(m.timestamp);
+			if (Number.isFinite(ts) && ts > 0 && ts < floor) continue;
+			const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+			if (attachments.some(isRenderableAvatarAttachment))
+				return { messageID: String(m.messageID) };
+		}
+		return null;
+	}
+	api.zkScanAvatarSent = scanAvatarSent;
 
 	const avatarSender = {
 		uploadAttachment: async (attachment) => {
@@ -1233,6 +1278,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				fetchImpl: deps.fetchImpl || null,
 				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
 				verifySent: verifyAvatarSent,
+				scanSent: scanAvatarSent,
 				getCurrentUserID: () => (typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : ""),
 				getUserInfo: (id) => api.getUserInfo(id),
 				log: (line) => { try { log.info("avatarEffect", line); } catch (_) { /* logging must never break a send */ } }
@@ -1246,8 +1292,19 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			callback = opts;
 			opts = {};
 		}
+		// v2.9.39 routing: avatar sends go to the avatar
+		// core ONLY — never the music surface. The raw
+		// engine implementation is trusted only on the zk
+		// engine (ZK FCA's own avatar core); on nx/legacy
+		// the shared ZK avatar core always runs, so a
+		// foreign sendAvatarEffect on the raw api can never
+		// reroute _avt into music-shaped sends.
+		const useRawAvatar = engineName === "zk" && Boolean(rawSendAvatarEffect);
+		try {
+			log.info("avatarEffect", `[ZK Avatar] route engine=${engineName} core=${useRawAvatar ? "zk-native" : "shared"} (ZK Bot)`);
+		} catch (_) { /* logging must never break a send */ }
 		const promise = musicTimeout((async () => {
-			if (rawSendAvatarEffect) return rawSendAvatarEffect.call(api, effect, threadID, opts || {});
+			if (useRawAvatar) return rawSendAvatarEffect.call(api, effect, threadID, opts || {});
 			return getSharedAvatar().sendAvatarEffect(effect, threadID, opts || {});
 		})(), 30000, "Avatar effect send");
 		if (typeof callback === "function")
@@ -1639,6 +1696,145 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	return api;
 }
 
+// v2.9.39: the legacy engine bypasses adaptApi, so its
+// api had no sendAvatarEffect at all and _avt could not
+// reach the avatar core there. Attach the shared ZK
+// avatar core to the legacy api: uploads/sends adapt
+// Buffers to temp-file streams (legacy uploadAttachment
+// requires readable streams and an array), native LS is
+// unavailable on legacy (lsTask null), so the chain is
+// attachment send -> verified text effect, fetch-back
+// verified against legacy thread history.
+function attachLegacyAvatar(api, deps = {}) {
+	if (!api || typeof api !== "object" || typeof api.sendAvatarEffect === "function") return api;
+	const log = deps.log || require("npmlog");
+	const rawUpload = typeof api.uploadAttachment === "function" ? api.uploadAttachment : null;
+	const rawSend = typeof api.sendMessage === "function" ? api.sendMessage : null;
+	const rawHistory = typeof api.getThreadHistory === "function" ? api.getThreadHistory : null;
+
+	function isRenderable(a) {
+		if (!a || typeof a !== "object") return false;
+		if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
+		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
+		return false;
+	}
+	async function fetchHistory(threadID) {
+		if (!rawHistory) return null;
+		try {
+			const history = await rawHistory.call(api, String(threadID), 15, null);
+			return Array.isArray(history) ? history : null;
+		} catch (_) {
+			return null;
+		}
+	}
+	async function verifySent(threadID, messageID) {
+		if (!messageID) return null;
+		const history = await fetchHistory(threadID);
+		if (!history) return null;
+		const mine = history.find((m) => m && String(m.messageID) === String(messageID));
+		if (!mine) return false;
+		return (Array.isArray(mine.attachments) ? mine.attachments : []).some(isRenderable);
+	}
+	async function scanSent(threadID, sinceMs) {
+		const history = await fetchHistory(threadID);
+		if (!history) return null;
+		const botID = typeof api.getCurrentUserID === "function" ? String(api.getCurrentUserID() || "") : "";
+		const floor = (Number(sinceMs) || 0) - 5000;
+		for (const m of history) {
+			if (!m || !m.messageID) continue;
+			if (botID && String(m.senderID || "") !== botID) continue;
+			const ts = Number(m.timestamp);
+			if (Number.isFinite(ts) && ts > 0 && ts < floor) continue;
+			if ((Array.isArray(m.attachments) ? m.attachments : []).some(isRenderable))
+				return { messageID: String(m.messageID) };
+		}
+		return null;
+	}
+
+	function bufferToTempStream(buffer, filename) {
+		const ext = filename && /\.[a-z0-9]{2,5}$/i.test(filename) ? filename.slice(filename.lastIndexOf(".")) : ".webp";
+		const filePath = path.join(os.tmpdir(), `zk-legacy-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+		fs.writeFileSync(filePath, buffer);
+		const stream = fs.createReadStream(filePath);
+		stream.on("close", () => fs.promises.unlink(filePath).catch(() => {}));
+		return stream;
+	}
+
+	const legacySender = {
+		uploadAttachment: async (attachment) => {
+			if (!rawUpload) {
+				const err = new Error("uploadAttachment is unavailable on this engine");
+				err.zkErrorClass = "network";
+				throw err;
+			}
+			const buffer = attachment && Buffer.isBuffer(attachment.buffer) ? attachment.buffer
+				: Buffer.isBuffer(attachment) ? attachment : null;
+			if (!buffer) {
+				const err = new Error("Legacy avatar upload needs a Buffer attachment");
+				err.zkErrorClass = "validation";
+				throw err;
+			}
+			const stream = bufferToTempStream(buffer, attachment && attachment.filename);
+			return new Promise((resolve, reject) => {
+				try {
+					rawUpload.call(api, [stream], (err, data) => (err ? reject(err) : resolve(data)));
+				} catch (err) {
+					reject(err);
+				}
+			});
+		},
+		sendMessage: async (form, threadID, callback, replyToMessage, isSingleUser) => {
+			if (!rawSend) {
+				const err = new Error("sendMessage is unavailable on this engine");
+				err.zkErrorClass = "network";
+				throw err;
+			}
+			const out = { ...(form || {}) };
+			if (Buffer.isBuffer(out.attachment)) out.attachment = bufferToTempStream(out.attachment, "zk-avatar.webp");
+			return rawSend.call(api, out, threadID, null, replyToMessage, isSingleUser);
+		}
+	};
+
+	let core = null;
+	function getCore() {
+		if (!core) {
+			const { createAvatarEffect } = require("./zk-fca/avatarEffect");
+			core = createAvatarEffect({}, null, null, legacySender, {
+				fetchImpl: deps.fetchImpl || null,
+				lsTask: null,
+				verifySent,
+				scanSent,
+				getCurrentUserID: () => (typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : ""),
+				getUserInfo: (id) => api.getUserInfo(id),
+				log: (line) => { try { log.info("avatarEffect", line); } catch (_) { /* logging must never break a send */ } }
+			});
+		}
+		return core;
+	}
+
+	api.sendAvatarEffect = function (effect, threadID, opts, callback) {
+		if (typeof opts === "function") {
+			callback = opts;
+			opts = {};
+		}
+		try {
+			log.info("avatarEffect", "[ZK Avatar] route engine=legacy core=shared (ZK Bot)");
+		} catch (_) { /* logging must never break a send */ }
+		const promise = getCore().sendAvatarEffect(effect, threadID, opts || {});
+		if (typeof callback === "function")
+			promise.then((v) => callback(null, v), (e) => callback(e));
+		return promise;
+	};
+	api.listAvatarEffects = function () {
+		const { listAvatarEffects } = require("./zk-fca/avatarEffect");
+		return listAvatarEffects();
+	};
+	api.zkVerifyAvatarSent = verifySent;
+	api.zkScanAvatarSent = scanSent;
+	return api;
+}
+
 function createEngineLogin(legacyLogin, deps = {}) {
 	const env = deps.env || process.env;
 	const log = deps.log || require("npmlog");
@@ -1667,7 +1863,13 @@ function createEngineLogin(legacyLogin, deps = {}) {
 			// Legacy keeps its own built-in lifecycle; tag the engine
 			// name for status reporting without adapting the surface.
 			const taggedCallback = (err, api) => {
-				if (!err && api && typeof api === "object") api.zkEngine = "legacy";
+				if (!err && api && typeof api === "object") {
+					api.zkEngine = "legacy";
+					// v2.9.39: legacy bypasses adaptApi; attach
+					// the avatar surface so _avt reaches the
+					// avatar core on this engine too.
+					try { attachLegacyAvatar(api, deps); } catch (_) { /* avatar surface is best-effort on legacy */ }
+				}
 				return callback(err, api);
 			};
 			const legacyResult = legacyLogin(credentials, options, taggedCallback);
@@ -1750,6 +1952,7 @@ function createEngineLogin(legacyLogin, deps = {}) {
 module.exports = {
 	createEngineLogin,
 	adaptApi,
+	attachLegacyAvatar,
 	normalizeEngineName,
 	normalizeAppState,
 	normalizeGetAppState,
