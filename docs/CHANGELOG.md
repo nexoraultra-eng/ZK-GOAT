@@ -1,5 +1,12 @@
 # ZK Bot Changelog
 
+## v2.9.57 — Help details: Author + Version restored (2026-12-19)
+
+- **Why:** ZK Zihad's 16:27 +06 screenshot of the live v2.9.56 `!help sing` / `!help goatstore`: "Author koi 😒 bolci na sob thik thakbe Ulta bujo kno 😒" — where is Author; he had said everything must stay. v2.9.55 dropped the Version and Author lines "to keep it short", and v2.9.56 kept them dropped.
+- **Details (`scripts/cmds/help.js` config 2.7):** `│ ✒️ Author: <author>` is back after Aliases and `│ 🔢 Version: <v>` right after it, both before Usage — every old field present again, one emoji per label. Values come from `config.author` / `config.version`, trimmed; a line is omitted only when truly absent (missing, empty, or whitespace). Everything else from v2.9.56 stays: short tree box, first usage line only, guide lines containing `http` dropped, full two-column list and unknown-command reply unchanged.
+- **Tests:** new `tests/zk-help-v2957.test.js` (exact render with Author/Version placement, omit-only-when-absent for missing/empty/whitespace/legacy configs, trim + numeric version, real `sing`/`goatstore` configs show Author ZK Zihad + their versions with no links, list unchanged). Exact-render expectations updated in `zk-help-v2955`, `zk-help-v2956` (10 lines), and `zk-box`. Full suite green; `node --check` clean.
+- **Live test:** `!help sing` → details box with `✒️ Author: ZK Zihad` and `🔢 Version: 1.1`; `!help goatstore` → same with Version 2.3.
+
 ## v2.9.56 — Help details: old short layout, emojis only (2026-12-19)
 
 - **Why:** ZK Zihad's 16:21 +06 screenshot of the live v2.9.55 `!help sing`: "Amon kno eto gula kno r link kno ... shudu help info ager moto Khali emoji boshaiba" — why so many lines, why a link; keep the old help info and just put emojis on it. v2.9.55 dumped the whole multi-line guide (all usage variants + the Example section with a youtu.be link).

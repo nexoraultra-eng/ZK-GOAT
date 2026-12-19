@@ -81,6 +81,8 @@ test("details: sing-style guide renders the short old layout, no link, no Exampl
     "│ 📌 Name: sing",
     "│ 📝 About: Search and download a song from YouTube as MP3",
     "│ 🔤 Aliases: sg",
+    "│ ✒️ Author: ZK Zihad",
+    "│ 🔢 Version: 1.0",
     "│ ✍️ Usage: _sing <song name> — send the best matching song directly",
     "│ 👤 Role: Everyone",
     "│ ⏱️ Cooldown: 10s",
@@ -88,7 +90,8 @@ test("details: sing-style guide renders the short old layout, no link, no Exampl
   ].join("\n"));
   assert.doesNotMatch(text, /http/i);
   assert.doesNotMatch(text, /Example:/);
-  assert.equal(text.split("\n").length, 8);
+  // v2.9.57: Author + Version restored (8 -> 10 lines).
+  assert.equal(text.split("\n").length, 10);
 });
 
 test("details: a link line is dropped even when it is the only guide line", async () => {
@@ -114,10 +117,11 @@ test("details: one emoji per field label, old box header/footer kept", async () 
   const lines = text.split("\n");
   assert.equal(lines[0], "╭─「 ping 」");
   assert.equal(lines[lines.length - 1], "╰─ Category: info");
-  for (const label of ["📌 Name:", "📝 About:", "🔤 Aliases:", "✍️ Usage:", "👤 Role:", "⏱️ Cooldown:"])
+  for (const label of ["📌 Name:", "📝 About:", "🔤 Aliases:", "✒️ Author:", "🔢 Version:", "✍️ Usage:", "👤 Role:", "⏱️ Cooldown:"])
     assert.match(text, new RegExp(`│ ${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-  // No extra lines beyond header + 6 fields + footer.
-  assert.equal(lines.length, 8);
+  // No extra lines beyond header + 8 fields + footer
+  // (v2.9.57 restored Author + Version).
+  assert.equal(lines.length, 10);
 });
 
 test("details: real sing config renders short with no http", async () => {
@@ -127,8 +131,10 @@ test("details: real sing config renders short with no http", async () => {
   const text = await runHelp(help, ["sing"]);
   assert.doesNotMatch(text, /http/i);
   assert.doesNotMatch(text, /Example:/);
+  assert.match(text, /│ ✒️ Author: ZK Zihad/);
+  assert.match(text, /│ 🔢 Version: 1\.1/);
   assert.match(text, /│ ✍️ Usage: _sing <song name>/);
-  assert.ok(text.split("\n").length <= 8, `details too long: ${text.split("\n").length} lines`);
+  assert.ok(text.split("\n").length <= 10, `details too long: ${text.split("\n").length} lines`);
 });
 
 test("list: full _help list unchanged (no emoji fields, no blank lines)", async () => {
@@ -141,6 +147,6 @@ test("list: full _help list unchanged (no emoji fields, no blank lines)", async 
   const text = await runHelp(help, []);
   assert.match(text, /^╭─「 ZK Bot Help 」/);
   assert.match(text, /╰─ Total: 3 commands$/);
-  assert.doesNotMatch(text, /📌|📝|🔤|✍️|👤|⏱️/);
+  assert.doesNotMatch(text, /📌|📝|🔤|✒️|🔢|✍️|👤|⏱️/);
   assert.ok(!text.split("\n").some(line => line.trim() === ""), "list must have no blank lines");
 });

@@ -79,11 +79,14 @@ function roleLabel(role) {
 // each field label (v2.9.56: v2.9.55 dumped the whole
 // multi-line guide incl. Example links, which ZK Zihad
 // rejected as too long; he asked for the old help info
-// with only emojis added). Usage shows the FIRST guide
-// line only, and any guide line containing a link is
-// dropped. Empty fields are omitted; aliases show "—"
-// when the command has none. The full two-column list
-// above stays compact and emoji-free.
+// with only emojis added). v2.9.57 restores the Author
+// and Version lines v2.9.55 dropped — ZK Zihad: "Author
+// koi ... bolci na sob thik thakbe" (all old fields must
+// stay). Usage shows the FIRST guide line only, and any
+// guide line containing a link is dropped. Empty fields
+// are omitted (Author/Version only when truly absent);
+// aliases show "—" when the command has none. The full
+// two-column list above stays compact and emoji-free.
 function formatCommandDetails(cfg, prefix) {
 	const rawDescription = typeof cfg.description === "string"
 		? cfg.description
@@ -104,6 +107,12 @@ function formatCommandDetails(cfg, prefix) {
 	if (description)
 		lines.push(`│ 📝 About: ${description}`);
 	lines.push(`│ 🔤 Aliases: ${cfg.aliases?.length ? cfg.aliases.join(", ") : "—"}`);
+	const author = String(cfg.author ?? "").trim();
+	if (author)
+		lines.push(`│ ✒️ Author: ${author}`);
+	const version = String(cfg.version ?? "").trim();
+	if (version)
+		lines.push(`│ 🔢 Version: ${version}`);
 	if (usageLine)
 		lines.push(`│ ✍️ Usage: ${usageLine}`);
 	lines.push(
@@ -117,7 +126,7 @@ function formatCommandDetails(cfg, prefix) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.6",
+		version: "2.7",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,

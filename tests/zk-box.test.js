@@ -192,6 +192,8 @@ test("help: command details use the emoji box", async () => {
     "│ 📌 Name: ping",
     "│ 📝 About: ping description",
     "│ 🔤 Aliases: —",
+    "│ ✒️ Author: ZK Zihad",
+    "│ 🔢 Version: 1.0",
     "│ ✍️ Usage: _ping — usage",
     "│ 👤 Role: Everyone",
     "│ ⏱️ Cooldown: 3s",

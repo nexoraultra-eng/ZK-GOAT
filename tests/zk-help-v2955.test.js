@@ -68,6 +68,8 @@ test("details: exact emoji render for a full config", async () => {
     "│ 📌 Name: sing",
     "│ 📝 About: Download a full song",
     "│ 🔤 Aliases: sg",
+    "│ ✒️ Author: ZK Zihad",
+    "│ 🔢 Version: 1.0",
     "│ ✍️ Usage: _sing <song name>",
     "│ 👤 Role: Everyone",
     "│ ⏱️ Cooldown: 5s",
@@ -124,6 +126,8 @@ test("details: empty About and Usage are omitted, category falls back to other",
     "╭─「 bare 」",
     "│ 📌 Name: bare",
     "│ 🔤 Aliases: —",
+    "│ ✒️ Author: ZK Zihad",
+    "│ 🔢 Version: 1.0",
     "│ 👤 Role: Everyone",
     "│ ⏱️ Cooldown: 3s",
     "╰─ Category: other"
@@ -156,7 +160,10 @@ test("details: no old tree-box glyphs remain", async () => {
   const help = loadHelp(commands);
   const text = await runHelp(help, ["ping"]);
   assert.doesNotMatch(text, /NAME ⬤|INFO ⬡|USAGE ⬡|┌|├|└/);
-  assert.doesNotMatch(text, /Description:|Version:|Author:/);
+  assert.doesNotMatch(text, /Description:/);
+  // v2.9.57: Author/Version are back, in emoji form.
+  assert.match(text, /│ ✒️ Author: ZK Zihad/);
+  assert.match(text, /│ 🔢 Version: 1\.0/);
 });
 
 test("list: full _help list is unchanged (compact, no emoji fields, no blank lines)", async () => {
@@ -171,7 +178,7 @@ test("list: full _help list is unchanged (compact, no emoji fields, no blank lin
   assert.match(text, /INFO ⬡/);
   assert.match(text, /OWNER ⬡/);
   assert.match(text, /╰─ Total: 3 commands$/);
-  assert.doesNotMatch(text, /📌|📝|🔤|✍️|👤|⏱️/);
+  assert.doesNotMatch(text, /📌|📝|🔤|✒️|🔢|✍️|👤|⏱️/);
   assert.ok(!text.split("\n").some(line => line.trim() === ""), "list must have no blank lines");
 });
 
