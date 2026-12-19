@@ -71,7 +71,7 @@ function formatCategoryRows(names, columnWidth = computeColumnWidth(names)) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.3",
+		version: "2.4",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -90,11 +90,14 @@ module.exports = {
 		const prefix = getPrefix(threadID);
 
 		// ===== সব কমান্ডের লিস্ট =====
+		// v2.9.40: the list shows EVERY command to everyone —
+		// admins and members see the same full list. Role
+		// checks still apply when a command is run; help only
+		// lists and describes, it never grants permission.
 		if (!args[0]) {
 			const categories = {};
 
 			for (const [name, cmd] of commands) {
-				if (cmd.config.role > role) continue; // যার পারমিশন নেই তার কাছে hide
 				const cat = (cmd.config.category || "OTHER").toUpperCase();
 				if (!categories[cat]) categories[cat] = [];
 				categories[cat].push(name);

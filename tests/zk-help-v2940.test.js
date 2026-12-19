@@ -1,0 +1,145 @@
+"use strict";
+
+// v2.9.40: help shows the FULL command list to everyone
+// (ZK Zihad's call: admins saw everything, members saw a
+// reduced list — now both see all commands). Execution
+// role checks are unchanged: an admin-only command still
+// refuses a member when run; help only lists/describes.
+// Also pins the v2.9.40 command removals (avt, effect,
+// aniwallpaper, sticker) out of the registry and help.
+//
+// Run: node --test tests/zk-help-v2940.test.js
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const FORK = path.join(__dirname, "..");
+
+function loadHelp(commands, aliases = new Map()) {
+  global.utils = { getPrefix: () => "_" };
+  global.GoatBot = { commands, aliases };
+  const helpPath = path.join(FORK, "scripts/cmds/help.js");
+  delete require.cache[require.resolve(helpPath)];
+  return require(helpPath);
+}
+
+function mk(name, category, extra = {}) {
+  return {
+    config: {
+      name,
+      category,
+      author: "ZK Zihad",
+      version: "1.0",
+      countDown: 3,
+      role: 0,
+      description: { en: `${name} description` },
+      guide: { en: "{pn} — usage" },
+      aliases: [],
+      ...extra
+    }
+  };
+}
+
+function fakeCommands() {
+  return new Map([
+    ["ping", mk("ping", "info")],
+    ["sing", mk("sing", "media")],
+    ["kick", mk("kick", "group", { role: 1 })],
+    ["guard", mk("guard", "owner", { role: 2 })],
+    ["wl", mk("wl", "owner", { role: 2 })]
+  ]);
+}
+
+async function runHelp(help, args, role) {
+  const replies = [];
+  await help.onStart({
+    message: { reply: async (payload) => { replies.push(payload); return { messageID: "h1" }; } },
+    args,
+    event: { threadID: "123" },
+    role
+  });
+  assert.equal(replies.length, 1);
+  return replies[0];
+}
+
+test("help list: role 0 sees admin commands too (full list)", async () => {
+  const help = loadHelp(fakeCommands());
+  const text = await runHelp(help, [], 0);
+  assert.match(text, /OWNER ⬡/);
+  assert.match(text, /│ guard\s+wl/);
+  assert.match(text, /GROUP ⬡/);
+  assert.match(text, /│ kick/);
+  assert.match(text, /╰─ Total: 5 commands$/);
+});
+
+test("help list: members and admins get the identical full list", async () => {
+  const help = loadHelp(fakeCommands());
+  const member = await runHelp(help, [], 0);
+  const groupAdmin = await runHelp(help, [], 1);
+  const botAdmin = await runHelp(help, [], 2);
+  assert.equal(member, groupAdmin);
+  assert.equal(member, botAdmin);
+});
+
+test("help details: role 0 can view an admin command's details", async () => {
+  const help = loadHelp(fakeCommands());
+  const text = await runHelp(help, ["guard"], 0);
+  assert.match(text, /^┌───── NAME ⬤\n│ guard/);
+  assert.match(text, /│ Role: 2 \(Bot admins\)/);
+  assert.match(text, /│ Description: guard description/);
+});
+
+function loadRealCommands() {
+  if (!global.utils) global.utils = {};
+  const cmdsDir = path.join(FORK, "scripts/cmds");
+  const commands = new Map();
+  const aliases = new Map();
+  for (const file of fs.readdirSync(cmdsDir)) {
+    if (!file.endsWith(".js")) continue;
+    let mod;
+    try {
+      mod = require(path.join(cmdsDir, file));
+    } catch (_) {
+      continue;
+    }
+    if (!mod?.config?.name) continue;
+    const name = String(mod.config.name).toLowerCase();
+    commands.set(name, mod);
+    for (const alias of mod.config.aliases || [])
+      aliases.set(String(alias).toLowerCase(), name);
+  }
+  return { commands, aliases };
+}
+
+test("removed commands are absent from the registry and help", async () => {
+  const { commands, aliases } = loadRealCommands();
+  assert.ok(commands.size >= 70, `expected most commands to load, got ${commands.size}`);
+
+  for (const gone of ["avt", "effect", "aniwallpaper", "sticker"])
+    assert.ok(!commands.has(gone), `${gone} must not load`);
+  for (const goneAlias of ["avatarfx", "fx", "texteffect", "aniwall", "animewallpaper", "waifu", "stk"])
+    assert.ok(!aliases.has(goneAlias), `alias ${goneAlias} must not resolve`);
+
+  const help = loadHelp(commands, aliases);
+  const text = await runHelp(help, [], 0);
+  for (const gone of ["avt", "effect", "aniwallpaper", "sticker"])
+    assert.doesNotMatch(text, new RegExp(`(^|\\s)${gone}(\\s|$)`, "m"), `help must not list ${gone}`);
+
+  const missing = await runHelp(help, ["avt"], 0);
+  assert.match(missing, /❌ Command "avt" not found\./);
+});
+
+test("real help list: role 0 gets every command, admin ones included", async () => {
+  const { commands, aliases } = loadRealCommands();
+  const help = loadHelp(commands, aliases);
+  const text = await runHelp(help, [], 0);
+  for (const name of commands.keys())
+    assert.match(text, new RegExp(`(^|\\s)${name}(\\s|$)`, "m"), `help list missing ${name}`);
+  assert.match(text, new RegExp(`╰─ Total: ${commands.size} commands$`));
+
+  // Execution gates unchanged: admin commands keep their
+  // role in config, so the handler still refuses members.
+  assert.equal(commands.get("guard").config.role, 2);
+});

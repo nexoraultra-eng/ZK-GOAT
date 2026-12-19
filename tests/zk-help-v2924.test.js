@@ -6,7 +6,7 @@
  * Covers: two commands per line with category-based padding,
  * the 34-character mobile width cap (including long-name
  * fallbacks), one-message output with every command present,
- * role filtering, and the real command set fitting the cap.
+ * full list for every role (v2.9.40), and the real command set fitting the cap.
  *
  * Run: node --test tests/zk-help-v2924.test.js
  */
@@ -118,9 +118,10 @@ test("formatCategoryRows keeps long-name pairs inside the width cap", () => {
   assert.deepEqual(split, ["│ abcdefghijklmnop", "│ qrstuvwxyzabcdef"]);
 });
 
-test("help list is short, two-column, role-filtered, and one message", async () => {
+test("help list is short, two-column, full for every role, and one message", async () => {
   const commands = fakeCommands();
   const help = loadHelp(commands);
+  // v2.9.40: role 0 sees the full list, admin commands too.
   const text = await runHelp(help, 0);
 
   assert.match(text, /^╭─「 ZK Bot Help 」/);
@@ -130,17 +131,14 @@ test("help list is short, two-column, role-filtered, and one message", async () 
   assert.match(text, /│ emojimix\s+fact\n│ joke\s+meme\n│ quote\s+sticker/);
   assert.match(text, /INFO ⬡/);
   assert.match(text, /│ namaz\s+ping\n│ uptime/);
-  assert.doesNotMatch(text, /guard/);
-  assert.match(text, /╰─ Total: 11 commands$/);
+  assert.match(text, /OWNER ⬡ ─+\n│ guard/);
+  assert.match(text, /╰─ Total: 12 commands$/);
   assertWidthCap(text);
 
-  for (const [name, command] of commands) {
-    if (command.config.role <= 0) assertTokenPresent(text, name);
-  }
+  for (const name of commands.keys()) assertTokenPresent(text, name);
 
   const adminText = await runHelp(help, 2);
-  assert.match(adminText, /OWNER ⬡ ─+\n│ guard/);
-  assert.match(adminText, /╰─ Total: 12 commands$/);
+  assert.equal(adminText, text); // identical full list for admins
   assertWidthCap(adminText);
 });
 

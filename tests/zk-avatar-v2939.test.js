@@ -23,7 +23,6 @@ const assert = require("node:assert/strict");
 
 const avatarEngine = require("../fb-chat-api/zk-fca/avatarEffect");
 const zkEngine = require("../fb-chat-api/zkEngine");
-const avtCmd = require("../scripts/cmds/avt");
 
 const BOT_ID = "61597621354473";
 
@@ -146,27 +145,6 @@ test("zk routing: ZK FCA's own raw sendAvatarEffect is trusted", async () => {
   assert.equal(result.messageID, "mid.zk");
   assert.equal(rawCalls.length, 1);
   assert.equal(rawCalls[0].effect, "love");
-});
-
-test("_avt command calls sendAvatarEffect and never the music surface", async () => {
-  const avatarCalls = [];
-  const musicCalls = [];
-  const api = {
-    listAvatarEffects: () => avatarEngine.listAvatarEffects(),
-    sendAvatarEffect: async (effect, threadID, opts) => {
-      avatarCalls.push({ effect, threadID, opts });
-      return { messageID: "mid.avt" };
-    },
-    sendMusicSticker: async (...args) => { musicCalls.push(args); },
-    setMessageReaction: () => {}
-  };
-  const message = { reply: async () => ({ messageID: "list1" }) };
-  const event = { threadID: "t1", messageID: "e1", senderID: "u1", isGroup: true };
-  await avtCmd.onStart({ args: ["anger", "hahah"], message, event, api });
-  assert.equal(avatarCalls.length, 1);
-  assert.equal(avatarCalls[0].effect, "anger");
-  assert.equal(avatarCalls[0].opts.text, "hahah");
-  assert.equal(musicCalls.length, 0);
 });
 
 // ---------- verification ----------

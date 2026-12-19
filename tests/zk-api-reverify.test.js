@@ -13,9 +13,6 @@
  *    model), and every provider call is deadline-wrapped.
  *  - weather/avatar/emojimix/moon/texttoimage: zkFca's fetch path
  *    has no socket timeout, so command-level deadlines wrap them.
- *  - sticker: send failures (incl. unverified sticker IDs) reply
- *    with a Banglish error box instead of failing silently;
- *    thumbnail fetch is time-boxed.
  *  - update/cmd/event/setavt: fetch paths carry the same deadline
  *    their axios fallbacks always had.
  *  - emojimean: Canvas.loadImage loads are time-boxed.
@@ -53,7 +50,6 @@ const avatar = require(path.join(FORK, "scripts/cmds/avatar.js"));
 const emojimix = require(path.join(FORK, "scripts/cmds/emojimix.js"));
 const moon = require(path.join(FORK, "scripts/cmds/moon.js"));
 const texttoimage = require(path.join(FORK, "scripts/cmds/texttoimage.js"));
-const sticker = require(path.join(FORK, "scripts/cmds/sticker.js"));
 const update = require(path.join(FORK, "scripts/cmds/update.js"));
 const emojimean = require(path.join(FORK, "scripts/cmds/emojimean.js"));
 
@@ -315,56 +311,6 @@ test("texttoimage: hung Pollinations image rejects with ZK_TIMEOUT", async () =>
     texttoimage._test.generateImage("a cat", { openaiKey: "", httpGetBuffer: never, bufferTimeoutMs: 30 }),
     (err) => err.code === "ZK_TIMEOUT"
   );
-});
-
-// ---------------- sticker ----------------
-
-test("sticker: sendStickerSafe passes the pack id + emoji fallback through", async () => {
-  const replies = [];
-  let sent = null;
-  await sticker._test.sendStickerSafe(
-    {
-      api: {}, event: { threadID: "1" },
-      message: { reply: async (p) => { replies.push(p); } },
-      pack: sticker._test.STICKER_PACKS.heart
-    },
-    { sendSticker: async (args) => { sent = args; return "ok"; } }
-  );
-  assert.equal(sent.stickerId, "369239343222814");
-  assert.equal(sent.fallbackEmoji, "❤️");
-  assert.equal(replies.length, 0);
-});
-
-test("sticker: a rethrown send error replies an English error box (no silence)", async () => {
-  const replies = [];
-  await sticker._test.sendStickerSafe(
-    {
-      api: {}, event: { threadID: "1" },
-      message: { reply: async (p) => { replies.push(p); return { messageID: "r1" }; } },
-      pack: sticker._test.STICKER_PACKS.heart
-    },
-    { sendSticker: async () => { throw new Error("checkpoint"); } }
-  );
-  assert.equal(replies.length, 1);
-  assert.match(String(replies[0]), /Could not send the sticker/);
-});
-
-test("sticker: fetchThumbBuffer returns bytes on 200, null on 404, passes a signal", async () => {
-  let seenSignal;
-  const buf = await sticker._test.fetchThumbBuffer("dQw4w9WgXcQ", {
-    fetchImpl: async (url, options) => {
-      seenSignal = options.signal;
-      assert.ok(url.includes("i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"), url);
-      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
-    }
-  });
-  assert.equal(buf.length, 3);
-  assert.ok(seenSignal, "fetch must carry an abort signal");
-
-  const missing = await sticker._test.fetchThumbBuffer("dQw4w9WgXcQ", {
-    fetchImpl: async () => ({ ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) })
-  });
-  assert.equal(missing, null);
 });
 
 // ---------------- update / cmd / event / setavt ----------------

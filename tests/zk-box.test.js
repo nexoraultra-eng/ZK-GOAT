@@ -144,18 +144,19 @@ async function runHelp(help, args, role) {
   return replies[0];
 }
 
-test("help: list is one tree box grouped by category, role-filtered", async () => {
+test("help: list is one tree box grouped by category, full list for every role", async () => {
   const help = loadHelp(fakeHelpCommands());
+  // v2.9.40: members see the FULL list too, admin commands
+  // included (execution role checks still apply when run).
   const text = await runHelp(help, [], 0);
   assert.match(text, /^╭─「 ZK Bot Help 」/);
   assert.match(text, /INFO ⬡ ─+\n│ namaz\s+ping/);
   assert.match(text, /MEDIA ⬡ ─+\n│ sing/);
-  assert.doesNotMatch(text, /guard/); // role-2 command hidden from role 0
-  assert.match(text, /╰─ Total: 3 commands$/);
+  assert.match(text, /OWNER ⬡ ─+\n│ guard/); // role-2 command visible to role 0
+  assert.match(text, /╰─ Total: 4 commands$/);
 
   const adminText = await runHelp(help, [], 2);
-  assert.match(adminText, /OWNER ⬡ ─+\n│ guard/);
-  assert.match(adminText, /╰─ Total: 4 commands$/);
+  assert.equal(adminText, text); // identical full list for admins
 });
 
 test("help: list covers every real command file name", async () => {
@@ -203,7 +204,7 @@ test("help: command details use the tree box", async () => {
 // ---------- author fields on original ZK files ----------
 
 const ORIGINALS = [
-  "help", "sing", "video", "ping", "sticker",
+  "help", "sing", "video", "ping",
   "guard", "namaz", "quran", "lyrics", "songinfo", "uptime", "pending"
 ];
 

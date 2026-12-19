@@ -65,9 +65,9 @@ const SLOW_COMMANDS = new Set([
 	"sing", "song", "mp3", "video", "ytv", "mp4", "vid", "ytb",
 	"music", "weather", "define", "currency", "lyrics", "songinfo",
 	"pinterest", "tiktok", "translate", "gpt", "meme",
-	"wallpaper", "aniwallpaper", "qr", "emojimix", "avatar",
+	"wallpaper", "qr", "emojimix", "avatar",
 	"hubble", "moon", "texttoimage", "appstore", "emojimean",
-	"sticker", "namaz", "quran", "image", "imagine"
+	"namaz", "quran", "image", "imagine"
 ]);
 
 const commandContext = new AsyncLocalStorage();

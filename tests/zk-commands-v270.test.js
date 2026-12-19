@@ -55,7 +55,6 @@ const calc = require(path.join(FORK, "scripts/cmds/calc.js"));
 const qr = require(path.join(FORK, "scripts/cmds/qr.js"));
 const wallpaper = require(path.join(FORK, "scripts/cmds/wallpaper.js"));
 const meme = require(path.join(FORK, "scripts/cmds/meme.js"));
-const aniwallpaper = require(path.join(FORK, "scripts/cmds/aniwallpaper.js"));
 const help = require(path.join(FORK, "scripts/cmds/help.js"));
 
 const EVENT = { senderID: "999", threadID: "123", isGroup: true, messageID: "m1" };
@@ -113,7 +112,7 @@ function fakeThreadsData(initialData = {}) {
 // ---------- configs ----------
 
 test("configs: all v2.7.0 commands are ZK Zihad originals with categories", () => {
-  const commands = [noprefix, tiktok, pinterest, fact, joke, quote, define, currency, calc, qr, wallpaper, meme, aniwallpaper];
+  const commands = [noprefix, tiktok, pinterest, fact, joke, quote, define, currency, calc, qr, wallpaper, meme];
   const names = new Set();
   const aliases = new Set();
   for (const cmd of commands) {
@@ -247,8 +246,8 @@ test("help: no-prefix thread list uses tree box with bare command names", async 
   const text = replyText(message);
   assert.match(text, /^╭─「 ZK Bot Help 」/);
   assert.match(text, /INFO ⬡ ─+\n│ ping/);
-  assert.doesNotMatch(text, /guard/); // role-2 command hidden from role 0
-  assert.match(text, /╰─ Total: 1 command$/);
+  assert.match(text, /OWNER ⬡ ─+\n│ guard/); // v2.9.40: full list for role 0 too
+  assert.match(text, /╰─ Total: 2 commands$/);
 
   // Details on a no-prefix thread show the bare command name.
   const detail = fakeMessage();
@@ -658,7 +657,7 @@ test("calc: parser handles precedence, powers, functions and rejects unsafe inpu
   assert.match(replyText(message), /Result: 15/);
 });
 
-// ---------- qr / wallpaper / meme / aniwallpaper ----------
+// ---------- qr / wallpaper / meme ----------
 
 test("qr: builds URL, sends PNG and rejects overlong text", async () => {
   assert.match(qr._test.qrUrl("hello world"), /api\.qrserver\.com/);
@@ -706,28 +705,5 @@ test("meme: skips NSFW results and sends safe meme", async () => {
   assert.equal(calls, 3);
   assert.match(replyText(message), /Funny cat/);
   assert.match(replyText(message), /r\/memes/);
-  assert.ok(message.replies[0].attachment);
-});
-
-test("aniwallpaper: category validation, nekos.best UA and credit caption", async () => {
-  assert.equal(aniwallpaper._test.parseCategory([]), "waifu");
-  assert.equal(aniwallpaper._test.parseCategory(["neko"]), "neko");
-  assert.equal(aniwallpaper._test.parseCategory(["bad"]), null);
-
-  let seenUa = "";
-  const fetchImpl = async (url, options) => {
-    if (String(url).includes("nekos.best/api")) {
-      seenUa = options.headers["User-Agent"];
-      return makeResponse({
-        json: { results: [{ url: "https://nekos.best/api/v2/neko/test.png", artist_name: "Artist", source_url: "https://example.test/art", dimensions: { width: 800, height: 1200 } }] }
-      });
-    }
-    return makeResponse({ buffer: Buffer.from("png"), headers: { "content-type": "image/png" }, url: String(url) });
-  };
-  const message = fakeMessage();
-  await aniwallpaper._test.run({ event: EVENT, args: ["neko"], message }, { fetchImpl, cleanupDelayMs: 0 });
-  assert.match(seenUa, /ZKBot\/2\.7/);
-  assert.match(replyText(message), /Category: neko/);
-  assert.match(replyText(message), /Artist: Artist/);
   assert.ok(message.replies[0].attachment);
 });

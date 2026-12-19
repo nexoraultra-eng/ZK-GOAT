@@ -7,8 +7,9 @@
 // with silhouette rejection (no pic -> clear English
 // error, never a silhouette send), fetch-back verify
 // fallback order, ZK sender MQTT avatar payload, Buffer
-// WebP sniffing on upload, the nx adapter surface, and
-// the _avt command list/reply flow.
+// WebP sniffing on upload, and the nx adapter surface.
+// (The _avt command was removed in v2.9.40; the engine
+// core stays.)
 //
 // Run: node --test tests/zk-avatar-v2936.test.js
 
@@ -18,7 +19,6 @@ const assert = require("node:assert/strict");
 const avatarEngine = require("../fb-chat-api/zk-fca/avatarEffect");
 const { createSender } = require("../fb-chat-api/zk-fca/send");
 const zkEngine = require("../fb-chat-api/zkEngine");
-const avtCmd = require("../scripts/cmds/avt");
 
 const BOT_ID = "61597621354473";
 
@@ -461,130 +461,4 @@ test("nx adapter: avatar verify rejects a message without a renderable attachmen
   assert.equal(await api.zkVerifyAvatarSent("t1", "m2"), false);
   assert.equal(await api.zkVerifyAvatarSent("t1", "m3"), true);
   assert.equal(await api.zkVerifyAvatarSent("t1", "missing"), false);
-});
-
-// ---------- _avt command ----------
-
-function mockMessage(captured) {
-  return {
-    reply: async (form) => {
-      captured.push(form);
-      return { messageID: `sent-${captured.length}`, threadID: "t1" };
-    },
-    reaction: async () => {}
-  };
-}
-
-const baseEvent = (extra = {}) => ({
-  threadID: "t1",
-  messageID: "e1",
-  senderID: "u1",
-  isGroup: true,
-  body: "",
-  ...extra
-});
-
-test("avt command: config, parsing, list registration", async () => {
-  assert.equal(avtCmd.config.name, "avt");
-  assert.deepEqual(avtCmd.config.aliases, ["avatarfx"]);
-  assert.equal(avtCmd.config.author, "ZK Zihad");
-  const { parseAvtArgs, FALLBACK_EFFECTS } = avtCmd._test;
-  assert.deepEqual(parseAvtArgs([], FALLBACK_EFFECTS), { mode: "list" });
-  assert.equal(parseAvtArgs(["love", "hi", "there"], FALLBACK_EFFECTS).text, "hi there");
-  assert.equal(parseAvtArgs(["3"], FALLBACK_EFFECTS).effect.name, "laugh");
-  assert.equal(parseAvtArgs(["nope"], FALLBACK_EFFECTS).mode, "invalid");
-
-  global.GoatBot = { onReply: new Map() };
-  const captured = [];
-  await avtCmd.onStart({
-    args: [],
-    message: mockMessage(captured),
-    event: baseEvent(),
-    api: { listAvatarEffects: () => FALLBACK_EFFECTS }
-  });
-  assert.equal(captured.length, 1);
-  assert.match(String(captured[0]), /1\. 😍 love/);
-  assert.match(String(captured[0]), /Reply with a number/);
-  const registered = global.GoatBot.onReply.get("sent-1");
-  assert.ok(registered, "list reply registered");
-  assert.equal(registered.commandName, "avt");
-});
-
-test("avt command: reply number sends the chosen effect", async () => {
-  const sent = [];
-  const api = {
-    listAvatarEffects: () => avtCmd._test.FALLBACK_EFFECTS,
-    sendAvatarEffect: async (effect, threadID, opts) => {
-      sent.push({ effect, threadID, opts });
-      return { messageID: "av1" };
-    }
-  };
-  const captured = [];
-  await avtCmd.onReply({
-    event: baseEvent({ body: "2", messageID: "e2" }),
-    message: mockMessage(captured),
-    Reply: { at: Date.now() },
-    api
-  });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].effect, "anger");
-  assert.equal(sent[0].threadID, "t1");
-  assert.equal(sent[0].opts.replyToMessage, "e2");
-});
-
-test("avt command: invalid reply and expired list answer in English", async () => {
-  const api = { listAvatarEffects: () => avtCmd._test.FALLBACK_EFFECTS };
-  const captured = [];
-  await avtCmd.onReply({
-    event: baseEvent({ body: "9" }),
-    message: mockMessage(captured),
-    Reply: { at: Date.now() },
-    api
-  });
-  assert.match(String(captured[0]), /Reply with a number from 1 to 4/);
-  const captured2 = [];
-  await avtCmd.onReply({
-    event: baseEvent({ body: "1" }),
-    message: mockMessage(captured2),
-    Reply: { at: Date.now() - avtCmd._test.LIST_TTL_MS - 1 },
-    api
-  });
-  assert.match(String(captured2[0]), /expired/);
-});
-
-test("avt command: direct send + no-profile-picture error text", async () => {
-  const sent = [];
-  const api = {
-    listAvatarEffects: () => avtCmd._test.FALLBACK_EFFECTS,
-    sendAvatarEffect: async (effect, threadID, opts) => {
-      sent.push({ effect, opts });
-      return { messageID: "av1" };
-    }
-  };
-  await avtCmd.onStart({
-    args: ["love", "hello", "zk"],
-    message: mockMessage([]),
-    event: baseEvent(),
-    api
-  });
-  assert.equal(sent[0].effect, "love");
-  assert.equal(sent[0].opts.text, "hello zk");
-
-  const noPic = new Error("Bot account has no profile picture.");
-  noPic.code = "ZK_AVATAR_NO_PIC";
-  noPic.zkErrorClass = "validation";
-  const captured = [];
-  await avtCmd.onStart({
-    args: ["cry"],
-    message: mockMessage(captured),
-    event: baseEvent(),
-    api: {
-      listAvatarEffects: () => avtCmd._test.FALLBACK_EFFECTS,
-      sendAvatarEffect: async () => {
-        throw noPic;
-      }
-    }
-  });
-  assert.match(String(captured[0]), /no profile picture/);
-  assert.match(String(captured[0]), /Set a profile photo on the bot account/);
 });
