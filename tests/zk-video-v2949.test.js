@@ -183,7 +183,7 @@ test("downloadFastVideo: round-1 zero candidates triggers round 2 (list refresh 
   }
 });
 
-test("resolveFastCandidates round 2: wider instance slices + 8s/15s budgets", async () => {
+test("resolveFastCandidates round 2: wider instance slices + 8s/12s budgets", async () => {
   const pipedSeen = [];
   const pipedInstances = Array.from({ length: 8 }, (_, i) => `https://piped${i}.example`);
   const fetchJson = async (url) => {
@@ -224,7 +224,7 @@ test("resolveFastCandidates round 2: wider instance slices + 8s/15s budgets", as
   const round2 = await zkMedia.resolveFastCandidates("abc12345678", { ...deps, resolveRound: 2 });
   assert.ok(round2.candidates.length >= 1, "round 2 reaches the 6th piped instance");
   assert.ok(pipedSeen.includes(5), "round 2 tried instances beyond the round-1 slice");
-  assert.equal(round2.resolveBudgetMs, 15000);
+  assert.equal(round2.resolveBudgetMs, 12000);
   assert.equal(round2.round, 2);
 });
 
@@ -405,7 +405,7 @@ test("downloadErrorBox: one simple line, no source list; reasons stay on err.fai
 // ---------- round constants ----------
 
 test("v2.9.49 round-2 constants", () => {
-  assert.equal(zkMedia.ROUND2_RESOLVE_BUDGET_MS, 15000);
+  assert.equal(zkMedia.ROUND2_RESOLVE_BUDGET_MS, 12000);
   assert.equal(zkMedia.ROUND2_PER_RESOLVER_TIMEOUT_MS, 8000);
   assert.equal(zkMedia.ROUND2_YTDLP_RESOLVE_TIMEOUT_MS, 10000);
   assert.deepEqual(zkMedia.ROUND2_YTDLP_CLIENTS, ["tv", "mweb", "android_vr", "ios"]);

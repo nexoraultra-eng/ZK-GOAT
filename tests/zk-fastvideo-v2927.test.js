@@ -120,11 +120,11 @@ test("resolveFastCandidates: SG simulation — yt-dlp/Innertube dead, Piped/Invi
   // Per-resolver outcome logging (the live failure was silent).
   // v2.9.48: yt-dlp is a delayed last resort — Piped/Invidious
   // delivered, so yt-dlp never launches and never fails.
-  assert.ok(!logs.some((l) => /resolver ytdlp FAIL/.test(l)), "yt-dlp skipped when piped/invidious deliver");
-  assert.ok(logs.some((l) => /resolver innertube FAIL/.test(l)), "Innertube failure logged");
-  assert.ok(logs.some((l) => /resolver piped instance=https:\/\/piped\.example ok candidates=[1-9]/.test(l)), "Piped instance success logged");
-  assert.ok(logs.some((l) => /resolver invidious instance=https:\/\/inv\.example ok candidates=[1-9]/.test(l)), "Invidious instance success logged");
-  assert.ok(logs.some((l) => /resolver piped ok candidates=/.test(l)), "Piped resolver summary logged");
+  assert.ok(!logs.some((l) => /resolver round=1 ytdlp FAIL/.test(l)), "yt-dlp skipped when piped/invidious deliver");
+  assert.ok(logs.some((l) => /resolver round=1 innertube FAIL/.test(l)), "Innertube failure logged");
+  assert.ok(logs.some((l) => /resolver round=1 piped instance=https:\/\/piped\.example ok candidates=[1-9]/.test(l)), "Piped instance success logged");
+  assert.ok(logs.some((l) => /resolver round=1 invidious instance=https:\/\/inv\.example ok candidates=[1-9]/.test(l)), "Invidious instance success logged");
+  assert.ok(logs.some((l) => /resolver round=1 piped ok candidates=/.test(l)), "Piped resolver summary logged");
   assert.ok(logs.some((l) => /resolve done round=1 candidates=[1-9]/.test(l)), "resolve summary logged");
   assert.ok(!failures.some((f) => f.source === "ytdlp"), "skipped yt-dlp is not a failure");
   assert.ok(logs.some((l) => /resolve budget round=1 resolveBudgetMs=6000 perResolverMs=3000 abortedResolvers=\d+/.test(l)), "budget line logged");
