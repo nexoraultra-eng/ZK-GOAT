@@ -404,6 +404,32 @@ function shortReason(err) {
   return msg.length > 80 ? msg.slice(0, 77) + "..." : msg;
 }
 
+// v2.9.68: network-class failure detection for the
+// one-time whole-download retry. A failure counts as
+// network-class when it never got a usable HTTP answer
+// (DNS/connect/socket/timeout/stall) or the server side
+// was transiently unavailable (5xx/429). Format, bot-block,
+// API-key, empty and too-large failures are NOT network
+// class — retrying those would only repeat the answer.
+const NETWORK_CLASS_RE = /network timeout|network problem|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|UND_ERR_[A-Z_]+|timed?\s*out|timeout|socket|fetch failed|other side closed|download stalled|download speed collapsed|server error \(5\d\d\)|rate limited/i;
+
+function isNetworkClassError(err) {
+  if (!err) return false;
+  if (networkErrorCode(err)) return true;
+  if (isNetworkProblemError(err)) return true;
+  const status = errorStatus(err);
+  if (status) return status === 429 || status >= 500;
+  return NETWORK_CLASS_RE.test(String(err?.message || err || ""));
+}
+
+function isAllNetworkClassFailure(err) {
+  if (!err) return false;
+  if (Array.isArray(err.failures) && err.failures.length) {
+    return err.failures.every((f) => NETWORK_CLASS_RE.test(String(f?.reason || "")));
+  }
+  return isNetworkClassError(err);
+}
+
 // Every media failure reaches the user through one of these English
 // boxes: which sources were tried and, in plain words, why each one
 // failed. Raw upstream strings ("An error occurred: HTTP 429") must
@@ -521,6 +547,10 @@ function findTitle(data) {
 // the sequential fallback) always starts from the instance most
 // likely to deliver first. In-memory only — a restart re-learns.
 const INSTANCE_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
+// v2.9.68: an ENOTFOUND means the host did not resolve at
+// all from SG — park it twice as long so retries spend
+// their budget on hosts that answered recently.
+const INSTANCE_DNS_FAIL_COOLDOWN_MS = 10 * 60 * 1000;
 const instanceHealth = new Map();
 
 function healthKey(source, base) {
@@ -561,7 +591,7 @@ function orderInstances(source, instances, deps = {}) {
   return pool.sort((a, b) => a.rank - b.rank || b.okScore - a.okScore || a.score - b.score || a.i - b.i).map((s) => s.base);
 }
 
-function recordInstanceResult(source, base, ok, ms, deps = {}) {
+function recordInstanceResult(source, base, ok, ms, deps = {}, err = null) {
   const health = deps.instanceHealth || instanceHealth;
   const now = (deps.now || Date.now)();
   const key = healthKey(source, base);
@@ -574,7 +604,15 @@ function recordInstanceResult(source, base, ok, ms, deps = {}) {
     health.set(key, { ewmaMs, okEwma, failUntil: 0, lastOkAt: now });
   } else {
     const okEwma = Number.isFinite(prev.okEwma) ? prev.okEwma * 0.7 : 0;
-    health.set(key, { ...prev, okEwma, failUntil: now + INSTANCE_FAIL_COOLDOWN_MS, lastFailAt: now });
+    const errorCode = networkErrorCode(err || deps.err);
+    const cooldownMs = errorCode === "ENOTFOUND" ? INSTANCE_DNS_FAIL_COOLDOWN_MS : INSTANCE_FAIL_COOLDOWN_MS;
+    health.set(key, {
+      ...prev,
+      okEwma,
+      failUntil: now + cooldownMs,
+      lastFailAt: now,
+      lastErrorCode: errorCode
+    });
   }
 }
 
@@ -796,7 +834,7 @@ function raceInstances(source, instances, tryOne, deps = {}) {
         })
         .catch((err) => {
           if (done) return; // win-aborted loser: not a failure
-          recordInstanceResult(source, base, false, Date.now() - startedAt, deps);
+          recordInstanceResult(source, base, false, Date.now() - startedAt, deps, err);
           try { deps.raceLog?.({ source, base, ok: false, ms: Date.now() - startedAt, err }); } catch (_) {}
           lastErr = err;
           failures++;
@@ -1563,9 +1601,9 @@ async function downloadViaPiped(videoId, type, dest, deps = {}) {
         }
       }
       if (!candidates.length && !lastErr) throw new Error("No suitable format found");
-      recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
+      recordInstanceResult("piped", base, false, Date.now() - startedAt, deps, lastErr);
     } catch (err) {
-      if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
+      if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps, err);
       lastErr = err;
     }
   }
@@ -1612,7 +1650,7 @@ async function racePiped(videoId, type, dest, deps = {}) {
       return { title: data.title || null, format: pair.format, instance: base };
     } catch (err) {
       lastErr = err;
-      if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps);
+      if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - startedAt, deps, err);
     }
   }
   throw lastErr || new Error("Piped download failed");
@@ -1694,9 +1732,9 @@ async function downloadViaInvidious(videoId, type, dest, deps = {}) {
         }
       }
       if (!candidates.length && !lastErr) throw new Error("No suitable format found");
-      recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
+      recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps, lastErr);
     } catch (err) {
-      if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
+      if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps, err);
       lastErr = err;
     }
   }
@@ -1740,7 +1778,7 @@ async function raceInvidious(videoId, type, dest, deps = {}) {
       return { title: data.title || null, format: pair.format, instance: base };
     } catch (err) {
       lastErr = err;
-      if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps);
+      if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - startedAt, deps, err);
     }
   }
   throw lastErr || new Error("Invidious download failed");
@@ -1819,7 +1857,7 @@ async function downloadViaCobalt(videoId, type, dest, deps = {}) {
       if (!ladder) break;
     }
     if (!instanceOk && !deps.signal?.aborted) {
-      recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
+      recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps, lastErr);
     }
   }
   throw lastErr || new Error("Cobalt download failed");
@@ -1860,7 +1898,7 @@ async function raceCobalt(videoId, type, dest, deps = {}) {
         break;
       }
     }
-    if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
+    if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps, lastErr);
   }
   throw lastErr || new Error("Cobalt download failed");
 }
@@ -4017,12 +4055,14 @@ async function resolveFastCandidates(videoId, deps = {}) {
               ...rdeps,
               cobaltResolveTimeoutMs: Math.min(rdeps.cobaltResolveTimeoutMs ?? perResolverMs, remaining)
             });
+            recordInstanceResult("cobalt", base, true, Date.now() - startedAt, rdeps);
             collected.push(fastCandidate({
               source: "cobalt", label: "Cobalt server", kind: "single", title, instance: base,
               url, probeUrl: url, height: Number(quality), estBytes: 0, format: "video/mp4", urlKind: "proxy"
             }));
           } catch (err) {
             lastErr = err;
+            if (!rdeps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, rdeps, err);
           }
         }
         if (collected.length) return collected;
@@ -4833,7 +4873,7 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
         return await attemptCandidates(candidates, "piped");
       } catch (err) {
         lastErr = err;
-        if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - instanceStartedAt, deps);
+        if (!deps.signal?.aborted) recordInstanceResult("piped", base, false, Date.now() - instanceStartedAt, deps, err);
         log(`[ZK FastVideo] best-effort piped instance=${base} FAIL ms=${Date.now() - instanceStartedAt} reason=${shortReason(err)}`);
       }
     }
@@ -4860,7 +4900,7 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
         return await attemptCandidates(candidates, "invidious");
       } catch (err) {
         lastErr = err;
-        if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - instanceStartedAt, deps);
+        if (!deps.signal?.aborted) recordInstanceResult("invidious", base, false, Date.now() - instanceStartedAt, deps, err);
         log(`[ZK FastVideo] best-effort invidious instance=${base} FAIL ms=${Date.now() - instanceStartedAt} reason=${shortReason(err)}`);
       }
     }
@@ -5430,6 +5470,14 @@ const SING_OPEN_CAP_MS = 4000;
 const SING_MAX_OPENS_PER_ROUND = 3;
 const SING_TOTAL_BUDGET_MS = 30000;
 const VIDEO_TOTAL_BUDGET_MS = 45000;
+// v2.9.68: when every failure is network-class (the SG
+// DNS/egress failure mode), the whole resolve+download
+// retries once after 3s inside a raised total — a
+// transient resolver/egress hiccup gets a second chance
+// instead of an instant "download failed".
+const SING_RETRY_TOTAL_BUDGET_MS = 45000;
+const VIDEO_RETRY_TOTAL_BUDGET_MS = 60000;
+const MEDIA_RETRY_DELAY_MS = 3000;
 const CHUNK_TIMEOUT_MS = 6000;
 const CHUNK_ATTEMPTS = 2; // one retry per chunk
 const SING_SEND_TIMEOUT_MS = 20000;
@@ -5689,7 +5737,7 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
       candidates.push({ url, bitrateKbps: SING_TARGET_BITRATE_KBPS, format: "audio/mpeg", instance: base, urlKind: "proxy" });
     } catch (err) {
       lastErr = err;
-      if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
+      if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps, err);
     }
   }
   if (candidates.length) {
@@ -6403,7 +6451,6 @@ function mediaCaption(type, title, artist) {
 async function fetchAndSend({ type, videoId, title, channel, message, event, api, searchMs = 0, durationSeconds = 0 }, deps = {}) {
   const isAudio = type === "audio";
   const ext = isAudio ? "mp3" : "mp4";
-  const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}.${ext}`);
   const download = deps.downloadWithSources || downloadWithSources;
 
   // User request (2026-12-18): no cover card, no progress box —
@@ -6423,11 +6470,26 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
   const fetchStartedAt = Date.now();
   // v2.9.62: sing fails fast at 30s total (search included)
   // instead of the 2-minute live wait; legacy inherits only
-  // what the deadline has left.
-  const singDeadlineAt = fetchStartedAt + Math.max(1000, (deps.singTotalBudgetMs ?? SING_TOTAL_BUDGET_MS) - (searchMs || 0));
-  const singRemainingMs = () => remainingBudget(fetchStartedAt, singDeadlineAt - fetchStartedAt);
+  // what the deadline has left. v2.9.68: an all-network
+  // failure retries the whole resolve+download once after
+  // 3s inside a raised total (sing 45s / video 60s).
+  const baseTotalBudgetMs = isAudio
+    ? (deps.singTotalBudgetMs ?? SING_TOTAL_BUDGET_MS)
+    : (deps.videoTotalBudgetMs ?? VIDEO_TOTAL_BUDGET_MS);
+  const retryTotalBudgetMs = isAudio
+    ? (deps.singRetryTotalBudgetMs ?? SING_RETRY_TOTAL_BUDGET_MS)
+    : (deps.videoRetryTotalBudgetMs ?? VIDEO_RETRY_TOTAL_BUDGET_MS);
+  const retryDelayMs = deps.mediaRetryDelayMs ?? MEDIA_RETRY_DELAY_MS;
+  const deadlineForAttempt = (attempt) => {
+    const budgetMs = attempt === 0 ? baseTotalBudgetMs : retryTotalBudgetMs;
+    return fetchStartedAt + Math.max(1000, budgetMs - (isAudio ? (searchMs || 0) : 0));
+  };
 
   return withReactionFeedback({ message, api, event }, async () => {
+    for (let attempt = 0; ; attempt++) {
+    const deadlineAt = deadlineForAttempt(attempt);
+    const remainingMs = () => remainingBudget(fetchStartedAt, deadlineAt - fetchStartedAt);
+    const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}_${attempt}.${ext}`);
     // v2.9.47 fast sing: resolve race + streamed full-song
     // send (~5s). Any pre-ack failure falls through to the
     // legacy race/fallback below with its English error box.
@@ -6435,20 +6497,22 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       try {
         return await withHardCap(
           sendSingFast({ videoId, title, channel, message, event, api, searchMs, durationSeconds }, deps),
-          singRemainingMs(),
+          remainingMs(),
           "Sing total"
         );
       } catch (fastErr) {
-        slog(`fast path FAIL reason=${shortReason(fastErr)} totalMs=${(searchMs || 0) + (Date.now() - fetchStartedAt)} — legacy route`);
+        slog(`fast path FAIL reason=${shortReason(fastErr)} totalMs=${(searchMs || 0) + (Date.now() - fetchStartedAt)} retry=${attempt} — legacy route`);
       }
     }
     let sendPath = dest;
+    let downloadSucceeded = false;
     try {
       const result = await withHardCap(download({ videoId, type, dest }, isAudio
-        ? { ...deps, legacyBudgetMs: Math.min(deps.legacyBudgetMs ?? LEGACY_AUDIO_BUDGET_MS, singRemainingMs()), totalDeadlineAt: singDeadlineAt }
-        : deps),
-      isAudio ? singRemainingMs() : remainingBudget(fetchStartedAt, deps.videoTotalBudgetMs ?? VIDEO_TOTAL_BUDGET_MS),
+        ? { ...deps, legacyBudgetMs: Math.min(deps.legacyBudgetMs ?? LEGACY_AUDIO_BUDGET_MS, remainingMs()), totalDeadlineAt: deadlineAt }
+        : { ...deps, videoTotalBudgetMs: remainingMs() }),
+      remainingMs(),
       isAudio ? "Sing total" : "Video total");
+      downloadSucceeded = true;
       const finalTitle = result.title || title || "Unknown title";
       sendPath = result.sendPath;
       const audioAsVideo = Boolean(result.audioAsVideo);
@@ -6517,12 +6581,37 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       // v2.9.62: totalMs is logged on failure too — the next
       // live run is judgeable without screenshots.
       const totalMs = (searchMs || 0) + (Date.now() - fetchStartedAt);
-      if (isAudio) slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=0 uploadMs=0 totalMs=${totalMs} winner=none via=failed`);
-      else console.log(`[ZK Media] video ${videoId} totalMs=${totalMs} winner=none via=failed reason=${shortReason(err)}`);
+      // v2.9.68: one whole-download retry when EVERY
+      // failure is network-class and the raised total still
+      // has room after the 3s pause. A download that
+      // succeeded but failed to send never retries (the
+      // message may already have landed).
+      const retryRemainingMs = deadlineForAttempt(1) - Date.now();
+      if (
+        attempt === 0 &&
+        !downloadSucceeded &&
+        !deps.disableMediaRetry &&
+        isAllNetworkClassFailure(err) &&
+        retryRemainingMs > retryDelayMs + 1000
+      ) {
+        try {
+          console.log(`[ZK Media] ${type} ${videoId} retry=1 afterMs=${retryDelayMs} reason=${shortReason(err)} totalBudgetMs=${retryTotalBudgetMs}`);
+        } catch (_) {}
+        await fs.remove(dest).catch(() => {});
+        if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, retryDelayMs);
+          if (typeof timer.unref === "function") timer.unref();
+        });
+        continue;
+      }
+      if (isAudio) slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=0 uploadMs=0 totalMs=${totalMs} winner=none via=failed retry=${attempt}`);
+      else console.log(`[ZK Media] video ${videoId} totalMs=${totalMs} winner=none via=failed retry=${attempt} reason=${shortReason(err)}`);
       throw err;
     } finally {
       await fs.remove(dest).catch(() => {});
       if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
+    }
     }
   });
 }
@@ -6758,6 +6847,13 @@ module.exports = {
   SING_MAX_OPENS_PER_ROUND,
   SING_TOTAL_BUDGET_MS,
   VIDEO_TOTAL_BUDGET_MS,
+  SING_RETRY_TOTAL_BUDGET_MS,
+  VIDEO_RETRY_TOTAL_BUDGET_MS,
+  MEDIA_RETRY_DELAY_MS,
+  INSTANCE_FAIL_COOLDOWN_MS,
+  INSTANCE_DNS_FAIL_COOLDOWN_MS,
+  isNetworkClassError,
+  isAllNetworkClassFailure,
   CHUNK_TIMEOUT_MS,
   CHUNK_ATTEMPTS,
   withHardCap,

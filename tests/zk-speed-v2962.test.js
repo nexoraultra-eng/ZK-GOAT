@@ -156,6 +156,7 @@ test("sing total deadline: fetchAndSend fails fast inside the budget", async () 
           durationSeconds: 240
         },
         {
+          disableMediaRetry: true,
           singTotalBudgetMs: 1200,
           singResolveDeadlineMs: 500,
           singPerResolverTimeoutMs: 400,

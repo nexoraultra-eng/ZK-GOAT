@@ -16,8 +16,9 @@ const path = require("path");
 const dns = require("dns");
 const http = require("http");
 const https = require("https");
+const net = require("net");
 
-// ---------- IPv4 egress (v2.9.67) ----------
+// ---------- IPv4 + DoH egress (v2.9.67, v2.9.68) ----------
 // Live Singapore failures ("network problem" mass fetch
 // failures) match Happy-Eyeballs/AAAA stalls: the host
 // resolves AAAA first and the IPv6 connect hangs until a
@@ -28,6 +29,24 @@ const https = require("https");
 // paths get shared keep-alive agents with a family-4 DNS
 // lookup (falling back to the default lookup only when a
 // host has no A record at all).
+//
+// v2.9.68: the 19:37–19:39 +06 live logs showed many
+// ENOTFOUNDs — Render SG's system resolver itself is
+// failing. Media lookups now resolve A records over
+// Cloudflare DNS-over-HTTPS first (the 1.1.1.1 IP-literal
+// endpoint needs no DNS at all; cloudflare-dns.com is the
+// second endpoint), hard-capped at 1.5s with a 5-minute
+// cache, and fall back to the system resolver whenever
+// DoH fails or returns no A record. TCP connect gets a
+// 3s undici connectTimeout so dead hosts fail fast.
+const DOH_TIMEOUT_MS = 1500;
+const DOH_CACHE_TTL_MS = 5 * 60 * 1000;
+const CONNECT_TIMEOUT_MS = 3000;
+const DOH_ENDPOINTS = [
+  "https://1.1.1.1/dns-query",
+  "https://cloudflare-dns.com/dns-query"
+];
+
 function ipv4Lookup(hostname, options, callback) {
   if (typeof options === "function") {
     callback = options;
@@ -40,15 +59,130 @@ function ipv4Lookup(hostname, options, callback) {
   });
 }
 
-const ipv4HttpsAgent = new https.Agent({ keepAlive: true, family: 4, lookup: ipv4Lookup });
-const ipv4HttpAgent = new http.Agent({ keepAlive: true, family: 4, lookup: ipv4Lookup });
+function dohEnabled() {
+  return !/^(0|false|off)$/i.test(String(process.env.ZK_DOH || ""));
+}
+
+function parseDohJson(data) {
+  if (!data || typeof data !== "object" || Number(data.Status) !== 0) return [];
+  const answers = Array.isArray(data.Answer) ? data.Answer : [];
+  const addresses = [];
+  const seen = new Set();
+  for (const answer of answers) {
+    if (Number(answer?.type) !== 1) continue; // A records only
+    const address = String(answer?.data || "").trim();
+    if (net.isIP(address) !== 4 || seen.has(address)) continue;
+    seen.add(address);
+    addresses.push({ address, family: 4 });
+  }
+  return addresses;
+}
+
+const dohCache = new Map(); // host -> { expiresAt, addresses }
+const dohInflight = new Map(); // host -> Promise<addresses>
+
+function clearDohCache() {
+  dohCache.clear();
+  dohInflight.clear();
+}
+
+async function fetchDohEndpoint(endpoint, hostname, timeoutMs, fetchImpl) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  if (timer && typeof timer.unref === "function") timer.unref();
+  try {
+    const res = await Promise.race([
+      fetchImpl(`${endpoint}?name=${encodeURIComponent(hostname)}&type=A`, {
+        headers: { Accept: "application/dns-json" },
+        signal: controller?.signal
+      }),
+      new Promise((_, reject) => {
+        const cap = setTimeout(() => reject(new Error("DoH timeout")), timeoutMs);
+        if (typeof cap.unref === "function") cap.unref();
+      })
+    ]);
+    if (!res || res.ok === false) throw new Error(`DoH HTTP ${res?.status || "?"}`);
+    const data = typeof res.json === "function" ? await res.json() : JSON.parse(await res.text());
+    return parseDohJson(data);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function dohLookupAddresses(hostname, fetchImpl = globalThis.fetch) {
+  const host = String(hostname || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!host || net.isIP(host) || typeof fetchImpl !== "function") return [];
+  const now = Date.now();
+  const cached = dohCache.get(host);
+  if (cached && cached.expiresAt > now) return cached.addresses;
+  if (cached) dohCache.delete(host);
+  if (dohInflight.has(host)) return dohInflight.get(host);
+
+  const run = (async () => {
+    const startedAt = Date.now();
+    for (let i = 0; i < DOH_ENDPOINTS.length; i++) {
+      const remaining = DOH_TIMEOUT_MS - (Date.now() - startedAt);
+      if (remaining <= 0) break;
+      // The IP-literal endpoint gets the first slice; the
+      // named endpoint keeps whatever is left of the cap.
+      const slice = i === 0 ? Math.min(1000, remaining) : remaining;
+      try {
+        const addresses = await fetchDohEndpoint(DOH_ENDPOINTS[i], host, slice, fetchImpl);
+        if (addresses.length) {
+          dohCache.set(host, { expiresAt: Date.now() + DOH_CACHE_TTL_MS, addresses });
+          return addresses;
+        }
+      } catch (_) {
+        // Try the next endpoint, then the system resolver.
+      }
+    }
+    return [];
+  })();
+  dohInflight.set(host, run);
+  try {
+    return await run;
+  } finally {
+    dohInflight.delete(host);
+  }
+}
+
+// dns.lookup-compatible lookup: DoH A records first, the
+// system IPv4 lookup as the fallback. IP literals and
+// IPv6-family requests go straight to the system lookup.
+function dohLookup(hostname, options, callback) {
+  if (typeof options === "function") {
+    callback = options;
+    options = {};
+  }
+  const opts = options || {};
+  if (!dohEnabled() || net.isIP(String(hostname || "")) || opts.family === 6) {
+    return ipv4Lookup(hostname, opts, callback);
+  }
+  dohLookupAddresses(hostname)
+    .then((addresses) => {
+      if (!addresses.length) return ipv4Lookup(hostname, opts, callback);
+      if (opts.all) return callback(null, addresses.map((a) => ({ ...a })));
+      return callback(null, addresses[0].address, 4);
+    })
+    .catch(() => ipv4Lookup(hostname, opts, callback));
+}
+
+const ipv4HttpsAgent = new https.Agent({ keepAlive: true, family: 4, lookup: dohLookup });
+const ipv4HttpAgent = new http.Agent({ keepAlive: true, family: 4, lookup: dohLookup });
+
+function ipv4DispatcherOptions() {
+  return {
+    connectTimeout: CONNECT_TIMEOUT_MS,
+    connect: { family: 4, lookup: dohLookup }
+  };
+}
 
 let ipv4DispatcherCache; // undefined = untried, null = undici unavailable
 function getIpv4Dispatcher() {
   if (ipv4DispatcherCache !== undefined) return ipv4DispatcherCache;
   try {
     const { Agent } = require("undici");
-    ipv4DispatcherCache = new Agent({ connect: { family: 4 } });
+    ipv4DispatcherCache = new Agent(ipv4DispatcherOptions());
   } catch (_) {
     ipv4DispatcherCache = null;
   }
@@ -61,7 +195,7 @@ function getIpv4Dispatcher() {
 function freshIpv4Dispatcher() {
   try {
     const { Agent } = require("undici");
-    return new Agent({ connect: { family: 4 }, connections: 1 });
+    return new Agent({ ...ipv4DispatcherOptions(), connections: 1 });
   } catch (_) {
     return null;
   }
@@ -578,6 +712,14 @@ module.exports = {
   LIMITS,
   TMP_DIR,
   ipv4Lookup,
+  dohLookup,
+  dohLookupAddresses,
+  clearDohCache,
+  DOH_TIMEOUT_MS,
+  DOH_CACHE_TTL_MS,
+  DOH_ENDPOINTS,
+  CONNECT_TIMEOUT_MS,
+  ipv4DispatcherOptions,
   ipv4HttpsAgent,
   ipv4HttpAgent,
   getIpv4Dispatcher,
@@ -600,5 +742,5 @@ module.exports = {
   safeErrorMessage,
   extensionFromContentType,
   extensionFromUrl,
-  _test: { buildUrl, isCloudflareText, headerGet, contentLengthOf, tooLargeError, assertNonEmptyDeclared }
+  _test: { buildUrl, isCloudflareText, headerGet, contentLengthOf, tooLargeError, assertNonEmptyDeclared, parseDohJson, dohCache }
 };
