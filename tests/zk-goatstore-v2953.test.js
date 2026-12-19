@@ -118,8 +118,8 @@ function reactCtx(ctx, Reaction, over = {}) {
 test("react advances to page 2 and moves the session to the new message", async () => {
   const { ctx, deps } = setup();
   await run(ctx, deps);
-  assert.match(ctx.replies[0], /◆ 1\. cmd01/);
-  assert.match(ctx.replies[0], /◆ Page 1\/2 • react or reply next for more/);
+  assert.match(ctx.replies[0], /╭─► 1\. cmd01/);
+  assert.match(ctx.replies[0], /├─► Page 1\/2 • react or reply next for more/);
   assert.equal(global.GoatBot.onReply.has("m1"), true);
   assert.equal(global.GoatBot.onReaction.has("m1"), true);
 
@@ -127,9 +127,9 @@ test("react advances to page 2 and moves the session to the new message", async 
   await onReactionRun(reactCtx(ctx, Reaction), deps);
 
   assert.equal(ctx.replies.length, 2);
-  assert.match(ctx.replies[1], /◆ 11\. cmd11/);
-  assert.match(ctx.replies[1], /◆ 12\. cmd12/);
-  assert.match(ctx.replies[1], /◆ Page 2\/2$/m);
+  assert.match(ctx.replies[1], /╭─► 11\. cmd11/);
+  assert.match(ctx.replies[1], /╭─► 12\. cmd12/);
+  assert.match(ctx.replies[1], /├─► Page 2\/2$/m);
   assert.doesNotMatch(ctx.replies[1], /react or reply next/);
 
   // Session moved: old message dead, new message live.
@@ -145,8 +145,8 @@ test("react advances to page 2 and moves the session to the new message", async 
     role: 0,
     Reply: global.GoatBot.onReply.get("m2")
   }, deps);
-  assert.match(ctx.replies[2], /◆ cmd11/);
-  assert.match(ctx.replies[2], /╰─ Reply "in" to install \(admin\)/);
+  assert.match(ctx.replies[2], /╭─► cmd11/);
+  assert.match(ctx.replies[2], /╰─► Reply "in" to install \(admin\)/);
 });
 
 test("non-requester react is ignored", async () => {
@@ -219,7 +219,7 @@ test("unknown requester: anyone may page", async () => {
   };
   await onReactionRun(reactCtx(ctx, Reaction, { userID: "u9" }), deps);
   assert.equal(ctx.replies.length, 1);
-  assert.match(ctx.replies[0], /◆ Page 2\/2$/m);
+  assert.match(ctx.replies[0], /├─► Page 2\/2$/m);
 });
 
 test("footer hint mentions react paging", () => {
@@ -235,5 +235,5 @@ test("footer hint mentions react paging", () => {
       uploadDate: "2026-11-21T10:00:00.000Z"
     }]
   });
-  assert.match(out, /◆ Page 1\/3 • react or reply next for more/);
+  assert.match(out, /├─► Page 1\/3 • react or reply next for more/);
 });

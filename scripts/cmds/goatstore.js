@@ -127,47 +127,46 @@ function uploadDateText(entry) {
   return Number.isNaN(d.getTime()) ? "" : d.toDateString();
 }
 
-// One ◆ marker block per store file: numbered name,
-// then ID / Type / Author / Version / Category / Upload.
-function markerBlock(entry, number) {
-  const lines = [`◆ ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
-  if (entry.id) lines.push(`◆ ID: ${entry.id}`);
-  lines.push(`◆ Type: ${typeLabel(entry)}`);
-  lines.push(`◆ Author: ${entry.author}`);
-  lines.push(`◆ Version: ${entry.version}`);
-  lines.push(`◆ Category: ${entry.category}`);
+// One branch block per store file: name on the top branch,
+// fields on ├─► lines, ╰─◇ close, then the ☆ Upload line.
+function branchBlock(entry, number, extraLines = []) {
+  const lines = [`╭─► ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
+  if (entry.id) lines.push(`├─► ID : ${entry.id}`);
+  lines.push(`├─► Type : ${typeLabel(entry)}`);
+  lines.push(`├─► Author : ${entry.author}`);
+  lines.push(`├─► Version : ${entry.version}`);
+  lines.push(`├─► Category : ${entry.category}`);
+  lines.push(...extraLines);
+  lines.push("╰─◇");
   const upload = uploadDateText(entry);
-  if (upload) lines.push(`◆ Upload: ${upload}`);
+  if (upload) lines.push(`☆ Upload : ${upload}`);
   return lines;
 }
 
 function formatSearch(result, title) {
   const offset = (result.page - 1) * result.pageSize;
-  const head = title || (result.query ? `Search: ${result.query}` : TITLE);
+  const head = title || (result.query ? `Search : ${result.query}` : TITLE);
   const lines = [`╭─「 ${TITLE} 」`];
-  if (head && head !== TITLE) lines.push(`◆ ${head}`);
-  result.results.forEach((e, i) => lines.push(...markerBlock(e, offset + i + 1)));
-  if (result.source === "local-fallback") lines.push("◆ Cloud store unreachable — showing local store.");
-  lines.push("◆ Reply a number for details");
+  if (head && head !== TITLE) lines.push(`├─► ${head}`);
+  result.results.forEach((e, i) => {
+    if (i > 0) lines.push("");
+    lines.push(...branchBlock(e, offset + i + 1));
+  });
+  if (result.source === "local-fallback") lines.push("├─► Cloud store unreachable — showing local store.");
+  lines.push("├─► Reply a number for details");
   if (result.pages > 1) {
-    lines.push(`◆ Page ${result.page}/${result.pages}${result.page < result.pages ? " • react or reply next for more" : ""}`);
+    lines.push(`├─► Page ${result.page}/${result.pages}${result.page < result.pages ? " • react or reply next for more" : ""}`);
   }
-  lines.push(`╰─ Reply in <id> to install (admin)`);
+  lines.push(`╰─► Reply in <id> to install (admin)`);
   return lines.join("\n");
 }
 
 function formatDetails(entry) {
-  const lines = [`╭─「 ${TITLE} 」`, `◆ ${entry.displayName || entry.name}`];
-  if (entry.id) lines.push(`◆ ID: ${entry.id}`);
-  lines.push(`◆ Type: ${typeLabel(entry)}`);
-  lines.push(`◆ Author: ${entry.author}`);
-  lines.push(`◆ Version: ${entry.version}`);
-  lines.push(`◆ Category: ${entry.category}`);
-  if (entry.aliases.length) lines.push(`◆ Aliases: ${entry.aliases.join(", ")}`);
-  if (entry.desc) lines.push(`◆ About: ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
-  const upload = uploadDateText(entry);
-  if (upload) lines.push(`◆ Upload: ${upload}`);
-  lines.push(`╰─ Reply "in" to install (admin)`);
+  const extra = [];
+  if (entry.aliases.length) extra.push(`├─► Aliases : ${entry.aliases.join(", ")}`);
+  if (entry.desc) extra.push(`├─► About : ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
+  const lines = [`╭─「 ${TITLE} 」`, ...branchBlock(entry, 0, extra)];
+  lines.push(`╰─► Reply "in" to install (admin)`);
   return lines.join("\n");
 }
 
@@ -704,7 +703,7 @@ module.exports = {
   config: {
     name: "goatstore",
     aliases: ["gs", "cmdstore"],
-    version: "2.2",
+    version: "2.3",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,

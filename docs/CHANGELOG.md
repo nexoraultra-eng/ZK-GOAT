@@ -1,5 +1,14 @@
 # ZK Bot Changelog
 
+## v2.9.54 — GoatStore design v3: branch blocks (2026-12-19)
+
+- **Why:** ZK Zihad at 15:56 +06 rejected the v2.9.52 ◆ design ("Valo lage nah") and sent a reference picture of the branch design he wants, simple.
+- **Search (`scripts/cmds/goatstore.js` config 2.3):** header `╭─「 GoatStore 」` + `├─► Search : <query>` (or the browse title). Each result is a branch block: `╭─► N. <name>`, then `├─► ID :`, `├─► Type :` (plain G-Bot/Mirai/Event), `├─► Author :`, `├─► Version :`, `├─► Category :`, closing with `╰─◇` and `☆ Upload : <date>` (omitted when absent); a blank line separates result blocks. Footer: `├─► Reply a number for details`, paging `├─► Page 1/2 • react or reply next for more` on multi-page results, closing with `╰─► Reply in <id> to install (admin)`. The local-fallback note keeps its line in branch style.
+- **Details:** same block — `╭─► <name>`, ID/Type/Author/Version/Category plus Aliases (when present) and About (one line) as `├─►` lines, `╰─◇`, `☆ Upload :`, footer `╰─► Reply "in" to install (admin)`.
+- **Flows unchanged:** reply-number → details, reply `in <id>` → install (admin), `next`/`p <page>` and react-to-next-page (v2.9.53) all work as before; short home (v2.9.50) unchanged.
+- **Tests:** new `tests/zk-goatstore-v2954.test.js` (exact search render with blank-line separation + ╰─◇/☆ lines, exact details render, no ◆ glyphs, reply flows). Glyph expectations updated in `zk-goatstore-v2943`/`zk-goatstore-v2945`/`zk-goatstore-v2950`/`zk-goatstore-v2951`/`zk-goatstore-v2952`/`zk-goatstore-v2953`. Full suite green; `node --check` clean.
+- **Live test:** `!goatstore uptime` → branch-block list; reply a number → branch details; react on the list → next page.
+
 ## v2.9.53 — GoatStore reaction paging (2026-12-19)
 
 - **Why:** ZK Zihad at 15:50 +06: "search list next page a Hobe Aber react dile next a page a jay" — reacting to a GoatStore search list should go to the next page.
