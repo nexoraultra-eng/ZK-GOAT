@@ -124,9 +124,12 @@ test("help list is short, two-column, role-filtered, and one message", async () 
   const text = await runHelp(help, 0);
 
   assert.match(text, /^╭─「 ZK Bot Help 」/);
-  assert.match(text, /├─ DOWNLOAD ⬡\n│ tiktok\s+ytb/);
-  assert.match(text, /├─ FUN ⬡\n│ emojimix\s+fact\n│ joke\s+meme\n│ quote\s+sticker/);
-  assert.match(text, /├─ INFO ⬡\n│ namaz\s+ping\n│ uptime/);
+  assert.match(text, /DOWNLOAD ⬡/);
+  assert.match(text, /│ tiktok\s+ytb/);
+  assert.match(text, /FUN ⬡/);
+  assert.match(text, /│ emojimix\s+fact\n│ joke\s+meme\n│ quote\s+sticker/);
+  assert.match(text, /INFO ⬡/);
+  assert.match(text, /│ namaz\s+ping\n│ uptime/);
   assert.doesNotMatch(text, /guard/);
   assert.match(text, /╰─ Total: 11 commands$/);
   assertWidthCap(text);
@@ -136,7 +139,7 @@ test("help list is short, two-column, role-filtered, and one message", async () 
   }
 
   const adminText = await runHelp(help, 2);
-  assert.match(adminText, /├─ OWNER ⬡\n│ guard/);
+  assert.match(adminText, /OWNER ⬡ ─+\n│ guard/);
   assert.match(adminText, /╰─ Total: 12 commands$/);
   assertWidthCap(adminText);
 });

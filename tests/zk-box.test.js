@@ -148,13 +148,13 @@ test("help: list is one tree box grouped by category, role-filtered", async () =
   const help = loadHelp(fakeHelpCommands());
   const text = await runHelp(help, [], 0);
   assert.match(text, /^╭─「 ZK Bot Help 」/);
-  assert.match(text, /├─ INFO ⬡\n│ namaz\s+ping/);
-  assert.match(text, /├─ MEDIA ⬡\n│ sing/);
+  assert.match(text, /INFO ⬡ ─+\n│ namaz\s+ping/);
+  assert.match(text, /MEDIA ⬡ ─+\n│ sing/);
   assert.doesNotMatch(text, /guard/); // role-2 command hidden from role 0
   assert.match(text, /╰─ Total: 3 commands$/);
 
   const adminText = await runHelp(help, [], 2);
-  assert.match(adminText, /├─ OWNER ⬡\n│ guard/);
+  assert.match(adminText, /OWNER ⬡ ─+\n│ guard/);
   assert.match(adminText, /╰─ Total: 4 commands$/);
 });
 

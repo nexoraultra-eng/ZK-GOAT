@@ -3,14 +3,39 @@ const { commands, aliases } = global.GoatBot;
 
 const MAX_HELP_LINE_WIDTH = 34;
 
-// Two commands per line, left column padded to the category's
-// longest name + 2 spaces. If a pair would exceed the mobile
+// One global column width for every category: the longest
+// command name overall + 2 spaces, capped so a paired line
+// ("│ " + column + right name) can stay inside the mobile
+// width cap. Every category pads its left column to this
+// same width, so the right column starts at the same
+// position everywhere — no ragged, uneven columns.
+function computeColumnWidth(allNames) {
+	const longest = allNames.reduce((max, name) => Math.max(max, name.length), 0);
+	return Math.min(longest + 2, MAX_HELP_LINE_WIDTH - 3);
+}
+
+// Category header centered in the box width: the
+// "CATEGORY ⬡" label sits in the middle with dashes on
+// both sides filling the line out to the full width,
+// e.g. "├──────────── INFO ⬡ ─────────────".
+function formatCategoryHeader(cat) {
+	const label = ` ${cat} ⬡ `;
+	const inner = MAX_HELP_LINE_WIDTH - 1; // width after "├"
+	if (label.length + 2 > inner)
+		return `├─ ${cat} ⬡`.slice(0, MAX_HELP_LINE_WIDTH);
+	const dashes = inner - label.length;
+	const left = Math.floor(dashes / 2);
+	const right = dashes - left;
+	return `├${"─".repeat(left)}${label}${"─".repeat(right)}`;
+}
+
+// Two commands per line, left column padded to the shared
+// global column width. If a pair would exceed the mobile
 // width cap, the longer name moves left; if it still cannot
 // fit, the pair falls back to two single lines.
-function formatCategoryRows(names) {
+function formatCategoryRows(names, columnWidth = computeColumnWidth(names)) {
 	const list = [...names].sort();
-	const longest = list.reduce((max, name) => Math.max(max, name.length), 0);
-	const leftWidth = longest + 2;
+	const leftWidth = columnWidth;
 	const rows = [];
 
 	for (let i = 0; i < list.length; i += 2) {
@@ -39,7 +64,7 @@ function formatCategoryRows(names) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.1",
+		version: "2.2",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -70,12 +95,13 @@ module.exports = {
 
 			let total = 0;
 			const catNames = Object.keys(categories).sort();
+			const columnWidth = computeColumnWidth(catNames.flatMap(cat => categories[cat]));
 			const lines = ["╭─「 ZK Bot Help 」"];
 
 			for (const cat of catNames) {
 				const list = categories[cat].sort();
 				total += list.length;
-				lines.push(`├─ ${cat} ⬡`, ...formatCategoryRows(list));
+				lines.push(formatCategoryHeader(cat), ...formatCategoryRows(list, columnWidth));
 			}
 			lines.push(`╰─ Total: ${total} command${total === 1 ? "" : "s"}`);
 
@@ -117,5 +143,5 @@ module.exports = {
 		return message.reply(msg);
 	},
 
-	_test: { formatCategoryRows, MAX_HELP_LINE_WIDTH }
+	_test: { formatCategoryRows, formatCategoryHeader, computeColumnWidth, MAX_HELP_LINE_WIDTH }
 };

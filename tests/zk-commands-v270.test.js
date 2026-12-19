@@ -246,7 +246,7 @@ test("help: no-prefix thread list uses tree box with bare command names", async 
   await help.onStart({ message, args: [], event: EVENT, role: 0 });
   const text = replyText(message);
   assert.match(text, /^╭─「 ZK Bot Help 」/);
-  assert.match(text, /├─ INFO ⬡\n│ ping/);
+  assert.match(text, /INFO ⬡ ─+\n│ ping/);
   assert.doesNotMatch(text, /guard/); // role-2 command hidden from role 0
   assert.match(text, /╰─ Total: 1 command$/);
 

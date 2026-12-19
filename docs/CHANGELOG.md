@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.29 — Help polish: centered headers, uniform columns (2026-12-19)
+
+- **Why:** in the live `_help` screenshot the category headers (INFO/MEDIA/OTHER…) sat at the left edge and the two columns were padded per category, so the right column started at a different position in every category — a ragged, uneven look. ZK Zihad asked for the headers in the middle and both sides even.
+- **Centered category headers:** new `formatCategoryHeader` in `scripts/cmds/help.js` centers the `CATEGORY ⬡` label in the 34-char box width with dashes on both sides filling the line (e.g. `├──────────── INFO ⬡ ─────────────`); left/right dash counts differ by at most one.
+- **One global column width:** new `computeColumnWidth` takes the longest command name overall + 2 (currently `antichangeinfobox` → 19), capped so paired lines stay inside the 34-char width. Every category pads its left column to that same width, so the right column starts at the same position in every category. The existing long-name swap (longer name moves left) and split-to-single-lines fallbacks still keep every line ≤34 chars.
+- Tree borders, the total line, one-message output, role filtering and `_help <command>` details are unchanged; help config version 2.1 → 2.2, author ZK Zihad.
+- **Tests:** 5 new in `tests/zk-help-v2929.test.js` (header centering incl. exact INFO sample, column-width computation + cap, shared-width padding, right-column position identical across categories, real command set: centered headers + uniform columns + all commands present); `tests/zk-help-v2924.test.js` header expectations updated for the centered format.
+
 ## v2.9.28 — Anti-suspension hardening round (2026-12-19)
 
 - **Why:** the bot account was suspended overnight (2026-12-19 morning) after two days of checkpoint churn. The triggers code can influence are login frequency, fingerprint mismatch and burst behaviour; datacenter-IP reputation and account trust are outside code control and remain residual risks.
