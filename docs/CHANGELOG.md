@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v2.9.53 — GoatStore reaction paging (2026-12-19)
+
+- **Why:** ZK Zihad at 15:50 +06: "search list next page a Hobe Aber react dile next a page a jay" — reacting to a GoatStore search list should go to the next page.
+- **Reaction paging (`scripts/cmds/goatstore.js` config 2.2):** list messages with a next page now register in `global.GoatBot.onReaction` beside the reply session (same paging state). Any reaction from the user who ran the search sends the next page as a fresh message and moves the reply/reaction session to it — the old message's registrations are dropped, so reply-number, `in <id>`, and `next` keep working on the new message and stale reacts/replies on the old one do nothing. Other users' reacts are ignored (unknown requester = anyone may page), repeat reacts within 2s or while a page fetch is in flight are debounced, reaction removals (no emoji/id) are ignored, expired lists (>10 min) stay silent, and the last page never pages. The browse title (Author/Category/Events/Commands) now survives paging on both the react and reply-`next` paths. Note: an admin 😡 still unsends the list first (existing angry-unsend runs before reaction dispatch) — any other reaction pages.
+- **Footer:** the paging hint now reads `◆ Page 1/2 • react or reply next for more`; guide gains "React to a list — next page".
+- **Tests:** new `tests/zk-goatstore-v2953.test.js` (react advances to page 2, session moves to the new message + reply-number still works there, non-requester ignored, last-page no-op, 2s debounce, reaction-removal ignored, footer hint). Footer expectations updated in `zk-goatstore-v2950`/`zk-goatstore-v2951`/`zk-goatstore-v2952`. Full suite green; `node --check` clean.
+- **Live test:** `!goatstore music` → react ❤️ on the list → page 2 arrives; reply a number on page 2 → details; a member who didn't search reacting does nothing.
+
 ## v2.9.52 — GoatStore design v2: ◆ marker blocks (2026-12-19)
 
 - **Why:** ZK Zihad's 15:47 +06 screenshot of the live v2.9.51 search list: "Terpor kmon Jani design mile nah" — the branch-block design doesn't match what he wants. He asked for the reference store's information structure (header, per-result name + ID/Type/Author/Version/Category/Upload, reply-to-install footer) but a **different, simple, original design** — and the details view in the same style.

@@ -24,6 +24,7 @@
  *        _goatstore install <id>       install (bot admin)
  *        _goatstore upload <file>      upload (bot admin)
  *        Reply "in" / "in <id>"        install from a result
+ *        React to a list               next page
  */
 
 const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
@@ -31,7 +32,9 @@ const store = require("./assets/zkGoatStore.js");
 
 const TITLE = "GoatStore";
 const SESSION_TTL_MS = 10 * 60 * 1000;
+const REACT_DEBOUNCE_MS = 2000;
 const sessions = new Map(); // threadID:senderID -> { results, offset, query, page, filters, mode, at }
+const reactPagingState = new Map(); // list messageID -> { lastAt, inFlight }
 
 function sessionKey(event) {
   return `${event.threadID}:${event.senderID}`;
@@ -64,6 +67,30 @@ function registerReply(sent, event, data) {
     ...data,
     at: Date.now()
   });
+}
+
+// Reaction paging: a react on a list message with a next
+// page sends the next page (see onReactionRun). Registered
+// beside the reply session so both flows share one state.
+function registerReaction(sent, event, data) {
+  const onReaction = global.GoatBot && global.GoatBot.onReaction;
+  const id = sent && sent.messageID;
+  if (!id || !onReaction) return;
+  onReaction.set(id, {
+    commandName: "goatstore",
+    messageID: id,
+    author: event.senderID,
+    threadID: event.threadID,
+    ...data,
+    at: Date.now()
+  });
+}
+
+function pruneReactPaging(now) {
+  if (reactPagingState.size <= 200) return;
+  for (const [id, state] of reactPagingState) {
+    if (!state.inFlight && now - state.lastAt > SESSION_TTL_MS) reactPagingState.delete(id);
+  }
 }
 
 function entryLine(entry, index, offset = 0) {
@@ -123,7 +150,7 @@ function formatSearch(result, title) {
   if (result.source === "local-fallback") lines.push("◆ Cloud store unreachable — showing local store.");
   lines.push("◆ Reply a number for details");
   if (result.pages > 1) {
-    lines.push(`◆ Page ${result.page}/${result.pages}${result.page < result.pages ? " • reply next for more" : ""}`);
+    lines.push(`◆ Page ${result.page}/${result.pages}${result.page < result.pages ? " • react or reply next for more" : ""}`);
   }
   lines.push(`╰─ Reply in <id> to install (admin)`);
   return lines.join("\n");
@@ -239,6 +266,7 @@ async function sendResultList(ctx, result, meta, deps) {
     query: meta.query || "",
     filters: meta.filters || {},
     kind: meta.kind || (meta.filters && meta.filters.kind) || "command",
+    title: meta.title || "",
     page: result.page,
     totalPages: result.pages,
     offset,
@@ -248,6 +276,7 @@ async function sendResultList(ctx, result, meta, deps) {
   setSession(event, data, deps);
   const sent = await message.reply(formatSearch(result, meta.title));
   registerReply(sent, event, data);
+  if (result.page < result.pages) registerReaction(sent, event, data);
   return sent;
 }
 
@@ -603,7 +632,8 @@ async function onReplyRun(ctx, deps = {}) {
       query: Reply.query || "",
       filters: Reply.filters || {},
       kind: Reply.kind || "command",
-      mode: Reply.mode || "search"
+      mode: Reply.mode || "search",
+      title: Reply.title || ""
     }, deps);
   }
 
@@ -615,11 +645,66 @@ async function onReplyRun(ctx, deps = {}) {
   return message.reply(simpleBox(TITLE, ["Reply a number for details, \"in <id>\" to install, or next for more."], "❌"));
 }
 
+// React on a list message -> next page. Only the user who
+// ran the search pages it (unknown requester = anyone may).
+// The new page is a fresh message; the reply/reaction
+// session moves to it and the old message's registrations
+// are dropped, so stale reacts/replies do nothing. Repeat
+// reacts within 2s (or while a page fetch is in flight)
+// are ignored, and the last page never pages.
+async function onReactionRun(ctx, deps = {}) {
+  const { event, Reaction } = ctx;
+  if (!event || !Reaction || Reaction.type !== "search") return;
+  // Reaction removals arrive with no emoji and no id.
+  const reactionText = String(event.reaction || "").trim();
+  if (!reactionText && !(Number(event.reactionID) > 0)) return;
+  // Reaction events carry the reactor in userID; senderID
+  // is the reacted message's author on the nx engine.
+  const reactorID = event.userID != null ? event.userID : event.senderID;
+  if (Reaction.author && reactorID != null && String(reactorID) !== String(Reaction.author)) return;
+  const now = deps.now ? deps.now() : Date.now();
+  if (Reaction.at && now - Reaction.at > SESSION_TTL_MS) return;
+  const page = Number(Reaction.page) || 1;
+  const totalPages = Number(Reaction.totalPages) || 1;
+  if (page >= totalPages) return;
+
+  const messageID = String(Reaction.messageID || event.messageID || "");
+  pruneReactPaging(now);
+  const state = reactPagingState.get(messageID) || { lastAt: 0, inFlight: false };
+  if (state.inFlight || now - state.lastAt < REACT_DEBOUNCE_MS) return;
+  state.inFlight = true;
+  state.lastAt = now;
+  reactPagingState.set(messageID, state);
+  try {
+    // Page as the requester so the session stays keyed to
+    // them (event.senderID may be the bot on nx).
+    const reactEvent = { ...event, senderID: reactorID != null ? reactorID : Reaction.author || event.senderID };
+    const reactCtx = { ...ctx, event: reactEvent };
+    const result = await fetchPage(reactCtx, Reaction, page + 1, deps);
+    if (!result || result.page <= page) return;
+    const sent = await sendResultList(reactCtx, result, {
+      query: Reaction.query || "",
+      filters: Reaction.filters || {},
+      kind: Reaction.kind || "command",
+      mode: Reaction.mode || "search",
+      title: Reaction.title || ""
+    }, deps);
+    if (messageID && global.GoatBot) {
+      if (global.GoatBot.onReply) global.GoatBot.onReply.delete(messageID);
+      if (global.GoatBot.onReaction) global.GoatBot.onReaction.delete(messageID);
+    }
+    return sent;
+  } finally {
+    const current = reactPagingState.get(messageID);
+    if (current) current.inFlight = false;
+  }
+}
+
 module.exports = {
   config: {
     name: "goatstore",
     aliases: ["gs", "cmdstore"],
-    version: "2.1",
+    version: "2.2",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,
@@ -631,7 +716,7 @@ module.exports = {
       "Browse the public cloud GoatStore (MiraiStore-compatible API): search by name, author or alias, browse categories and events, see today's updates and trending files, like files, and let the bot admin install commands/events after a safety scan or upload local files. The local seeded index is the fallback when the cloud is unreachable.",
     category: "utility",
     guide: {
-      en: "{pn} — short menu\n{pn} <query|id> — search / details\n{pn} search <text> — search commands\n{pn} -a <author> — by author\n{pn} -al <alias> — by alias\n{pn} -c <goatcmd|goatevent|category> — browse\n{pn} -e <text> — search events\n{pn} list [page] — command list\n{pn} n — today's updates\n{pn} trend — trending\n{pn} like <id> — like\n{pn} install <id> — install (bot admin)\n{pn} upload <file> — upload (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\nReply \"in\" / \"in <id>\" — install from a result"
+      en: "{pn} — short menu\n{pn} <query|id> — search / details\n{pn} search <text> — search commands\n{pn} -a <author> — by author\n{pn} -al <alias> — by alias\n{pn} -c <goatcmd|goatevent|category> — browse\n{pn} -e <text> — search events\n{pn} list [page] — command list\n{pn} n — today's updates\n{pn} trend — trending\n{pn} like <id> — like\n{pn} install <id> — install (bot admin)\n{pn} upload <file> — upload (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\nReply \"in\" / \"in <id>\" — install from a result\nReact to a list — next page"
     }
   },
 
@@ -643,5 +728,9 @@ module.exports = {
     return onReplyRun(ctx);
   },
 
-  _test: { run, onReplyRun, formatHome, formatSearch, formatDetails, formatInstalled, formatTrending, formatToday, sessions }
+  onReaction: async function (ctx) {
+    return onReactionRun(ctx);
+  },
+
+  _test: { run, onReplyRun, onReactionRun, formatHome, formatSearch, formatDetails, formatInstalled, formatTrending, formatToday, sessions, reactPagingState, REACT_DEBOUNCE_MS }
 };

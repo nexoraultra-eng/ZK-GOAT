@@ -78,7 +78,7 @@ test("search: paging footer hints next only when more pages", () => {
     total: 25,
     results: [entry({ name: "filler0", id: "1" })]
   });
-  assert.match(out, /◆ Page 1\/3 • reply next for more/);
+  assert.match(out, /◆ Page 1\/3 • react or reply next for more/);
 });
 
 test("search: event type and missing upload date omit cleanly", () => {

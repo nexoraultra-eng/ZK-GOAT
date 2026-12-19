@@ -184,7 +184,7 @@ test("command: bare home is short; n/trend/list/search subcommands still work", 
   const list = fakeCtx({ args: ["list"] });
   await goatCmd._test.run(list, { ...deps, fetchImpl });
   assert.match(list.replies[0], /◆ ID: 42/);
-  assert.match(list.replies[0], /◆ Page 1\/13 • reply next for more/);
+  assert.match(list.replies[0], /◆ Page 1\/13 • react or reply next for more/);
 
   const search = fakeCtx({ args: ["search", "hello"] });
   await goatCmd._test.run(search, { ...deps, fetchImpl });

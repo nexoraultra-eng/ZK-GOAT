@@ -70,7 +70,7 @@ test("search: exact ◆ marker render with paging line", () => {
     "◆ Category: media",
     "◆ Upload: Fri Nov 06 2026",
     "◆ Reply a number for details",
-    "◆ Page 1/2 • reply next for more",
+    "◆ Page 1/2 • react or reply next for more",
     "╰─ Reply in <id> to install (admin)"
   ].join("\n"));
 });

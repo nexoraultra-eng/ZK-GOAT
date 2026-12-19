@@ -198,7 +198,7 @@ test.beforeEach(() => {
 });
 
 test("config: cloud guide, version 2.1, browse stays role 0", () => {
-  assert.equal(goatCmd.config.version, "2.1");
+  assert.equal(goatCmd.config.version, "2.2");
   assert.equal(goatCmd.config.role, 0);
   assert.match(goatCmd.config.guide.en, /install <id>/);
   assert.match(goatCmd.config.guide.en, /upload <file>/);
