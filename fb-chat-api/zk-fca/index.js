@@ -12,15 +12,22 @@
  *   - GraphQL getSeqID (doc 3336396659757871, INBOX/PENDING/OTHER)
  *   - MQTT-over-WSS sync (/t_ms healthy signal, delta parsing into
  *     GoatBot event shapes)
- *   - sendMessage via MQTT /send_message2 with ack tracking and an
- *     HTTP /messaging/send/ fallback (OldMessage), numeric text
- *     effects 1-5 (incl. magic), stickers, mentions, replies and
- *     attachment upload
+ *   - sendMessage via the native Lightspeed label-46 task
+ *     (v2.9.37, /ls_req + /ls_resp ack routing in mqtt.js) with
+ *     MQTT /send_message2 and HTTP /messaging/send/ fallbacks
+ *     (OldMessage), numeric text effects 1-5 (incl. magic) with
+ *     power-up fields, native stickers (send_type 2), mentions,
+ *     replies and attachment upload
+ *   - native music stickers: FB/IG/iTunes catalog search plus
+ *     the label-46 sticker/media send chain, fetch-back
+ *     verified against getThreadHistory (v2.9.37)
  *   - native avatar effects (v2.9.36): profile-picture fetch
  *     with silhouette rejection, animated-WebP compositing
  *     and the send_type 9 avatar send (avatarEffect.js)
- *   - typing, reactions, unsend, read/delivery receipts, message
- *     requests, thread/user info, group actions, avatar/photo URL
+ *   - typing (LS label-3 signal), reactions (LS label 29),
+ *     unsend (LS label 33), read receipts (/mark_thread),
+ *     delivery receipts, message requests, thread/user info,
+ *     thread history, group actions, avatar/photo URL
  *     helpers, fb_dtsg refresh and authenticated HTTP helpers
  *   - session-token refresh (v2.8.3): while listening healthily,
  *     periodically re-fetch fb_dtsg and persist the appstate when
@@ -84,17 +91,59 @@ function buildApi(session, deps = {}) {
 	const mqtt = createMqttListener(session, graphql, deps);
 	const sender = createSender(session, http, graphql, () => mqtt, deps);
 	const actions = createActions(session, http, graphql, sender);
-	const music = createMusic(session, http, graphql, sender, deps);
+
+	// ZK v2.9.37: native Lightspeed transport + fetch-back
+	// verification on the zk engine. lsTask routes /ls_req
+	// tasks through the MQTT listener; the verifiers confirm a
+	// sent message actually rendered by finding it in thread
+	// history with a renderable attachment (true/false, or
+	// null when history is unavailable — never throws).
+	const lsTask = typeof deps.lsTask === "function"
+		? deps.lsTask
+		: (opts) => mqtt.publishLsTask(opts);
+	async function fetchHistory(threadID, messageID) {
+		if (!messageID) return null;
+		let history;
+		try {
+			history = await info.getThreadHistory(String(threadID), 15, null);
+		} catch (_) {
+			return null;
+		}
+		if (!Array.isArray(history)) return null;
+		return history.find((m) => m && String(m.messageID) === String(messageID)) || false;
+	}
+	async function verifyMusicSent(threadID, messageID) {
+		const mine = await fetchHistory(threadID, messageID);
+		if (mine == null || mine === false) return mine;
+		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
+		return attachments.length > 0;
+	}
+	async function verifyAvatarSent(threadID, messageID) {
+		const mine = await fetchHistory(threadID, messageID);
+		if (mine == null || mine === false) return mine;
+		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
+		return attachments.some((a) => {
+			if (!a || typeof a !== "object") return false;
+			if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+			return Boolean(a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl);
+		});
+	}
+
+	const music = createMusic(session, http, graphql, sender, {
+		...deps,
+		lsTask,
+		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyMusicSent
+	});
 	// v2.9.36: native avatar effects. The avatar core
 	// fetches the bot profile picture through info, uploads
-	// through the sender and sends natively over the
-	// sender's MQTT avatar path. ZK FCA has no thread
-	// history surface, so fetch-back verification is
-	// unavailable here (deps.verifySent may supply one);
-	// the MQTT ack is the send proof, with the core's
-	// attachment/text fallbacks behind it.
+	// through the sender and sends natively over the LS
+	// avatar task (v2.9.37 wires the real lsTask transport;
+	// the sender's MQTT avatar path stays as fallback),
+	// fetch-back verified against thread history.
 	const avatar = createAvatarEffect(session, http, graphql, sender, {
 		...deps,
+		lsTask,
+		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyAvatarSent,
 		getCurrentUserID: () => session.getCurrentUserID(),
 		getUserInfo: info.getUserInfo,
 		sendAvatarNative: (args) => sender.sendAvatarAttachment(args)
@@ -323,6 +372,11 @@ function buildApi(session, deps = {}) {
 		sendMusicSticker: music.sendMusicSticker,
 		sendAvatarEffect: avatar.sendAvatarEffect,
 		listAvatarEffects: avatar.listAvatarEffects,
+		// ZK v2.9.37: native Lightspeed surface (adapter parity
+		// with the nx api.lsTask) + fetch-back verifiers.
+		lsTask,
+		zkVerifySent: verifyMusicSent,
+		zkVerifyAvatarSent: verifyAvatarSent,
 
 		getUserInfo: info.getUserInfo,
 		getThreadInfo(threadID, callback) {
@@ -340,6 +394,7 @@ function buildApi(session, deps = {}) {
 			}, () => {});
 			return promise;
 		},
+		getThreadHistory: info.getThreadHistory,
 		getEmojiUrl: info.getEmojiUrl,
 		resolvePhotoUrl: info.resolvePhotoUrl,
 
@@ -428,7 +483,6 @@ function buildApi(session, deps = {}) {
 		getFriendsList: notImplemented("getFriendsList"),
 		getUserID: notImplemented("getUserID"),
 		searchForThread: notImplemented("searchForThread"),
-		getThreadHistory: notImplemented("getThreadHistory"),
 		getThreadPictures: notImplemented("getThreadPictures"),
 		getMessage: notImplemented("getMessage"),
 		forwardAttachment: notImplemented("forwardAttachment"),

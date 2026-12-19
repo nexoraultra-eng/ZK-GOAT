@@ -659,7 +659,79 @@ function createGraphql(session, http, deps = {}) {
 		return seqId;
 	}
 
-	return { postGraphql, getSeqID, getSeqIDWithRaw, session, http: client };
+	/**
+	 * ZK v2.9.37: generic graphqlbatch POST (av + queries form),
+	 * the same surface the seq doc rides. Used by thread-history
+	 * fetches. Returns the parsed batch (array of result objects
+	 * with the o0 entry first, or a single object). Error
+	 * discipline mirrors postSeqBatch: GraphQL errors, batch
+	 * error_results and HTTP failures throw classified errors.
+	 */
+	async function postBatch(queries, { friendlyName } = {}) {
+		const step = "batch-generic";
+		await ensureDtsg();
+		const userID = (session && typeof session.getCurrentUserID === "function"
+			? session.getCurrentUserID()
+			: session && session.userID) || "";
+		const pageID = session && session.options && session.options.pageID;
+		const form = buildCommonForm(session, {
+			av: pageID || (session && session.iUserID) || userID || "",
+			queries: JSON.stringify(queries || {})
+		});
+		let res;
+		try {
+			res = await client.postForm(batchUrl, form, {
+				headers: friendlyName ? { "X-FB-Friendly-Name": friendlyName } : {}
+			});
+		} catch (err) {
+			if (err && err.zkErrorClass) throw err;
+			const classified = classify(err);
+			throw makeError(classified.message, classified.class, {
+				code: classified.code,
+				statusCode: classified.statusCode,
+				zkDiag: diagFor(step, classified.statusCode, classified.code, null)
+			});
+		}
+		let parsed;
+		try {
+			parsed = parseBatchResponse(res.text);
+		} catch (_) {
+			const failureClass = htmlFailureClass(res.text, res.status);
+			const zkDiag = diagFor(step, res.status, null, null, bodyForensics(res.text, res));
+			if (failureClass === "checkpoint") throw makeError("Facebook checkpoint / identity verification required", "checkpoint", { statusCode: res.status, zkDiag });
+			if (failureClass === "auth") throw makeError("Session not accepted (logged out or cookie expired)", "auth", { statusCode: res.status, zkDiag });
+			if (failureClass === "rate-limit") throw makeError("Facebook rate limit / temporary block — backing off", "rate-limit", { statusCode: res.status, zkDiag });
+			if (failureClass === "network") throw makeError(`GraphQL server error (HTTP ${res.status})`, "network", { statusCode: res.status, zkDiag });
+			throw makeError(`GraphQL batch returned a non-JSON response (HTTP ${res.status})`, "unknown", { statusCode: res.status, zkDiag });
+		}
+		const errors = extractErrors(parsed);
+		if (errors.length) {
+			const err = errorFromGraphqlErrors(errors, res.status);
+			err.zkDiag = diagFor(step, res.status, err.code, parsed);
+			throw err;
+		}
+		if (Array.isArray(parsed)) {
+			const tail = parsed[parsed.length - 1] || {};
+			if (tail.error_results > 0) {
+				throw makeError("GraphQL batch reported error_results", "unknown", {
+					statusCode: res.status,
+					zkDiag: diagFor(step, res.status, null, parsed)
+				});
+			}
+		}
+		if (res.status >= 400) {
+			const failureClass = htmlFailureClass(res.text, res.status) || (res.status === 401 ? "auth" : res.status >= 500 ? "network" : "unknown");
+			const classified = classify({ statusCode: res.status });
+			throw makeError(
+				failureClass === "unknown" ? `GraphQL batch request failed (HTTP ${res.status})` : classified.message,
+				failureClass,
+				{ statusCode: res.status, zkDiag: diagFor(step, res.status, classified.code, parsed) }
+			);
+		}
+		return parsed;
+	}
+
+	return { postGraphql, postBatch, getSeqID, getSeqIDWithRaw, session, http: client };
 }
 
 module.exports = {

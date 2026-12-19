@@ -28,6 +28,18 @@
  * waitForAck(offlineThreadingId, timeoutMs) -> { messageID, ... }.
  * Acks are recognised from /t_sr send responses and from self
  * NewMessage deltas carrying the same offline threading id.
+ *
+ * ZK v2.9.37: Lightspeed task transport. publishLsTask() publishes
+ * the /ls_req envelope (app_id, JSON payload with tasks/epoch_id/
+ * version_id, request_id, type 3) and routes the matching /ls_resp
+ * ack back by request_id — the native wire behind label-46 sends
+ * (music stickers, avatar effects, stickers, text effects),
+ * label-29 reactions and label-33 unsends. publishLsSignal()
+ * covers the type-4 fire-and-forget envelope (typing, label 3).
+ * Ack extraction follows the public /ls_resp step shapes; a null
+ * extraction means the server rejected the task and the caller
+ * falls back. LS payloads are never logged (they can carry
+ * message bodies).
  */
 
 const crypto = require("crypto");
@@ -48,6 +60,9 @@ const SUBSCRIBE_TOPICS = [
   "/sr_res",
   "/t_ms",
   "/t_sr",
+  // ZK v2.9.37: Lightspeed task acks. Without this subscription
+  // every /ls_req publish would time out unanswered.
+  "/ls_resp",
   "/thread_typing",
   "/orca_typing_notifications",
   "/notify_disconnect",
@@ -308,6 +323,165 @@ function buildConnectOptions(session, cookieHeader) {
   };
 }
 
+// ---------- Lightspeed task transport (v2.9.37) ----------
+
+const LS_APP_ID = "2220391788200892";
+const LS_DEFAULT_VERSION_ID = "7214102258676893";
+const LS_DEFAULT_TIMEOUT_MS = 15000;
+// Task types whose /ls_resp arrival alone proves success (the
+// ack carries no ids to extract).
+const LS_GENERIC_ACK_TYPES = new Set([
+  "delete_message",
+  "change_nickname",
+  "add_participants",
+  "change_admin_status",
+  "change_thread_image",
+  "create_poll",
+  "change_thread_emoji",
+  "mute_thread",
+  "rename_thread",
+  "remove_participant",
+  "create_group",
+  "accept_message_request",
+  "update_poll",
+  "block_user",
+  "send_music",
+  "call_to_actions",
+  "generic_ls_task"
+]);
+
+function lsTimeoutError(taskType) {
+  const err = new Error(`Lightspeed task ack timed out (${taskType || "generic_ls_task"})`);
+  err.zkErrorClass = "network";
+  err.code = "LS_ACK_TIMEOUT";
+  return err;
+}
+
+function lsRejectedError(taskType) {
+  const err = new Error(
+    `Lightspeed ${taskType || "generic_ls_task"} ack contained no usable response (task likely rejected)`
+  );
+  err.zkErrorClass = "unknown";
+  err.code = "LS_TASK_REJECTED";
+  return err;
+}
+
+function lsNotConnectedError() {
+  const err = new Error("MQTT not connected");
+  err.zkErrorClass = "network";
+  err.code = "MQTT_NOT_CONNECTED";
+  return err;
+}
+
+function lsEpochId() {
+  const high = BigInt(Date.now()) << 22n;
+  const low = BigInt(Math.floor(Math.random() * 4194304));
+  return String(high | low);
+}
+
+// First-time DMs and message-request threads embed the new
+// message id inside replaceOptimisticMessage / insertMessage
+// ops instead of the fixed ack positions; walk for them.
+function walkLsMessageIds(node) {
+  const out = { messageID: null, threadID: null };
+  const seen = new WeakSet();
+  const visit = (child) => {
+    if (out.messageID != null && out.threadID != null) return;
+    if (!child || typeof child !== "object") return;
+    if (seen.has(child)) return;
+    seen.add(child);
+    if (Array.isArray(child) && child[0] === 5 && typeof child[1] === "string") {
+      if (/optimisticmessage|insertmessage/i.test(child[1])) {
+        if (child[3] != null && (typeof child[3] === "string" || typeof child[3] === "number")) {
+          if (out.messageID == null) out.messageID = String(child[3]);
+        } else if (child[2] && typeof child[2] === "object") {
+          const cand = child[2].message_id || child[2].id || child[2].mid;
+          if (cand != null && out.messageID == null) out.messageID = String(cand);
+        }
+      } else if (
+        child[1] === "writeCTAIdToThreadsTable" &&
+        Array.isArray(child[2]) &&
+        child[2][0] === 19 &&
+        child[2][1] != null
+      ) {
+        if (out.threadID == null) out.threadID = String(child[2][1]);
+      }
+    }
+    const values = Array.isArray(child) ? child : Object.keys(child).map((k) => child[k]);
+    for (const v of values) visit(v);
+  };
+  visit(node);
+  return out;
+}
+
+function lsStepField(payload, index) {
+  try {
+    const v = payload.step[1][2][2][1][index];
+    return v == null ? null : v;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Normalize a /ls_resp payload for one task type. Returns null
+ * when the ack carries nothing usable (server rejected the
+ * task) so the caller can fall back to a proven path.
+ */
+function extractLsAck(taskType, payload) {
+  if (!payload || typeof payload !== "object") return null;
+  try {
+    switch (taskType) {
+      case "send_message_mqtt": {
+        let threadID = lsStepField(payload, 2);
+        let messageID = lsStepField(payload, 3);
+        let rawStep = null;
+        try {
+          rawStep = payload.step[1][2];
+        } catch (_) { /* tolerant walk below */ }
+        if (messageID == null || threadID == null) {
+          const walked = walkLsMessageIds(payload);
+          if (messageID == null) messageID = walked.messageID;
+          if (threadID == null) threadID = walked.threadID;
+        }
+        if (messageID == null && threadID == null) return null;
+        return {
+          type: taskType,
+          threadID: threadID == null ? null : String(threadID),
+          messageID: messageID == null ? null : String(messageID),
+          payload: rawStep
+        };
+      }
+      case "set_message_reaction": {
+        const mid = lsStepField(payload, 4);
+        return { type: taskType, ack: true, mid: mid == null ? null : String(mid) };
+      }
+      case "edit_message": {
+        const mid = lsStepField(payload, 2);
+        return { type: taskType, ack: true, mid: mid == null ? null : String(mid) };
+      }
+      case "unsend_message": {
+        let messageID = lsStepField(payload, 2);
+        const body = lsStepField(payload, 4);
+        if (messageID == null) messageID = walkLsMessageIds(payload).messageID;
+        return {
+          type: taskType,
+          ack: true,
+          messageID: messageID == null ? null : String(messageID),
+          body: body == null ? null : String(body),
+          raw: payload
+        };
+      }
+      default:
+        if (LS_GENERIC_ACK_TYPES.has(taskType)) return { type: taskType, ack: true, raw: payload };
+        return null;
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+
 function createMqttListener(session, graphql, deps = {}) {
   const parseMqttPayload =
     (deps && deps.parseMqttPayload) || defaultEvents.parseMqttPayload;
@@ -335,7 +509,13 @@ function createMqttListener(session, graphql, deps = {}) {
     stopPromise: null,
     tmsTimer: null,
     pendingAcks: new Map(),
-    recentAcks: new Map()
+    recentAcks: new Map(),
+    // ZK v2.9.37: Lightspeed task routing. request_id keys the
+    // /ls_resp ack to its waiter; task ids increment per task so
+    // the server never dedupes two distinct sends into one.
+    pendingLsTasks: new Map(),
+    lsReqNumber: 0,
+    lsTaskNumber: 0
   };
 
   function clearTmsTimer() {
@@ -775,6 +955,147 @@ function createMqttListener(session, graphql, deps = {}) {
     state.pendingAcks.clear();
   }
 
+  // Lightspeed helpers live at module scope (below);
+  // the transport closures follow.
+
+  function rejectAllLsTasks(err) {
+    for (const pending of state.pendingLsTasks.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    state.pendingLsTasks.clear();
+  }
+
+  function handleLsResp(data) {
+    if (!data || typeof data !== "object") return;
+    const requestId = data.request_id;
+    if (requestId == null) return;
+    const key = String(requestId);
+    const pending = state.pendingLsTasks.get(key);
+    if (!pending) return;
+    state.pendingLsTasks.delete(key);
+    clearTimeout(pending.timer);
+    let payload = data.payload;
+    if (typeof payload === "string") {
+      try {
+        payload = JSON.parse(payload);
+      } catch (_) {
+        payload = null;
+      }
+    }
+    const ack = extractLsAck(pending.taskType, payload);
+    if (ack == null) {
+      diag(`mqtt step=ls-task type=${pending.taskType} ok=no req=${key} class=unknown msg=ack-unusable`);
+      pending.reject(lsRejectedError(pending.taskType));
+      return;
+    }
+    diag(`mqtt step=ls-task type=${pending.taskType} ok=yes req=${key}`);
+    pending.resolve({ ...ack, reqID: requestId });
+  }
+
+  /**
+   * Publish one Lightspeed task batch and await its /ls_resp ack.
+   * opts: { taskType, tasks: [{label, payload, queue_name,
+   * task_id?, failure_count}], versionId?, appId?, dataTraceId?,
+   * timeoutMs? }. Task ids are reassigned incrementally (a fixed
+   * id across attempts risks server-side dedupe). The ack waiter
+   * registers BEFORE publishing so a fast response cannot race
+   * past it.
+   */
+  function publishLsTask(opts) {
+    return new Promise((resolve, reject) => {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const tasksIn = Array.isArray(o.tasks) ? o.tasks : o.tasks ? [o.tasks] : [];
+      if (!tasksIn.length) {
+        const err = new Error("publishLsTask: tasks required");
+        err.zkErrorClass = "validation";
+        reject(err);
+        return;
+      }
+      const client = state.client;
+      if (!client || state.stopped || state.failed || !isConnected()) {
+        reject(lsNotConnectedError());
+        return;
+      }
+      const taskType = o.taskType || "generic_ls_task";
+      const requestId = ++state.lsReqNumber;
+      const tasks = tasksIn.map((t) => ({
+        ...(t && typeof t === "object" ? t : {}),
+        task_id: ++state.lsTaskNumber
+      }));
+      const inner = {
+        tasks,
+        epoch_id: lsEpochId(),
+        version_id: o.versionId != null ? String(o.versionId) : LS_DEFAULT_VERSION_ID
+      };
+      if (o.dataTraceId !== undefined) inner.data_trace_id = o.dataTraceId;
+      const content = {
+        app_id: o.appId != null ? String(o.appId) : LS_APP_ID,
+        payload: JSON.stringify(inner),
+        request_id: requestId,
+        type: 3
+      };
+      const timeoutMs =
+        Number(o.timeoutMs) > 0
+          ? Number(o.timeoutMs)
+          : Number(deps && deps.lsTaskTimeoutMs) > 0
+            ? Number(deps.lsTaskTimeoutMs)
+            : LS_DEFAULT_TIMEOUT_MS;
+      let settled = false;
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        state.pendingLsTasks.delete(String(requestId));
+        fn(arg);
+      };
+      const timer = setTimeout(() => {
+        diag(`mqtt step=ls-task type=${taskType} ok=no req=${requestId} class=network msg=ack-timeout`);
+        finish(reject, lsTimeoutError(taskType));
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+      state.pendingLsTasks.set(String(requestId), {
+        taskType,
+        timer,
+        resolve: (v) => finish(resolve, v),
+        reject: (e) => finish(reject, e)
+      });
+      publishRaw(client, "/ls_req", JSON.stringify(content), { qos: 1 }).catch((err) => {
+        diag(`mqtt step=ls-task type=${taskType} ok=no req=${requestId} class=network msg=publish-failed`);
+        const wrapped = err && err.zkErrorClass ? err : (() => {
+          const e = new Error(`Lightspeed publish failed: ${scrubShort((err && (err.message || err.error)) || err)}`);
+          e.zkErrorClass = "network";
+          e.code = "LS_PUBLISH_FAILED";
+          return e;
+        })();
+        finish(reject, wrapped);
+      });
+    });
+  }
+
+  /**
+   * Type-4 Lightspeed signal (fire-and-forget, e.g. typing
+   * label 3): no ack is awaited; resolves once published.
+   * opts: { appId?, label, payload (object), version }.
+   */
+  function publishLsSignal(opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const client = state.client;
+    if (!client || state.stopped || state.failed || !isConnected()) {
+      return Promise.reject(lsNotConnectedError());
+    }
+    const content = {
+      app_id: o.appId != null ? String(o.appId) : LS_APP_ID,
+      payload: JSON.stringify({
+        label: String(o.label == null ? "" : o.label),
+        payload: JSON.stringify(o.payload || {}),
+        version: o.version != null ? String(o.version) : LS_DEFAULT_VERSION_ID
+      }),
+      request_id: ++state.lsReqNumber,
+      type: 4
+    };
+    return publishRaw(client, "/ls_req", JSON.stringify(content), { qos: 1 });
+  }
+
   // ---------- lifecycle ----------
 
   function endClient(client) {
@@ -812,6 +1133,7 @@ function createMqttListener(session, graphql, deps = {}) {
     state.connected = false;
     state.generation += 1;
     rejectAllAcks(stoppedError());
+    rejectAllLsTasks(stoppedError());
     return endClient(client);
   }
 
@@ -880,6 +1202,12 @@ function createMqttListener(session, graphql, deps = {}) {
     if (data != null) {
       detectAcks(topic, data);
       if (topic === "/t_ms") trackSyncFields(data);
+    }
+    if (topic === "/ls_resp") {
+      // Lightspeed acks route to their task waiters only; they
+      // are not GoatBot events.
+      handleLsResp(data);
+      return;
     }
     if (topic === "/t_ms") {
       // Any parseable /t_ms payload proves the sync queue is live
@@ -1062,6 +1390,7 @@ function createMqttListener(session, graphql, deps = {}) {
     state.connected = false;
     state.generation += 1;
     rejectAllAcks(stoppedError());
+    rejectAllLsTasks(stoppedError());
     state.stopPromise = endClient(client).then(() => {
       state.healthy = false;
     });
@@ -1118,6 +1447,7 @@ function createMqttListener(session, graphql, deps = {}) {
       hasSyncToken: Boolean(state.syncToken),
       generation: state.generation,
       pendingAcks: state.pendingAcks.size,
+      pendingLsTasks: state.pendingLsTasks.size,
       lastErrorClass: state.lastErrorClass
     };
   }
@@ -1130,6 +1460,9 @@ function createMqttListener(session, graphql, deps = {}) {
     isMqttConnected: isConnected,
     publish,
     waitForAck,
+    publishLsTask,
+    lsTask: publishLsTask,
+    publishLsSignal,
     getState,
     getClient() {
       return state.client;
@@ -1150,5 +1483,7 @@ module.exports = {
   mqttUserAgent,
   isMobileUserAgent,
   cookieKeysOf,
-  classifyMqttError
+  classifyMqttError,
+  extractLsAck,
+  walkLsMessageIds
 };

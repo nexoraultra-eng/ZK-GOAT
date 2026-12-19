@@ -3,12 +3,20 @@
 /**
  * ZK FCA engine (original, by ZK Zihad) — thread/message actions.
  *
- * Every action is a Mercury-style form POST through the Part A http
+ * Actions are Mercury-style form POSTs through the Part A http
  * layer, with the callback/promise duality GoatBot expects. IDs are
  * validated up front, Facebook error payloads are classified through
  * ../src/zkErrors, and session-dead classes mark the shared session
  * state so the session guard can react. No credential material is
  * ever logged or embedded in errors.
+ *
+ * ZK v2.9.37: reactions (LS label 29), unsend (LS label 33) and
+ * markAsRead (/mark_thread) run natively over the Lightspeed
+ * transport when it is connected, with the Mercury forms as
+ * fallbacks. Auth/checkpoint/rate-limit verdicts never fall back
+ * (a second doomed request only adds session churn); the LS
+ * operations are idempotent on re-application, so a network-class
+ * fallback cannot double-apply.
  *
  * Endpoints are best-effort protocol facts; where Facebook has no
  * stable web endpoint (markAsDelivered, changeAvatar,
@@ -265,37 +273,177 @@ function createActions(session, http, graphql, sendHelpers) {
     );
   }
 
+  // ---------- Lightspeed helpers (v2.9.37) ----------
+
+  function lsReady() {
+    if (!sendHelpers || typeof sendHelpers.publishLsTask !== "function") return false;
+    if (typeof sendHelpers.lsAvailable === "function") {
+      try {
+        return sendHelpers.lsAvailable() === true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isHardClass(err) {
+    const cls = err && err.zkErrorClass;
+    return cls === "auth" || cls === "checkpoint" || cls === "rate-limit";
+  }
+
+  function currentUserID() {
+    try {
+      if (session && typeof session.getCurrentUserID === "function") {
+        const id = session.getCurrentUserID();
+        if (id) return String(id);
+      }
+    } catch (_) { /* fall through */ }
+    return session && session.userID ? String(session.userID) : "";
+  }
+
+  function lastThreadID() {
+    try {
+      if (sendHelpers && typeof sendHelpers.getLastThreadID === "function") {
+        const id = sendHelpers.getLastThreadID();
+        if (id) return String(id);
+      }
+    } catch (_) { /* fall through */ }
+    return "";
+  }
+
   // ---------- message actions ----------
 
   function setMessageReaction(emoji, messageID, callback, forceCustom) {
+    // Flexible args: (emoji, messageID, callback, forceCustom)
+    // is the GoatBot shape; (emoji, messageID, threadID,
+    // callback, forceCustom) is accepted too.
+    let cb = callback;
+    let force = forceCustom;
+    let threadID = "";
+    if (callback != null && typeof callback !== "function" && typeof callback !== "boolean") {
+      threadID = String(callback);
+      cb = typeof forceCustom === "function" ? forceCustom : undefined;
+      force = arguments[4];
+    } else if (typeof callback === "boolean") {
+      force = callback;
+      cb = undefined;
+    }
     return run(async () => {
       const mid = assertId(messageID, "messageID");
       const reaction = emoji == null ? "" : String(emoji);
+      if (lsReady()) {
+        try {
+          await sendHelpers.publishLsTask({
+            taskType: "set_message_reaction",
+            versionId: "24585299697835063",
+            tasks: [{
+              label: "29",
+              payload: JSON.stringify({
+                thread_key: threadID || lastThreadID() || "0",
+                timestamp_ms: Date.now(),
+                message_id: mid,
+                reaction,
+                actor_id: currentUserID(),
+                reaction_style: force ? 1 : null,
+                sync_group: 1,
+                send_attribution: 65537,
+                dataclass_params: null,
+                attachment_fbid: null
+              }),
+              queue_name: `reaction:${mid}`,
+              failure_count: null
+            }]
+          });
+          return;
+        } catch (err) {
+          if (isHardClass(err)) throw err;
+          /* fall through to the Mercury form */
+        }
+      }
       const form = commonForm({
         message_id: mid,
         reaction,
         action_type: reaction ? "ma-type:add-reaction" : "ma-type:remove-reaction"
       });
-      if (forceCustom) form.force_custom = "true";
+      if (force) form.force_custom = "true";
       await postForm(`${BASE}/messaging/reaction/`, form);
-    }, callback);
+    }, cb);
   }
 
-  function unsendMessage(messageID, callback) {
+  function unsendMessage(messageID, threadID, callback) {
+    // Arity 3 on purpose: the zkEngine adapter routes the
+    // threadID to engines whose unsendMessage declares it
+    // (the LS label-33 task needs thread_key).
+    let cb = callback;
+    let tid = threadID;
+    if (typeof threadID === "function") {
+      cb = threadID;
+      tid = undefined;
+    }
     return run(async () => {
       const mid = assertId(messageID, "messageID");
+      if (tid != null && String(tid) !== "" && lsReady()) {
+        try {
+          const ack = await sendHelpers.publishLsTask({
+            taskType: "unsend_message",
+            versionId: "25393437286970779",
+            tasks: [{
+              label: "33",
+              payload: JSON.stringify({
+                message_id: mid,
+                thread_key: String(tid),
+                sync_group: 1
+              }),
+              queue_name: "unsend_message",
+              failure_count: null
+            }]
+          });
+          if (ack && ack.body != null) {
+            return { messageID: ack.messageID || mid, body: ack.body };
+          }
+          return { messageID: (ack && ack.messageID) || mid };
+        } catch (err) {
+          if (isHardClass(err)) throw err;
+          /* fall through to the Mercury form */
+        }
+      }
       await postForm(
         `${BASE}/messaging/unsend_message/`,
         commonForm({ message_id: mid })
       );
-    }, callback);
+      return { messageID: mid };
+    }, cb);
   }
 
   // ---------- read state ----------
 
-  function markAsRead(threadID, callback) {
+  function markAsRead(threadID, read, callback) {
+    let cb = callback;
+    let state = read;
+    if (typeof read === "function") {
+      cb = read;
+      state = true;
+    }
+    if (state == null) state = true;
     return run(async () => {
       const tid = assertId(threadID, "threadID");
+      // Native read receipt: /mark_thread publish (the nx
+      // wire). Falls back to the Mercury form when MQTT is
+      // down or the publish fails.
+      if (sendHelpers && typeof sendHelpers.mqttPublish === "function") {
+        try {
+          await sendHelpers.mqttPublish("/mark_thread", {
+            threadID: tid,
+            mark: "read",
+            state: Boolean(state)
+          }, { qos: 1 });
+          return;
+        } catch (err) {
+          if (isHardClass(err)) throw err;
+          /* fall through to the Mercury form */
+        }
+      }
       await postForm(
         `${BASE}/ajax/mercury/change_read_status.php`,
         commonForm({
@@ -303,7 +451,7 @@ function createActions(session, http, graphql, sendHelpers) {
           last_read_timestamp: String(Date.now())
         })
       );
-    }, callback);
+    }, cb);
   }
 
   function markAsSeen(threadID, callback) {

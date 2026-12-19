@@ -4,7 +4,8 @@
  * ZK FCA engine — user & thread info (original ZK code, Part A)
  *
  * Implements the GoatBot-facing read surface: getUserInfo,
- * getThreadList, getThreadInfo, getEmojiUrl, resolvePhotoUrl.
+ * getThreadList, getThreadInfo, getThreadHistory (v2.9.37),
+ * getEmojiUrl, resolvePhotoUrl.
  * Every method supports callback/promise duality. Non-auth failures
  * degrade to placeholders / minimal shapes instead of crashing the
  * bot; auth and checkpoint failures always surface classified so
@@ -23,6 +24,11 @@ try {
 
 const USER_INFO_URL = "https://www.facebook.com/chat/user_info/";
 const THREAD_INFO_DOC_ID = "1849319283407383";
+// ZK v2.9.37: thread-history batch doc (the long-lived
+// message_thread document both legacy engines ride; it still
+// answers on the nx engine live). Env-overridable so a rotated
+// doc can be swapped without a code change.
+const THREAD_HISTORY_DOC_ID = "1498317363570230";
 const PHOTO_PAGE_URL = "https://www.facebook.com/photo/?fbid=";
 
 function classify(err) {
@@ -162,6 +168,214 @@ function edgesToArray(container) {
 	if (Array.isArray(container.nodes)) return container.nodes.map(unwrapNode);
 	if (Array.isArray(container.data)) return container.data.map(unwrapNode);
 	return [];
+}
+
+// ---------- thread history formatting (v2.9.37) ----------
+
+function historyUri(node) {
+	return node && typeof node === "object" && node.uri ? String(node.uri) : null;
+}
+
+function formatHistoryAttachment(att) {
+	if (!att || typeof att !== "object") return null;
+	const type = String(att.__typename || "");
+	const legacyId = att.legacy_attachment_id != null ? String(att.legacy_attachment_id) : null;
+	switch (type) {
+		case "MessageImage":
+			return {
+				type: "photo",
+				ID: legacyId,
+				filename: att.filename || null,
+				url: historyUri(att.large_preview) || historyUri(att.preview),
+				previewUrl: historyUri(att.preview),
+				thumbnailUrl: historyUri(att.thumbnail),
+				width: att.large_preview ? att.large_preview.width : null,
+				height: att.large_preview ? att.large_preview.height : null
+			};
+		case "MessageAnimatedImage":
+			return {
+				type: "animated_image",
+				ID: legacyId,
+				filename: att.filename || null,
+				url: historyUri(att.animated_image),
+				animatedWebpUrl: historyUri(att.animated_image),
+				animatedGifUrl: historyUri(att.animated_image),
+				previewUrl: historyUri(att.preview_image),
+				width: att.animated_image ? att.animated_image.width : null,
+				height: att.animated_image ? att.animated_image.height : null
+			};
+		case "MessageVideo":
+			return {
+				type: "video",
+				ID: legacyId,
+				filename: att.filename || null,
+				url: att.playable_url || null,
+				previewUrl: historyUri(att.large_image),
+				duration: att.playable_duration_in_ms != null ? att.playable_duration_in_ms : null,
+				width: att.original_dimensions ? att.original_dimensions.x : null,
+				height: att.original_dimensions ? att.original_dimensions.y : null
+			};
+		case "MessageAudio":
+			return {
+				type: "audio",
+				ID: att.url_shimhash != null ? String(att.url_shimhash) : legacyId,
+				filename: att.filename || null,
+				url: att.playable_url || null,
+				duration: att.playable_duration_in_ms != null ? att.playable_duration_in_ms : null,
+				isVoiceMail: Boolean(att.is_voicemail)
+			};
+		case "MessageFile":
+			return {
+				type: "file",
+				ID: att.message_file_fbid != null ? String(att.message_file_fbid) : legacyId,
+				filename: att.filename || null,
+				url: att.url || null,
+				contentType: att.content_type || null
+			};
+		default:
+			// Unknown blob kinds still prove a renderable
+			// attachment exists; keep the id + any URL.
+			return {
+				type: "unknown",
+				ID: legacyId,
+				url: att.url || historyUri(att.preview) || null
+			};
+	}
+}
+
+function formatHistoryExtensible(att) {
+	if (!att || typeof att !== "object") return null;
+	const legacyId = att.legacy_attachment_id != null ? String(att.legacy_attachment_id) : null;
+	const story = att.story_attachment && typeof att.story_attachment === "object" ? att.story_attachment : null;
+	if (story) {
+		const media = story.media && typeof story.media === "object" ? story.media : null;
+		const mediaNode = media ? (media.animated_image || media.image || null) : null;
+		return {
+			type: "share",
+			ID: legacyId,
+			url: story.url || null,
+			title: story.title_with_entities ? story.title_with_entities.text : null,
+			description: story.description ? story.description.text : null,
+			image: historyUri(mediaNode),
+			previewUrl: historyUri(mediaNode)
+		};
+	}
+	return { type: "share", ID: legacyId, url: att.url || null };
+}
+
+function formatHistoryMessage(d, threadID, isGroup) {
+	if (!d || typeof d !== "object") return null;
+	const messageID = d.message_id != null ? String(d.message_id) : null;
+	const senderID = d.message_sender && d.message_sender.id != null ? String(d.message_sender.id) : null;
+	const timestamp = d.timestamp_precise != null ? d.timestamp_precise : null;
+	const typename = String(d.__typename || "");
+	if (typename === "UserMessage") {
+		let attachments = [];
+		if (d.sticker && typeof d.sticker === "object") {
+			attachments = [{
+				type: "sticker",
+				ID: d.sticker.id != null ? String(d.sticker.id) : null,
+				stickerID: d.sticker.id != null ? String(d.sticker.id) : null,
+				url: d.sticker.url || null,
+				packID: d.sticker.pack && d.sticker.pack.id != null ? String(d.sticker.pack.id) : null,
+				width: d.sticker.width != null ? d.sticker.width : null,
+				height: d.sticker.height != null ? d.sticker.height : null
+			}];
+		} else if (Array.isArray(d.blob_attachments) && d.blob_attachments.length) {
+			attachments = d.blob_attachments.map(formatHistoryAttachment).filter(Boolean);
+		} else if (d.extensible_attachment) {
+			const ext = formatHistoryExtensible(d.extensible_attachment);
+			if (ext) attachments = [ext];
+		}
+		const mentions = {};
+		const text = d.message && typeof d.message.text === "string" ? d.message.text : "";
+		if (d.message && Array.isArray(d.message.ranges)) {
+			for (const r of d.message.ranges) {
+				if (r && r.entity && r.entity.id != null) {
+					mentions[String(r.entity.id)] = text.substr(r.offset || 0, r.length || 0);
+				}
+			}
+		}
+		return {
+			type: "message",
+			messageID,
+			threadID,
+			senderID,
+			body: text,
+			attachments,
+			mentions,
+			timestamp,
+			isGroup,
+			isUnread: Boolean(d.unread)
+		};
+	}
+	const base = { type: "event", messageID, threadID, senderID, timestamp, isGroup };
+	switch (typename) {
+		case "ThreadNameMessage":
+			return { ...base, logMessageType: "log:thread-name", logMessageData: { name: d.thread_name || null } };
+		case "ThreadImageMessage":
+			return {
+				...base,
+				logMessageType: "log:thread-icon",
+				logMessageData: { thread_icon: d.image_with_metadata ? historyUri(d.image_with_metadata.preview) : null }
+			};
+		case "ParticipantsAddedMessage":
+			return {
+				...base,
+				logMessageType: "log:subscribe",
+				logMessageData: {
+					addedParticipants: (Array.isArray(d.participants_added) ? d.participants_added : [])
+						.map((p) => ({ userFbId: p && p.id != null ? String(p.id) : null }))
+				}
+			};
+		case "ParticipantLeftMessage":
+			return {
+				...base,
+				logMessageType: "log:unsubscribe",
+				logMessageData: {
+					leftParticipantFbId: (Array.isArray(d.participants_removed) ? d.participants_removed : [])
+						.map((p) => (p && p.id != null ? String(p.id) : null))
+				}
+			};
+		default:
+			return { ...base, logMessageType: "other", logMessageData: {} };
+	}
+}
+
+/**
+ * Normalize a graphqlbatch thread-history response into the
+ * GoatBot message array. Throws a classified unknown error when
+ * the payload carries no message_thread (doc rotated / thread
+ * gone) so verify callers treat history as unavailable.
+ */
+function formatThreadHistory(parsed, fallbackThreadID) {
+	const first = Array.isArray(parsed) ? parsed[0] : parsed;
+	const o0 = first && typeof first === "object" ? (first.o0 || first) : null;
+	const data = o0 && typeof o0 === "object" ? o0.data : null;
+	const messageThread = data && typeof data === "object" ? data.message_thread : null;
+	if (!messageThread || typeof messageThread !== "object") {
+		throw classifiedError("Thread history unavailable in GraphQL response", "unknown", {
+			code: "ZK_HISTORY_UNAVAILABLE"
+		});
+	}
+	const key = messageThread.thread_key && typeof messageThread.thread_key === "object"
+		? messageThread.thread_key
+		: {};
+	const threadID = key.thread_fbid != null
+		? String(key.thread_fbid)
+		: key.other_user_id != null
+			? String(key.other_user_id)
+			: String(fallbackThreadID || "");
+	const isGroup = messageThread.thread_type === "GROUP";
+	const nodes = messageThread.messages && Array.isArray(messageThread.messages.nodes)
+		? messageThread.messages.nodes
+		: edgesToArray(messageThread.messages);
+	const out = [];
+	for (const d of nodes) {
+		const formatted = formatHistoryMessage(d, threadID, isGroup);
+		if (formatted) out.push(formatted);
+	}
+	return out;
 }
 
 function extractParticipants(thread) {
@@ -625,10 +839,53 @@ function createInfo(session, http, graphql, deps = {}) {
 		return withCallback(promise, callback);
 	}
 
+	/**
+	 * ZK v2.9.37: thread history over the graphqlbatch
+	 * message_thread doc. This is the fetch-back backbone for
+	 * native-send verification (music/avatar) on the zk engine:
+	 * a send is only claimed visible when its messageID shows
+	 * up here with a renderable attachment. Formatting is
+	 * tolerant — odd nodes degrade to minimal shapes instead of
+	 * throwing, so one strange message cannot fail the fetch.
+	 */
+	function getThreadHistory(threadID, amount, timestamp, callback) {
+		let cb = callback;
+		let before = timestamp;
+		if (typeof timestamp === "function") {
+			cb = timestamp;
+			before = null;
+		}
+		const promise = (async () => {
+			if (threadID == null || String(threadID) === "") {
+				throw classifiedError("getThreadHistory requires a threadID", "validation");
+			}
+			const id = String(threadID);
+			const limit = Number(amount) > 0 ? Math.floor(Number(amount)) : 10;
+			const docId = deps.threadHistoryDocId
+				|| (typeof process !== "undefined" && process.env && process.env.ZK_THREAD_HISTORY_DOC_ID)
+				|| THREAD_HISTORY_DOC_ID;
+			const parsed = await gql.postBatch({
+				o0: {
+					doc_id: docId,
+					query_params: {
+						id,
+						message_limit: limit,
+						load_messages: 1,
+						load_read_receipts: false,
+						before: before != null ? before : null
+					}
+				}
+			}, { friendlyName: "ZKThreadHistoryQuery" });
+			return formatThreadHistory(parsed, id);
+		})();
+		return withCallback(promise, cb);
+	}
+
 	return {
 		getUserInfo,
 		getThreadList,
 		getThreadInfo,
+		getThreadHistory,
 		getEmojiUrl,
 		resolvePhotoUrl
 	};
@@ -643,6 +900,10 @@ module.exports = {
 	collectThreadNodes,
 	minimalThread,
 	placeholderUser,
+	formatThreadHistory,
+	formatHistoryMessage,
+	formatHistoryAttachment,
 	USER_INFO_URL,
-	THREAD_INFO_DOC_ID
+	THREAD_INFO_DOC_ID,
+	THREAD_HISTORY_DOC_ID
 };

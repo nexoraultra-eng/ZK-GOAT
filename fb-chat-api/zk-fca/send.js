@@ -4,6 +4,13 @@
  * ZK FCA engine (original, by ZK Zihad) — outbound messaging.
  *
  * Send paths:
+ *   LS    Lightspeed label-46 task via /ls_req (mqtt.js
+ *         publishLsTask, v2.9.37) — the native wire: send_type
+ *         1 text, 2 sticker, 3 media, text_effect_id + power-up
+ *         fields, mention_data, reply_metadata. A task rejection
+ *         or ack timeout falls back to the legacy MQTT path with
+ *         the SAME otid (server dedupe); auth/checkpoint/
+ *         rate-limit verdicts never fall back.
  *   MQTT  publish /send_message2 and wait for the ack (mqtt.js
  *         waitForAck, 12s). An ack timeout throws so the zkEngine
  *         adapter can make its single HTTP fallback attempt.
@@ -12,8 +19,8 @@
  *         after an MQTT failure.
  *
  * Attachments are uploaded first (uploadAttachment) and referenced
- * by id. Text effects go through ../src/zkTextEffects: the MQTT
- * and HTTP payloads carry text_effect_id plus the captured
+ * by id. Text effects go through ../src/zkTextEffects: the LS,
+ * MQTT and HTTP payloads carry text_effect_id plus the captured
  * power-up fields (power_up_style + metadata_dataclass.power_up)
  * for the verified ids 1-4. Avatar effects live in the
  * dedicated sendAvatarEffect API (v2.9.36,
@@ -35,6 +42,14 @@ const UPLOAD_URL = "https://www.facebook.com/ajax/mercury/upload.php?__a=1";
 const TYPING_URL = "https://www.facebook.com/ajax/messaging/typ.php";
 const MQTT_SEND_TOPIC = "/send_message2";
 const MQTT_TYPING_TOPIC = "/thread_typing";
+// ZK v2.9.37: Lightspeed native send (label-46 SendMessageTask)
+// and typing signal (type-4 envelope, label 3) constants —
+// public protocol facts, same values the music/avatar cores use.
+const LS_SEND_LABEL = "46";
+const LS_SEND_VERSION_ID = "24804310205905615";
+const LS_SEND_SOURCE = 2097153;
+const LS_TYPING_APP_ID = "772021112871879";
+const LS_TYPING_VERSION = "8965252033599983";
 const ACK_TIMEOUT_MS = 12000;
 const MAX_STREAM_BYTES = 100 * 1024 * 1024;
 
@@ -693,7 +708,187 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     }
   }
 
-  async function sendViaMqtt(msg, threadID, replyToMessage, isSingleUser) {
+  // ---------- Lightspeed native send (v2.9.37) ----------
+
+  // Last thread this sender touched (sends + typing). The
+  // reaction action uses it as the LS thread_key fallback when
+  // the caller only knows a message id (same fallback the nx
+  // reaction path uses).
+  let lastThreadID = "";
+  function noteThread(threadID) {
+    if (threadID != null && String(threadID) !== "") lastThreadID = String(threadID);
+  }
+
+  function lsAvailable(mqtt) {
+    return Boolean(mqtt && mqttConnected(mqtt) && typeof mqtt.publishLsTask === "function");
+  }
+
+  function publishLsTask(opts) {
+    const mqtt = mqttOf();
+    if (!lsAvailable(mqtt)) {
+      const err = new Error("MQTT not connected");
+      err.zkErrorClass = "network";
+      err.code = "MQTT_NOT_CONNECTED";
+      return Promise.reject(err);
+    }
+    return mqtt.publishLsTask(opts);
+  }
+
+  function publishLsSignal(opts) {
+    const mqtt = mqttOf();
+    if (!mqtt || !mqttConnected(mqtt) || typeof mqtt.publishLsSignal !== "function") {
+      const err = new Error("MQTT not connected");
+      err.zkErrorClass = "network";
+      err.code = "MQTT_NOT_CONNECTED";
+      return Promise.reject(err);
+    }
+    return mqtt.publishLsSignal(opts);
+  }
+
+  function mqttPublishTopic(topic, payload, opts) {
+    const mqtt = mqttOf();
+    if (!mqtt || !mqttConnected(mqtt) || typeof mqtt.publish !== "function") {
+      const err = new Error("MQTT not connected");
+      err.zkErrorClass = "network";
+      err.code = "MQTT_NOT_CONNECTED";
+      return Promise.reject(err);
+    }
+    return mqttPublish(mqtt, topic, typeof payload === "string" ? payload : JSON.stringify(payload), opts || { qos: 1 });
+  }
+
+  function buildMentionData(msg) {
+    const list = Array.isArray(msg.mentionsList) ? msg.mentionsList : [];
+    if (!list.length) return null;
+    return {
+      mention_ids: list.map((m) => String(m.id)).join(","),
+      mention_offsets: list.map((m) => String(m.offset)).join(","),
+      mention_lengths: list.map((m) => String(m.length)).join(","),
+      mention_types: list.map(() => "p").join(",")
+    };
+  }
+
+  function hasLinks(text) {
+    return /(https?:\/\/|www\.|t\.me\/|fb\.me\/|youtu\.be\/|facebook\.com\/|youtube\.com\/)/i.test(String(text || ""));
+  }
+
+  /**
+   * Label-46 SendMessageTask payload (the native send wire).
+   * Returns null for shapes the LS payload cannot express (URL
+   * shares) so the caller keeps the legacy path for them.
+   */
+  function buildLsSendPayload(msg, threadID, { otid, replyToMessage, isSingleUser, uploaded } = {}) {
+    if (msg.url != null && String(msg.url) !== "") return null;
+    const body = msg.body == null ? "" : String(msg.body);
+    const metadata = { media_accessibility_metadata: { alt_text: null } };
+    const payload = {
+      thread_id: String(threadID),
+      otid: String(otid || generateOfflineThreadingId()),
+      source: LS_SEND_SOURCE,
+      send_type: 1,
+      sync_group: 1,
+      mark_thread_read: session && session.options && session.options.autoMarkRead ? 1 : 0,
+      text: body === "" ? null : body,
+      initiating_source: 0,
+      skip_url_preview_gen: 1,
+      text_has_links: hasLinks(body) ? 1 : 0,
+      multitab_env: 0,
+      metadata_dataclass: JSON.stringify(metadata)
+    };
+    const mentionData = buildMentionData(msg);
+    if (mentionData) payload.mention_data = mentionData;
+    if (msg.sticker != null && String(msg.sticker) !== "") {
+      payload.send_type = 2;
+      payload.sticker_id = String(msg.sticker);
+    }
+    if (msg.emoji != null && String(msg.emoji) !== "") {
+      payload.send_type = 1;
+      payload.text = String(msg.emoji);
+      const size = emojiSizeValue(msg);
+      payload.hot_emoji_size = size != null ? Number(size) : 1;
+    }
+    if (msg.location && typeof msg.location === "object" && msg.location.latitude != null && msg.location.longitude != null) {
+      payload.send_type = 1;
+      payload.location_data = {
+        coordinates: {
+          latitude: msg.location.latitude,
+          longitude: msg.location.longitude
+        },
+        is_current_location: Boolean(msg.location.current),
+        is_live_location: Boolean(msg.location.live)
+      };
+    }
+    const fbids = [];
+    if (msg.attachmentFbid != null) {
+      for (const f of Array.isArray(msg.attachmentFbid) ? msg.attachmentFbid : [msg.attachmentFbid]) {
+        if (f != null && String(f) !== "") fbids.push(String(f));
+      }
+    }
+    if (Array.isArray(uploaded)) {
+      for (const u of uploaded) if (u && u.id) fbids.push(String(u.id));
+    }
+    if (fbids.length) {
+      payload.send_type = 3;
+      payload.attachment_fbids = fbids;
+    }
+    if (msg.textEffectId) {
+      payload.text_effect_id = /^\d+$/.test(String(msg.textEffectId))
+        ? Number(msg.textEffectId)
+        : msg.textEffectId;
+      const powerUp = getPowerUpFields(msg.textEffectId);
+      if (powerUp && String(powerUp.power_up_style) === String(msg.textEffectId)) {
+        payload.power_up_style = powerUp.power_up_style;
+        metadata.power_up = powerUp.metadata_dataclass.power_up;
+        payload.metadata_dataclass = JSON.stringify(metadata);
+      }
+    }
+    const replyId = replyToMessage || msg.replyToMessage || msg.repliedToMessageId;
+    if (replyId) {
+      payload.reply_metadata = {
+        reply_source_id: String(replyId),
+        reply_source_type: 1,
+        reply_type: 0
+      };
+    }
+    void isSingleUser;
+    return payload;
+  }
+
+  async function sendViaLs(msg, threadID, replyToMessage, isSingleUser, otid) {
+    const mqtt = mqttOf();
+    if (!lsAvailable(mqtt)) {
+      const err = new Error("MQTT not connected");
+      err.zkErrorClass = "network";
+      err.code = "MQTT_NOT_CONNECTED";
+      throw err;
+    }
+    const uploaded = await uploadAll(msg.attachment);
+    const payload = buildLsSendPayload(msg, threadID, { otid, replyToMessage, isSingleUser, uploaded });
+    if (!payload) {
+      const err = new Error("Message shape is not LS-sendable");
+      err.zkErrorClass = "validation";
+      err.code = "LS_NOT_SENDABLE";
+      throw err;
+    }
+    const ack = await mqtt.publishLsTask({
+      taskType: "send_message_mqtt",
+      versionId: LS_SEND_VERSION_ID,
+      timeoutMs: (deps && (deps.lsAckTimeoutMs || deps.ackTimeoutMs)) || ACK_TIMEOUT_MS,
+      tasks: [{
+        label: LS_SEND_LABEL,
+        payload: JSON.stringify(payload),
+        queue_name: String(threadID),
+        failure_count: null
+      }]
+    });
+    logEffectSend(`[ZK Send] ls wire=ls-send send_type=${payload.send_type} messageID=${(ack && ack.messageID) || payload.otid}`);
+    return {
+      threadID: (ack && ack.threadID) || threadID,
+      messageID: (ack && ack.messageID) || payload.otid,
+      timestamp: Date.now()
+    };
+  }
+
+  async function sendViaMqtt(msg, threadID, replyToMessage, isSingleUser, otid) {
     const mqtt = mqttOf();
     if (!mqtt || !mqttConnected(mqtt)) {
       const err = new Error("MQTT not connected");
@@ -702,7 +897,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       throw err;
     }
     const uploaded = await uploadAll(msg.attachment);
-    const offlineId = generateOfflineThreadingId();
+    const offlineId = otid || generateOfflineThreadingId();
     const payload = {
       body: msg.body,
       thread_id: threadID,
@@ -912,9 +1107,26 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
   function sendMessage(msg, threadID, callback, replyToMessage, isSingleUser) {
     const promise = (async () => {
       const tid = assertThreadID(threadID);
+      noteThread(tid);
       const normalized = normalizeMessage(msg);
       return withSeasonalFallback(normalized, async (mm) => {
         const mqtt = mqttOf();
+        if (lsAvailable(mqtt)) {
+          // Native LS send first. One otid is minted per attempt
+          // and reused by the legacy fallback so the server can
+          // dedupe if the LS task actually landed.
+          const otid = generateOfflineThreadingId();
+          try {
+            return await sendViaLs(mm, tid, replyToMessage, isSingleUser, otid);
+          } catch (err) {
+            const cls = (err && err.zkErrorClass) || null;
+            if (cls === "auth" || cls === "checkpoint" || cls === "rate-limit") throw err;
+            logEffectSend(
+              `[ZK Send] ls fallback wire=mqtt reason=${(err && err.code) || cls || "unknown"}`
+            );
+            return sendViaMqtt(mm, tid, replyToMessage, isSingleUser, otid);
+          }
+        }
         if (mqtt && mqttConnected(mqtt)) {
           return sendViaMqtt(mm, tid, replyToMessage, isSingleUser);
         }
@@ -927,6 +1139,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
   function OldMessage(msg, threadID, callback, replyToMessage, isSingleUser) {
     const promise = (async () => {
       const tid = assertThreadID(threadID);
+      noteThread(tid);
       const normalized = normalizeMessage(msg);
       return withSeasonalFallback(normalized, (mm) => sendViaHttp(mm, tid, replyToMessage, isSingleUser));
     })().catch((e) => { throw classifiedError(e); });
@@ -952,7 +1165,32 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
 
   async function doTyping(threadID, isTyping, opts) {
     const tid = String(threadID);
+    noteThread(tid);
     const mqtt = mqttOf();
+    // ZK v2.9.37: native typing is a type-4 Lightspeed signal
+    // (label 3). Fire-and-forget; any failure falls through to
+    // the legacy /thread_typing publish, then HTTP.
+    if (mqtt && mqttConnected(mqtt) && typeof mqtt.publishLsSignal === "function") {
+      try {
+        const single = Boolean(opts && opts.isSingleUser);
+        await mqtt.publishLsSignal({
+          appId: LS_TYPING_APP_ID,
+          label: "3",
+          version: LS_TYPING_VERSION,
+          payload: {
+            thread_key: /^\d+$/.test(tid) ? Number(tid) : tid,
+            is_group_thread: single ? 0 : 1,
+            is_typing: isTyping ? 1 : 0,
+            attribution: (opts && opts.type) || 0,
+            sync_group: 1,
+            thread_type: single ? 1 : 2
+          }
+        });
+        return;
+      } catch (_) {
+        /* fall through to the legacy typing publish */
+      }
+    }
     if (mqtt && mqttConnected(mqtt)) {
       try {
         const userID =
@@ -1032,7 +1270,15 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     sendTypingIndicator,
     uploadAttachment,
     sendAvatarAttachment,
-    buildAvatarMqttPayload
+    buildAvatarMqttPayload,
+    // ZK v2.9.37: LS transport passthroughs for the actions
+    // layer (reactions/unsend/read) + testable payload builder.
+    buildLsSendPayload,
+    publishLsTask,
+    publishLsSignal,
+    mqttPublish: mqttPublishTopic,
+    lsAvailable: () => lsAvailable(mqttOf()),
+    getLastThreadID: () => lastThreadID
   };
 }
 
