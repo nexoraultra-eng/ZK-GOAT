@@ -1847,6 +1847,31 @@ async function withAbortTimeout(fn, ms, label, parentSignal) {
   }
 }
 
+// v2.9.62: hard cap race — settles at ms even when the
+// wrapped work ignores every abort signal (live SG: a cobalt
+// candidate stream-open hung ~45s inside a 12s round). The
+// timer is ref'd so it fires even when nothing else is
+// pending, and rejection — not abort — is what settles it.
+function withHardCap(promise, ms, label) {
+  if (!ms || ms <= 0) return Promise.reject(timeoutError(label));
+  let timer = null;
+  const cap = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(timeoutError(label)), ms);
+  });
+  return Promise.race([Promise.resolve(promise), cap]).finally(() => clearTimeout(timer));
+}
+
+// v2.9.62: proxied stream URLs (Piped proxy, Invidious local
+// proxy, Cobalt tunnels) are reachable from Singapore while
+// direct googlevideo often is not — candidates carry their
+// URL kind so proxied ones are always tried first.
+function urlKindOf(url, source) {
+  const u = String(url || "");
+  if (source === "cobalt") return "proxy";
+  if (/pipedproxy|latest_version|local=true|tunnel/i.test(u)) return "proxy";
+  return "direct";
+}
+
 function linkAbort(controller, parentSignal) {
   if (!parentSignal) return { unlink() {} };
   if (parentSignal.aborted) {
@@ -3298,10 +3323,13 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
 
   const fetchRange = async (start, end) => {
     let lastErr;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    // v2.9.62: 6s per chunk, one retry — a dead chunk fails
+    // in ~12s worst case instead of stacking three 5s tries.
+    const chunkAttempts = opts.chunkAttempts ?? CHUNK_ATTEMPTS;
+    for (let attempt = 1; attempt <= chunkAttempts; attempt++) {
       if (abortErr) throw abortErr;
       const chunkCtl = new AbortController();
-      const chunkTimer = setTimeout(() => chunkCtl.abort(new Error("Download timeout")), opts.chunkTimeoutMs ?? 5000);
+      const chunkTimer = setTimeout(() => chunkCtl.abort(new Error("Download timeout")), opts.chunkTimeoutMs ?? CHUNK_TIMEOUT_MS);
       const onCtlAbort = () => chunkCtl.abort(ctl.signal.reason);
       if (ctl.signal.aborted) chunkCtl.abort(ctl.signal.reason);
       else ctl.signal.addEventListener("abort", onCtlAbort, { once: true });
@@ -3323,7 +3351,7 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
       } catch (err) {
         lastErr = err;
         if (err.code === "ZK_NO_RANGE" || abortErr) throw err;
-        if (attempt < 3) {
+        if (attempt < chunkAttempts) {
           const status = errorStatus(err);
           const backoff = status === 403 ? 500 * attempt : 150 * attempt;
           await new Promise((r) => setTimeout(r, backoff));
@@ -3423,8 +3451,23 @@ async function downloadStreamWithCollapse(url, dest, maxSize, deps = {}, opts = 
 function fastCandidate(base) {
   return {
     id: `${base.source}:${base.kind}:${base.height || 0}:${base.probeUrl || base.url || base.videoUrl || base.formatSelector || ""}`,
+    urlKind: base.urlKind || urlKindOf(base.probeUrl || base.url || base.videoUrl || "", base.source),
     ...base
   };
+}
+
+// v2.9.62 attempt order: proxied URLs first (reachable from
+// SG), then resolver priority, then 360p before 480p
+// (smaller file wins the race against SG egress), then
+// estimated size.
+function orderFastCandidates(candidates) {
+  const band = (c) => (c.height > 0 && c.height <= 360 ? 0 : c.height === 480 ? 1 : c.height > 480 ? 3 : 2);
+  const priorityOf = (c) => RESOLVER_PRIORITY[c.source] ?? 9;
+  return [...candidates].sort((a, b) =>
+    (a.urlKind === "proxy" ? 0 : 1) - (b.urlKind === "proxy" ? 0 : 1) ||
+    priorityOf(a) - priorityOf(b) ||
+    band(a) - band(b) ||
+    (a.estBytes || Infinity) - (b.estBytes || Infinity));
 }
 
 function buildPipedFastCandidates(data, base) {
@@ -3485,11 +3528,15 @@ function buildInvidiousFastCandidates(data, base, videoId) {
     (Array.isArray(data?.adaptiveFormats) && data.adaptiveFormats.length > 0) ||
     (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
   if (base && videoId && hasAnyFormat) {
-    const url = `${base}/latest_version?id=${videoId}&itag=18`;
-    candidates.push(fastCandidate({
-      source: "invidious", label: "Invidious server", kind: "single", title, instance: base,
-      url, probeUrl: url, height: 360, estBytes: 0, format: "video/mp4"
-    }));
+    // v2.9.62: local=true → the instance proxies the stream
+    // (SG-reachable); proxied candidates are attempted first.
+    for (const [itag, height] of [[18, 360], [22, 720]]) {
+      const url = `${base}/latest_version?id=${videoId}&itag=${itag}&local=true`;
+      candidates.push(fastCandidate({
+        source: "invidious", label: "Invidious server", kind: "single", title, instance: base,
+        url, probeUrl: url, height, estBytes: 0, format: "video/mp4", urlKind: "proxy"
+      }));
+    }
   }
   const seen = new Set();
   for (const cap of [480, 360, 720]) {
@@ -3679,23 +3726,31 @@ async function resolveFastCandidates(videoId, deps = {}) {
       run: async (rdeps) => {
         const instances = orderInstances("cobalt", instancePool("cobalt", rdeps), rdeps).slice(0, instanceSlices.cobalt);
         const startedAt = Date.now();
+        // v2.9.62: round 2 collects tunnels from up to 3
+        // instances, 360p first (smaller file, SG egress).
+        const wantCandidates = round === 2 ? 3 : 1;
+        const qualities = round === 2 ? ["360", "480"] : ["480"];
+        const collected = [];
         let lastErr;
         for (const base of instances) {
+          if (collected.length >= wantCandidates) break;
           const remaining = remainingBudget(startedAt, perResolverMs);
           if (remaining <= 0) break;
+          const quality = qualities[Math.min(collected.length, qualities.length - 1)];
           try {
-            const { url, title } = await cobaltResolveTunnel(base, videoId, "480", {
+            const { url, title } = await cobaltResolveTunnel(base, videoId, quality, {
               ...rdeps,
               cobaltResolveTimeoutMs: Math.min(rdeps.cobaltResolveTimeoutMs ?? perResolverMs, remaining)
             });
-            return [fastCandidate({
+            collected.push(fastCandidate({
               source: "cobalt", label: "Cobalt server", kind: "single", title, instance: base,
-              url, probeUrl: url, height: 480, estBytes: 0, format: "video/mp4"
-            })];
+              url, probeUrl: url, height: Number(quality), estBytes: 0, format: "video/mp4", urlKind: "proxy"
+            }));
           } catch (err) {
             lastErr = err;
           }
         }
+        if (collected.length) return collected;
         throw lastErr || new Error("Cobalt download failed");
       }
     },
@@ -4173,17 +4228,19 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
 
   async function attemptFastCandidates(resolveResult, round) {
   const resolveMs = resolveResult.resolveMs ?? (Date.now() - startedAt);
-  const effectiveBudgetMs = round === 2
+  // v2.9.62: the 45s user-facing video deadline caps the
+  // fast budget too — round 2's 60s fast budget can no
+  // longer stretch the command past 45s total.
+  const roundBudgetMs = round === 2
     ? (deps.round2FastBudgetMs ?? ROUND2_FAST_BUDGET_MS)
     : (deps.fastBudgetMs ?? FAST_BUDGET_MS);
+  const effectiveBudgetMs = deps.videoDeadlineAt
+    ? Math.min(roundBudgetMs, Math.max(3000, deps.videoDeadlineAt - startedAt))
+    : roundBudgetMs;
   const failures = resolveResult.failures || [];
   const abortedResolvers = resolveResult.abortedResolvers ?? 0;
   const resolveBudgetMs = resolveResult.resolveBudgetMs ?? (deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS);
-  const band = (c) => (c.height === 480 ? 0 : c.height > 0 && c.height <= 360 ? 1 : c.height > 480 ? 3 : 2);
-  const priorityOf = (c) => RESOLVER_PRIORITY[c.source] ?? 9;
-  const pool = [...(resolveResult.candidates || [])]
-    .filter((c) => c.probeUrl)
-    .sort((a, b) => priorityOf(a) - priorityOf(b) || band(a) - band(b) || (a.estBytes || Infinity) - (b.estBytes || Infinity));
+  const pool = orderFastCandidates((resolveResult.candidates || []).filter((c) => c.probeUrl));
   const seen = new Set();
   const perSourceCount = new Map();
   const candidates = [];
@@ -4305,7 +4362,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
         ffprobeTimeoutMs: Math.min(deps.ffprobeTimeoutMs ?? 3000, Math.max(500, remainingBudget(startedAt, effectiveBudgetMs)))
       });
       log(
-        `[ZK FastVideo] winner source=${candidate.source} kind=${candidate.kind} height=${probeInfo?.height || candidate.height || "?"} ` +
+        `[ZK FastVideo] winner source=${candidate.source} kind=${candidate.kind} urlKind=${candidate.urlKind || "?"} height=${probeInfo?.height || candidate.height || "?"} ` +
         `codec=${probeInfo?.codec || "?"} sizeMB=${sizeMB.toFixed(1)} ` +
         `mbps=${(candidate.probe?.mbps || 0).toFixed(2)} estMB=${((candidate.estBytes || 0) / 1048576).toFixed(1)} ` +
         `downloadMs=${downloadMs} probeMs=${probeMs} resolveMs=${resolveMs} totalMs=${totalMs} ` +
@@ -4331,7 +4388,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       lastErr = err;
       await fs.remove(dest).catch(() => {});
       const switching = (err.code === "ZK_COLLAPSE" || err.code === "ZK_STALL") && i < attempts.length - 1;
-      log(`[ZK FastVideo] attempt ${i + 1} source=${candidate.source} height=${candidate.height || "?"} failed: ${shortReason(err)}${switching ? " (switching candidate)" : ""}`);
+      log(`[ZK FastVideo] attempt ${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} failed: ${shortReason(err)}${switching ? " (switching candidate)" : ""}`);
       attemptFailures.push({ source: candidate.source, label: candidate.label || candidate.source, reason: shortReason(err) });
     }
   }
@@ -4362,7 +4419,8 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const startedAt = Date.now();
   const failures = [];
-  const band = (c) => (c.height === 480 ? 0 : c.height > 0 && c.height <= 360 ? 1 : c.height > 480 ? 3 : 2);
+  // v2.9.62: 360p first (smaller file against SG egress).
+  const band = (c) => (c.height > 0 && c.height <= 360 ? 0 : c.height === 480 ? 1 : c.height > 480 ? 3 : 2);
   const attemptCandidates = async (candidates, sourceLabel) => {
     const ordered = [...candidates].sort((a, b) =>
       band(a) - band(b) ||
@@ -4756,13 +4814,22 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   // Declared before the fast path because the zero-candidate
   // branch jumps straight into the fallback.
   const legacyBudgetMs = deps.legacyBudgetMs ?? (isAudio ? LEGACY_AUDIO_BUDGET_MS : LEGACY_VIDEO_BUDGET_MS);
+  // v2.9.62: user-facing total deadline — video 45s, audio
+  // bounded by the caller's sing deadline when provided.
+  // Legacy gets only what the total has left, so fast +
+  // legacy can never stack into the 2–3 minute live waits.
+  const totalBudgetMs = isAudio
+    ? (deps.totalDeadlineAt ? Math.max(1000, deps.totalDeadlineAt - startedAt) : Infinity)
+    : (deps.videoTotalBudgetMs ?? VIDEO_TOTAL_BUDGET_MS);
+  const totalDeadlineAt = startedAt + totalBudgetMs;
+  const totalRemainingMs = () => remainingBudget(startedAt, totalBudgetMs);
   let legacyStartedAt = null;
   const legacyRemainingMs = () => {
     if (legacyStartedAt === null) {
       legacyStartedAt = Date.now();
-      try { console.log(`[ZK Media] legacy ${type} budgetMs=${legacyBudgetMs}`); } catch (_) {}
+      try { console.log(`[ZK Media] legacy ${type} budgetMs=${legacyBudgetMs} totalBudgetMs=${Number.isFinite(totalBudgetMs) ? totalBudgetMs : "none"}`); } catch (_) {}
     }
-    return remainingBudget(legacyStartedAt, legacyBudgetMs);
+    return Math.min(remainingBudget(legacyStartedAt, legacyBudgetMs), totalRemainingMs());
   };
 
   // 0) VIDEO fast path (v2.9.22): probe-first, single-winner.
@@ -4770,7 +4837,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   // below run (it remains the resilience last resort).
   if (!isAudio && fastVideoEnabled(deps)) {
     try {
-      const fast = await downloadFastVideo(videoId, dest, deps);
+      const fast = await downloadFastVideo(videoId, dest, { ...deps, videoDeadlineAt: totalDeadlineAt });
       (fast.failures || []).forEach((f) => failureMap.set(f.source, f));
       return {
         title: fast.title,
@@ -4806,7 +4873,11 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
       // sequential fallback below remains the last resort.
       if (fastErr.fastZeroCandidates) {
         try {
-          const best = await downloadBestEffortVideo(videoId, dest, deps);
+          const best = await withHardCap(
+            downloadBestEffortVideo(videoId, dest, { ...deps, videoDeadlineAt: totalDeadlineAt }),
+            totalRemainingMs(),
+            "Best-effort video"
+          );
           (best.failures || []).forEach((f) => failureMap.set(f.source, f));
           timing.bestEffortMs = Date.now() - startedAt - timing.fastMs;
           return {
@@ -5018,6 +5089,15 @@ const SING_RESOLVE_DEADLINE_MS = 6000;
 const SING_STREAM_TIMEOUT_MS = 30000;
 const SING_HEADER_TIMEOUT_MS = 3000;
 const SING_FIRST_BYTE_TIMEOUT_MS = 3000;
+// v2.9.62: one candidate's stream-open (headers + first
+// byte) gets at most 4s; on cap the next candidate opens
+// immediately. The whole sing command fails fast at 30s
+// total instead of the 2-minute live wait.
+const SING_OPEN_CAP_MS = 4000;
+const SING_TOTAL_BUDGET_MS = 30000;
+const VIDEO_TOTAL_BUDGET_MS = 45000;
+const CHUNK_TIMEOUT_MS = 6000;
+const CHUNK_ATTEMPTS = 2; // one retry per chunk
 const SING_SEND_TIMEOUT_MS = 20000;
 const SING_VERIFY_TIMEOUT_MS = 800;
 
@@ -5053,8 +5133,11 @@ function singEstBytes(candidate, durationSeconds) {
 // Candidates whose known size passes the 26MB Messenger cap
 // are dropped. Duration never disqualifies a candidate:
 // _sing is the full song, however long it runs.
-function pickSingCandidate(candidates, durationSeconds = 0) {
-  const usable = (Array.isArray(candidates) ? candidates : [])
+// v2.9.62: ranked candidate list — proxied URLs first
+// (reachable from SG), then the bitrate/size score. The
+// resolve loop opens them in this order, max 3 per resolver.
+function rankSingCandidates(candidates, durationSeconds = 0, source = null) {
+  return (Array.isArray(candidates) ? candidates : [])
     .filter((c) => c && c.url)
     .map((c) => {
       const bitrateKbps = normalizeBitrateKbps(c.bitrateKbps ?? c.bitrate);
@@ -5062,11 +5145,14 @@ function pickSingCandidate(candidates, durationSeconds = 0) {
       const mp4a = /mp4a|audio\/mp4|m4a/i.test(`${c.format || ""} ${c.mimeType || ""} ${c.codec || ""}`);
       const fitsSoft = estBytes === 0 || estBytes <= SING_SOFT_MAX_BYTES;
       const closeness = bitrateKbps > 0 ? Math.abs(bitrateKbps - SING_TARGET_BITRATE_KBPS) : 45;
-      return { ...c, bitrateKbps, estBytes, score: (fitsSoft ? 0 : 1000) + closeness - (mp4a ? 10 : 0) };
+      return { ...c, bitrateKbps, estBytes, urlKind: c.urlKind || urlKindOf(c.url, source), score: (fitsSoft ? 0 : 1000) + closeness - (mp4a ? 10 : 0) };
     })
     .filter((c) => c.estBytes === 0 || c.estBytes <= MAX_AUDIO_SIZE)
-    .sort((a, b) => a.score - b.score);
-  return usable[0] || null;
+    .sort((a, b) => (a.urlKind === "proxy" ? 0 : 1) - (b.urlKind === "proxy" ? 0 : 1) || a.score - b.score);
+}
+
+function pickSingCandidate(candidates, durationSeconds = 0) {
+  return rankSingCandidates(candidates, durationSeconds)[0] || null;
 }
 
 function sniffMediaHead(buf) {
@@ -5135,11 +5221,24 @@ async function resolveSingViaInvidious(videoId, deps = {}) {
     const hasAnyFormat = candidates.length > 0 ||
       (Array.isArray(data?.formatStreams) && data.formatStreams.length > 0);
     if (hasAnyFormat) {
+      // v2.9.62: local=true makes the instance proxy the
+      // stream — reachable from SG where direct googlevideo
+      // times out. Proxied candidates rank first.
       candidates.push({
-        url: `${base}/latest_version?id=${videoId}&itag=140`,
+        url: `${base}/latest_version?id=${videoId}&itag=140&local=true`,
         bitrate: 128000,
-        format: "audio/mp4"
+        format: "audio/mp4",
+        urlKind: "proxy"
       });
+      for (const f of (Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [])) {
+        if (!f?.itag || !/^audio\//i.test(f.type || "")) continue;
+        candidates.push({
+          url: `${base}/latest_version?id=${videoId}&itag=${f.itag}&local=true`,
+          bitrate: f.bitrate,
+          format: f.type,
+          urlKind: "proxy"
+        });
+      }
     }
     if (!candidates.length) throw new Error("No suitable format found");
     return { title: data.title || null, durationSeconds: Number(data.lengthSeconds || 0), candidates, instance: base };
@@ -5200,9 +5299,16 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
   const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps);
   const cobaltBudgetMs = deps.singCobaltTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS;
   const cobaltStartedAt = Date.now();
+  // v2.9.62: round 2 collects tunnel candidates from up to
+  // 3 instances — live SG, the single cobalt tunnel's open
+  // hung and the round had nothing else to try.
+  const wantCandidates = deps.singRound === 2 ? 3 : 1;
+  const candidates = [];
+  let title = null;
   let lastErr;
   for (const base of instances) {
     if (deps.signal?.aborted) break;
+    if (candidates.length >= wantCandidates) break;
     if (remainingBudget(cobaltStartedAt, cobaltBudgetMs) <= 0) break;
     const startedAt = Date.now();
     try {
@@ -5222,17 +5328,15 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
       if (!url && Array.isArray(data?.picker)) url = data.picker.find((p) => p?.url)?.url || null;
       if (!url) throw new Error(data?.error?.code || "API did not return a download link");
       recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
-      const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
-      return {
-        title,
-        durationSeconds: 0,
-        candidates: [{ url, bitrateKbps: SING_TARGET_BITRATE_KBPS, format: "audio/mpeg" }],
-        instance: base
-      };
+      if (!title && data.filename) title = String(data.filename).replace(/\.[^.]+$/, "");
+      candidates.push({ url, bitrateKbps: SING_TARGET_BITRATE_KBPS, format: "audio/mpeg", instance: base, urlKind: "proxy" });
     } catch (err) {
       lastErr = err;
       if (!deps.signal?.aborted) recordInstanceResult("cobalt", base, false, Date.now() - startedAt, deps);
     }
+  }
+  if (candidates.length) {
+    return { title, durationSeconds: 0, candidates, instance: candidates[0].instance };
   }
   throw lastErr || new Error("Cobalt download failed");
 }
@@ -5506,44 +5610,53 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       const value = settled.value || {};
       slog(`resolver round=${round} ${resolver.id} ok candidates=${Array.isArray(value.candidates) ? value.candidates.length : 0} ms=${resolverMs}`);
       const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
-      const candidate = pickSingCandidate(value.candidates, durationSeconds);
-      if (!candidate) {
+      // v2.9.62: try up to 3 candidates from this resolver,
+      // proxied first. Each open is hard-capped at 4s by a
+      // rejecting race (live SG: one cobalt open hung ~45s
+      // and ate the whole round); a rejected open moves to
+      // the next candidate immediately. Cobalt tunnels get
+      // one open retry — a fresh tunnel connection often
+      // succeeds where the first stalled.
+      const ranked = rankSingCandidates(value.candidates, durationSeconds, resolver.id)
+        .slice(0, deps.singMaxOpenCandidates ?? 3);
+      if (!ranked.length) {
         failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
         continue;
       }
-      try {
-        // The stream open shares the resolve budget: headers +
-        // first byte must land inside what is left of the 6s.
-        // v2.9.61: linked abort — when the open budget ends,
-        // the fetch/iterator actually cancel instead of
-        // running on behind a settled race.
-        const openBudgetMs = remainingBudget(startedAt, deadlineMs);
-        if (openBudgetMs <= 0) break;
-        const opened = await withAbortTimeout((signal) => openSingStream(candidate, {
-          ...deps,
-          signal,
-          singOpenBudgetMs: openBudgetMs,
-          singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, openBudgetMs),
-          singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, openBudgetMs)
-        }), openBudgetMs, "Sing stream open", deps.signal);
-        const resolveMs = Date.now() - startedAt;
-        slog(`resolve round=${round} winner=${resolver.id} bitrateKbps=${candidate.bitrateKbps || "?"} estMB=${candidate.estBytes ? (candidate.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size}`);
-        return {
-          source: resolver.id,
-          label: resolver.label,
-          title: value.title || null,
-          durationSeconds,
-          candidate,
-          stream: opened.stream,
-          tee: opened.tee,
-          streamStartedAt: opened.streamStartedAt,
-          resolveMs,
-          streamMs: opened.streamMs,
-          failures
-        };
-      } catch (err) {
-        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
-        slog(`resolve candidate rejected source=${resolver.id} reason=${shortReason(err)}`);
+      for (const candidate of ranked) {
+        const openAttempts = resolver.id === "cobalt" ? 2 : 1;
+        for (let attempt = 1; attempt <= openAttempts; attempt++) {
+          const remainingMs = remainingBudget(startedAt, deadlineMs);
+          if (remainingMs <= 0) break;
+          const capMs = Math.min(deps.singOpenCapMs ?? SING_OPEN_CAP_MS, remainingMs);
+          try {
+            const opened = await withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
+              ...deps,
+              signal,
+              singOpenBudgetMs: capMs,
+              singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, capMs),
+              singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, capMs)
+            }), capMs, "Sing stream open", deps.signal), capMs, "Sing stream open");
+            const resolveMs = Date.now() - startedAt;
+            slog(`resolve round=${round} winner=${resolver.id} kind=${candidate.urlKind} bitrateKbps=${candidate.bitrateKbps || "?"} estMB=${candidate.estBytes ? (candidate.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size}`);
+            return {
+              source: resolver.id,
+              label: resolver.label,
+              title: value.title || null,
+              durationSeconds,
+              candidate,
+              stream: opened.stream,
+              tee: opened.tee,
+              streamStartedAt: opened.streamStartedAt,
+              resolveMs,
+              streamMs: opened.streamMs,
+              failures
+            };
+          } catch (err) {
+            failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
+            slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)}`);
+          }
+        }
       }
     }
   } finally {
@@ -5852,20 +5965,35 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
     }
   }
 
+  const fetchStartedAt = Date.now();
+  // v2.9.62: sing fails fast at 30s total (search included)
+  // instead of the 2-minute live wait; legacy inherits only
+  // what the deadline has left.
+  const singDeadlineAt = fetchStartedAt + Math.max(1000, (deps.singTotalBudgetMs ?? SING_TOTAL_BUDGET_MS) - (searchMs || 0));
+  const singRemainingMs = () => remainingBudget(fetchStartedAt, singDeadlineAt - fetchStartedAt);
+
   return withReactionFeedback({ message, api, event }, async () => {
     // v2.9.47 fast sing: resolve race + streamed full-song
     // send (~5s). Any pre-ack failure falls through to the
     // legacy race/fallback below with its English error box.
     if (isAudio && fastSingEnabled(deps)) {
       try {
-        return await sendSingFast({ videoId, title, channel, message, event, api, searchMs, durationSeconds }, deps);
+        return await withHardCap(
+          sendSingFast({ videoId, title, channel, message, event, api, searchMs, durationSeconds }, deps),
+          singRemainingMs(),
+          "Sing total"
+        );
       } catch (fastErr) {
-        slog(`fast path FAIL reason=${shortReason(fastErr)} — legacy route`);
+        slog(`fast path FAIL reason=${shortReason(fastErr)} totalMs=${(searchMs || 0) + (Date.now() - fetchStartedAt)} — legacy route`);
       }
     }
     let sendPath = dest;
     try {
-      const result = await download({ videoId, type, dest }, deps);
+      const result = await withHardCap(download({ videoId, type, dest }, isAudio
+        ? { ...deps, legacyBudgetMs: Math.min(deps.legacyBudgetMs ?? LEGACY_AUDIO_BUDGET_MS, singRemainingMs()), totalDeadlineAt: singDeadlineAt }
+        : deps),
+      isAudio ? singRemainingMs() : remainingBudget(fetchStartedAt, deps.videoTotalBudgetMs ?? VIDEO_TOTAL_BUDGET_MS),
+      isAudio ? "Sing total" : "Video total");
       const finalTitle = result.title || title || "Unknown title";
       sendPath = result.sendPath;
       const audioAsVideo = Boolean(result.audioAsVideo);
@@ -5930,6 +6058,13 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
         },
         pendingVerify: Promise.resolve(null)
       };
+    } catch (err) {
+      // v2.9.62: totalMs is logged on failure too — the next
+      // live run is judgeable without screenshots.
+      const totalMs = (searchMs || 0) + (Date.now() - fetchStartedAt);
+      if (isAudio) slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=0 uploadMs=0 totalMs=${totalMs} winner=none via=failed`);
+      else console.log(`[ZK Media] video ${videoId} totalMs=${totalMs} winner=none via=failed reason=${shortReason(err)}`);
+      throw err;
     } finally {
       await fs.remove(dest).catch(() => {});
       if (sendPath !== dest) await fs.remove(sendPath).catch(() => {});
@@ -6164,6 +6299,15 @@ module.exports = {
   ROUND2_SING_RESOLVE_DEADLINE_MS,
   ROUND2_SING_PER_RESOLVER_TIMEOUT_MS,
   LEGACY_AUDIO_BUDGET_MS,
+  SING_OPEN_CAP_MS,
+  SING_TOTAL_BUDGET_MS,
+  VIDEO_TOTAL_BUDGET_MS,
+  CHUNK_TIMEOUT_MS,
+  CHUNK_ATTEMPTS,
+  withHardCap,
+  urlKindOf,
+  rankSingCandidates,
+  orderFastCandidates,
   LEGACY_VIDEO_BUDGET_MS,
   ytDlpDumpWithClients,
   resolveSingViaYtDlp,
