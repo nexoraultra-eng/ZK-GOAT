@@ -35,6 +35,11 @@ function formatListBox(entries) {
 
 async function run(ctx, deps = {}) {
   const { args = [], message, role } = ctx;
+  // The whole raw store is bot admin only (role 2) — listing,
+  // creating and deleting raw links all expose bot source code.
+  if (!(Number(role) >= 2)) {
+    return message.reply(errorBox("Raw Store", "Bot admin only."));
+  }
   const first = String(args[0] || "").toLowerCase();
 
   if (!args.length) {
@@ -42,9 +47,6 @@ async function run(ctx, deps = {}) {
   }
 
   if (first === "del" || first === "delete" || first === "remove") {
-    if (!(Number(role) >= 1)) {
-      return message.reply(errorBox("Raw Store", "Admin only."));
-    }
     const name = args.slice(1).join(" ").trim();
     if (!name) {
       return message.reply(simpleBox("Raw Store", ["Usage:", "_store del <command>"]));
@@ -74,16 +76,16 @@ module.exports = {
   config: {
     name: "store",
     aliases: ["rawstore"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
-    role: 0,
+    role: 2,
     description: {
-      en: "List stored raw links for bot files"
+      en: "List stored raw links for bot files (bot admin only)"
     },
-    shortDescription: "Raw link store",
+    shortDescription: "Raw link store (admin)",
     longDescription:
-      "Lists stored raw links (name and link), creates one for a command file, and lets admins delete stored entries.",
+      "Lists stored raw links (name and link), creates one for a command file, and deletes stored entries. Bot admin only.",
     category: "utility",
     guide: {
       en: "{pn} — list stored raw links\n{pn} <command> — raw link for a file\n{pn} del <command> — delete entry (admin)"

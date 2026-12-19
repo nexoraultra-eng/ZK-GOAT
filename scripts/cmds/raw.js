@@ -30,7 +30,12 @@ function formatRawBox(result) {
 }
 
 async function run(ctx, deps = {}) {
-  const { args = [], message } = ctx;
+  const { args = [], message, role } = ctx;
+  // Raw links expose bot source code — bot admin only (role 2),
+  // matching config.role; this gate also covers direct calls.
+  if (!(Number(role) >= 2)) {
+    return message.reply(errorBox("Raw Link", "Bot admin only."));
+  }
   const name = args.join(" ").trim();
   if (!name) {
     return message.reply(simpleBox("Raw Link", [
@@ -58,16 +63,16 @@ module.exports = {
   config: {
     name: "raw",
     aliases: ["rawlink"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
-    role: 0,
+    role: 2,
     description: {
-      en: "Get a raw link for a bot command file"
+      en: "Get a raw link for a bot command file (bot admin only)"
     },
-    shortDescription: "Raw link for a file",
+    shortDescription: "Raw link for a file (admin)",
     longDescription:
-      "Uploads a bot code file to a paste service and replies with a raw (plain-text) link. Links are cached per file version.",
+      "Uploads a bot code file to a paste service and replies with a raw (plain-text) link. Links are cached per file version. Bot admin only.",
     category: "utility",
     guide: {
       en: "{pn} <command>\nExample: {pn} music"

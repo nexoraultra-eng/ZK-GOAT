@@ -3,11 +3,15 @@
 // v2.9.42: _raw / _store raw-link store (ZK Zihad asked
 // for pastebin-raw style links: "ei rokom raw file banao
 // Jate command a raw link ber Kore dey"). Files upload to
-// a paste service (paste.rs → dpaste → ix.io → 0x0.st,
-// ZK_PASTE_URL override first), links cache per content
-// hash in database/zk-rawstore.json. Safety blocklist:
-// account.txt, *.session.json, config.json, .env, tmp/,
-// cookie-shaped content.
+// a paste service (paste.rs → ix.io → 0x0.st,
+// ZK_PASTE_URL override first; dpaste.org removed in
+// v2.9.44 — its links hit a bot-check page in Messenger),
+// every returned URL is fetched back and must answer 200
+// with the file's own plain text before it is cached.
+// Links cache per content hash in database/zk-rawstore.json.
+// Safety blocklist: account.txt, *.session.json,
+// config.json, .env, tmp/, cookie-shaped content.
+// v2.9.44: _raw/_store are bot admin only (role 2).
 //
 // Run: node --test tests/zk-rawstore-v2942.test.js
 
@@ -38,14 +42,43 @@ function fixture() {
   };
 }
 
+// Mock fetch: POST routes answer like the paste services;
+// a POST whose body yields a URL registers that URL so the
+// core's verify GET serves the uploaded text back (exact
+// content, text/plain) — unless a test pins an explicit
+// route for that URL (e.g. an HTML interstitial).
 function mockFetch(routes) {
   const calls = [];
+  const served = new Map();
+  const respond = (route) => ({
+    ok: route.ok !== false,
+    status: route.status || 200,
+    headers: { get: (name) => (route.headers || {})[String(name).toLowerCase()] || null },
+    text: async () => route.body || ""
+  });
   const fetchImpl = async (url, options = {}) => {
-    calls.push({ url: String(url), options });
-    const route = routes[String(url)];
-    if (!route) return { ok: false, status: 404, text: async () => "not found" };
+    const key = String(url);
+    calls.push({ url: key, options });
+    const method = String(options.method || "GET").toUpperCase();
+    if (method === "GET" && !routes[key] && served.has(key)) {
+      return respond({ body: served.get(key), headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    const route = routes[key];
+    if (!route) return respond({ ok: false, status: 404, body: "not found" });
     if (route.throw) throw new Error(route.throw);
-    return { ok: route.ok !== false, status: route.status || 200, text: async () => route.body || "" };
+    if (method === "POST") {
+      const first = String(route.body || "").trim().split(/\s+/)[0];
+      if (/^https?:\/\//.test(first)) {
+        let uploaded = "";
+        if (typeof options.body === "string") uploaded = options.body;
+        else if (options.body && typeof options.body.get === "function") {
+          const part = options.body.get("f:1") || options.body.get("file");
+          uploaded = typeof part === "string" ? part : part && typeof part.text === "function" ? await part.text() : "";
+        }
+        served.set(first, uploaded);
+      }
+    }
+    return respond(route);
   };
   return { fetchImpl, calls };
 }
@@ -92,37 +125,87 @@ test("getRawLink uploads via paste.rs and caches by content hash", async () => {
   assert.equal(first.url, "https://paste.rs/abc123");
   assert.equal(first.service, "paste.rs");
   assert.equal(first.cached, false);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2, "upload POST + verify GET");
 
   const second = await core.getRawLink("demo", deps);
   assert.equal(second.cached, true);
   assert.equal(second.url, "https://paste.rs/abc123");
-  assert.equal(calls.length, 1, "cache hit must not re-upload");
+  assert.equal(calls.length, 2, "cache hit must not re-upload");
 
   // Changed content → fresh upload.
   fs.writeFileSync(path.join(fx.rootDir, "scripts/cmds/demo.js"), "// demo v2\n");
   const third = await core.getRawLink("demo", deps);
   assert.equal(third.cached, false);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4, "re-upload POST + verify GET");
 });
 
-test("upload falls back paste.rs → dpaste and appends /raw", async () => {
+test("HTML interstitial on verify falls through to the next service (v2.9.44)", async () => {
   const fx = fixture();
   const { fetchImpl, calls } = mockFetch({
-    "https://paste.rs/": { ok: false, status: 500, body: "boom" },
-    "https://dpaste.org/api/": { body: "https://dpaste.org/XyZ9\n" }
+    "https://paste.rs/": { body: "https://paste.rs/blocked1\n" },
+    // The returned link lands on a bot-check page (dpaste-style).
+    "https://paste.rs/blocked1": {
+      body: "<!DOCTYPE html><html><title>Security check</title>Please verify you are human</html>",
+      headers: { "content-type": "text/html; charset=utf-8" }
+    },
+    "https://ix.io/": { body: "https://ix.io/good42\n" }
   });
   const result = await core.getRawLink("demo", { ...fx, fetchImpl });
-  assert.equal(result.service, "dpaste.org");
-  assert.equal(result.url, "https://dpaste.org/XyZ9/raw");
-  assert.deepEqual(calls.map((c) => c.url), ["https://paste.rs/", "https://dpaste.org/api/"]);
+  assert.equal(result.service, "ix.io", "HTML verify must reject paste.rs and fall through");
+  assert.equal(result.url, "https://ix.io/good42");
+  assert.deepEqual(calls.map((c) => c.url), [
+    "https://paste.rs/",
+    "https://paste.rs/blocked1",
+    "https://ix.io/",
+    "https://ix.io/good42"
+  ]);
+  // Only the verified link is cached.
+  const entries = core.listEntries({ ...fx, fetchImpl });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].url, "https://ix.io/good42");
+});
+
+test("verify rejects non-200 and content mismatch; dpaste is gone (v2.9.44)", async () => {
+  assert.ok(!core.SERVICES.some((s) => s.id === "dpaste.org"), "dpaste.org must not be in the chain");
+  assert.deepEqual(core.SERVICES.map((s) => s.id), ["env", "paste.rs", "ix.io", "0x0.st"]);
+
+  const fx = fixture();
+  const { fetchImpl } = mockFetch({
+    "https://paste.rs/": { body: "https://paste.rs/gone404\n" },
+    "https://paste.rs/gone404": { ok: false, status: 404, body: "not found" },
+    "https://ix.io/": { body: "https://ix.io/wrong7\n" },
+    "https://ix.io/wrong7": { body: "totally different text", headers: { "content-type": "text/plain" } },
+    "https://0x0.st": { body: "https://0x0.st/ok9.txt\n" }
+  });
+  const result = await core.getRawLink("demo", { ...fx, fetchImpl });
+  assert.equal(result.service, "0x0.st");
+  assert.equal(result.url, "https://0x0.st/ok9.txt");
+});
+
+test("cached dpaste.org links are re-uploaded, never served (v2.9.44)", async () => {
+  const fx = fixture();
+  const crypto = require("node:crypto");
+  const content = fs.readFileSync(path.join(fx.rootDir, "scripts/cmds/demo.js"), "utf8");
+  const hash = crypto.createHash("sha256").update(content).digest("hex");
+  fs.writeFileSync(fx.storePath, JSON.stringify({
+    version: 1,
+    entries: {
+      "scripts/cmds/demo.js": {
+        name: "demo.js", relPath: "scripts/cmds/demo.js", hash,
+        url: "https://dpaste.org/OldLink/raw", service: "dpaste.org"
+      }
+    }
+  }));
+  const { fetchImpl } = mockFetch({ "https://paste.rs/": { body: "https://paste.rs/fresh1\n" } });
+  const result = await core.getRawLink("demo", { ...fx, fetchImpl });
+  assert.equal(result.cached, false);
+  assert.equal(result.url, "https://paste.rs/fresh1");
 });
 
 test("upload falls through to ix.io and 0x0.st", async () => {
   const fx = fixture();
   const { fetchImpl } = mockFetch({
     "https://paste.rs/": { throw: "network down" },
-    "https://dpaste.org/api/": { ok: false, status: 502, body: "" },
     "https://ix.io/": { ok: false, status: 500, body: "" },
     "https://0x0.st": { body: "https://0x0.st/AbC.txt\n" }
   });
@@ -171,61 +254,80 @@ test("cookie-shaped content is refused before any upload", async () => {
   assert.equal(calls.length, 0);
 });
 
-test("_raw command: usage, success box, not-found box", async () => {
+test("_raw command: usage, success box, not-found box (bot admin)", async () => {
   const fx = fixture();
   const { fetchImpl } = mockFetch({ "https://paste.rs/": { body: "https://paste.rs/demo1" } });
   const deps = { ...fx, fetchImpl };
 
   const m1 = fakeMessage();
-  await rawCmd._test.run({ args: [], message: m1 }, deps);
+  await rawCmd._test.run({ args: [], message: m1, role: 2 }, deps);
   assert.match(m1.replies[0], /Usage:/);
 
   const m2 = fakeMessage();
-  await rawCmd._test.run({ args: ["demo"], message: m2 }, deps);
+  await rawCmd._test.run({ args: ["demo"], message: m2, role: 2 }, deps);
   assert.match(m2.replies[0], /Raw Link/);
   assert.match(m2.replies[0], /File: demo\.js/);
   assert.match(m2.replies[0], /https:\/\/paste\.rs\/demo1/);
 
   const m3 = fakeMessage();
-  await rawCmd._test.run({ args: ["nope"], message: m3 }, deps);
+  await rawCmd._test.run({ args: ["nope"], message: m3, role: 2 }, deps);
   assert.match(m3.replies[0], /File not found/);
 });
 
-test("_store: list, get, admin-only delete", async () => {
+test("_raw command: members and group admins are refused (v2.9.44)", async () => {
   const fx = fixture();
-  const { fetchImpl } = mockFetch({ "https://paste.rs/": { body: "https://paste.rs/demo1" } });
+  const { fetchImpl, calls } = mockFetch({ "https://paste.rs/": { body: "https://paste.rs/demo1" } });
   const deps = { ...fx, fetchImpl };
 
+  for (const role of [0, 1, undefined]) {
+    const m = fakeMessage();
+    await rawCmd._test.run({ args: ["demo"], message: m, role }, deps);
+    assert.match(m.replies[0], /Bot admin only/, `role ${role} must be refused`);
+  }
+  assert.equal(calls.length, 0, "refused calls must not upload anything");
+});
+
+test("_store: list, get, delete (bot admin only, v2.9.44)", async () => {
+  const fx = fixture();
+  const { fetchImpl, calls } = mockFetch({ "https://paste.rs/": { body: "https://paste.rs/demo1" } });
+  const deps = { ...fx, fetchImpl };
+
+  // Members and group admins cannot list, get, or delete.
+  for (const role of [0, 1]) {
+    for (const args of [[], ["demo"], ["del", "demo"]]) {
+      const m = fakeMessage();
+      await storeCmd._test.run({ args, message: m, role }, deps);
+      assert.match(m.replies[0], /Bot admin only/, `role ${role} args ${args} must be refused`);
+    }
+  }
+  assert.equal(calls.length, 0, "refused calls must not upload anything");
+  assert.equal(core.listEntries(deps).length, 0);
+
   const m0 = fakeMessage();
-  await storeCmd._test.run({ args: [], message: m0, role: 0 }, deps);
+  await storeCmd._test.run({ args: [], message: m0, role: 2 }, deps);
   assert.match(m0.replies[0], /No raw links stored yet/);
 
   const m1 = fakeMessage();
-  await storeCmd._test.run({ args: ["demo"], message: m1, role: 0 }, deps);
+  await storeCmd._test.run({ args: ["demo"], message: m1, role: 2 }, deps);
   assert.match(m1.replies[0], /https:\/\/paste\.rs\/demo1/);
 
   const m2 = fakeMessage();
-  await storeCmd._test.run({ args: [], message: m2, role: 0 }, deps);
+  await storeCmd._test.run({ args: [], message: m2, role: 2 }, deps);
   assert.match(m2.replies[0], /1\. demo\.js/);
   assert.match(m2.replies[0], /https:\/\/paste\.rs\/demo1/);
 
   const m3 = fakeMessage();
-  await storeCmd._test.run({ args: ["del", "demo"], message: m3, role: 0 }, deps);
-  assert.match(m3.replies[0], /Admin only/);
-  assert.equal(core.listEntries(deps).length, 1, "member delete must not remove");
-
-  const m4 = fakeMessage();
-  await storeCmd._test.run({ args: ["del", "demo"], message: m4, role: 1 }, deps);
-  assert.match(m4.replies[0], /Deleted: demo\.js/);
+  await storeCmd._test.run({ args: ["del", "demo"], message: m3, role: 2 }, deps);
+  assert.match(m3.replies[0], /Deleted: demo\.js/);
   assert.equal(core.listEntries(deps).length, 0);
 });
 
 test("command configs: names, aliases, author, roles", () => {
   assert.equal(rawCmd.config.name, "raw");
   assert.equal(rawCmd.config.author, "ZK Zihad");
-  assert.equal(rawCmd.config.role, 0);
+  assert.equal(rawCmd.config.role, 2); // bot admin only (v2.9.44)
   assert.equal(storeCmd.config.name, "store");
   assert.deepEqual(storeCmd.config.aliases, ["rawstore"]); // "goatstore" moved to goatstore.js (v2.9.43)
   assert.equal(storeCmd.config.author, "ZK Zihad");
-  assert.equal(storeCmd.config.role, 0);
+  assert.equal(storeCmd.config.role, 2); // bot admin only (v2.9.44)
 });

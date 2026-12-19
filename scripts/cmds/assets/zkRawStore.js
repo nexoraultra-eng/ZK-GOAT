@@ -12,12 +12,16 @@
  * instant and a changed file gets a fresh link.
  *
  * Services are tried in order until one answers with a
- * usable URL (10s timeout each):
+ * usable URL (10s timeout each). Every returned URL is
+ * fetched back and must answer 200 with the file's own
+ * plain text before it is cached or returned — a link
+ * that lands on an HTML bot-check/interstitial page
+ * (dpaste.org did this in Messenger's in-app browser)
+ * is rejected and the next service is tried:
  *   1. ZK_PASTE_URL env override (POST text, URL back)
  *   2. paste.rs   (POST https://paste.rs/)
- *   3. dpaste.org (POST https://dpaste.org/api/, /raw)
- *   4. ix.io      (POST https://ix.io/ f:1)
- *   5. 0x0.st     (POST https://0x0.st file)
+ *   3. ix.io      (POST https://ix.io/ f:1)
+ *   4. 0x0.st     (POST https://0x0.st file)
  *
  * Safety: only .js/.md/.json files under scripts/ and
  * fb-chat-api/ can be shared. account.txt, *.session.json,
@@ -216,19 +220,6 @@ const SERVICES = [
     }
   },
   {
-    id: "dpaste.org",
-    async upload(content, fileName, { fetchImpl, timeoutMs }) {
-      const body = new URLSearchParams({ content, format: "url" });
-      const res = await postWithTimeout(fetchImpl, "https://dpaste.org/api/", {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: body.toString()
-      }, timeoutMs);
-      const url = await readUrlResponse(res, "dpaste.org");
-      return url.endsWith("/raw") ? url : `${url.replace(/\/$/, "")}/raw`;
-    }
-  },
-  {
     id: "ix.io",
     async upload(content, fileName, { fetchImpl, timeoutMs }) {
       const form = new FormData();
@@ -254,6 +245,38 @@ const SERVICES = [
   }
 ];
 
+// Fetch the returned URL back and require 200 + the
+// file's own plain text. An HTML answer (bot-check /
+// security interstitial, e.g. dpaste.org in Messenger's
+// in-app browser) or a content mismatch rejects the
+// service so the chain falls through — only verified
+// links are ever cached or returned.
+async function verifyRawUrl(url, content, { fetchImpl, timeoutMs }) {
+  const res = await postWithTimeout(fetchImpl, url, {
+    method: "GET",
+    headers: { accept: "text/plain, */*" }
+  }, timeoutMs);
+  if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+    throw new Error(`verify answered HTTP ${res ? res.status : "?"}`);
+  }
+  const contentType = res.headers && typeof res.headers.get === "function"
+    ? String(res.headers.get("content-type") || "")
+    : "";
+  const body = typeof res.text === "function" ? await res.text() : "";
+  const head = body.trimStart().slice(0, 64).toLowerCase();
+  if (/text\/html/i.test(contentType) || head.startsWith("<!doctype html") || head.startsWith("<html")) {
+    throw new Error("verify returned HTML (bot-check/interstitial)");
+  }
+  const norm = (s) => String(s || "").replace(/\r\n/g, "\n").trimEnd();
+  if (norm(body) !== norm(content)) {
+    const firstLine = norm(content).split("\n").find((line) => line.trim()) || "";
+    if (!firstLine || !body.includes(firstLine)) {
+      throw new Error("verify content mismatch");
+    }
+  }
+  return true;
+}
+
 async function uploadRaw(content, fileName, deps = {}) {
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== "function") throw new Error("No fetch available");
@@ -264,7 +287,8 @@ async function uploadRaw(content, fileName, deps = {}) {
     if (service.id === "env" && !process.env.ZK_PASTE_URL && !deps.services) continue;
     try {
       const url = await service.upload(content, fileName, { fetchImpl, timeoutMs });
-      console.log(`[ZK Raw] uploaded file=${fileName} service=${service.id}`);
+      await verifyRawUrl(url, content, { fetchImpl, timeoutMs });
+      console.log(`[ZK Raw] uploaded file=${fileName} service=${service.id} verify=ok`);
       return { url, service: service.id };
     } catch (err) {
       failures.push(`${service.id}: ${err && err.message ? err.message : err}`);
@@ -298,7 +322,11 @@ async function getRawLink(input, deps = {}) {
   const hash = crypto.createHash("sha256").update(content).digest("hex");
   const store = loadStore(deps);
   const cached = store.entries[hit.relPath];
-  if (cached && cached.hash === hash && cached.url) {
+  // Cached dpaste.org links land on a bot-check page in
+  // Messenger — never serve them again; re-upload instead.
+  const cachedUsable = cached && cached.hash === hash && cached.url
+    && !String(cached.url).includes("dpaste.org");
+  if (cachedUsable) {
     console.log(`[ZK Raw] cache hit file=${hit.name}`);
     return { name: hit.name, relPath: hit.relPath, url: cached.url, service: cached.service || "", cached: true };
   }
@@ -328,5 +356,5 @@ module.exports = {
   looksLikeSecrets,
   normalizeInput,
   SERVICES,
-  _test: { extractUrl, checkCandidate, MAX_BYTES }
+  _test: { extractUrl, checkCandidate, verifyRawUrl, MAX_BYTES }
 };
