@@ -439,7 +439,8 @@ test("music command: iTunes track streams ONLY the preview audio (no cover fetch
   }
 });
 
-test("music command: total failure ends in the English error box", async () => {
+test("music command: total failure ends in a ❌ reaction only", async () => {
+  // v2.9.78 spec change: no error text.
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -452,10 +453,8 @@ test("music command: total failure ends in the English error box", async () => {
     sendMusicSticker: async () => ({ messageID: "x" })
   };
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-  assert.ok(captured.length >= 1);
-  assert.match(String(captured[0]), /Music Sticker/);
-  assert.match(String(captured[0]), /Network problem/);
-  assert.deepEqual(reactions, ["⏳", "❌"]);
+  assert.equal(captured.length, 0, "no error text");
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
 test("trackCaption is the one-line audio caption", () => {

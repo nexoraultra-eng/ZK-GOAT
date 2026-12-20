@@ -451,6 +451,7 @@ test("sendSingFast: timing log carries search/resolve/stream/download/upload/tot
 // ---------- fallback: fast path failure -> legacy chain ----------
 
 test("fetchAndSend sing: resolve failure falls through to the legacy file route", async () => {
+  zkMedia.clearSingCache(); // v2.9.78 spec change: song cache is per-videoId; isolate from earlier tests
   const replies = [];
   const deps = fastDeps({
     singResolvers: [

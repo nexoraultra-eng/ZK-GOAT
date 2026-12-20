@@ -102,7 +102,8 @@ test("direct: _music <song> streams best match audio with ⏳→✅", async () =
   }
 });
 
-test("direct: send failure marks ❌ and replies an error", async () => {
+test("direct: send failure marks ❌ and sends no error text", async () => {
+  // v2.9.78 spec change: ❌ reaction only.
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -121,8 +122,8 @@ test("direct: send failure marks ❌ and replies an error", async () => {
     sendMusicSticker: async () => { throw new Error("boom"); }
   };
   await musicCmd.onStart({ args: ["best"], message, event: baseEvent(), api });
-  assert.deepEqual(reactions, ["⏳", "❌"]);
-  assert.ok(captured.some((f) => /Could not|Network|try again/i.test(bodyOf(f))), "error reply sent");
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
+  assert.equal(captured.length, 0, "no error text sent");
 });
 
 test("no query: SyntaxError path", async () => {
@@ -131,16 +132,21 @@ test("no query: SyntaxError path", async () => {
   assert.deepEqual(captured, ["__syntax__"]);
 });
 
-test("no results: 'No song found for \"...\"'", async () => {
+test("no results: ❌ reaction only", async () => {
+  // v2.9.78 spec change: no-result is a ❌ reaction.
   const captured = [];
   const reactions = [];
   const api = { searchMusic: async () => ({ tracks: [], source: "itunes" }) };
   await musicCmd.onStart({ args: ["zzzz"], message: mockMessage(captured, reactions), event: baseEvent(), api });
-  assert.ok(captured.some((f) => bodyOf(f).includes('No song found for "zzzz"')));
+  assert.equal(captured.length, 0, "no error text");
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
-test("rate limit: thrown RATE_LIMITED and rateLimited flag both give the exact busy text", async () => {
+test("rate limit: thrown RATE_LIMITED and rateLimited flag both mark ❌", async () => {
+  // v2.9.78 spec change: rate-limit finals are ❌
+  // reactions; errorHint still maps the class for logs.
   const captured1 = [];
+  const reactions1 = [];
   const apiThrow = {
     searchMusic: async () => {
       const err = new Error("slow down");
@@ -149,13 +155,16 @@ test("rate limit: thrown RATE_LIMITED and rateLimited flag both give the exact b
       throw err;
     }
   };
-  await musicCmd.onStart({ args: ["x"], message: mockMessage(captured1, []), event: baseEvent(), api: apiThrow });
-  assert.ok(captured1.some((f) => bodyOf(f).includes(_test.RATE_LIMIT_TEXT)), "busy text on throw");
+  await musicCmd.onStart({ args: ["x"], message: mockMessage(captured1, reactions1), event: baseEvent(), api: apiThrow });
+  assert.equal(captured1.length, 0, "no busy text on throw");
+  assert.equal(reactions1.at(-1), "❌"); assert.ok(!reactions1.includes("✅"));
 
   const captured2 = [];
+  const reactions2 = [];
   const apiFlag = { searchMusic: async () => ({ tracks: [], source: "itunes", rateLimited: true }) };
-  await musicCmd.onStart({ args: ["x"], message: mockMessage(captured2, []), event: baseEvent(), api: apiFlag });
-  assert.ok(captured2.some((f) => bodyOf(f).includes(_test.RATE_LIMIT_TEXT)), "busy text on flag");
+  await musicCmd.onStart({ args: ["x"], message: mockMessage(captured2, reactions2), event: baseEvent(), api: apiFlag });
+  assert.equal(captured2.length, 0, "no busy text on flag");
+  assert.equal(reactions2.at(-1), "❌"); assert.ok(!reactions2.includes("✅"));
 
   assert.equal(_test.errorHint(Object.assign(new Error("rl"), { code: "RATE_LIMITED" })), _test.RATE_LIMIT_TEXT);
   assert.equal(_test.isRateLimited(null, { rateLimited: true, tracks: [] }), true);

@@ -463,16 +463,18 @@ test("tiktok: plain text searches directly; list of 10, number downloads, next p
   assert.match(replyText(badMessage), /Reply with a number from 1-10/);
 });
 
-test("tiktok: search block falls back to search page link", async () => {
+test("tiktok: search block fails with ❌ reaction only", async () => {
+  // v2.9.78 spec change: final failures are ❌
+  // reactions on the command message, no error text.
   const blocked = fakeMessage();
+  const reactions = [];
+  blocked.reaction = async (emoji) => { reactions.push(emoji); };
   await tiktok._test.run(
     { event: EVENT, args: ["cat"], message: blocked },
     { fetchImpl: async () => makeResponse({ status: 403, text: "Just a moment... Cloudflare" }), sleep: async () => {} }
   );
-  // v2.9.71 spec change: one plain error line, no
-  // search-page link fallback.
-  assert.match(replyText(blocked), /TikTok search failed\. Try again in a bit\./);
-  assert.doesNotMatch(replyText(blocked), /https?:\/\//);
+  assert.equal(blocked.replies.length, 0, "no error text");
+  assert.deepEqual(reactions, ["❌"]);
 });
 
 // ---------- pinterest ----------

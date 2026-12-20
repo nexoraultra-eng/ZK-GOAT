@@ -525,7 +525,7 @@ test("getVideoInfo: Piped 500 falls to Invidious metadata", async () => {
 
 // ---------- ytb: same chain, same Banglish boxes ----------
 
-test("ytb: search 429 path and download all-fail both reply with English boxes", async () => {
+test("ytb: search 429 path and download all-fail both fail with ❌ reactions only", async () => {
   global.utils = {
     getStreamFromURL: async () => null,
     downloadFile: async () => {},
@@ -560,10 +560,12 @@ test("ytb: search 429 path and download all-fail both reply with English boxes",
       ];
       throw err;
     };
-    await ytb.onStart({ args: ["-a", "gaan"], message, event: { senderID: "u1" }, commandName: "ytb", getLang });
-    assert.match(replies.at(-1), /Search failed/);
-    assert.match(replies.at(-1), /Piped server/);
-    assert.doesNotMatch(replies.at(-1), /An error occurred/);
+    // v2.9.78 spec change: final failures are ❌ reactions only, no error text.
+    const reactions = [];
+    const api = { setMessageReaction: async (e) => { reactions.push(e); }, unsendMessage: () => {} };
+    await ytb.onStart({ args: ["-a", "gaan"], message, event: { senderID: "u1", messageID: "e1" }, commandName: "ytb", getLang, api });
+    assert.equal(replies.length, 0, "no error box on search failure");
+    assert.ok(reactions.includes("❌") && !reactions.includes("✅"), `reactions: ${reactions.join(",")}`);
 
     // Download: user picks result 1, info resolves, every download
     // source fails -> English box, never the raw upstream string.
@@ -590,18 +592,15 @@ test("ytb: search 429 path and download all-fail both reply with English boxes",
       throw err;
     };
     await ytb.onReply({
-      event: { senderID: "u1", body: "1" },
-      api: { unsendMessage: () => {} },
+      event: { senderID: "u1", body: "1", messageID: "e2" },
+      api,
       Reply: { messageID: "m0", result: [{ id: "abc12345678", title: "Gaan" }], type: "audio" },
       message,
       getLang
     });
-    const box = replies.at(-1);
-    // v2.9.49: simple one-line download error, no source list.
-    assert.match(box, /Song download failed\. Try again in a bit\./);
-    assert.doesNotMatch(box, /Piped server/);
-    assert.doesNotMatch(box, /An error occurred/);
-    assert.doesNotMatch(box, /HTTP 429/);
+    // v2.9.78 spec change: download failure = ❌ reaction only.
+    assert.equal(replies.length, 0, "no error box on download failure");
+    assert.ok(reactions.includes("❌"), `reactions: ${reactions.join(",")}`);
   } finally {
     zkMedia.searchYouTube = originalSearch;
     zkMedia.getVideoInfo = originalInfo;
@@ -857,6 +856,7 @@ test("fetchAndSend audio: exactly one audio message, one-line caption, no cover/
 });
 
 test("fetchAndSend audio (direct link): caption uses the downloaded title", async () => {
+  zkMedia.clearSingCache(); // v2.9.78 spec change: song cache is per-videoId; isolate from earlier tests
   const events = [];
   const reactions = [];
   const deps = {
@@ -897,6 +897,7 @@ test("fetchAndSend video: exactly one video message with a one-line caption", as
 });
 
 test("fetchAndSend audioAsVideo fallback: still one message, one-line caption", async () => {
+  zkMedia.clearSingCache(); // v2.9.78 spec change: song cache is per-videoId; isolate from earlier tests
   const events = [];
   const reactions = [];
   const deps = {
@@ -916,6 +917,7 @@ test("fetchAndSend audioAsVideo fallback: still one message, one-line caption", 
 });
 
 test("fetchAndSend: download failure sends nothing, reacts ❌, rethrows for the English box", async () => {
+  zkMedia.clearSingCache(); // v2.9.78 spec change: song cache is per-videoId; isolate from earlier tests
   const events = [];
   const reactions = [];
   const deps = {

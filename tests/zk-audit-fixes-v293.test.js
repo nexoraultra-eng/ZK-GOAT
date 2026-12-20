@@ -438,19 +438,18 @@ test("tiktok: search falls back to feed/search when the challenge path is blocke
   assert.equal(videos[0].id, "111");
 });
 
-test("tiktok: blocked search replies with a clear English message and link", async () => {
+test("tiktok: blocked search fails with ❌ reaction only", async () => {
+  // v2.9.78 spec change: final failures are ❌
+  // reactions on the command message, no error text.
   const message = fakeMessage();
+  const reactions = [];
+  message.reaction = async (emoji) => { reactions.push(emoji); };
   await tiktok._test.run(
     { event: EVENT, args: ["search", "cat"], message },
     { fetchImpl: async () => makeResponse({ status: 403, text: "Just a moment... Cloudflare" }), sleep: async () => {} }
   );
-  const text = replyText(message);
-  assert.ok(text.includes("┌"), "zkBox tree-box style");
-  // v2.9.71 spec change: the all-paths-failed error is
-  // one plain line with no links (the search-yourself
-  // URL line was dropped at ZK Zihad's direction).
-  assert.match(text, /TikTok search failed\. Try again in a bit\./);
-  assert.doesNotMatch(text, /https?:\/\//);
+  assert.equal(message.replies.length, 0, "no error text");
+  assert.deepEqual(reactions, ["❌"]);
 });
 
 test("tiktok: search results render through run()", async () => {

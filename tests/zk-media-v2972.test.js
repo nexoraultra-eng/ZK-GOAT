@@ -30,7 +30,7 @@ const tmpDest = (ext = "mp4") =>
   path.join(os.tmpdir(), `zk-v2972-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`);
 
 test("constants: v2.9.72 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.77"); // v2.9.77 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.78"); // v2.9.78 spec change: version bump
   assert.equal(zkMedia.FAST_PROBE_PHASE_CAP_MS, 4000);
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 5000);

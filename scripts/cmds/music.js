@@ -60,16 +60,40 @@ function currentWatchdogMs() {
   return watchdogMsOverride != null ? watchdogMsOverride : WATCHDOG_MS;
 }
 
-function createReplyGuard(message) {
+// v2.9.78: final music failures are a ❌ reaction on
+// the user's command message only — no error text.
+function fireFailReaction({ message, event, api } = {}) {
+  try {
+    if (message && typeof message.reaction === "function" && event?.messageID) {
+      const p = message.reaction("❌", event.messageID);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return;
+    }
+    if (api && typeof api.setMessageReaction === "function" && event?.messageID) {
+      const p = api.setMessageReaction("❌", event.messageID);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } catch (_) { /* reactions are cosmetic */ }
+}
+
+async function musicFailReact(ctx, err) {
+  mlog(`fail react=❌ reason=${String((err && (err.code || err.message)) || err || "error").slice(0, 80)}`);
+  fireFailReaction(ctx);
+  return undefined;
+}
+
+function createReplyGuard(message, ctx = {}) {
   let replied = false;
   let fired = false;
   const timer = setTimeout(() => {
     if (replied) return;
     fired = true;
     replied = true;
-    message.reply(simpleBox("Music Sticker", [
-      "Sending music is taking too long — try again in a bit."
-    ], "❌")).catch(() => {});
+    // v2.9.78 (ZK Zihad): failure = ❌ reaction only,
+    // no error text — the watchdog marks the command
+    // message instead of sending a box.
+    mlog(`fail react=❌ reason=watchdog timeout`);
+    fireFailReaction(ctx);
   }, currentWatchdogMs());
   if (timer && typeof timer.unref === "function") timer.unref();
   return {
@@ -550,7 +574,7 @@ module.exports = {
     // VISIBLE reply to WATCHDOG_MS no matter which step hangs,
     // and every send path below checks it before sending so a
     // late completion cannot double-reply after the watchdog.
-    const guard = createReplyGuard(message);
+    const guard = createReplyGuard(message, { message, event, api });
     const replyOnce = async (form) => {
       if (guard.fired) return null;
       const sent = await withTimeout(message.reply(form), ERROR_SEND_TIMEOUT_MS, "Music reply send");
@@ -559,11 +583,9 @@ module.exports = {
     };
     const replyError = async (err) => {
       if (guard.fired) return;
-      try {
-        await replyOnce(simpleBox("Music Sticker", [errorHint(err)], "❌"));
-      } catch (_) {
-        /* the last-resort plain reply below still runs */
-      }
+      // v2.9.78: ❌ reaction only, no error text.
+      await musicFailReact({ message, event, api }, err);
+      guard.markReplied();
     };
 
     const startedAt = Date.now();
@@ -590,13 +612,19 @@ module.exports = {
         if (!tracks.length) {
           mlog(`timing query="${query}" searchMs=${searchMs} sendMs=0 totalMs=${Date.now() - startedAt} via=no-result`);
           if (isRateLimited(null, found)) {
-            await replyOnce(simpleBox("Music Sticker", [RATE_LIMIT_TEXT], "⏳"));
-            return;
+            await musicFailReact({ message, event, api }, new Error("rate limited"));
+            guard.markReplied();
+            // Throw so the reaction feedback settles on
+            // ❌, not ✅.
+            const rlErr = new Error("rate limited");
+            rlErr.code = "RATE_LIMITED";
+            throw rlErr;
           }
-          await replyOnce(simpleBox("Music Sticker", [
-            `No song found for "${query}"`
-          ], "🔍"));
-          return;
+          await musicFailReact({ message, event, api }, new Error(`no song found for "${query}"`));
+          guard.markReplied();
+          const noResultErr = new Error(`no song found for "${query}"`);
+          noResultErr.code = "ZK_NO_RESULT";
+          throw noResultErr;
         }
         const sendStartedAt = Date.now();
         if (count > 0) {
@@ -620,9 +648,8 @@ module.exports = {
       guard.stop();
     }
     if (!guard.replied) {
-      await withTimeout(message.reply(simpleBox("Music Sticker", [
-        "Could not send the music — try again in a bit."
-      ], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send").catch(() => {});
+      // v2.9.78: ❌ reaction only, no error text.
+      await musicFailReact({ message, event, api }, new Error("music send failed"));
     }
   },
 
@@ -671,7 +698,7 @@ module.exports = {
       }
     }
     // v2.9.2: same visible-reply watchdog as onStart.
-    const guard = createReplyGuard(message);
+    const guard = createReplyGuard(message, { message, event, api });
     const startedAt = Date.now();
     try {
       await withReactionFeedback({ message, api, event }, async () => {
@@ -681,9 +708,8 @@ module.exports = {
           mlog(`timing query="reply:${choice}" searchMs=0 streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
         } catch (err) {
           if (!guard.fired) {
-            await withTimeout(message.reply(simpleBox("Music Sticker", [errorHint(err)], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send")
-              .then(() => { guard.markReplied(); })
-              .catch(() => {});
+            await musicFailReact({ message, event, api }, err);
+            guard.markReplied();
           }
           throw err;
         }
@@ -694,9 +720,8 @@ module.exports = {
       guard.stop();
     }
     if (!guard.replied) {
-      await withTimeout(message.reply(simpleBox("Music Sticker", [
-        "Could not send the music — try again in a bit."
-      ], "❌")), ERROR_SEND_TIMEOUT_MS, "Music reply send").catch(() => {});
+      // v2.9.78: ❌ reaction only, no error text.
+      await musicFailReact({ message, event, api }, new Error("music send failed"));
     }
   },
 
@@ -725,7 +750,7 @@ module.exports = {
   // Exported for tests
   _test: {
     parseArgs, formatDuration, trackLine, trackCaption, listBox, listText, errorHint, searchTracks, sendTrack, sendAudioTrack, sendList, registerListReply,
-    withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, VERIFY_TIMEOUT_MS, createReplyGuard,
+    withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, VERIFY_TIMEOUT_MS, createReplyGuard, musicFailReact, fireFailReaction,
     catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE, isRateLimited, trackDurationMs, hasNativeIds,
     RATE_LIMIT_TEXT, INVALID_CHOICE_TEXT,
     setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }

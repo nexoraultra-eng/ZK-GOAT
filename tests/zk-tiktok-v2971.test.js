@@ -237,13 +237,16 @@ test("search list: title-only rows, no author, no links", () => {
   assert.doesNotMatch(body, /Iron Fan|Marvel Fan|https?:\/\//);
 });
 
-test("all search paths fail: one plain line, no links", async () => {
+test("all search paths fail: ❌ reaction only, no text", async () => {
+  // v2.9.78 spec change: final failures are ❌
+  // reactions on the command message, no error text.
   const message = fakeMessage();
+  const reactions = [];
+  message.reaction = async (emoji) => { reactions.push(emoji); };
   await tiktok._test.run(
     { event: EVENT, args: ["search", "cat"], message },
     { fetchImpl: async () => CF_PAGE, sleep: async () => {} }
   );
-  const text = replyText(message);
-  assert.match(text, /TikTok search failed\. Try again in a bit\./);
-  assert.doesNotMatch(text, /https?:\/\//, "no search-yourself link anymore");
+  assert.equal(message.replies.length, 0, "no error text");
+  assert.deepEqual(reactions, ["❌"]);
 });

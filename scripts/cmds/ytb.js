@@ -12,12 +12,14 @@ async function downloadWithFallback(videoId, type, dest, maxSize) {
 	return zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
 }
 
-// Every ytb failure goes through the shared English error boxes
-// (source list + plain reasons). Raw upstream strings like
-// "An error occurred: HTTP 429" must never reach the user.
-function errorBoxFor(type, err) {
-	if (type === "info") return zkMedia.infoErrorBox(err);
-	return zkMedia.downloadErrorBox(type === "audio" ? "audio" : "video", err);
+// v2.9.78 (ZK Zihad): a final ytb failure (search /
+// download / send / info) is a ❌ reaction on the
+// user's command message only — no error text. The
+// per-source reasons still land in the server log via
+// zkMedia.failReact. Usage errors (SyntaxError) keep
+// their text.
+function failReactFor(type, err, message, event, api) {
+	return zkMedia.failReact({ message, event, api }, err, type === "audio" ? "audio" : "video");
 }
 
 module.exports = {
@@ -116,7 +118,7 @@ module.exports = {
 					await handle({ type, infoVideo: { videoId, title: null }, message, downloadFile, getLang, event, api });
 				}
 			} catch (err) {
-				return message.reply(errorBoxFor(type, err));
+				return failReactFor(type, err, message, event, api);
 			}
 			return;
 		}
@@ -138,10 +140,10 @@ module.exports = {
 			})).slice(0, maxResults);
 		}
 		catch (err) {
-			return message.reply(zkMedia.searchErrorBox(type === "audio" ? "audio" : "video", err));
+			return failReactFor(type, err, message, event, api);
 		}
 		if (result.length == 0)
-			return message.reply(getLang("noResult", keyWord));
+			return failReactFor(type, new Error(`no results for "${keyWord}"`), message, event, api);
 		let msg = "";
 		let i = 1;
 		const thumbnails = [];
@@ -191,7 +193,7 @@ module.exports = {
 					await handle({ type, infoVideo: { videoId: infoChoice.id, title: infoChoice.title }, message, getLang, event, api });
 				}
 			} catch (err) {
-				return message.reply(errorBoxFor(type, err));
+				return failReactFor(type, err, message, event, api);
 			}
 		}
 		else
@@ -249,7 +251,7 @@ async function handleInner({ type, infoVideo, message, getLang, event, api }) {
 				});
 			});
 		} catch (err) {
-			return message.reply(zkMedia.downloadErrorBox(type, err));
+			return failReactFor(type, err, message, event, api);
 		} finally {
 			await fs.remove(savePath).catch(() => {});
 		}

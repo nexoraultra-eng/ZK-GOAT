@@ -588,6 +588,151 @@ function infoErrorBox(err) {
   return sourceErrorBox("Video info", err, "Could not get video info. Tried all sources:");
 }
 
+// v2.9.78 (ZK Zihad: "Kono failed hoile lekha gula na
+// ache failed hoile react cross dibe"): a final media
+// failure (search / download / send) is a ❌ reaction
+// on the user's command message ONLY — no error text.
+// The per-source reasons still land in the server log.
+// Usage/help errors keep their text boxes.
+async function failReact({ message, event, api } = {}, err, type = "audio", deps = {}) {
+  const detail = Array.isArray(err?.failures) && err.failures.length
+    ? err.failures.map((f) => `${f.label}: ${f.reason}`).join("; ")
+    : shortReason(err);
+  try {
+    console.log(`[ZK Media] download failed type=${type} reasons=${detail}`);
+    console.log(`[ZK Media] fail react=❌ reason=${shortReason(err)}`);
+  } catch (_) {}
+  try {
+    if (typeof deps.setReaction === "function") {
+      await deps.setReaction("❌");
+    } else if (message && typeof message.reaction === "function" && event?.messageID) {
+      await message.reaction("❌", event.messageID);
+    } else if (api && typeof api.setMessageReaction === "function" && event?.messageID) {
+      await api.setMessageReaction("❌", event.messageID);
+    }
+  } catch (_) { /* reactions are cosmetic */ }
+  return undefined;
+}
+
+// v2.9.78 single-outcome gate. Ohio 2026-12-20
+// 15:31: the parallel download won and the audio was
+// sent+verified, yet the legacy route still emitted
+// "[ZK Media] download failed" — the user got the song
+// AND a failure box. One outcome object now spans the
+// fast path, the legacy route, the background
+// verify/resend, the blackhole retry and the sing
+// ladder: the first send ack (or a verified-visible
+// resend) marks it sent, and every later failure is
+// suppressed instead of emitted. A pending background
+// resend is awaited (bounded) before any failure is
+// declared, so a song that is about to land never
+// races its own error.
+function createMediaOutcome() {
+  return {
+    sent: false,
+    result: null,
+    pending: null,
+    markSent(result) {
+      if (this.sent) return this.result;
+      this.sent = true;
+      this.result = result || { via: "sent" };
+      try { console.log(`[ZK Media] outcome sent via=${this.result.via || "?"}`); } catch (_) {}
+      return this.result;
+    },
+    trackPending(promise) {
+      this.pending = Promise.resolve(promise).catch(() => null);
+      return this.pending;
+    }
+  };
+}
+
+async function outcomeSettled(outcome, deps = {}) {
+  if (!outcome) return false;
+  if (outcome.sent) return true;
+  if (outcome.pending) {
+    await withHardCap(outcome.pending, deps.outcomeWaitMs ?? 20000, "Media outcome").catch(() => null);
+  }
+  return outcome.sent;
+}
+
+// v2.9.78 song cache: a downloaded sing audio is kept
+// by videoId in the tmp dir (LRU, max 40 files /
+// 200MB). A repeat sing of the same video sends from
+// cache — downloadMs=0, no resolver round, no Ohio
+// blackhole exposure. Instance-life only (tmp dies
+// with the instance), which is exactly the repeat
+// pattern live tests produce.
+const SING_CACHE_MAX_FILES = 40;
+const SING_CACHE_MAX_BYTES = 200 * 1024 * 1024;
+const singCache = new Map();
+
+function singCacheDirOf(deps = {}) {
+  return deps.singCacheDir || path.join(TMP_DIR, "zk-sing-cache");
+}
+
+function singCacheFileOf(videoId, deps = {}) {
+  const safeId = String(videoId || "").replace(/[^\w-]/g, "");
+  if (!safeId) return null;
+  return path.join(singCacheDirOf(deps), `${safeId}.mp3`);
+}
+
+async function singCacheGet(videoId, deps = {}) {
+  if (deps.disableSingCache) return null;
+  const entry = singCache.get(videoId);
+  if (!entry) return null;
+  const stat = await fs.stat(entry.path).catch(() => null);
+  if (!stat || stat.size === 0) {
+    singCache.delete(videoId);
+    return null;
+  }
+  // LRU touch: re-insert as most-recently-used.
+  singCache.delete(videoId);
+  entry.bytes = stat.size;
+  singCache.set(videoId, entry);
+  return entry;
+}
+
+async function singCachePut(videoId, srcPath, meta = {}, deps = {}) {
+  if (deps.disableSingCache || !videoId || !srcPath) return null;
+  const dest = singCacheFileOf(videoId, deps);
+  if (!dest) return null;
+  try {
+    await fs.ensureDir(singCacheDirOf(deps));
+    if (path.resolve(srcPath) !== path.resolve(dest)) {
+      await fs.copy(srcPath, dest, { overwrite: true });
+    }
+    const stat = await fs.stat(dest).catch(() => null);
+    if (!stat || stat.size === 0) return null;
+    singCache.delete(videoId);
+    singCache.set(videoId, {
+      path: dest,
+      bytes: stat.size,
+      title: meta.title || null,
+      channel: meta.channel || null,
+      at: Date.now()
+    });
+    const maxFiles = deps.singCacheMaxFiles ?? SING_CACHE_MAX_FILES;
+    const maxBytes = deps.singCacheMaxBytes ?? SING_CACHE_MAX_BYTES;
+    let totalBytes = [...singCache.values()].reduce((sum, e) => sum + (e.bytes || 0), 0);
+    while (singCache.size > maxFiles || totalBytes > maxBytes) {
+      const oldestId = singCache.keys().next().value;
+      if (oldestId === undefined || oldestId === videoId) break;
+      const oldest = singCache.get(oldestId);
+      singCache.delete(oldestId);
+      totalBytes -= oldest?.bytes || 0;
+      if (oldest?.path) await fs.remove(oldest.path).catch(() => {});
+    }
+    slog(`cache store videoId=${videoId} files=${singCache.size} bytes=${totalBytes}`);
+    return singCache.get(videoId) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function clearSingCache() {
+  singCache.clear();
+}
+
 function aggregateSourceError(failures, prefix) {
   const err = new Error(
     `${prefix}: ` + failures.map((f) => `${f.label} — ${f.reason}`).join("; ")
@@ -2247,6 +2392,39 @@ function legacyDeadlineAtOf(deps = {}) {
   return deps.legacyDeadlineAt || deps.resolverDeadlineAt || undefined;
 }
 
+// v2.9.78: legacy-route resolvers hard-settle like the
+// fast path. Ohio 2026-12-20 15:29-15:35: legacy api
+// FAIL ms=21495, invidious ms=35189 ECONNREFUSED,
+// ytdlp ms=29891 against 3-8s per-resolver caps — each
+// instance in a walk re-armed its own 3s clock (plus a
+// fresh-socket retry), so a 3-instance walk stacked to
+// 9s+ before candidate downloads even started, and
+// non-abortable inner awaits (heavy-queue yt-dlp,
+// injected seams) settled whenever they pleased. Now
+// every legacy resolve walk shares ONE deadline =
+// start + LEGACY_PER_RESOLVER_MS (the round-2 8s
+// value), bounded by the legacy deadline, and each
+// resolve step settles inside a hard-cap race at
+// remaining+250 — invidious 35189 becomes ≤8250.
+const LEGACY_PER_RESOLVER_MS = 8000;
+function legacyPerResolverMs(deps = {}) {
+  return deps.legacyPerResolverMs ?? LEGACY_PER_RESOLVER_MS;
+}
+function legacyResolveDeadlineAt(deps = {}, startedAt = Date.now()) {
+  const capAt = startedAt + legacyPerResolverMs(deps);
+  const dl = legacyDeadlineAtOf(deps);
+  return dl ? Math.min(capAt, dl) : capAt;
+}
+// One legacy resolve step (a getJson across an instance
+// walk, an API resolve): draws from the shared walk
+// deadline and hard-settles at remaining+250 even when
+// the inner await ignores every abort signal.
+async function legacyResolveStep(fn, resolveDeadlineAt, label) {
+  const remainingMs = resolveDeadlineAt - Date.now();
+  if (remainingMs <= 0) throw timeoutError(label || "Legacy resolve");
+  return withHardCap(fn(), remainingMs + 250, label || "Legacy resolve");
+}
+
 // Ordered Piped candidates. Audio: m4a/mp4a first (Messenger-friendly),
 // then opus/webm by bitrate. Video: muxed streams only (a video-only
 // stream would arrive silent), itag 22/18 first, HLS excluded because
@@ -2275,12 +2453,19 @@ async function downloadViaPiped(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("piped", pipedStreamPool(deps), deps);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  // v2.9.78: one resolve deadline for the whole walk.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (const base of instances) {
     const startedAt = Date.now();
     try {
       if (legacyRemainingMs(deps) <= 0) break;
-      const data = await getJson(`${base}/streams/${videoId}`, { signal: deps.signal, timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deps), deadlineAt: legacyDeadlineAtOf(deps) });
+      if (resolveDeadlineAt - Date.now() <= 0) { lastErr = lastErr || timeoutError("Piped resolve"); break; }
+      const data = await legacyResolveStep(
+        () => getJson(`${base}/streams/${videoId}`, { signal: deps.signal, timeoutMs: Math.max(1, Math.min(deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, resolveDeadlineAt - Date.now())), deadlineAt: resolveDeadlineAt }),
+        resolveDeadlineAt,
+        "Piped resolve"
+      );
       const candidates = pickPipedStreams(data, type);
       let timeoutRetries = 0;
       for (const candidate of candidates) {
@@ -2335,16 +2520,23 @@ async function racePiped(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("piped", pipedStreamPool(deps), deps).slice(0, 3);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  // v2.9.78: one resolve deadline for the whole walk.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (const base of instances) {
     if (deps.signal?.aborted) break;
     const startedAt = Date.now();
     try {
-      const data = await getJson(`${base}/streams/${videoId}`, {
-        timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, deps),
-        deadlineAt: legacyDeadlineAtOf(deps),
-        signal: deps.signal
-      });
+      if (resolveDeadlineAt - Date.now() <= 0) { lastErr = lastErr || timeoutError("Piped resolve"); break; }
+      const data = await legacyResolveStep(
+        () => getJson(`${base}/streams/${videoId}`, {
+          timeoutMs: Math.max(1, Math.min(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, resolveDeadlineAt - Date.now())),
+          deadlineAt: resolveDeadlineAt,
+          signal: deps.signal
+        }),
+        resolveDeadlineAt,
+        "Piped resolve"
+      );
       const candidates = pickPipedStreams(data, type);
       if (candidates.length) {
         try {
@@ -2430,13 +2622,23 @@ async function downloadViaInvidious(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("invidious", instancePool("invidious", deps), deps);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  // v2.9.78: one resolve deadline for the whole walk —
+  // Ohio invidious ms=35189 ECONNREFUSED becomes ≤8250;
+  // the ECONNREFUSED record below parks the instance
+  // for 30 minutes immediately.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (const base of instances) {
     const startedAt = Date.now();
     try {
-      const data = await getJson(
-        `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
-        { signal: deps.signal, timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deps), deadlineAt: legacyDeadlineAtOf(deps) }
+      if (resolveDeadlineAt - Date.now() <= 0) { lastErr = lastErr || timeoutError("Invidious resolve"); break; }
+      const data = await legacyResolveStep(
+        () => getJson(
+          `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
+          { signal: deps.signal, timeoutMs: Math.max(1, Math.min(deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, resolveDeadlineAt - Date.now())), deadlineAt: resolveDeadlineAt }
+        ),
+        resolveDeadlineAt,
+        "Invidious resolve"
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       for (const candidate of candidates) {
@@ -2483,14 +2685,21 @@ async function raceInvidious(videoId, type, dest, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("invidious", instancePool("invidious", deps), deps).slice(0, 3);
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
+  // v2.9.78: one resolve deadline for the whole walk.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (const base of instances) {
     if (deps.signal?.aborted) break;
     const startedAt = Date.now();
     try {
-      const data = await getJson(
-        `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
-        { timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, deps), deadlineAt: legacyDeadlineAtOf(deps), signal: deps.signal }
+      if (resolveDeadlineAt - Date.now() <= 0) { lastErr = lastErr || timeoutError("Invidious resolve"); break; }
+      const data = await legacyResolveStep(
+        () => getJson(
+          `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
+          { timeoutMs: Math.max(1, Math.min(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, resolveDeadlineAt - Date.now())), deadlineAt: resolveDeadlineAt, signal: deps.signal }
+        ),
+        resolveDeadlineAt,
+        "Invidious resolve"
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       if (candidates.length) {
@@ -2542,17 +2751,25 @@ function isCobaltLadderError(err) {
   return /empty|invalid media|too large/i.test(String(err?.message || err));
 }
 
-async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, downloadOpts, quality = "720" }) {
+async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, downloadOpts, quality = "720", resolveDeadlineAt }) {
   const getJson = deps.fetchJson || fetchJson;
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
-  const data = await getJson(`${base}/`, {
-    method: "POST",
-    body: cobaltPayload(videoId, type, quality),
-    headers: { "Content-Type": "application/json" },
-    timeoutMs: legacyCapMs(resolveTimeoutMs, deps),
-    deadlineAt: legacyDeadlineAtOf(deps),
-    signal: deps.signal
-  });
+  // v2.9.78: the resolve POST draws from the caller's
+  // shared legacy walk deadline (hard-settle +250);
+  // the tunnel download keeps its own clocks.
+  const walkDeadlineAt = resolveDeadlineAt || legacyResolveDeadlineAt(deps);
+  const data = await legacyResolveStep(
+    () => getJson(`${base}/`, {
+      method: "POST",
+      body: cobaltPayload(videoId, type, quality),
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: Math.max(1, Math.min(resolveTimeoutMs, walkDeadlineAt - Date.now())),
+      deadlineAt: walkDeadlineAt,
+      signal: deps.signal
+    }),
+    walkDeadlineAt,
+    "Cobalt resolve"
+  );
   let url = data?.url || null;
   if (!url && Array.isArray(data?.picker)) {
     url = data.picker.find((p) => p?.url)?.url || null;
@@ -2575,6 +2792,8 @@ async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, d
 
 async function downloadViaCobalt(videoId, type, dest, deps = {}) {
   const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps);
+  // v2.9.78: one resolve deadline for the whole walk.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (const base of instances) {
     const startedAt = Date.now();
@@ -2587,7 +2806,8 @@ async function downloadViaCobalt(videoId, type, dest, deps = {}) {
           const result = await cobaltOnce(base, videoId, type, dest, deps, {
             resolveTimeoutMs: deps.resolveTimeoutMs ?? COBALT_RESOLVE_MS[type],
             downloadOpts: fallbackOpts(type, deps),
-            quality
+            quality,
+            resolveDeadlineAt
           });
           recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
           instanceOk = true;
@@ -2617,6 +2837,8 @@ async function downloadViaCobalt(videoId, type, dest, deps = {}) {
 // other failures go straight to the sequential fallback.
 async function raceCobalt(videoId, type, dest, deps = {}) {
   const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps).slice(0, 3);
+  // v2.9.78: one resolve deadline for the whole walk.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (let i = 0; i < instances.length; i++) {
     const base = instances[i];
@@ -2633,7 +2855,8 @@ async function raceCobalt(videoId, type, dest, deps = {}) {
         const result = await cobaltOnce(base, videoId, type, dest, deps, {
           resolveTimeoutMs: deps.cobaltResolveTimeoutMs ?? COBALT_RESOLVE_MS[type],
           downloadOpts: raceOpts(type, deps),
-          quality
+          quality,
+          resolveDeadlineAt
         });
         recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
         return result;
@@ -3280,9 +3503,14 @@ async function downloadViaYtDlp(videoId, type, dest, deps = {}) {
   // it never stacks with an ffmpeg mux or collage render —
   // the stacking is what produced the 19-28s watchdog blocks
   // during the legacy race/fallback.
-  const budgetMs = deps.ytDlpBudgetMs ?? deps.ytDlpTimeoutMs ?? YTDLP_TIMEOUT_MS[type] ?? YTDLP_TIMEOUT_MS.video;
+  // v2.9.78: the legacy yt-dlp budget draws from the
+  // shared legacy deadline and hard-settles at
+  // budget+250 — a heavy-queue wait or a child that
+  // ignores its kill clock can no longer log
+  // ms=29891 against the cap (Ohio 15:29).
+  const budgetMs = legacyCapMs(deps.ytDlpBudgetMs ?? deps.ytDlpTimeoutMs ?? YTDLP_TIMEOUT_MS[type] ?? YTDLP_TIMEOUT_MS.video, deps);
   const startedAt = Date.now();
-  return withTimeout(zkHeavy.runHeavy("yt-dlp", async () => {
+  return withHardCap(withTimeout(zkHeavy.runHeavy("yt-dlp", async () => {
     const rotation = deps.ytDlpClients || YTDLP_CLIENT_ROTATION;
     let lastErr;
     for (const client of rotation) {
@@ -3298,17 +3526,19 @@ async function downloadViaYtDlp(videoId, type, dest, deps = {}) {
       }
     }
     throw lastErr || new Error("yt-dlp download failed");
-  }), budgetMs, "yt-dlp download", deps.signal);
+  }), budgetMs, "yt-dlp download", deps.signal), budgetMs + 250, "yt-dlp download");
 }
 
 // yt-dlp racer: default clients only, bounded by the race
 // clock. The sequential fallback walks the full rotation.
 async function raceYtDlp(videoId, type, dest, deps = {}) {
-  const timeoutMs = deps.ytDlpTimeoutMs ?? deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio;
+  // v2.9.78: legacy race clock bounded by the shared
+  // legacy deadline, hard-settled at timeout+250.
+  const timeoutMs = legacyCapMs(deps.ytDlpTimeoutMs ?? deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio, deps);
   // v2.9.69: same deadline-at-spawn rule as the dump —
   // queue wait counts against the child kill clock.
   const deadlineAt = Date.now() + timeoutMs;
-  return withTimeout(
+  return withHardCap(withTimeout(
     zkHeavy.runHeavy("yt-dlp", () => {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0 || deps.signal?.aborted) throw timeoutError("yt-dlp download");
@@ -3317,7 +3547,7 @@ async function raceYtDlp(videoId, type, dest, deps = {}) {
     timeoutMs,
     "yt-dlp download",
     deps.signal
-  );
+  ), timeoutMs + 250, "yt-dlp download");
 }
 
 // v2.9.22: yt-dlp format dump for the fast-video probe. -J
@@ -3873,13 +4103,16 @@ async function downloadToFile(url, dest, maxSize, opts = {}) {
 async function tryApiSource(videoUrl, type, dest, maxSize, deps = {}) {
   const resolveApi = deps.resolveApi || downloadViaApi;
   const downloadFile = deps.downloadFile || downloadToFile;
+  // v2.9.78: both attempts share one legacy resolve
+  // deadline, hard-settled at remaining+250.
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
   let lastErr;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       if (legacyRemainingMs(deps) <= 0) throw timeoutError("Legacy deadline");
-      const apiResult = await withHardCap(
-        resolveApi(videoUrl, type, { attempts: 2, timeoutMs: legacyCapMs(3000, deps), deadlineAt: legacyDeadlineAtOf(deps), signal: deps.signal }),
-        legacyCapMs(3000, deps),
+      const apiResult = await legacyResolveStep(
+        () => resolveApi(videoUrl, type, { attempts: 2, timeoutMs: Math.max(1, Math.min(3000, resolveDeadlineAt - Date.now())), deadlineAt: resolveDeadlineAt, signal: deps.signal }),
+        resolveDeadlineAt,
         "API resolve"
       );
       if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
@@ -6288,8 +6521,16 @@ async function raceYtdl(videoId, type, dest, deps = {}) {
 async function raceApi(videoId, type, dest, deps = {}) {
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: legacyCapMs(3000, deps), deadlineAt: legacyDeadlineAtOf(deps), signal: deps.signal }));
-  const apiResult = await withTimeout(resolveApi(videoUrl, type), legacyCapMs(3000, deps), "API resolve", deps.signal);
+  // v2.9.78: legacy resolve hard-settle (Ohio api
+  // FAIL ms=21495 against a 3s resolve clock).
+  const resolveDeadlineAt = legacyResolveDeadlineAt(deps);
+  const resolveCapMs = Math.max(1, Math.min(3000, resolveDeadlineAt - Date.now()));
+  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: resolveCapMs, deadlineAt: resolveDeadlineAt, signal: deps.signal }));
+  const apiResult = await legacyResolveStep(
+    () => withTimeout(resolveApi(videoUrl, type), resolveCapMs, "API resolve", deps.signal),
+    resolveDeadlineAt,
+    "API resolve"
+  );
   if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
   await downloadCandidate(apiResult.downloadUrl, dest, maxSize, deps, raceOpts(type, deps));
   return { title: apiResult.title || null, format: null, instance: null };
@@ -6333,7 +6574,11 @@ async function runRacer(id, videoId, type, dest, deps, signal) {
       (deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS) + (deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio) + 3000,
       deps
     );
-    const r = await withTimeout((deps[depKey] || impl)(videoId, type, raceDest, raceDeps), capMs, "Race source", signal);
+    // v2.9.78: hard-settle the racer at cap+250 — a
+    // racer awaiting a non-abortable inner promise
+    // (heavy queue, injected seam) must not log a
+    // settle ms past its cap.
+    const r = await withHardCap(withTimeout((deps[depKey] || impl)(videoId, type, raceDest, raceDeps), capMs, "Race source", signal), capMs + 250, "Race source");
     if (signal.aborted) throw new Error("Race won by another source");
     await fs.move(raceDest, dest, { overwrite: true });
     return { title: r.title, sendPath: dest, audioAsVideo: false, format: r.format || null, instance: r.instance || null };
@@ -7643,8 +7888,14 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
       const verdict = await verifySingVisible(api, event.threadID, messageID, stage, deps);
       if (verdict === false) {
         slog(`${stage} async resend start`);
-        return onInvisible();
+        const resent = await onInvisible();
+        // v2.9.78: a background resend that lands marks
+        // the single outcome — no later route may emit
+        // a failure for this request.
+        if (deps.mediaOutcome) deps.mediaOutcome.markSent(resent && typeof resent === "object" ? { ...resent, via: "verify-resend" } : { via: "verify-resend" });
+        return resent;
       }
+      if (verdict === true && deps.mediaOutcome) deps.mediaOutcome.markSent({ via: "verify-visible" });
       return verdict;
     })()
       .catch((err) => {
@@ -7652,9 +7903,23 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
         return null;
       })
       .finally(async () => {
+        // v2.9.78: cache the song before the temp files
+        // go — a repeat sing then sends from cache.
+        try {
+          const tee = await Promise.race([
+            resolved.tee.done,
+            new Promise((resolve) => setTimeout(() => resolve(resolved.tee), deps.singTeeWaitMs ?? 3000))
+          ]);
+          if (tee.complete && tee.bytes > 0) {
+            await singCachePut(videoId, teePath, { title: finalTitle, channel }, deps);
+          } else if (legacyDest) {
+            await singCachePut(videoId, legacyDest, { title: finalTitle, channel }, deps);
+          }
+        } catch (_) {}
         await fs.remove(teePath).catch(() => {});
         if (legacyDest) await fs.remove(legacyDest).catch(() => {});
       });
+    if (deps.mediaOutcome) deps.mediaOutcome.trackPending(p);
     return p;
   };
 
@@ -7700,13 +7965,15 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
       slog(`audio-file sent messageID=${(sentPar && sentPar.messageID) || "?"} source=${resolved.source} via=parallel`);
       slog(`timing searchMs=${searchMs || 0} resolveMs=${resolved.resolveMs} streamMs=${resolved.streamMs} downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${totalMs} winner=${resolved.source} via=parallel chunks=4 sizeMB=${(parStat.size / 1048576).toFixed(1)}`);
       const pendingVerifyPar = scheduleVerify(sentPar && sentPar.messageID, "audio-file", captionFloor);
-      return {
+      const parResult = {
         ...sentPar,
         via: "parallel",
         source: resolved.source,
         timing: { searchMs: searchMs || 0, resolveMs: resolved.resolveMs, streamMs: resolved.streamMs, downloadMs, uploadMs, totalMs, winner: resolved.source },
         pendingVerify: pendingVerifyPar
       };
+      if (deps.mediaOutcome) deps.mediaOutcome.markSent(parResult);
+      return parResult;
     } catch (parErr) {
       slog(`parallel download FAIL reason=${shortReason(parErr)} — streamed send`);
       await fs.remove(parallelDest).catch(() => {});
@@ -7743,13 +8010,15 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
     const totalMs = (searchMs || 0) + (Date.now() - startedAt);
     slog(`timing searchMs=${searchMs || 0} resolveMs=${resolved.resolveMs} streamMs=${resolved.streamMs} downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${totalMs} winner=${resolved.source} via=audio-file`);
     const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-file", captionFloor);
-    return {
+    const fileResult = {
       ...sent,
       via: "audio-file",
       source: resolved.source,
       timing: { searchMs: searchMs || 0, resolveMs: resolved.resolveMs, streamMs: resolved.streamMs, downloadMs, uploadMs, totalMs, winner: resolved.source },
       pendingVerify
     };
+    if (deps.mediaOutcome) deps.mediaOutcome.markSent(fileResult);
+    return fileResult;
   }
   const uploadMs = Date.now() - sendStartedAt;
   const downloadMs = Math.max(0, (resolved.tee.doneAt || Date.now()) - resolved.streamStartedAt);
@@ -7762,13 +8031,15 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
     if (verdict === false) return captionFloor();
     return verdict;
   });
-  return {
+  const streamResult = {
     ...sent,
     via: "audio-stream",
     source: resolved.source,
     timing: { searchMs: searchMs || 0, resolveMs: resolved.resolveMs, streamMs: resolved.streamMs, downloadMs, uploadMs, totalMs, winner: resolved.source },
     pendingVerify
   };
+  if (deps.mediaOutcome) deps.mediaOutcome.markSent(streamResult);
+  return streamResult;
 }
 
 // _sing argument shape (same flow as _music): a bare query
@@ -7885,31 +8156,75 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
     return fetchStartedAt + Math.max(1000, budgetMs - searchChargeMs);
   };
 
+  // v2.9.78: one outcome spans fast path, legacy
+  // route, background verify/resend and retries —
+  // first success wins, later failures are suppressed.
+  const outcome = deps.mediaOutcome || createMediaOutcome();
+  const odeps = { ...deps, mediaOutcome: outcome };
+
   return withReactionFeedback({ message, api, event }, async () => {
+    // v2.9.78 song cache: a repeat sing sends from
+    // cache (downloadMs=0) before any resolver runs.
+    if (isAudio && !deps.disableSingCache) {
+      const cached = await singCacheGet(videoId, odeps).catch(() => null);
+      if (cached) {
+        try {
+          const caption = mediaCaption("audio", title || cached.title || "Unknown title", channel || cached.channel);
+          const sendStartedAtCache = Date.now();
+          const sentCache = await singSendTimeout(
+            message.reply({ body: caption, attachment: fs.createReadStream(cached.path) }),
+            odeps
+          );
+          const uploadMsCache = Date.now() - sendStartedAtCache;
+          const totalMsCache = (searchMs || 0) + (Date.now() - fetchStartedAt);
+          slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=0 uploadMs=${uploadMsCache} totalMs=${totalMsCache} winner=cache via=cache-file`);
+          const cacheResult = {
+            ...sentCache,
+            via: "cache-file",
+            source: "cache",
+            timing: { searchMs: searchMs || 0, resolveMs: 0, streamMs: 0, downloadMs: 0, uploadMs: uploadMsCache, totalMs: totalMsCache, winner: "cache" },
+            pendingVerify: Promise.resolve(null)
+          };
+          outcome.markSent(cacheResult);
+          return cacheResult;
+        } catch (cacheErr) {
+          slog(`cache send FAIL reason=${shortReason(cacheErr)} — live routes`);
+          singCache.delete(videoId);
+        }
+      }
+    }
     for (let attempt = 0; ; attempt++) {
     const deadlineAt = deadlineForAttempt(attempt);
     const remainingMs = () => remainingBudget(fetchStartedAt, deadlineAt - fetchStartedAt);
     const dest = path.join(TMP_DIR, `zk_${videoId}_${Date.now()}_${attempt}.${ext}`);
     // v2.9.47 fast sing: resolve race + streamed full-song
     // send (~5s). Any pre-ack failure falls through to the
-    // legacy race/fallback below with its English error box.
+    // legacy race/fallback below.
     if (isAudio && fastSingEnabled(deps)) {
       try {
         return await withHardCap(
-          sendSingFast({ videoId, title, channel, message, event, api, searchMs, durationSeconds }, deps),
+          sendSingFast({ videoId, title, channel, message, event, api, searchMs, durationSeconds }, odeps),
           remainingMs(),
           "Sing total"
         );
       } catch (fastErr) {
+        // v2.9.78: a send that already landed (ack, or a
+        // background resend still in flight) suppresses
+        // the legacy route entirely.
+        if (await outcomeSettled(outcome, odeps)) {
+          slog(`outcome suppressed route=legacy reason=already-sent`);
+          return outcome.result;
+        }
         slog(`fast path FAIL reason=${shortReason(fastErr)} totalMs=${(searchMs || 0) + (Date.now() - fetchStartedAt)} retry=${attempt} — legacy route`);
       }
     }
+    if (outcome.sent) return outcome.result;
     let sendPath = dest;
     let downloadSucceeded = false;
     try {
       const result = await withHardCap(download({ videoId, type, dest }, isAudio
-        ? { ...deps, legacyBudgetMs: Math.min(deps.legacyBudgetMs ?? LEGACY_AUDIO_BUDGET_MS, remainingMs()), totalDeadlineAt: deadlineAt }
-        : { ...deps, videoTotalBudgetMs: remainingMs() }),
+        ? { ...odeps, legacyBudgetMs: Math.min(deps.legacyBudgetMs ?? LEGACY_AUDIO_BUDGET_MS, remainingMs()), totalDeadlineAt: deadlineAt }
+        : { ...odeps, videoTotalBudgetMs: remainingMs() }),
       remainingMs(),
       isAudio ? "Sing total" : "Video total");
       downloadSucceeded = true;
@@ -7942,6 +8257,14 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       form.text_effect_id = isAudio ? "5" : "4";
       form.text_effect_ids = [form.text_effect_id];
 
+      // v2.9.78: a background resend may have landed
+      // while the legacy download ran — never send a
+      // second copy.
+      if (outcome.sent) {
+        slog(`outcome suppressed route=legacy-send reason=already-sent`);
+        return outcome.result;
+      }
+
       // v2.9.22: log the Messenger send itself (size + ms) —
       // the 6-minute live case hid a 31s send of a 28MB file;
       // the 480p cap shrinks this directly.
@@ -7963,8 +8286,11 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       if (isAudio) {
         const downloadMs = result.timing?.totalMs ?? 0;
         slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${(searchMs || 0) + downloadMs + uploadMs} winner=${result.source || "?"} via=legacy-file`);
+        // v2.9.78: cache before the finally-block removes
+        // the temp file — repeat sing sends from cache.
+        await singCachePut(videoId, sendPath, { title: finalTitle, channel: result.channel || channel }, odeps);
       }
-      return {
+      const legacyResult = {
         ...sent,
         via: "legacy-file",
         source: result.source || null,
@@ -7977,7 +8303,16 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
         },
         pendingVerify: Promise.resolve(null)
       };
+      outcome.markSent(legacyResult);
+      return legacyResult;
     } catch (err) {
+      // v2.9.78: first success wins — a send that
+      // landed (or a background resend still in flight)
+      // suppresses this failure entirely.
+      if (await outcomeSettled(outcome, odeps)) {
+        slog(`outcome suppressed route=legacy reason=already-sent`);
+        return outcome.result;
+      }
       // v2.9.62: totalMs is logged on failure too — the next
       // live run is judgeable without screenshots.
       const totalMs = (searchMs || 0) + (Date.now() - fetchStartedAt);
@@ -8080,9 +8415,18 @@ async function searchYouTubeWithBlackholeRetry(keyword, limit = 6, deps = {}, ho
 }
 
 async function singFetchWithBlackholeRetry(fetchArgs, deps = {}, research = null) {
+  // v2.9.78: one outcome spans both attempts — a
+  // background resend from attempt 1 that lands during
+  // attempt 2 suppresses attempt 2's failure.
+  const outcome = deps.mediaOutcome || createMediaOutcome();
+  const odeps = { ...deps, mediaOutcome: outcome };
   try {
-    return await (deps.fetchAndSend || fetchAndSend)(fetchArgs, deps);
+    return await (deps.fetchAndSend || fetchAndSend)(fetchArgs, odeps);
   } catch (err) {
+    if (await outcomeSettled(outcome, odeps)) {
+      slog(`outcome suppressed route=blackhole-retry reason=already-sent`);
+      return outcome.result;
+    }
     if (deps.disableSingBlackholeRetry || deps.signal?.aborted || !isSingBlackholeFailure(err)) throw err;
     const pauseMs = deps.singBlackholeRetryDelayMs ?? SING_BLACKHOLE_RETRY_DELAY_MS;
     try {
@@ -8090,6 +8434,7 @@ async function singFetchWithBlackholeRetry(fetchArgs, deps = {}, research = null
     } catch (_) {}
     await sleepMs(pauseMs, deps.signal);
     if (deps.signal?.aborted) throw err;
+    if (await outcomeSettled(outcome, odeps)) return outcome.result;
     let retryArgs = fetchArgs;
     if (typeof research === "function") {
       try {
@@ -8105,8 +8450,45 @@ async function singFetchWithBlackholeRetry(fetchArgs, deps = {}, research = null
         }
       } catch (_) { /* cache research failed: retry the same pick */ }
     }
-    return (deps.fetchAndSend || fetchAndSend)(retryArgs, deps);
+    try {
+      return await (deps.fetchAndSend || fetchAndSend)(retryArgs, odeps);
+    } catch (retryErr) {
+      if (await outcomeSettled(outcome, odeps)) return outcome.result;
+      throw retryErr;
+    }
   }
+}
+
+// v2.9.78 sing attempt ladder (bare _sing): attempt 1
+// runs result #1 (fast path → legacy → blackhole
+// retry); only when that whole attempt fails does the
+// ladder pause 5s and run result #2 the same way.
+// The ❌ reaction lands only after the ladder is
+// exhausted. Worst case ~90s; the healthy path is
+// unchanged. One outcome spans the ladder.
+const SING_LADDER_PAUSE_MS = 5000;
+
+async function singAttemptLadder(fetchArgsList, deps = {}, research = null) {
+  const outcome = deps.mediaOutcome || createMediaOutcome();
+  const odeps = { ...deps, mediaOutcome: outcome };
+  let lastErr = null;
+  for (let i = 0; i < fetchArgsList.length; i++) {
+    if (i > 0) {
+      const pauseMs = deps.singLadderPauseMs ?? SING_LADDER_PAUSE_MS;
+      slog(`ladder attempt=${i + 1} videoId=${fetchArgsList[i].videoId} afterMs=${pauseMs} reason=${shortReason(lastErr)}`);
+      await sleepMs(pauseMs, deps.signal);
+      if (deps.signal?.aborted) throw lastErr;
+      if (await outcomeSettled(outcome, odeps)) return outcome.result;
+    }
+    try {
+      return await singFetchWithBlackholeRetry(fetchArgsList[i], odeps, i === 0 ? research : null);
+    } catch (err) {
+      if (await outcomeSettled(outcome, odeps)) return outcome.result;
+      lastErr = err;
+      if (deps.signal?.aborted) throw err;
+    }
+  }
+  throw lastErr || new Error("Sing ladder exhausted");
 }
 
 async function handleRequestInner({ type, args, message, event, commandName, api }, deps = {}) {
@@ -8135,7 +8517,8 @@ async function handleRequestInner({ type, args, message, event, commandName, api
     try {
       return await fetchAndSend({ type, videoId, title: null, message, event, api }, deps);
     } catch (err) {
-      return message.reply(downloadErrorBox(type, err));
+      // v2.9.78: final failure = ❌ reaction only.
+      return failReact({ message, event, api }, err, type, deps);
     }
   }
 
@@ -8163,28 +8546,32 @@ async function handleRequestInner({ type, args, message, event, commandName, api
       }
     });
   } catch (err) {
-    return message.reply(searchErrorBox(type, err));
+    // v2.9.78: final failure = ❌ reaction only.
+    return failReact({ message, event, api }, err, type, deps);
   }
   const searchMs = Date.now() - searchStartedAt;
   if (!results.length) {
-    return message.reply(simpleBox(isAudio ? "Sing" : "Video", [`"${query}" — nothing found. Try another name.`], "⭕"));
+    return failReact({ message, event, api }, new Error(`no results for "${query}"`), type, deps);
   }
 
   // _sing bare query: best match's full song, directly.
   if (isAudio && !count) {
-    const picked = results[0];
+    // v2.9.78 attempt ladder: result #1 (fast →
+    // legacy → blackhole retry), then result #2 after
+    // a 5s pause. ❌ only when the ladder exhausts.
+    const ladderArgs = results.slice(0, 2).map((picked) => ({
+      type,
+      videoId: picked.id,
+      title: picked.title,
+      channel: picked.channel,
+      message,
+      event,
+      api,
+      searchMs,
+      durationSeconds: parseDurationToSeconds(picked.time)
+    }));
     try {
-      return await singFetchWithBlackholeRetry({
-        type,
-        videoId: picked.id,
-        title: picked.title,
-        channel: picked.channel,
-        message,
-        event,
-        api,
-        searchMs,
-        durationSeconds: parseDurationToSeconds(picked.time)
-      }, deps, async () => {
+      return await singAttemptLadder(ladderArgs, deps, async () => {
         // Cache-hit research: same normalized query, so
         // the retry re-picks without a new search round.
         const again = await (deps.searchYouTube || searchYouTube)(query, limit, searchDeps);
@@ -8192,7 +8579,7 @@ async function handleRequestInner({ type, args, message, event, commandName, api
         return top ? { ...top, durationSeconds: parseDurationToSeconds(top.time) } : null;
       });
     } catch (err) {
-      return message.reply(downloadErrorBox(type, err));
+      return failReact({ message, event, api }, err, type, deps);
     }
   }
 
@@ -8274,7 +8661,8 @@ async function handleReplyInner({ type, event, message, Reply, api }, deps = {})
     if (type === "audio") await singFetchWithBlackholeRetry(fetchArgs, deps);
     else await fetchAndSend(fetchArgs, deps);
   } catch (err) {
-    return message.reply(downloadErrorBox(type, err));
+    // v2.9.78: final failure = ❌ reaction only.
+    return failReact({ message, event, api }, err, type, deps);
   }
 }
 
@@ -8554,6 +8942,23 @@ module.exports = {
   downloadErrorBox,
   searchErrorBox,
   infoErrorBox,
+  // v2.9.78: fail-react UX, single-outcome gate,
+  // song cache, sing ladder, legacy resolver caps.
+  failReact,
+  createMediaOutcome,
+  outcomeSettled,
+  singCacheGet,
+  singCachePut,
+  clearSingCache,
+  singCache,
+  singAttemptLadder,
+  singFetchWithBlackholeRetry,
+  legacyResolveDeadlineAt,
+  legacyResolveStep,
+  LEGACY_PER_RESOLVER_MS,
+  SING_LADDER_PAUSE_MS,
+  SING_CACHE_MAX_FILES,
+  SING_CACHE_MAX_BYTES,
   PIPED_INSTANCES,
   INVIDIOUS_INSTANCES,
   COBALT_INSTANCES,

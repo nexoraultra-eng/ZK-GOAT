@@ -112,7 +112,7 @@ test("withReactionFeedback sets hourglass then check, cross on failure", async (
       throw new Error("boom");
     })
   );
-  assert.deepEqual(reactions, ["⏳", "❌"]);
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
 test("sendWithEffect with an avatar effect name sends plain (v2.9.7 defensive)", async () => {
@@ -474,7 +474,9 @@ test("music command: -c list registers reply; number reply sends chosen track", 
   }
 });
 
-test("music command: hung search times out into an error reply, never silence (v2.9.1)", async () => {
+test("music command: hung search times out into a ❌ reaction, never silence (v2.9.1)", async () => {
+  // v2.9.78 spec change: final failures are ❌
+  // reactions only, no error text.
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -488,9 +490,8 @@ test("music command: hung search times out into an error reply, never silence (v
   const started = Date.now();
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
   assert.ok(Date.now() - started < musicCmd._test.SEARCH_TIMEOUT_MS + 5000, "onStart returned after the search cap");
-  assert.ok(captured.length >= 1, "an error reply was sent");
-  assert.match(String(captured[0]), /Music Sticker/);
-  assert.deepEqual(reactions, ["⏳", "❌"]);
+  assert.equal(captured.length, 0, "no error text");
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
 test("music command: failed sticker send falls back to caption reply (v2.9.1)", async () => {
@@ -521,17 +522,14 @@ test("music command: failed sticker send falls back to caption reply (v2.9.1)", 
   }
 });
 
-test("music command: search failure still replies when the error box send fails once (v2.9.1)", async () => {
+test("music command: search failure marks ❌ even when a reply send would fail (v2.9.1)", async () => {
+  // v2.9.78 spec change: no error box is sent at all,
+  // so a broken reply path cannot swallow the failure
+  // signal — the ❌ reaction carries it.
   const captured = [];
   const reactions = [];
-  let replyCalls = 0;
   const message = mockMessage(captured, reactions);
-  const realReply = message.reply;
-  message.reply = async (form) => {
-    replyCalls += 1;
-    if (replyCalls === 1) throw new Error("send failed");
-    return realReply(form);
-  };
+  message.reply = async () => { throw new Error("send failed"); };
   const api = {
     searchMusic: async () => {
       const err = new Error("boom");
@@ -541,8 +539,8 @@ test("music command: search failure still replies when the error box send fails 
     sendMusicSticker: async () => ({ messageID: "x" })
   };
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-  assert.ok(replyCalls >= 2, "last-resort reply attempted");
-  assert.match(String(captured[0]), /Music Sticker/);
+  assert.equal(captured.length, 0, "no error text attempted");
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
 test("searchMusicItunes aborts a hung fetch with a network timeout (v2.9.1)", async () => {
@@ -648,7 +646,8 @@ test("nx adapter: sendMusicSticker fallback sends one audio stream (v2.9.41)", a
 
 // ---------- v2.9.2: music visible-reply watchdog ----------
 
-test("music command: watchdog sends error box within budget and blocks late double-send (v2.9.2)", async () => {
+test("music command: watchdog marks ❌ within budget and blocks late double-send (v2.9.2)", async () => {
+  // v2.9.78 spec change: watchdog failure = ❌ reaction only.
   musicCmd._test.setWatchdogMs(80);
   try {
     const captured = [];
@@ -665,8 +664,8 @@ test("music command: watchdog sends error box within budget and blocks late doub
     const started = Date.now();
     await musicCmd.onStart({ args: ["slow"], message, event: baseEvent(), api });
     assert.ok(Date.now() - started < 5000, "onStart returned promptly");
-    assert.equal(captured.length, 1, "exactly one visible reply (the watchdog error box)");
-    assert.match(String(captured[0]), /Music Sticker/);
+    assert.equal(captured.length, 0, "no visible reply (watchdog = ❌ reaction)");
+    assert.ok(reactions.includes("❌"), `reactions: ${reactions.join(",")}`);
     assert.equal(stickerCalls, 0, "late search completion did not trigger a second send");
   } finally {
     musicCmd._test.setWatchdogMs(null);
@@ -688,14 +687,16 @@ test("music command: late search rejection after watchdog does not double-send (
       sendMusicSticker: async () => ({ messageID: "x" })
     };
     await musicCmd.onStart({ args: ["slow"], message, event: baseEvent(), api });
-    assert.equal(captured.length, 1, "only the watchdog error box was sent");
-    assert.match(String(captured[0]), /Music Sticker/);
+    // v2.9.78 spec change: watchdog + late rejection = ❌ only.
+    assert.equal(captured.length, 0, "no error text sent");
+    assert.ok(reactions.includes("❌"), `reactions: ${reactions.join(",")}`);
   } finally {
     musicCmd._test.setWatchdogMs(null);
   }
 });
 
-test("music command: sticker send rejection propagates to the error box (v2.9.2)", async () => {
+test("music command: sticker send rejection propagates to a ❌ reaction (v2.9.2)", async () => {
+  // v2.9.78 spec change: ❌ reaction only, no error text.
   const captured = [];
   const reactions = [];
   const message = mockMessage(captured, reactions);
@@ -713,9 +714,8 @@ test("music command: sticker send rejection propagates to the error box (v2.9.2)
     }
   };
   await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
-  assert.equal(captured.length, 1);
-  assert.match(String(captured[0]), /Bot session problem/);
-  assert.deepEqual(reactions, ["⏳", "❌"]);
+  assert.equal(captured.length, 0, "no error text");
+  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
 test("music command: engine without sendMusicSticker streams the preview audio (v2.9.41)", async () => {

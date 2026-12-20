@@ -621,6 +621,25 @@ function ttReason(err) {
   return String((err && (err.code || err.message)) || err || "error").slice(0, 80);
 }
 
+// v2.9.78 (ZK Zihad): a final TikTok failure (search /
+// download / send) is a ❌ reaction on the user's
+// command message only — no error text. Reasons stay
+// in the log. Usage/session notices keep their text.
+async function ttFailReact(ctx, err, deps = {}) {
+  ttLog(deps, `fail react=❌ reason=${ttReason(err)}`);
+  const { message, event, api } = ctx || {};
+  try {
+    if (typeof deps.setReaction === "function") {
+      await deps.setReaction("❌");
+    } else if (message && typeof message.reaction === "function" && event?.messageID) {
+      await message.reaction("❌", event.messageID);
+    } else if (api && typeof api.setMessageReaction === "function" && event?.messageID) {
+      await api.setMessageReaction("❌", event.messageID);
+    }
+  } catch (_) { /* reactions are cosmetic */ }
+  return undefined;
+}
+
 async function searchSession(keyword, deps = {}) {
   const now = deps.now || Date.now;
   const cacheOn = deps.useCache === true || !deps.fetchImpl;
@@ -1107,9 +1126,9 @@ async function runDownloadInner(url, ctx, deps) {
     ttLog(deps, `download bytes=${file.size} chunks=${file.chunks || 1} downloadMs=${file.downloadMs ?? "?"}`);
     return await sendTikTokVideo(message, caption, file.path, deps);
   } catch (err) {
-    return message.reply(formatVideoCaption(info, chosen, [
-      `⚠️ Could not send the attachment (${safeErrorMessage(err)}).`
-    ]));
+    // v2.9.78: send/download finals are ❌ reactions
+    // at the caller — no failure text.
+    throw err;
   } finally {
     // Grace period AFTER the send settles — never delete
     // a file the upload may still be reading.
@@ -1142,7 +1161,7 @@ async function runSearch(ctx, keyword, deps) {
   try {
     const session = await searchSession(keyword, deps);
     if (!session.videos.length) {
-      return message.reply(simpleBox("TikTok Search", [`No videos found for "${keyword}".`], "🔎"));
+      return ttFailReact(ctx, new Error(`no videos found for "${keyword}"`), deps);
     }
     try {
       return await sendSearchList(ctx, { ...session, keyword, page: 1 }, { ...deps, prefetchDownloads: deps.prefetchDownloads !== false });
@@ -1153,8 +1172,8 @@ async function runSearch(ctx, keyword, deps) {
       return runDownload(url, ctx, deps);
     }
   } catch (err) {
-    // v2.9.71: one plain line, no links.
-    return message.reply(errorBox("TikTok Search", "TikTok search failed. Try again in a bit."));
+    // v2.9.78: final failure = ❌ reaction only.
+    return ttFailReact(ctx, err, deps);
   }
 }
 
@@ -1180,7 +1199,7 @@ async function run(ctx, deps = {}) {
     if (!keyword) return message.reply(simpleBox("TikTok Search", ["Enter a search word: _tiktok cat"], "🔎"));
     return runSearch(ctx, keyword, deps);
   } catch (err) {
-    return message.reply(errorBox("TikTok", safeErrorMessage(err, "Could not get the TikTok video")));
+    return ttFailReact(ctx, err, deps);
   }
 }
 
@@ -1228,7 +1247,7 @@ async function handleReply(ctx, deps = {}) {
         videos: [...nextState.videos, ...nextState.restVideos]
       }, { ...deps, prefetchDownloads: deps.prefetchDownloads !== false });
     } catch (err) {
-      return message.reply(errorBox("TikTok Search", safeErrorMessage(err, "Could not load the next page")));
+      return ttFailReact(ctx, err, deps);
     }
   }
 
@@ -1248,7 +1267,7 @@ async function handleReply(ctx, deps = {}) {
       preferredAuthor: video.author
     }, deps);
   } catch (err) {
-    return message.reply(errorBox("TikTok", safeErrorMessage(err, "Could not download this video")));
+    return ttFailReact(ctx, err, deps);
   }
 }
 
@@ -1335,6 +1354,8 @@ module.exports = {
     BING_POOL_MAX,
     run,
     runDownload,
+    runSearch,
+    ttFailReact,
     handleReply,
     PAGE_SIZE,
     SESSION_TTL_MS
