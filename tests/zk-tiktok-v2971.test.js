@@ -229,7 +229,11 @@ test("search list: title-only rows, no author, no links", () => {
     { title: "#marvel #edit", author: { nickname: "Marvel Fan", unique_id: "marvelfan" } }
   ], { page: 1, hasNext: true });
   assert.match(body, /1\. Suit up scene/);
-  assert.match(body, /2\. TikTok video/, "hashtag-only title falls back");
+  // v2.9.74 spec change: hashtag-only title falls back
+  // to "@username", never the generic "TikTok video"
+  // when the username is known (user screenshot).
+  assert.match(body, /2\. @marvelfan/, "hashtag-only title falls back to @username");
+  assert.doesNotMatch(body, /TikTok video/);
   assert.doesNotMatch(body, /Iron Fan|Marvel Fan|https?:\/\//);
 });
 

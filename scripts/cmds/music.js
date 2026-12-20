@@ -27,6 +27,7 @@ const { simpleBox } = require("./assets/zkBox.js");
 const { withReactionFeedback, classifyError } = require("./assets/zkFca.js");
 const { fetchStream, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
 const musicCatalog = require("./assets/zkMusicCatalog.js");
+const { runMediaJob } = require("./assets/zkMediaGate.js");
 
 const LIST_TTL_MS = 5 * 60 * 1000;
 const MAX_LIST = 10;
@@ -510,7 +511,28 @@ module.exports = {
     }
   },
 
-  onStart: async function ({ args, message, event, api }) {
+  // v2.9.74 media gate: a bare _music (direct send) is
+  // a heavy job — dedupe + one-at-a-time with
+  // sing/ytb/tiktok. The -c list stays ungated.
+  onStart: async function (ctx) {
+    const { count, query } = parseArgs(ctx.args || []);
+    if (!query || count > 0) return module.exports.onStartInner(ctx);
+    const { result } = await runMediaJob(
+      {
+        threadID: ctx.event?.threadID,
+        senderID: ctx.event?.senderID,
+        command: "music",
+        query,
+        message: ctx.message,
+        event: ctx.event,
+        api: ctx.api
+      },
+      () => module.exports.onStartInner(ctx)
+    );
+    return result;
+  },
+
+  onStartInner: async function ({ args, message, event, api }) {
     const { count, query } = parseArgs(args);
     if (!query) {
       if (message && typeof message.SyntaxError === "function") return message.SyntaxError();
@@ -604,7 +626,30 @@ module.exports = {
     }
   },
 
-  onReply: async function ({ event, message, Reply, api }) {
+  // v2.9.74 media gate: a number-pick send is heavy.
+  onReply: async function (ctx) {
+    const tracks = (ctx.Reply && (ctx.Reply.tracks || ctx.Reply.results)) || [];
+    const choice = parseInt(String(ctx.event?.body || "").trim(), 10);
+    const track = Number.isInteger(choice) && choice >= 1 && choice <= tracks.length
+      ? tracks[choice - 1]
+      : null;
+    if (!track) return module.exports.onReplyInner(ctx);
+    const { result } = await runMediaJob(
+      {
+        threadID: ctx.event?.threadID,
+        senderID: ctx.event?.senderID,
+        command: "music",
+        query: track.id || track.title || track.name || String(choice),
+        message: ctx.message,
+        event: ctx.event,
+        api: ctx.api
+      },
+      () => module.exports.onReplyInner(ctx)
+    );
+    return result;
+  },
+
+  onReplyInner: async function ({ event, message, Reply, api }) {
     const tracks = (Reply && (Reply.tracks || Reply.results)) || [];
     const at = (Reply && Reply.at) || 0;
     if (!tracks.length) return;

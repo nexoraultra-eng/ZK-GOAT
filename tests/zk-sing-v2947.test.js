@@ -93,25 +93,29 @@ test("sing config: sg alias kept, -c in guide", () => {
 
 // ---------- bitrate pick: ~128kbps, soft cap, full song ----------
 
-test("pickSingCandidate: prefers ~128kbps mp4a for a normal song", () => {
+test("pickSingCandidate: prefers <=64kbps for a normal song (v2.9.74 upload dominates)", () => {
+  // v2.9.74 spec change: Ohio uploadMs up to 27089 for
+  // 2.1MB — smaller audio wins over richer bitrate.
   const picked = zkMedia.pickSingCandidate([
     { url: "u160", bitrate: 160000, format: "audio/webm" },
     { url: "u128", bitrate: 128000, format: "audio/mp4" },
     { url: "u48", bitrate: 48000, format: "audio/mp4" }
   ], 240);
-  assert.equal(picked.url, "u128");
-  assert.equal(picked.bitrateKbps, 128);
-  assert.equal(picked.estBytes, 128 * 125 * 240);
+  assert.equal(picked.url, "u48");
+  assert.equal(picked.bitrateKbps, 48);
+  assert.equal(picked.estBytes, 48 * 125 * 240);
 });
 
 test("pickSingCandidate: long full song drops to a lower bitrate under the soft cap", () => {
-  // 15-minute song: 160kbps = 18MB (over soft cap), 70kbps = 7.9MB.
+  // 15-minute song: 160kbps = 18MB, 70kbps = 7.9MB.
+  // v2.9.74 spec change: soft cap is 4MB now; both are
+  // over it, so the smaller estimate still wins.
   const picked = zkMedia.pickSingCandidate([
     { url: "u160", bitrate: 160000, format: "audio/webm" },
     { url: "u70", bitrate: 70000, format: "audio/webm" }
   ], 900);
   assert.equal(picked.url, "u70");
-  assert.ok(picked.estBytes <= zkMedia.SING_SOFT_MAX_BYTES);
+  assert.ok(picked.estBytes < 160 * 125 * 900);
 });
 
 test("pickSingCandidate: full songs over 60s are accepted, >26MB dropped", () => {

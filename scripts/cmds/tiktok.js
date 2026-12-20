@@ -21,8 +21,11 @@
  *     by view_count among name-similar) ->
  *     /challenge/posts count=10 with cursor paging —
  *     then /feed/search GET, then a Bing videos
- *     fallback (video ids from Bing HTML, titles from
- *     the tikwm video-info GET), then the older POST
+ *     fallback (v2.9.74: titles/usernames/thumbnails
+ *     parsed from Bing's own mmeta/vrhm blocks — tikwm
+ *     video-info fails from Ohio, so list rows were all
+ *     "TikTok video" with no preview picture), then the
+ *     older POST
  *     challenge flow. 1 req/s pacing between TikWM
  *     calls. Lists and captions show the cleaned title
  *     only (no hashtags/mentions/URLs, no links).
@@ -39,7 +42,6 @@ const {
   fetchJson,
   fetchText,
   downloadToTemp,
-  sendWithAttachments,
   cleanupFiles,
   truncate,
   formatBytes,
@@ -47,6 +49,8 @@ const {
   LIMITS
 } = zkWeb;
 const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.js");
+const { runMediaJob } = require("./assets/zkMediaGate.js");
+const fs = require("fs-extra");
 
 const API_BASE = "https://www.tikwm.com/api";
 const TIKTOK_HOSTS = new Set([
@@ -185,6 +189,9 @@ async function tikwmPost(pathName, params, deps = {}) {
 // whitespace collapsed; nothing left -> "TikTok video".
 function cleanTikTokTitle(title) {
   const cleaned = String(title || "")
+    // v2.9.74: Bing titles carry private-use separator
+    // glyphs (U+E000-U+F8FF) between words.
+    .replace(/[\uE000-\uF8FF]/g, " ")
     .replace(/https?:\/\/\S+/gi, " ")
     .replace(/www\.\S+/gi, " ")
     .replace(/#\S+/g, " ")
@@ -192,6 +199,18 @@ function cleanTikTokTitle(title) {
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || "TikTok video";
+}
+
+// v2.9.74: never show the generic "TikTok video" when
+// the username is known — "@username" identifies the
+// row; the generic label is the last resort only.
+function displayTitle(video) {
+  const cleaned = cleanTikTokTitle(video?.title);
+  if (cleaned !== "TikTok video") return cleaned;
+  const uniqueId = String(
+    video?.author?.unique_id || video?.author?.uniqueId || ""
+  ).replace(/^@/, "").trim();
+  return uniqueId ? `@${uniqueId}` : cleaned;
 }
 
 function normalizeSearchVideo(video) {
@@ -403,6 +422,75 @@ function parseBingTikTokIds(html, max = BING_MAX_IDS) {
   return ids;
 }
 
+// v2.9.74: parse Bing's own result blocks. Each result
+// carries mmeta="{...murl,turl...}" (HTML-entity JSON)
+// and a vrhm block with "vt" (the real title). Joining
+// them gives title + @username + thumbnail with NO
+// tikwm call — tikwm video-info fails from Ohio, which
+// is why every Bing list row read "TikTok video" and
+// the preview collage had no covers to draw.
+function decodeBingJsonAttr(raw) {
+  try {
+    return JSON.parse(decodeHtmlEntities(raw));
+  } catch (_) {
+    return null;
+  }
+}
+
+function bingThumbUrl(turl) {
+  const url = decodeHtmlEntities(String(turl || ""));
+  if (!/^https?:\/\//i.test(url)) return "";
+  // Ask Bing's thumb CDN for a portrait preview size.
+  return url
+    .replace(/([?&])W=\d+/i, "$1W=360")
+    .replace(/([?&])H=\d+/i, "$1H=640");
+}
+
+function parseBingTikTokResults(html, max = BING_MAX_IDS) {
+  const text = String(html || "");
+  // vrhm blocks: title ("vt") keyed by murl and mid.
+  const titleByMurl = new Map();
+  const titleByMid = new Map();
+  for (const m of text.matchAll(/vrhm="([^"]+)"/g)) {
+    const data = decodeBingJsonAttr(m[1]);
+    if (!data) continue;
+    const title = String(data.vt || "").trim();
+    if (!title) continue;
+    if (data.murl) titleByMurl.set(String(data.murl), title);
+    if (data.mid) titleByMid.set(String(data.mid), title);
+  }
+  const results = [];
+  const seen = new Set();
+  for (const m of text.matchAll(/mmeta="([^"]+)"/g)) {
+    if (results.length >= max) break;
+    const data = decodeBingJsonAttr(m[1]);
+    const murl = String(data?.murl || "");
+    const idMatch = murl.match(/tiktok\.com\/@([A-Za-z0-9_.]+)\/video\/(\d{15,20})/i);
+    if (!idMatch) continue;
+    const [, username, id] = idMatch;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    let title = titleByMurl.get(murl) || titleByMid.get(String(data.mid || "")) || "";
+    if (!title) {
+      // Fallback: the aria-label right after this block
+      // ("<title> · Duration: ... · uploaded by ...").
+      const tail = text.slice(m.index, m.index + 4000);
+      const aria = tail.match(/aria-label="([^"]+)"/);
+      if (aria) {
+        title = decodeHtmlEntities(aria[1]).split(" · ")[0].trim();
+      }
+    }
+    results.push({
+      id,
+      title,
+      author: { unique_id: username, nickname: `@${username}` },
+      cover: bingThumbUrl(data.turl),
+      play: ""
+    });
+  }
+  return results;
+}
+
 async function fetchVideoInfoGet(url, deps = {}) {
   const data = await fetchJson(`${API_BASE}/`, {
     params: { url, hd: "1" },
@@ -428,26 +516,25 @@ async function searchViaBing(keyword, deps = {}) {
       fetchImpl: deps.fetchImpl
     }
   );
-  const ids = parseBingTikTokIds(html, deps.bingMaxIds ?? BING_MAX_IDS);
-  const videos = [];
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
-    // tikwm pacing: ≥1s between info calls.
-    if (i > 0) await sleepMs(deps.tikwmPacingMs ?? 1100, deps);
-    let info = null;
-    try {
-      info = await fetchVideoInfoGet(`https://www.tiktok.com/@_/video/${id}`, deps);
-    } catch (_) {
-      try {
-        info = await fetchVideoInfo(`https://www.tiktok.com/@_/video/${id}`, deps);
-      } catch (_) { /* keep the id: lovetik can still resolve it on download */ }
+  // v2.9.74: titles/usernames/thumbs come from the Bing
+  // blocks themselves — no per-video tikwm info calls
+  // (they fail from Ohio and cost 1.1s pacing each).
+  let videos = parseBingTikTokResults(html, deps.bingMaxIds ?? BING_MAX_IDS)
+    .map(normalizeSearchVideo);
+  if (!videos.length) {
+    // Bare-link fallback if Bing changes its markup:
+    // @username/id pairs from hrefs, so rows still show
+    // "@username" and download via lovetik on reply.
+    const seen = new Set();
+    for (const m of String(html || "").matchAll(/tiktok\.com\/@([A-Za-z0-9_.]+)\/video\/(\d{15,20})/gi)) {
+      if (seen.has(m[2]) || videos.length >= (deps.bingMaxIds ?? BING_MAX_IDS)) continue;
+      seen.add(m[2]);
+      videos.push(normalizeSearchVideo({
+        id: m[2],
+        title: "",
+        author: { unique_id: m[1], nickname: `@${m[1]}` }
+      }));
     }
-    videos.push(normalizeSearchVideo({
-      ...(info || {}),
-      id: info?.id || id,
-      title: info?.title || "",
-      author: info?.author || { unique_id: "", nickname: "TikTok" }
-    }));
   }
   return { videos, challengeId: null, cursor: null, hasMore: false, feed: false, bing: true };
 }
@@ -548,7 +635,7 @@ function videoUrlFor(info) {
 // author/stats lines and no links anywhere.
 function formatVideoCaption(info, chosen, noteLines = []) {
   return zkBox({
-    title: truncate(cleanTikTokTitle(info.title), 90),
+    title: truncate(displayTitle(info), 90),
     icon: "🎵",
     sections: noteLines.length ? [{ lines: noteLines }] : []
   });
@@ -571,7 +658,7 @@ function formatSearchResults(keyword, videos, { page = 1, hasNext = false } = {}
   // v2.9.71: title only per row — no author, no stats,
   // no links.
   const lines = videos.slice(0, PAGE_SIZE).map((video, index) =>
-    `${index + 1}. ${truncate(cleanTikTokTitle(video.title), 80)}`
+    `${index + 1}. ${truncate(displayTitle(video), 80)}`
   );
   const footer = [
     "👉 Reply with a number (1-10) — that video will download.",
@@ -608,6 +695,7 @@ async function sendSearchList(ctx, session, deps = {}) {
     preview = { files: [] };
   }
 
+  ttLog(deps, `list preview=${preview.kind || (preview.files.length ? "thumbs" : "none")} results=${pageVideos.length}`);
   const { sent, messageIDs } = await sendBodyWithPreview(message, body, preview.files, deps);
   const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
   if (!sent?.messageID || !registry || typeof registry.set !== "function") {
@@ -635,7 +723,36 @@ async function sendSearchList(ctx, session, deps = {}) {
   return sent;
 }
 
-async function runDownload(url, ctx, deps) {
+// v2.9.74: send with verification. Ohio live: download
+// winner logged but the video never arrived — the temp
+// file was cleaned up 2s after the send call while the
+// Facebook upload was still reading it. The file now
+// lives until the send settles (+30s grace), the result
+// is logged, and a failed send retries ONCE after 2s
+// with a fresh stream.
+async function sendTikTokVideo(message, caption, filePath, deps = {}) {
+  const sendOnce = deps.sendVideo
+    || (() => message.reply({ body: caption, attachment: fs.createReadStream(filePath) }));
+  const startedAt = Date.now();
+  try {
+    const sent = await sendOnce();
+    ttLog(deps, `send ok ms=${Date.now() - startedAt}`);
+    return sent;
+  } catch (err) {
+    ttLog(deps, `send fail reason=${ttReason(err)} retry=1 afterMs=${deps.sendRetryDelayMs ?? 2000}`);
+    await sleepMs(deps.sendRetryDelayMs ?? 2000, deps);
+    try {
+      const sent = await sendOnce();
+      ttLog(deps, `send ok retry=1 ms=${Date.now() - startedAt}`);
+      return sent;
+    } catch (err2) {
+      ttLog(deps, `send fail retry=1 reason=${ttReason(err2)}`);
+      throw err2;
+    }
+  }
+}
+
+async function runDownloadInner(url, ctx, deps) {
   const { message } = ctx;
   const downloadStartedAt = Date.now();
   let info;
@@ -652,6 +769,15 @@ async function runDownload(url, ctx, deps) {
   ttLog(deps, `download winner source=${source} ms=${Date.now() - downloadStartedAt}`);
   if (!chosen) throw new Error("Download link not found");
 
+  // v2.9.74: caption = cleaned title only, no links.
+  // The search row's title wins when the download
+  // source only knows a generic one.
+  if (cleanTikTokTitle(info.title) === "TikTok video" && ctx.preferredTitle) {
+    info = { ...info, title: ctx.preferredTitle };
+  }
+  if (!info.author?.unique_id && ctx.preferredAuthor?.unique_id) {
+    info = { ...info, author: ctx.preferredAuthor };
+  }
   const caption = formatVideoCaption(info, chosen);
   if (chosen.size && chosen.size > LIMITS.video) {
     return message.reply(formatVideoCaption(info, chosen, [
@@ -670,15 +796,36 @@ async function runDownload(url, ctx, deps) {
       fetchImpl: deps.fetchImpl,
       headers: { Referer: "https://www.tiktok.com/" }
     });
-    return await sendWithAttachments(message, caption, file.path, {
-      cleanupDelayMs: deps.cleanupDelayMs ?? 2000
-    });
+    return await sendTikTokVideo(message, caption, file.path, deps);
   } catch (err) {
-    if (file?.path) await cleanupFiles(file.path, 0);
     return message.reply(formatVideoCaption(info, chosen, [
       `⚠️ Could not send the attachment (${safeErrorMessage(err)}).`
     ]));
+  } finally {
+    // Grace period AFTER the send settles — never delete
+    // a file the upload may still be reading.
+    if (file?.path) await cleanupFiles(file.path, deps.cleanupDelayMs ?? 30000);
   }
+}
+
+// v2.9.74 media gate: tiktok downloads dedupe +
+// serialize with sing/ytb/music (one heavy job at a
+// time, busy reply for a second distinct request).
+async function runDownload(url, ctx, deps = {}) {
+  const { result } = await runMediaJob(
+    {
+      threadID: ctx.event?.threadID,
+      senderID: ctx.event?.senderID,
+      command: "tiktok",
+      query: url,
+      message: ctx.message,
+      event: ctx.event,
+      api: ctx.api
+    },
+    () => runDownloadInner(url, ctx, deps),
+    deps
+  );
+  return result;
 }
 
 async function runSearch(ctx, keyword, deps) {
@@ -783,7 +930,11 @@ async function handleReply(ctx, deps = {}) {
   const url = videoUrlFor(video);
   try {
     if (!url) throw new Error("video link not found");
-    return await runDownload(url, ctx, deps);
+    return await runDownload(url, {
+      ...ctx,
+      preferredTitle: video.title,
+      preferredAuthor: video.author
+    }, deps);
   } catch (err) {
     return message.reply(errorBox("TikTok", safeErrorMessage(err, "Could not download this video")));
   }
@@ -831,6 +982,10 @@ module.exports = {
     searchViaFeed,
     searchViaBing,
     parseBingTikTokIds,
+    parseBingTikTokResults,
+    bingThumbUrl,
+    displayTitle,
+    sendTikTokVideo,
     fetchVideoInfoGet,
     isTikwmBlockError,
     TIKWM_RETRY_PAUSE_MS,

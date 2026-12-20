@@ -1,5 +1,6 @@
 const fs = require("fs-extra");
 const zkMedia = require("./assets/zkMedia.js");
+const { runMediaJob } = require("./assets/zkMediaGate.js");
 const { getStreamFromURL, downloadFile, formatNumber } = global.utils;
 
 async function downloadWithFallback(videoId, type, dest, maxSize) {
@@ -190,7 +191,26 @@ module.exports = {
 	}
 };
 
-async function handle({ type, infoVideo, message, getLang, event, api }) {
+// v2.9.74 media gate: ytb downloads dedupe +
+// serialize with sing/music/tiktok; info view ungated.
+async function handle(ctx) {
+	if (ctx.type !== "video" && ctx.type !== "audio") return handleInner(ctx);
+	const { result } = await runMediaJob(
+		{
+			threadID: ctx.event?.threadID,
+			senderID: ctx.event?.senderID,
+			command: "ytb",
+			query: ctx.infoVideo?.videoId || ctx.infoVideo?.title || ctx.type,
+			message: ctx.message,
+			event: ctx.event,
+			api: ctx.api
+		},
+		() => handleInner(ctx)
+	);
+	return result;
+}
+
+async function handleInner({ type, infoVideo, message, getLang, event, api }) {
 	const { title, videoId } = infoVideo;
 
 	if (type == "video" || type == "audio") {

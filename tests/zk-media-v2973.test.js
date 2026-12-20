@@ -33,7 +33,7 @@ function captureLogs(fn) {
 }
 
 test("constants: v2.9.73 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.73");
+  assert.equal(require("../package.json").version, "2.9.74"); // v2.9.74 spec change: version bump
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_DELAY_MS, 8000);
@@ -230,7 +230,12 @@ function ttResponse({ status = 200, json, text } = {}) {
   };
 }
 
-test("tiktok bing fallback: ids + tikwm info titles build the session", async () => {
+test("tiktok bing fallback: bare links build the session, no tikwm calls (v2.9.74)", async () => {
+  // v2.9.74 spec change: titles/usernames/thumbs come
+  // from Bing mmeta/vrhm blocks; tikwm video-info (which
+  // fails from Ohio) is no longer called per video.
+  // Markup without mmeta falls back to @username/id
+  // href pairs — rows show "@username", never generic.
   const calls = [];
   const sleeps = [];
   const session = await tiktok._test.searchViaBing("iron man", {
@@ -239,33 +244,18 @@ test("tiktok bing fallback: ids + tikwm info titles build the session", async ()
       const u = String(url);
       calls.push(u);
       if (u.includes("bing.com")) return ttResponse({ text: BING_HTML });
-      if (u.includes("tikwm.com/api/?url=") || u.includes("tikwm.com/api?url=")) {
-        const id = decodeURIComponent(u).match(/video\/(\d+)/)[1];
-        return ttResponse({
-          json: {
-            code: 0,
-            data: {
-              id,
-              title: `Video ${id.slice(-1)} #ironman #edit`,
-              author: { unique_id: "ironfan", nickname: "Iron Fan" },
-              play: `https://cdn.example/${id}.mp4`,
-              cover: "https://cdn.example/cover.jpg"
-            }
-          }
-        });
-      }
       throw new Error(`unexpected ${u}`);
     }
   });
   assert.equal(session.bing, true);
   assert.equal(session.videos.length, 3);
   assert.equal(session.videos[0].id, "7300000000000000001");
-  assert.equal(session.videos[0].play, "https://cdn.example/7300000000000000001.mp4");
-  assert.equal(tiktok._test.cleanTikTokTitle(session.videos[0].title), "Video 1");
+  assert.equal(session.videos[0].author.unique_id, "ironfan");
+  assert.equal(tiktok._test.displayTitle(session.videos[0]), "@ironfan");
+  assert.equal(calls.length, 1, "only the Bing fetch");
   assert.ok(calls[0].includes("bing.com/videos/search"), "Bing fetched once, first");
   assert.ok(calls[0].includes(encodeURIComponent("iron man tiktok")), "query carries keyword + tiktok");
-  assert.equal(calls.filter((u) => u.includes("bing.com")).length, 1);
-  assert.deepEqual(sleeps, [1100, 1100], "tikwm info calls paced ≥1s apart");
+  assert.deepEqual(sleeps, [], "no tikwm pacing sleeps");
 });
 
 test("tiktok challenge retry: ZK_HTTP once, then fresh-socket success", async () => {

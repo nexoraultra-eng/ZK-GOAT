@@ -43,6 +43,7 @@ const path = require("path");
 const { zkBox, simpleBox } = require("./zkBox.js");
 const zkWeb = require("./zkWeb.js");
 const zkHeavy = require("../../../bot/handler/zkHeavy.js");
+const { runMediaJob } = require("./zkMediaGate.js");
 
 // v2.9.67: every media fetch rides IPv4 (undici Agent
 // connect family 4 via zkWeb). An injected deps.fetchImpl
@@ -6513,8 +6514,12 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
 // Any pre-ack failure falls through to the legacy race +
 // sequential fallback in fetchAndSend, so resilience is
 // unchanged. ZK_FAST_SING=0 disables the fast path.
-const SING_TARGET_BITRATE_KBPS = 128;
-const SING_SOFT_MAX_BYTES = 15 * 1024 * 1024;
+// v2.9.74 (Ohio live 2026-12-20 13:07-13:22: uploadMs
+// up to 27089 for a 2.1MB audio — the Facebook upload
+// dominates, not the download): prefer <=64kbps and cap
+// the estimated size at ~4MB when alternatives exist.
+const SING_TARGET_BITRATE_KBPS = 64;
+const SING_SOFT_MAX_BYTES = 4 * 1024 * 1024;
 const SING_RESOLVE_DEADLINE_MS = 6000;
 const SING_STREAM_TIMEOUT_MS = 30000;
 const SING_HEADER_TIMEOUT_MS = 3000;
@@ -6587,9 +6592,17 @@ function rankSingCandidates(candidates, durationSeconds = 0, source = null) {
       const bitrateKbps = normalizeBitrateKbps(c.bitrateKbps ?? c.bitrate);
       const estBytes = singEstBytes(c, durationSeconds);
       const mp4a = /mp4a|audio\/mp4|m4a/i.test(`${c.format || ""} ${c.mimeType || ""} ${c.codec || ""}`);
-      const fitsSoft = estBytes === 0 || estBytes <= SING_SOFT_MAX_BYTES;
-      const closeness = bitrateKbps > 0 ? Math.abs(bitrateKbps - SING_TARGET_BITRATE_KBPS) : 45;
-      return { ...c, bitrateKbps, estBytes, urlKind: c.urlKind || urlKindOf(c.url, source), score: (fitsSoft ? 0 : 1000) + closeness - (mp4a ? 10 : 0) };
+      // v2.9.74: known-size <=4MB first, unknown size
+      // next, known >4MB last (only picked when nothing
+      // smaller exists). Within a tier <=64kbps wins —
+      // upload time dominates, so smaller beats richer.
+      const sizeTier = estBytes === 0 ? 1 : estBytes <= SING_SOFT_MAX_BYTES ? 0 : 2;
+      const bitrateScore = bitrateKbps <= 0
+        ? 30
+        : bitrateKbps <= SING_TARGET_BITRATE_KBPS
+          ? (SING_TARGET_BITRATE_KBPS - bitrateKbps) * 0.25
+          : 20 + (bitrateKbps - SING_TARGET_BITRATE_KBPS);
+      return { ...c, bitrateKbps, estBytes, urlKind: c.urlKind || urlKindOf(c.url, source), score: sizeTier * 1000 + bitrateScore - (mp4a ? 5 : 0) };
     })
     .filter((c) => c.estBytes === 0 || c.estBytes <= MAX_AUDIO_SIZE)
     // v2.9.72 (Ohio live: invidious direct googlevideo
@@ -7850,7 +7863,7 @@ async function singFetchWithBlackholeRetry(fetchArgs, deps = {}, research = null
   }
 }
 
-async function handleRequest({ type, args, message, event, commandName, api }, deps = {}) {
+async function handleRequestInner({ type, args, message, event, commandName, api }, deps = {}) {
   const isAudio = type === "audio";
   // v2.9.47: _sing follows the _music flow — a bare query
   // sends the best match's full song DIRECTLY; only
@@ -7976,7 +7989,7 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
   }
 }
 
-async function handleReply({ type, event, message, Reply, api }, deps = {}) {
+async function handleReplyInner({ type, event, message, Reply, api }, deps = {}) {
   if (event.senderID !== Reply.author) return;
 
   const choice = parseInt((event.body || "").trim(), 10);
@@ -8008,6 +8021,58 @@ async function handleReply({ type, event, message, Reply, api }, deps = {}) {
   } catch (err) {
     return message.reply(downloadErrorBox(type, err));
   }
+}
+
+
+// v2.9.74 media gate: heavy jobs (bare sing, direct
+// link, number-pick download) dedupe + serialize via
+// zkMediaGate; search/list flows stay ungated so a
+// list still answers while another song downloads.
+function mediaGateMeta(command, query, { message, event, api }) {
+  return {
+    threadID: event?.threadID,
+    senderID: event?.senderID,
+    command,
+    query,
+    message,
+    event,
+    api
+  };
+}
+
+async function handleRequest(ctx, deps = {}) {
+  const { type, args = [] } = ctx;
+  const isAudio = type === "audio";
+  const { count, query } = isAudio
+    ? parseSingArgs(args)
+    : { count: 0, query: args.join(" ").trim() };
+  const heavy = Boolean(query) && (isYouTubeUrl(query) || (isAudio && !count));
+  if (!heavy) return handleRequestInner(ctx, deps);
+  const { result } = await runMediaJob(
+    mediaGateMeta(isAudio ? "sing" : "video", query, ctx),
+    () => handleRequestInner(ctx, deps),
+    deps
+  );
+  return result;
+}
+
+async function handleReply(ctx, deps = {}) {
+  const { type, event, Reply } = ctx;
+  const choice = parseInt((event?.body || "").trim(), 10);
+  const results = Reply?.results || [];
+  const picked = Number.isInteger(choice) && choice >= 1 && choice <= results.length
+    ? results[choice - 1]
+    : null;
+  // Invalid choice / wrong author = cancel path, ungated.
+  if (!picked || String(event?.senderID) !== String(Reply?.author)) {
+    return handleReplyInner(ctx, deps);
+  }
+  const { result } = await runMediaJob(
+    mediaGateMeta(type === "audio" ? "sing" : "video", picked.id || picked.title || String(choice), ctx),
+    () => handleReplyInner(ctx, deps),
+    deps
+  );
+  return result;
 }
 
 module.exports = {
@@ -8186,6 +8251,7 @@ module.exports = {
   SING_SEARCH_CACHE_TTL_MS,
   SING_TARGET_BITRATE_KBPS,
   SING_SOFT_MAX_BYTES,
+  runMediaJob,
   SING_RESOLVE_DEADLINE_MS,
   SING_STREAM_TIMEOUT_MS,
   SING_HEADER_TIMEOUT_MS,
