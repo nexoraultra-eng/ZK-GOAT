@@ -127,7 +127,15 @@ module.exports = {
 
 		let result;
 		try {
-			result = (await search(keyWord)).slice(0, maxResults);
+			// v2.9.77: blackhole search auto-retries once
+			// (⏳ reaction only) before the error box.
+			result = (await search(keyWord, {
+				onRetry: async () => {
+					if (api && typeof api.setMessageReaction === "function" && event?.messageID) {
+						await api.setMessageReaction("⏳", event.messageID);
+					}
+				}
+			})).slice(0, maxResults);
 		}
 		catch (err) {
 			return message.reply(zkMedia.searchErrorBox(type === "audio" ? "audio" : "video", err));
@@ -267,12 +275,13 @@ async function handleInner({ type, infoVideo, message, getLang, event, api }) {
 	}
 }
 
-async function search(keyWord) {
+async function search(keyWord, hooks = {}) {
 	// Shared resilient search: Piped -> Invidious -> youtube.com
 	// scrape. The aggregate error keeps every source's reason so the
 	// English search box can list them (a bare scrape 429 used to
-	// reach the user raw).
-	const found = await zkMedia.searchYouTube(keyWord, 6);
+	// reach the user raw). v2.9.77: all-timeout searches retry
+	// the whole search once after 6s before erroring.
+	const found = await zkMedia.searchYouTubeWithBlackholeRetry(keyWord, 6, {}, hooks);
 	return found.map(v => ({
 		id: v.id,
 		title: v.title,

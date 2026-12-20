@@ -333,7 +333,10 @@ const TIKTOK_INFO = {
 test("tiktok: URL extraction and download choice", () => {
   assert.equal(tiktok._test.extractTikTokUrl("dekho https://vm.tiktok.com/abc123/ please"), "https://vm.tiktok.com/abc123/");
   assert.equal(tiktok._test.extractTikTokUrl("https://example.com/video"), null);
-  assert.equal(tiktok._test.pickDownload(TIKTOK_INFO).label, "HD no watermark");
+  // v2.9.77 spec change: SD no-watermark wins over HD
+  // (the Facebook upload is the slow leg; smaller file
+  // = faster send). HD only when SD is missing/oversized.
+  assert.equal(tiktok._test.pickDownload(TIKTOK_INFO).label, "No watermark");
   assert.equal(tiktok._test.pickDownload({ ...TIKTOK_INFO, hd_size: 999 * 1024 * 1024 }).label, "No watermark");
   assert.equal(tiktok._test.videoUrlFor(TIKTOK_INFO), "https://www.tiktok.com/@testauthor/video/7244190446103104774");
 });

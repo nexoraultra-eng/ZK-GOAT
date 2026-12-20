@@ -19,8 +19,8 @@ const FORK = path.join(__dirname, "..");
 const tiktok = require(path.join(FORK, "scripts/cmds/tiktok.js"));
 const T = tiktok._test;
 
-test("constants: v2.9.76", () => {
-  assert.equal(require("../package.json").version, "2.9.76");
+test("constants: v2.9.77", () => {
+  assert.equal(require("../package.json").version, "2.9.77");
   assert.deepEqual(T.TIKWM_HOSTS.map((h) => h.id), ["apex", "www"]);
   assert.equal(T.TIKWM_HOSTS[0].base, "https://tikwm.com/api");
   assert.equal(T.BING_POOL_MAX, 35);

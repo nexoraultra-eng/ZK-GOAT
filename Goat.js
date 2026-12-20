@@ -163,6 +163,9 @@ catch (err) {
 // doesn't pay the one-off font scan inside a user command.
 try {
 	require("./scripts/cmds/assets/zkFca.js").warmUpCanvas().catch(() => {});
+	// v2.9.77: keep DNS/TLS to the hot media hosts warm
+	// (45s lightweight GETs, failures only logged).
+	try { require("./scripts/cmds/assets/zkWeb.js").startWarmKeepAlive(); } catch (_) {}
 }
 catch (_) { /* canvas warmup is best-effort */ }
 

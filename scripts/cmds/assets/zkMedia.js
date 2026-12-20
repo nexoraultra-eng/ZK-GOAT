@@ -3738,10 +3738,71 @@ async function downloadToFile(url, dest, maxSize, opts = {}) {
 
   try {
     if (typeof fetch === "function") {
-      const res = await mediaFetch(url, {
-        headers, redirect: "follow", signal: controller.signal,
-        ...(opts.dispatcher ? { dispatcher: opts.dispatcher } : {})
-      });
+      // v2.9.77: parallel chunked download. Ohio
+      // 2026-12-20 15:00: single-connection throughput
+      // collapses intermittently (1.4MB in 18292ms vs
+      // 994ms on the next run). A 1-byte Range probe
+      // decides: 206 + total >1MB -> 4 parallel Range
+      // chunks (downloadRangeParallel, byte-verified,
+      // per-chunk retry); 200 -> the probe response
+      // streams sequentially below; Range-only refusals
+      // (400/403/416) fall back to one plain GET.
+      let res = null;
+      if (opts.parallelChunks !== false) {
+        let probe = null;
+        try {
+          probe = await mediaFetch(url, {
+            headers: { ...headers, Range: "bytes=0-0" },
+            redirect: "follow", signal: controller.signal,
+            ...(opts.dispatcher ? { dispatcher: opts.dispatcher } : {})
+          });
+        } catch (probeErr) {
+          if (controller.signal.aborted) throw probeErr;
+          probe = null; // plain GET below produces the real error
+        }
+        if (probe && probe.status === 206) {
+          const rangeTotal = Number(String((probe.headers.get ? probe.headers.get("content-range") : probe.headers["content-range"]) || "").split("/")[1] || 0);
+          if (probe.body && typeof probe.body.cancel === "function") probe.body.cancel().catch(() => {});
+          if (rangeTotal && rangeTotal > maxSize) {
+            throw new Error(`File too large (${(rangeTotal / 1048576).toFixed(1)}MB)`);
+          }
+          if (rangeTotal > PARALLEL_MIN_BYTES) {
+            clearTimeout(firstByteTimer);
+            firstByteTimer = null;
+            const chunkBytes = Math.ceil(rangeTotal / 4);
+            const parallelStartedAt = Date.now();
+            await downloadRangeParallel(url, dest, maxSize, {}, {
+              totalBytes: rangeTotal,
+              concurrency: 4,
+              chunkSize: chunkBytes,
+              firstChunkBytes: chunkBytes,
+              collapseMinMbps: 0,
+              stallCheckMs: 0,
+              deadlineMs: totalTimeoutMs,
+              chunkTimeoutMs: totalTimeoutMs,
+              firstByteTimeoutMs,
+              signal: opts.signal,
+              onProgress: typeof opts.onProgress === "function" ? (bytes) => opts.onProgress(bytes) : undefined
+            });
+            const downloadMs = Date.now() - parallelStartedAt;
+            try { (opts.log || ((l) => console.log(l)))(`[ZK Media] download chunks=4 downloadMs=${downloadMs} bytes=${rangeTotal}`); } catch (_) {}
+            return dest;
+          }
+        } else if (probe && probe.status === 200) {
+          res = probe;
+        } else if (probe && ![400, 403, 416].includes(probe.status)) {
+          if (!probe.ok || !probe.body) throw httpError(probe.status);
+          res = probe;
+        } else if (probe) {
+          if (probe.body && typeof probe.body.cancel === "function") probe.body.cancel().catch(() => {});
+        }
+      }
+      if (!res) {
+        res = await mediaFetch(url, {
+          headers, redirect: "follow", signal: controller.signal,
+          ...(opts.dispatcher ? { dispatcher: opts.dispatcher } : {})
+        });
+      }
       if (!res.ok || !res.body) throw httpError(res.status);
       // v2.9.67: Content-Length: 0 = dead tunnel (Cobalt
       // evidence) — reject at headers, never stream air.
@@ -4078,6 +4139,10 @@ const FAST_COLLAPSE_WINDOW_MS = 5000;
 const FAST_COLLAPSE_GRACE_MS = 5000;
 const FAST_PARALLEL_CONCURRENCY = 8;
 const FAST_CHUNK_BYTES = 1024 * 1024;
+// v2.9.77: plain downloads over 1MB switch to 4
+// parallel Range chunks (single-connection throughput
+// collapses intermittently from Ohio).
+const PARALLEL_MIN_BYTES = 1024 * 1024;
 // v2.9.67: first-2MB chunking — 256KB chunks until 2MB
 // downloaded, then the normal chunk size.
 const FIRST_CHUNK_BYTES = 256 * 1024;
@@ -7593,6 +7658,62 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
     return p;
   };
 
+  // v2.9.77: parallel pre-download for known-size
+  // songs >1MB. The streamed send overlaps download +
+  // upload on ONE connection; when that connection
+  // collapses (Ohio 15:02: downloadMs=18292 on a 1.4MB
+  // song) the whole send crawls. Four parallel Range
+  // chunks fetch the file first, then the upload reads
+  // from disk. Any parallel failure falls back to the
+  // streamed send untouched (the winner stream has not
+  // been consumed yet).
+  const knownBytes = Number(resolved.candidate?.estBytes || resolved.candidate?.contentLength || 0);
+  if (knownBytes > PARALLEL_MIN_BYTES && !deps.disableSingParallelDownload) {
+    const parallelDest = path.join(TMP_DIR, `zk_sing_par_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp3`);
+    const parallelStartedAt = Date.now();
+    try {
+      const rangeDownload = deps.downloadRangeParallel || downloadRangeParallel;
+      const chunkBytes = Math.ceil(knownBytes / 4);
+      await withTimeout(rangeDownload(resolved.candidate.url, parallelDest, MAX_AUDIO_SIZE, deps, {
+        concurrency: 4,
+        chunkSize: chunkBytes,
+        firstChunkBytes: chunkBytes,
+        collapseMinMbps: 0,
+        stallCheckMs: 0,
+        deadlineMs: deps.singParallelTimeoutMs ?? 15000,
+        chunkTimeoutMs: deps.singParallelTimeoutMs ?? 15000,
+        signal: deps.signal
+      }), (deps.singParallelTimeoutMs ?? 15000) + 500, "Sing parallel download", deps.signal);
+      await (deps.validateFile || validateMediaFile)(parallelDest);
+      const parStat = await fs.stat(parallelDest);
+      const downloadMs = Date.now() - parallelStartedAt;
+      slog(`parallel download chunks=4 downloadMs=${downloadMs} bytes=${parStat.size}`);
+      if (resolved.stream && typeof resolved.stream.destroy === "function") resolved.stream.destroy();
+      legacyDest = parallelDest;
+      const sendStartedAtPar = Date.now();
+      const sentPar = await singSendTimeout(
+        message.reply({ body: caption, attachment: fs.createReadStream(parallelDest) }),
+        deps
+      );
+      const uploadMs = Date.now() - sendStartedAtPar;
+      const totalMs = (searchMs || 0) + (Date.now() - startedAt);
+      slog(`audio-file sent messageID=${(sentPar && sentPar.messageID) || "?"} source=${resolved.source} via=parallel`);
+      slog(`timing searchMs=${searchMs || 0} resolveMs=${resolved.resolveMs} streamMs=${resolved.streamMs} downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${totalMs} winner=${resolved.source} via=parallel chunks=4 sizeMB=${(parStat.size / 1048576).toFixed(1)}`);
+      const pendingVerifyPar = scheduleVerify(sentPar && sentPar.messageID, "audio-file", captionFloor);
+      return {
+        ...sentPar,
+        via: "parallel",
+        source: resolved.source,
+        timing: { searchMs: searchMs || 0, resolveMs: resolved.resolveMs, streamMs: resolved.streamMs, downloadMs, uploadMs, totalMs, winner: resolved.source },
+        pendingVerify: pendingVerifyPar
+      };
+    } catch (parErr) {
+      slog(`parallel download FAIL reason=${shortReason(parErr)} — streamed send`);
+      await fs.remove(parallelDest).catch(() => {});
+      if (deps.signal?.aborted) throw parErr;
+    }
+  }
+
   const form = {
     body: caption,
     attachment: resolved.stream,
@@ -7921,6 +8042,43 @@ function isSingBlackholeFailure(err) {
   return isAllNetworkClassFailure(err) && /network timeout|timed?\s*out/i.test(shortReason(err));
 }
 
+// v2.9.77: whole-search blackhole retry. Ohio 15:02:
+// every search source timed out at once (egress
+// blackhole), the user got the error box, and his
+// manual re-ask seconds later succeeded. Now an
+// all-network-timeout search pauses 6s and retries
+// the WHOLE search once — the user sees only the ⏳
+// reaction meanwhile; the error box appears only when
+// the retry also fails. Applies to sing and ytb/video
+// searches alike.
+const SEARCH_BLACKHOLE_RETRY_DELAY_MS = 6000;
+
+function isSearchBlackholeFailure(err) {
+  if (!err) return false;
+  if (Array.isArray(err.failures) && err.failures.length) {
+    return allNetworkTimeoutFailures(err.failures);
+  }
+  return isAllNetworkClassFailure(err) && /network timeout|timed?\s*out/i.test(shortReason(err));
+}
+
+async function searchYouTubeWithBlackholeRetry(keyword, limit = 6, deps = {}, hooks = {}) {
+  try {
+    return await (deps.searchYouTube || searchYouTube)(keyword, limit, deps);
+  } catch (err) {
+    if (deps.disableSearchBlackholeRetry || deps.signal?.aborted || !isSearchBlackholeFailure(err)) throw err;
+    const pauseMs = deps.searchBlackholeRetryDelayMs ?? SEARCH_BLACKHOLE_RETRY_DELAY_MS;
+    try {
+      console.log(`[ZK Media] search all-network-timeout — whole-search retry after ${pauseMs}ms`);
+    } catch (_) {}
+    if (typeof hooks.onRetry === "function") {
+      try { await hooks.onRetry(); } catch (_) {}
+    }
+    await sleepMs(pauseMs, deps.signal);
+    if (deps.signal?.aborted) throw err;
+    return (deps.searchYouTube || searchYouTube)(keyword, limit, deps);
+  }
+}
+
 async function singFetchWithBlackholeRetry(fetchArgs, deps = {}, research = null) {
   try {
     return await (deps.fetchAndSend || fetchAndSend)(fetchArgs, deps);
@@ -7994,7 +8152,16 @@ async function handleRequestInner({ type, args, message, event, commandName, api
   let results;
   const searchStartedAt = Date.now();
   try {
-    results = await (deps.searchYouTube || searchYouTube)(query, limit, searchDeps);
+    // v2.9.77: an all-timeout search retries the whole
+    // search once after 6s (⏳ reaction only) before
+    // the error box — Ohio blackholes clear in seconds.
+    results = await searchYouTubeWithBlackholeRetry(query, limit, searchDeps, {
+      onRetry: async () => {
+        if (api && typeof api.setMessageReaction === "function" && event?.messageID) {
+          await api.setMessageReaction("⏳", event.messageID);
+        }
+      }
+    });
   } catch (err) {
     return message.reply(searchErrorBox(type, err));
   }
@@ -8273,6 +8440,10 @@ module.exports = {
   SEARCH_ROUND3_DELAY_MS,
   SING_BLACKHOLE_RETRY_DELAY_MS,
   singFetchWithBlackholeRetry,
+  searchYouTubeWithBlackholeRetry,
+  isSearchBlackholeFailure,
+  SEARCH_BLACKHOLE_RETRY_DELAY_MS,
+  PARALLEL_MIN_BYTES,
   isSingBlackholeFailure,
   clearSearchCache,
   ALL_TIMEOUT_DOWNLOAD_PAUSE_MS,

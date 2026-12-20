@@ -637,6 +637,79 @@ async function writeBufferToTemp(buffer, { prefix = "zkweb", ext = ".bin" } = {}
   return filePath;
 }
 
+// v2.9.77: parallel chunked download. Ohio evidence
+// 2026-12-20 15:00: single-connection throughput
+// collapses intermittently (1.4MB sing downloadMs=18292
+// on one run, 994ms on the next). Four parallel Range
+// chunks ride out a per-connection collapse. A 1-byte
+// Range probe decides: 206 + total >1MB -> 4 parallel
+// chunks written at offsets, byte-verified, one retry
+// per chunk; 200 (Range ignored) -> the probe response
+// itself streams sequentially, so no byte is fetched
+// twice; probe HTTP refusals (400/403/416) fall back to
+// one plain GET.
+const PARALLEL_CHUNKS = 4;
+const PARALLEL_MIN_BYTES = 1024 * 1024;
+
+function parseContentRangeTotal(res) {
+  const range = headerGet(res.headers, "content-range") || "";
+  const total = Number(String(range).split("/")[1] || 0);
+  return Number.isFinite(total) ? total : 0;
+}
+
+async function downloadParallelChunks(url, filePath, total, ctx) {
+  const { maxBytes, deadlineAt, fetchImpl, label, headers, rest, chunkCount } = ctx;
+  const chunkSize = Math.ceil(total / chunkCount);
+  const ranges = [];
+  for (let start = 0; start < total; start += chunkSize) {
+    ranges.push({ start, end: Math.min(total - 1, start + chunkSize - 1) });
+  }
+  const handle = await require("fs").promises.open(filePath, "w");
+  let written = 0;
+  const fetchChunk = async ({ start, end }) => {
+    let lastErr;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) throw makeError(`${label} timed out`, "ZK_TIMEOUT");
+      try {
+        const res = await fetchWithTimeout(url, {
+          ...rest,
+          headers: { "User-Agent": BROWSER_UA, ...headers, Range: `bytes=${start}-${end}` },
+          redirect: "follow",
+          ...(attempt > 1 && !fetchImpl ? { dispatcher: freshIpv4Dispatcher() } : {})
+        }, remainingMs, fetchImpl);
+        if (res.status === 200) {
+          const err = makeError(`${label}: server ignored Range request`, "ZK_NO_RANGE");
+          throw err;
+        }
+        await assertOk(res, label);
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length !== end - start + 1) {
+          throw makeError(`${label} chunk size mismatch`, "ZK_BAD_RESPONSE");
+        }
+        return buf;
+      } catch (err) {
+        lastErr = err;
+        if (err.code === "ZK_NO_RANGE" || attempt === 2) throw err;
+      }
+    }
+    throw lastErr;
+  };
+  try {
+    await handle.truncate(total);
+    await Promise.all(ranges.map(async (range) => {
+      const buf = await fetchChunk(range);
+      await handle.write(buf, 0, buf.length, range.start);
+      written += buf.length;
+      if (written > maxBytes) throw tooLargeError(written, maxBytes);
+    }));
+    if (written !== total) throw makeError(`${label} downloaded file is incomplete`, "ZK_BAD_RESPONSE");
+  } finally {
+    await handle.close().catch(() => {});
+  }
+  return { size: written, chunks: ranges.length };
+}
+
 async function downloadToTemp(url, options = {}) {
   const {
     maxBytes = LIMITS.file,
@@ -646,14 +719,78 @@ async function downloadToTemp(url, options = {}) {
     prefix = "zkweb",
     ext,
     headers = {},
+    parallelChunks = PARALLEL_CHUNKS,
+    parallelMinBytes = PARALLEL_MIN_BYTES,
+    knownSize = 0,
     ...rest
   } = options;
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + timeoutMs;
 
-  const res = await fetchWithTimeout(url, {
+  // v2.9.77 Range probe (skipped when the caller opts
+  // out or the known size is already ≤1MB).
+  let probeRes = null;
+  let probeTotal = 0;
+  if (parallelChunks > 1 && !(knownSize > 0 && knownSize <= parallelMinBytes)) {
+    try {
+      probeRes = await fetchWithTimeout(url, {
+        ...rest,
+        headers: { "User-Agent": BROWSER_UA, ...headers, Range: "bytes=0-0" },
+        redirect: "follow",
+        headerTimeoutMs: Math.min(4000, timeoutMs)
+      }, timeoutMs, fetchImpl);
+    } catch (err) {
+      // A probe that cannot even connect leaves the plain
+      // GET to produce the real error (or succeed).
+      if (deadlineAt - Date.now() <= 250) throw err;
+      probeRes = null;
+    }
+    if (probeRes && probeRes.status === 206) {
+      probeTotal = parseContentRangeTotal(probeRes);
+      if (probeRes.body && typeof probeRes.body.cancel === "function") probeRes.body.cancel().catch(() => {});
+      if (probeTotal && probeTotal > maxBytes) throw tooLargeError(probeTotal, maxBytes);
+      if (probeTotal > parallelMinBytes) {
+        const contentType = headerGet(probeRes.headers, "content-type") || "";
+        const finalUrl = probeRes.url || url;
+        const chosenExt = safeExt(ext || extensionFromContentType(contentType) || extensionFromUrl(finalUrl), ".bin");
+        await fs.ensureDir(TMP_DIR);
+        const filePath = path.join(
+          TMP_DIR,
+          `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${chosenExt}`
+        );
+        try {
+          const { size, chunks } = await downloadParallelChunks(url, filePath, probeTotal, {
+            maxBytes, deadlineAt, fetchImpl, label, headers, rest,
+            chunkCount: parallelChunks
+          });
+          return { path: filePath, size, contentType, finalUrl, chunks, downloadMs: Date.now() - startedAt };
+        } catch (err) {
+          await fs.remove(filePath).catch(() => {});
+          if (err.code !== "ZK_NO_RANGE") throw err;
+          // Range ignored mid-flight: sequential below.
+          probeRes = null;
+        }
+      } else {
+        // Small file: one plain GET below.
+        probeRes = null;
+      }
+    } else if (probeRes && ![200].includes(probeRes.status)) {
+      // 400/403/416 on a Range probe does not prove the
+      // plain GET fails (some CDNs refuse Range only).
+      if ([400, 403, 416].includes(probeRes.status)) {
+        if (probeRes.body && typeof probeRes.body.cancel === "function") probeRes.body.cancel().catch(() => {});
+        probeRes = null;
+      } else {
+        await assertOk(probeRes, label);
+      }
+    }
+  }
+
+  const res = probeRes || await fetchWithTimeout(url, {
     ...rest,
     headers: { "User-Agent": BROWSER_UA, ...headers },
     redirect: "follow"
-  }, timeoutMs, fetchImpl);
+  }, Math.max(1, deadlineAt - Date.now()), fetchImpl);
   await assertOk(res, label);
   assertNonEmptyDeclared(res, label);
 
@@ -710,7 +847,7 @@ async function downloadToTemp(url, options = {}) {
     throw asTimeoutError(err, timeoutMs);
   }
 
-  return { path: filePath, size, contentType, finalUrl };
+  return { path: filePath, size, contentType, finalUrl, chunks: 1, downloadMs: Date.now() - startedAt };
 }
 
 // v2.9.41: streaming download for fast audio sends. The
@@ -783,6 +920,55 @@ async function fetchStream(url, options = {}) {
   stream.filename = `${filenamePrefix}${ext}`;
   stream.contentType = contentType || fallbackContentType;
   return { stream, contentType: stream.contentType, filename: stream.filename, finalUrl };
+}
+
+// v2.9.77 warm keep-alive: Ohio's egress blackholes
+// intermittently and cold DNS/TLS adds seconds to the
+// first media call after idle. A lightweight GET every
+// 45s to the two hottest media hosts keeps DNS + TLS +
+// the shared IPv4 dispatcher warm. Failures only are
+// logged ([ZK Warm] fail host=…); the timer is unref'd
+// so it never holds the process open.
+const WARM_TARGETS = [
+  "https://pipedapi.cmf.sh/",
+  "https://tikwm.com/"
+];
+const WARM_INTERVAL_MS = 45000;
+const WARM_TIMEOUT_MS = 2000;
+let warmTimer = null;
+
+async function warmTick(deps = {}) {
+  const targets = deps.targets || WARM_TARGETS;
+  const log = deps.log || ((line) => console.log(line));
+  await Promise.all(targets.map(async (target) => {
+    const host = (() => { try { return new URL(target).hostname; } catch (_) { return target; } })();
+    try {
+      const res = await fetchWithTimeout(target, {
+        method: "GET",
+        headers: { "User-Agent": BROWSER_UA },
+        redirect: "follow"
+      }, deps.timeoutMs ?? WARM_TIMEOUT_MS, deps.fetchImpl);
+      if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
+    } catch (err) {
+      try { log(`[ZK Warm] fail host=${host} reason=${String((err && (err.code || err.message)) || err).slice(0, 60)}`); } catch (_) {}
+    }
+  }));
+}
+
+function startWarmKeepAlive(deps = {}) {
+  if (warmTimer) return warmTimer;
+  const setIntervalImpl = deps.setIntervalImpl || setInterval;
+  const tick = () => { warmTick(deps).catch(() => {}); };
+  tick();
+  warmTimer = setIntervalImpl(tick, deps.intervalMs ?? WARM_INTERVAL_MS);
+  if (warmTimer && typeof warmTimer.unref === "function") warmTimer.unref();
+  return {
+    stop() {
+      const clearImpl = deps.clearIntervalImpl || clearInterval;
+      clearImpl(warmTimer);
+      warmTimer = null;
+    }
+  };
 }
 
 async function cleanupFiles(files, delayMs = 2000) {
@@ -900,6 +1086,13 @@ module.exports = {
   fetchBuffer,
   fetchStream,
   downloadToTemp,
+  downloadParallelChunks,
+  startWarmKeepAlive,
+  warmTick,
+  WARM_TARGETS,
+  WARM_INTERVAL_MS,
+  PARALLEL_CHUNKS,
+  PARALLEL_MIN_BYTES,
   writeBufferToTemp,
   fetchImageToTemp,
   sendWithAttachments,

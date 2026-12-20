@@ -104,10 +104,20 @@ function decodeHtmlEntities(text) {
 
 function parseLovetikHtml(html) {
   const text = String(html || "");
-  const links = [...text.matchAll(/href="([^"]+)"/g)]
-    .map((m) => decodeHtmlEntities(m[1]))
-    .filter((u) => /tikcdn|muscdn|v16|v19/i.test(u) && /^https?:\/\//i.test(u));
-  const video = links.find((u) => /mime_type=video_mp4|\.mp4/i.test(u)) || links[0] || "";
+  // v2.9.77: anchor-aware pick. Lovetik offers HD and
+  // SD MP4 buttons; the SD no-watermark file uploads
+  // far faster (Ohio send ok ms=21140 was upload-bound)
+  // so a non-HD MP4 anchor wins over an HD one.
+  const anchors = [...text.matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)]
+    .map((m) => ({
+      url: decodeHtmlEntities(m[1]),
+      label: decodeHtmlEntities(String(m[2] || "").replace(/<[^>]*>/g, " ")).trim()
+    }))
+    .filter((a) => /tikcdn|muscdn|v16|v19/i.test(a.url) && /^https?:\/\//i.test(a.url));
+  const isMp4 = (a) => /mime_type=video_mp4|\.mp4/i.test(a.url) || /mp4/i.test(a.label);
+  const isHd = (a) => /\bhd\b|high/i.test(a.label);
+  const mp4s = anchors.filter(isMp4);
+  const video = (mp4s.find((a) => !isHd(a)) || mp4s[0] || anchors[0] || {}).url || "";
   const title = decodeHtmlEntities((text.match(/<h3[^>]*>([^<]+)</) || [])[1] || "").trim();
   const cover = (text.match(/<img[^>]+src="([^"]+)"/) || [])[1] || "";
   return { videoUrl: video, title, cover: decodeHtmlEntities(cover) };
@@ -176,19 +186,32 @@ async function tikwmCall(method, pathName, params, deps = {}) {
   const hosts = deps.tikwmHosts || TIKWM_HOSTS;
   let lastErr = null;
   let callsMade = 0;
+  // v2.9.77: optional shared deadline (challenge path
+  // cap). Every attempt's timeout and pacing sleep draw
+  // from the remaining budget; an exhausted budget
+  // throws ZK_TIMEOUT so the search falls to Bing at
+  // once instead of burning 12s across hosts+retries.
+  const remainingMs = () => (deps.tikwmDeadlineAt ? deps.tikwmDeadlineAt - Date.now() : Infinity);
+  const deadlineError = () => {
+    const err = new Error("TikTok search deadline");
+    err.code = "ZK_TIMEOUT";
+    return err;
+  };
   for (const host of hosts) {
     // Sticky: once a block forced a fresh socket, later
     // calls in this search stay off the refused pool.
     let freshSocket = Boolean(deps.freshSocket || deps._tikwmFreshSocket);
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (callsMade > 0) await sleepMs(1100, deps);
+      if (remainingMs() <= 0) throw deadlineError();
+      if (callsMade > 0) await sleepMs(Math.min(1100, Math.max(0, remainingMs())), deps);
+      if (remainingMs() <= 0) throw deadlineError();
       callsMade++;
       try {
         const base = {
           headers: method === "POST"
             ? { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" }
             : { "User-Agent": BROWSER_UA_TT },
-          timeoutMs: deps.timeoutMs ?? 6000,
+          timeoutMs: Math.min(deps.timeoutMs ?? 6000, Math.max(1, remainingMs())),
           label: deps.label || "TikTok search",
           fetchImpl: deps.fetchImpl,
           ...(freshSocket ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
@@ -199,11 +222,12 @@ async function tikwmCall(method, pathName, params, deps = {}) {
         // TikWM free tier allows ~1 request/second per
         // IP; one patient retry clears transient limits.
         if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
-          await sleepMs(1500, deps);
+          await sleepMs(Math.min(1500, Math.max(0, remainingMs())), deps);
+          if (remainingMs() <= 0) throw deadlineError();
           callsMade++;
           data = await fetchJson(`${host.base}${pathName}`, method === "POST"
-            ? { ...base, method: "POST", body: formBody(params) }
-            : { ...base, params });
+            ? { ...base, method: "POST", body: formBody(params), timeoutMs: Math.min(base.timeoutMs, Math.max(1, remainingMs())) }
+            : { ...base, params, timeoutMs: Math.min(base.timeoutMs, Math.max(1, remainingMs())) });
         }
         if (data?.code !== 0) throw new Error(data?.msg || "TikTok search results not found");
         deps._tikwmHost = host.id;
@@ -410,16 +434,33 @@ async function searchViaChallengeGet(keyword, deps = {}) {
 // path retries ONCE after a 3s pause on a fresh socket
 // before the search falls through to feed/Bing.
 const TIKWM_RETRY_PAUSE_MS = 3000;
+// v2.9.77: the whole challenge path (both hosts, both
+// keyword variants, fresh-socket retries AND the outer
+// 3s-pause retry) shares ONE 4s budget. Ohio 15:00:
+// challenge FAIL ms=12409 before Bing answered in
+// 280ms — the user waited 12s for a path that was
+// never going to answer.
+const CHALLENGE_CAP_MS = 4000;
 
 async function searchViaChallengeWithRetry(keyword, deps = {}) {
+  const deadlineAt = deps.tikwmDeadlineAt ?? (Date.now() + (deps.challengeCapMs ?? CHALLENGE_CAP_MS));
+  const capped = { ...deps, tikwmDeadlineAt: deadlineAt };
+  const propagate = (session) => {
+    // The capped copy carries tikwmCall's host/fresh
+    // markers; the caller's log line reads them.
+    if (capped._tikwmHost) deps._tikwmHost = capped._tikwmHost;
+    if (capped._tikwmFreshSocket) deps._tikwmFreshSocket = true;
+    return session;
+  };
   try {
-    return await searchViaChallengeGet(keyword, deps);
+    return propagate(await searchViaChallengeGet(keyword, capped));
   } catch (err) {
     if (!isTikwmBlockError(err) || deps.disableTikwmRetry) throw err;
     const pauseMs = deps.tikwmRetryPauseMs ?? TIKWM_RETRY_PAUSE_MS;
+    if (deadlineAt - Date.now() <= pauseMs) throw err;
     ttLog(deps, `search path=challenge retry=1 afterMs=${pauseMs} reason=${ttReason(err)}`);
     await sleepMs(pauseMs, deps);
-    return searchViaChallengeGet(keyword, { ...deps, freshSocket: true });
+    return propagate(await searchViaChallengeGet(keyword, { ...capped, freshSocket: true }));
   }
 }
 
@@ -586,7 +627,12 @@ async function searchSession(keyword, deps = {}) {
   const key = String(keyword || "").trim().toLowerCase().replace(/\s+/g, " ");
   if (cacheOn) {
     const hit = tiktokSearchCache.get(key);
-    if (hit && hit.expiresAt > now()) return hit.session;
+    if (hit && hit.expiresAt > now()) {
+      // v2.9.77: repeat searches answer from the 10-min
+      // pool cache (Bing pool included) — say so.
+      ttLog(deps, `search winner=cache path=${hit.session.bing ? "bing" : "cache"} results=${hit.session.videos.length}`);
+      return hit.session;
+    }
   }
   // v2.9.73 order (Ohio 12:37: tikwm fast-refuses the
   // Ohio IP with ZK_CLOUDFLARE/ZK_HTTP while VM calls
@@ -600,7 +646,10 @@ async function searchSession(keyword, deps = {}) {
   let emptySession = null;
   const paths = [
     { id: "challenge", run: () => searchViaChallengeWithRetry(keyword, deps) },
-    { id: "feed", run: () => searchViaFeed(keyword, deps) },
+    // v2.9.77: feed gets a short leash too — when
+    // tikwm refuses Ohio, Bing (280ms) must not wait
+    // behind another multi-second tikwm path.
+    { id: "feed", run: () => searchViaFeed(keyword, { ...deps, tikwmDeadlineAt: Date.now() + (deps.feedCapMs ?? 1500) }) },
     { id: "bing", run: () => searchViaBing(keyword, deps) },
     { id: "posts", run: () => searchViaChallenge(keyword, deps) }
   ];
@@ -647,14 +696,24 @@ async function fetchNextSessionPage(session, keyword, deps = {}) {
   return { ...page, challengeId: session.challengeId, feed: false, challengeGet: Boolean(session.challengeGet) };
 }
 
+// v2.9.77: SD-first pick. The Facebook upload is the
+// slow leg (send ok ms=21140 live), so the smaller
+// no-watermark SD file wins whenever it fits the 8MB
+// speed target; HD only when SD is missing or larger
+// than HD while HD fits.
+const SD_TARGET_BYTES = 8 * 1024 * 1024;
+
 function pickDownload(info) {
-  const candidates = [
-    { url: info.hdplay, size: Number(info.hd_size) || 0, label: "HD no watermark" },
-    { url: info.play, size: Number(info.size) || 0, label: "No watermark" },
-    { url: info.wmplay, size: Number(info.wm_size) || 0, label: "Watermark" }
-  ].filter((c) => c.url);
+  const sd = info.play ? { url: info.play, size: Number(info.size) || 0, label: "No watermark" } : null;
+  const hd = info.hdplay ? { url: info.hdplay, size: Number(info.hd_size) || 0, label: "HD no watermark" } : null;
+  const wm = info.wmplay ? { url: info.wmplay, size: Number(info.wm_size) || 0, label: "Watermark" } : null;
+  const candidates = [sd, hd, wm].filter(Boolean);
+  if (!candidates.length) return null;
+  if (sd && (!sd.size || sd.size <= SD_TARGET_BYTES)) return sd;
+  if (hd && (!hd.size || hd.size <= SD_TARGET_BYTES)) return hd;
+  if (sd && hd && sd.size && hd.size) return sd.size <= hd.size ? sd : hd;
   const within = candidates.find((c) => !c.size || c.size <= LIMITS.video);
-  return within || candidates[0] || null;
+  return within || candidates[0];
 }
 
 function videoUrlFor(info) {
@@ -820,6 +879,9 @@ async function sendSearchList(ctx, session, deps = {}) {
   if (!registerListSession(ids, state, ctx, deps)) {
     throw new Error("reply registry unavailable");
   }
+  // v2.9.77: resolve the top 3 download URLs in the
+  // background so a number reply downloads instantly.
+  if (deps.prefetchDownloads) prefetchTopDownloads(pageVideos, deps);
   return sent;
 }
 
@@ -919,16 +981,23 @@ async function sendTikTokVideo(message, caption, filePath, deps = {}) {
   const sendOnce = deps.sendVideo
     || (() => message.reply({ body: caption, attachment: fs.createReadStream(filePath) }));
   const startedAt = Date.now();
+  // v2.9.77: the send line carries sizeMB — upload time
+  // tracks file size, so the log must show both.
+  let sizeMB = "?";
+  try {
+    const stat = await fs.stat(filePath);
+    if (stat?.size) sizeMB = (stat.size / 1048576).toFixed(1);
+  } catch (_) {}
   try {
     const sent = await sendOnce();
-    ttLog(deps, `send ok ms=${Date.now() - startedAt}`);
+    ttLog(deps, `send ok ms=${Date.now() - startedAt} sizeMB=${sizeMB}`);
     return sent;
   } catch (err) {
     ttLog(deps, `send fail reason=${ttReason(err)} retry=1 afterMs=${deps.sendRetryDelayMs ?? 2000}`);
     await sleepMs(deps.sendRetryDelayMs ?? 2000, deps);
     try {
       const sent = await sendOnce();
-      ttLog(deps, `send ok retry=1 ms=${Date.now() - startedAt}`);
+      ttLog(deps, `send ok retry=1 ms=${Date.now() - startedAt} sizeMB=${sizeMB}`);
       return sent;
     } catch (err2) {
       ttLog(deps, `send fail retry=1 reason=${ttReason(err2)}`);
@@ -937,21 +1006,72 @@ async function sendTikTokVideo(message, caption, filePath, deps = {}) {
   }
 }
 
+// v2.9.77: top-3 download prefetch. After the list is
+// sent, the lovetik resolve (URL only, no bytes) for
+// the first 3 rows runs in the background, so a number
+// reply starts downloading instantly instead of paying
+// the ~2s resolve first. Fire-and-forget: failures
+// only log. Enabled at the production entry points via
+// deps.prefetchDownloads so direct list tests stay
+// network-free.
+const PREFETCH_TTL_MS = 5 * 60 * 1000;
+const prefetchCache = new Map();
+
+function prefetchTopDownloads(pageVideos, deps = {}) {
+  const resolve = deps.prefetchResolve || lovetikDownload;
+  const now = deps.now || Date.now;
+  pageVideos.slice(0, 3).forEach((video, index) => {
+    const url = videoUrlFor(video);
+    if (!url) return;
+    const hit = prefetchCache.get(url);
+    if (hit && now() - hit.at < PREFETCH_TTL_MS) return;
+    ttLog(deps, `prefetch start rank=${index + 1} id=${video.id}`);
+    Promise.resolve()
+      .then(() => resolve(url, deps))
+      .then(({ info, chosen }) => {
+        prefetchCache.set(url, { info, chosen, source: "lovetik", at: now() });
+        ttLog(deps, `prefetch ok rank=${index + 1} id=${video.id}`);
+      })
+      .catch((err) => {
+        ttLog(deps, `prefetch fail rank=${index + 1} id=${video.id} reason=${ttReason(err)}`);
+      });
+  });
+}
+
+function takePrefetch(url, deps = {}) {
+  const now = deps.now || Date.now;
+  const hit = prefetchCache.get(url);
+  if (!hit) return null;
+  if (now() - hit.at >= PREFETCH_TTL_MS) {
+    prefetchCache.delete(url);
+    return null;
+  }
+  return hit;
+}
+
 async function runDownloadInner(url, ctx, deps) {
   const { message } = ctx;
   const downloadStartedAt = Date.now();
   let info;
   let chosen;
   let source = "lovetik";
-  try {
-    ({ info, chosen } = await lovetikDownload(url, deps));
-  } catch (err) {
-    ttLog(deps, `download source=lovetik ms=${Date.now() - downloadStartedAt} FAIL reason=${ttReason(err)}`);
-    source = "tikwm";
-    info = await fetchVideoInfo(url, deps);
-    chosen = pickDownload(info);
+  // v2.9.77: a prefetched resolve (top-3 list rows)
+  // skips the lovetik round-trip entirely.
+  const prefetched = takePrefetch(url, deps);
+  if (prefetched) {
+    ({ info, chosen } = prefetched);
+    ttLog(deps, `download winner source=lovetik ms=${Date.now() - downloadStartedAt} prefetch=hit`);
+  } else {
+    try {
+      ({ info, chosen } = await lovetikDownload(url, deps));
+    } catch (err) {
+      ttLog(deps, `download source=lovetik ms=${Date.now() - downloadStartedAt} FAIL reason=${ttReason(err)}`);
+      source = "tikwm";
+      info = await fetchVideoInfo(url, deps);
+      chosen = pickDownload(info);
+    }
+    ttLog(deps, `download winner source=${source} ms=${Date.now() - downloadStartedAt}`);
   }
-  ttLog(deps, `download winner source=${source} ms=${Date.now() - downloadStartedAt}`);
   if (!chosen) throw new Error("Download link not found");
 
   // v2.9.74: caption = cleaned title only, no links.
@@ -979,8 +1099,12 @@ async function runDownloadInner(url, ctx, deps) {
       ext: ".mp4",
       label: "TikTok video download",
       fetchImpl: deps.fetchImpl,
+      // v2.9.77: known size lets downloadToTemp pick
+      // the 4-chunk parallel path for >1MB videos.
+      knownSize: chosen.size || 0,
       headers: { Referer: "https://www.tiktok.com/" }
     });
+    ttLog(deps, `download bytes=${file.size} chunks=${file.chunks || 1} downloadMs=${file.downloadMs ?? "?"}`);
     return await sendTikTokVideo(message, caption, file.path, deps);
   } catch (err) {
     return message.reply(formatVideoCaption(info, chosen, [
@@ -1021,7 +1145,7 @@ async function runSearch(ctx, keyword, deps) {
       return message.reply(simpleBox("TikTok Search", [`No videos found for "${keyword}".`], "🔎"));
     }
     try {
-      return await sendSearchList(ctx, { ...session, keyword, page: 1 }, deps);
+      return await sendSearchList(ctx, { ...session, keyword, page: 1 }, { ...deps, prefetchDownloads: deps.prefetchDownloads !== false });
     } catch (_) {
       // List flow fail hole prothom video ta direct download.
       const url = videoUrlFor(session.videos[0]);
@@ -1102,7 +1226,7 @@ async function handleReply(ctx, deps = {}) {
       return await sendSearchList(ctx, {
         ...nextState,
         videos: [...nextState.videos, ...nextState.restVideos]
-      }, deps);
+      }, { ...deps, prefetchDownloads: deps.prefetchDownloads !== false });
     } catch (err) {
       return message.reply(errorBox("TikTok Search", safeErrorMessage(err, "Could not load the next page")));
     }
@@ -1194,6 +1318,12 @@ module.exports = {
     formatVideoCaption,
     formatSearchResults,
     sendSearchList,
+    prefetchTopDownloads,
+    takePrefetch,
+    prefetchCache,
+    PREFETCH_TTL_MS,
+    SD_TARGET_BYTES,
+    CHALLENGE_CAP_MS,
     onReactionRun,
     reactPagingState,
     advanceListState,
