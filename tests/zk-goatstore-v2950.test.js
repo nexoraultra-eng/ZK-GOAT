@@ -155,9 +155,16 @@ test("homeCloudData: one light list call supplies total; failure stays offline",
   assert.equal(calls[0].params.get("limit"), "1");
   assert.equal(calls[0].params.get("kind"), "command");
 
+  // v2.9.71 spec change: the successful call above
+  // cached the catalog total, so a failing API now
+  // serves the stale cached total instead of dropping
+  // to the local seed (Ohio live: home showed 37 while
+  // the API woke). No-cache offline behavior is covered
+  // in zk-goatstore-v2971.test.js.
   const offline = await core.homeCloudData({ ...deps, fetchImpl: async () => { throw new Error("down"); } });
-  assert.equal(offline.online, false);
-  assert.equal(offline.total, 0);
+  assert.equal(offline.online, true);
+  assert.equal(offline.stale, true);
+  assert.equal(offline.total, 123);
 });
 
 test("command: bare home is short; n/trend/list/search subcommands still work", async () => {

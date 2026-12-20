@@ -52,8 +52,12 @@ test("constants: search cap 3s/4s rounds, 256KB first chunks to 2MB, cobalt last
   assert.equal(zkMedia.FIRST_CHUNK_BYTES, 256 * 1024);
   assert.equal(zkMedia.FIRST_CHUNK_REGION_BYTES, 2 * MB);
   assert.equal(zkMedia.RESOLVER_PRIORITY.piped, 0);
-  assert.equal(zkMedia.RESOLVER_PRIORITY.invidious, 1);
-  assert.ok(zkMedia.RESOLVER_PRIORITY.cobalt > zkMedia.RESOLVER_PRIORITY.ytdlp, "cobalt is last resort");
+  // v2.9.71 (Ohio live): Invidious unreachable from Ohio
+  // (ECONNREFUSED/timeouts) while cmf/cobalt/api answer —
+  // invidious ranks below cmf/cobalt/api now.
+  assert.ok(zkMedia.RESOLVER_PRIORITY.cobalt < zkMedia.RESOLVER_PRIORITY.invidious, "cobalt above invidious");
+  assert.ok(zkMedia.RESOLVER_PRIORITY.api < zkMedia.RESOLVER_PRIORITY.invidious, "api above invidious");
+  assert.equal(zkMedia.RESOLVER_PRIORITY.invidious, 6, "invidious last from Ohio evidence");
   assert.equal(zkMedia.SING_RESOLVERS[zkMedia.SING_RESOLVERS.length - 1].id, "cobalt");
   assert.equal(zkMedia.SING_RESOLVERS_ROUND2[zkMedia.SING_RESOLVERS_ROUND2.length - 1].id, "cobalt");
 });
@@ -173,9 +177,12 @@ test("orderFastCandidates: piped proxy -> invidious direct -> cobalt proxy last"
     { source: "piped", kind: "single", height: 360, urlKind: "proxy", estBytes: 10 },
     { source: "innertube", kind: "single", height: 360, urlKind: "direct", estBytes: 10 }
   ]);
+  // v2.9.71: Ohio priority (piped -> cobalt -> api ->
+  // innertube -> … -> invidious last) + attempt band
+  // (proxy ≤480 before direct ≤480).
   assert.deepEqual(
     ordered.map((c) => `${c.source}:${c.urlKind}`),
-    ["piped:proxy", "piped:direct", "invidious:direct", "invidious:proxy", "innertube:direct", "cobalt:proxy"]
+    ["piped:proxy", "piped:direct", "cobalt:proxy", "innertube:direct", "invidious:proxy", "invidious:direct"]
   );
 });
 
@@ -193,7 +200,7 @@ test("rankSingCandidates: invidious direct beats invidious proxy; piped proxy st
   assert.equal(pip[0].urlKind, "proxy", "piped proxy first (evidence winner)");
 });
 
-test("sing opens prefer evidence rank: invidious opens before cobalt while piped open is in flight", async () => {
+test("sing opens prefer evidence rank: cobalt parallel-open wins while piped open hangs (v2.9.71)", async () => {
   const opened = [];
   const resolvers = [
     {
@@ -237,8 +244,13 @@ test("sing opens prefer evidence rank: invidious opens before cobalt while piped
     disableRound2: true,
     disableInstanceDiscovery: true
   });
-  assert.equal(result.source, "invidious", "invidious (rank 1) opened before cobalt (rank 6)");
-  assert.ok(!opened.some((u) => /cobalt/.test(u)), `cobalt never opened: ${opened}`);
+  // v2.9.71: opens run in parallel and cobalt ranks
+  // above invidious (Ohio evidence) — cobalt's open
+  // starts the moment it settles and wins while the
+  // piped open still hangs; invidious never needs to
+  // open.
+  assert.equal(result.source, "cobalt", "cobalt parallel-open wins while piped hangs");
+  assert.ok(opened.some((u) => /cobalt/.test(u)), `cobalt opened: ${opened}`);
   result.stream.destroy();
 });
 

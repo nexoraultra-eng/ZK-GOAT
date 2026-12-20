@@ -393,9 +393,13 @@ test("tiktok: plain text searches directly; list of 10, number downloads, next p
       return makeResponse({ json: { code: 0, data: { challenge_list: [{ id: "cha1", cha_name: "sasukeuchiha" }] } } });
     }
     if (u.includes("/challenge/posts")) {
+      // v2.9.71: challenge posts ride GET now — cursor
+      // arrives in the query string (POST body kept as
+      // the last-resort fallback path).
       const body = new URLSearchParams(opts.body || "");
-      postCalls.push(body.get("cursor"));
-      if (body.get("cursor") === "cursor-2") {
+      const cursor = new URL(u).searchParams.get("cursor") || body.get("cursor");
+      postCalls.push(cursor);
+      if (cursor === "cursor-2") {
         return makeResponse({ json: { code: 0, data: { videos: page2, cursor: null, hasMore: false } } });
       }
       return makeResponse({ json: { code: 0, data: { videos: page1, cursor: "cursor-2", hasMore: true } } });
@@ -411,7 +415,10 @@ test("tiktok: plain text searches directly; list of 10, number downloads, next p
   );
   const listText = replyText(message);
   assert.match(listText, /TikTok Search: Sasuke Uchiha/);
-  assert.match(listText, /1\. Sasuke edit 1 — Editor 1/);
+  // v2.9.71 spec change: list rows are the cleaned
+  // title only (no author suffix).
+  assert.match(listText, /1\. Sasuke edit 1/);
+  assert.doesNotMatch(listText, /Editor 1/);
   assert.match(listText, /10\. Sasuke edit 10/);
   assert.doesNotMatch(listText, /11\. Sasuke edit 11/);
   assert.match(listText, /next/);
@@ -459,8 +466,10 @@ test("tiktok: search block falls back to search page link", async () => {
     { event: EVENT, args: ["cat"], message: blocked },
     { fetchImpl: async () => makeResponse({ status: 403, text: "Just a moment... Cloudflare" }), sleep: async () => {} }
   );
-  assert.match(replyText(blocked).replace(/║/g, " ").replace(/\s+/g, " "), /blocking\/limiting/);
-  assert.match(replyText(blocked), /tiktok\.com\/search\?q=cat/);
+  // v2.9.71 spec change: one plain error line, no
+  // search-page link fallback.
+  assert.match(replyText(blocked), /TikTok search failed\. Try again in a bit\./);
+  assert.doesNotMatch(replyText(blocked), /https?:\/\//);
 });
 
 // ---------- pinterest ----------

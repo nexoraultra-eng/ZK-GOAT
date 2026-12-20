@@ -669,8 +669,16 @@ const INSTANCE_FAIL_COOLDOWN_MS = 5 * 60 * 1000;
 // budget on hosts that answered recently. v2.9.70:
 // 30 minutes — Ohio round 2 burned budget on refreshed
 // instances that ENOTFOUND'd while proven defaults sat
-// behind them.
+// behind them. v2.9.71: ECONNREFUSED parks the same
+// 30 minutes — Ohio live 2026-12-20, chocolatemoo
+// refused every Ohio connect (dnsMode=cache) while the
+// VM reached it fine; a host refusing this datacenter
+// IP will not start answering inside one command.
 const INSTANCE_DNS_FAIL_COOLDOWN_MS = 30 * 60 * 1000;
+// v2.9.71: a Cobalt 403 means the instance is refusing
+// this host (JWT/bot wall) — park it 10 minutes so the
+// race spends its slots on the instance that answers.
+const COBALT_403_COOLDOWN_MS = 10 * 60 * 1000;
 const instanceHealth = new Map();
 
 function healthKey(source, base) {
@@ -756,7 +764,14 @@ function recordInstanceResult(source, base, ok, ms, deps = {}, err = null) {
   } else {
     const okEwma = Number.isFinite(prev.okEwma) ? prev.okEwma * 0.7 : 0;
     const errorCode = networkErrorCode(err || deps.err);
-    const cooldownMs = errorCode === "ENOTFOUND" ? INSTANCE_DNS_FAIL_COOLDOWN_MS : INSTANCE_FAIL_COOLDOWN_MS;
+    // v2.9.71: ENOTFOUND and ECONNREFUSED both park 30
+    // minutes (host unreachable/refusing from this
+    // egress); a Cobalt HTTP 403 parks 10 minutes.
+    const cooldownMs = errorCode === "ENOTFOUND" || errorCode === "ECONNREFUSED"
+      ? INSTANCE_DNS_FAIL_COOLDOWN_MS
+      : (source === "cobalt" && errorStatus(err || deps.err) === 403
+        ? COBALT_403_COOLDOWN_MS
+        : INSTANCE_FAIL_COOLDOWN_MS);
     health.set(key, {
       ...prev,
       okEwma,
@@ -800,7 +815,20 @@ async function withFreshSocketRetry(attempt, opts = {}) {
   } catch (err) {
     const aborted = opts.signal?.aborted || /abort/i.test(String(err?.name || ""));
     if (opts.disableFreshSocketRetry || aborted || !isConnectRetryableError(err)) throw err;
-    await sleepMs(opts.freshSocketRetryDelayMs ?? FRESH_SOCKET_RETRY_DELAY_MS, opts.signal);
+    // v2.9.71: a shared resolver deadline (opts.deadlineAt)
+    // bounds the retry too — the pause shrinks to the
+    // remaining budget and no retry starts with <250ms
+    // left, so a retry can never push a resolver past
+    // its per-resolver cap.
+    const delayMs = opts.freshSocketRetryDelayMs ?? FRESH_SOCKET_RETRY_DELAY_MS;
+    if (opts.deadlineAt) {
+      const remainingMs = opts.deadlineAt - Date.now();
+      if (remainingMs < 250) throw err;
+      await sleepMs(Math.min(delayMs, Math.max(0, remainingMs - 250)), opts.signal);
+      if (opts.deadlineAt - Date.now() < 250) throw err;
+    } else {
+      await sleepMs(delayMs, opts.signal);
+    }
     if (opts.signal?.aborted) throw err;
     try {
       return await attempt(true);
@@ -872,7 +900,20 @@ async function httpGetJson(url, timeoutMs = 3000, opts = {}) {
 // failures only); POSTs (Cobalt resolve) never retry here.
 async function fetchJson(url, opts = {}) {
   const { method = "GET" } = opts;
-  const attempt = (fresh) => fetchJsonOnce(url, { ...opts, freshSocket: fresh });
+  // v2.9.71: one shared deadline per resolver — when
+  // opts.deadlineAt is set, every attempt (POST, tunnel
+  // verify, fresh-socket retry) draws from the SAME
+  // remaining budget instead of re-arming a fresh
+  // timeoutMs (Ohio cobalt POST+verify+retry stacked
+  // to 20s against a 3s per-resolver cap).
+  const attempt = (fresh) => {
+    if (opts.deadlineAt) {
+      const remainingMs = opts.deadlineAt - Date.now();
+      if (remainingMs <= 0) return Promise.reject(timeoutError("Request"));
+      return fetchJsonOnce(url, { ...opts, freshSocket: fresh, timeoutMs: Math.min(opts.timeoutMs ?? 3000, remainingMs) });
+    }
+    return fetchJsonOnce(url, { ...opts, freshSocket: fresh });
+  };
   if (String(method).toUpperCase() !== "GET") return attempt(false);
   return withFreshSocketRetry(attempt, opts);
 }
@@ -1143,14 +1184,31 @@ function parseInnertubeSearchItems(data, limit = 6) {
     const thumb = Array.isArray(thumbs) && thumbs.length ? thumbs[thumbs.length - 1]?.url : null;
     push(id, title, time, channel, thumb);
   };
-  const list = Array.isArray(data) ? data : (Array.isArray(data?.results) ? data.results : null);
+  // v2.9.71: the parser never throws — youtubei.js
+  // parsed objects can carry throwing getters/casts
+  // (Ohio live: "Cannot cast SearchMobileHeader to one
+  // of SearchHeader"), so every item read is guarded
+  // and a bad node is skipped, never fatal.
+  const safeFromVideo = (v) => {
+    try { fromVideo(v); } catch (_) { /* skip unreadable node */ }
+  };
+  let list = null;
+  try {
+    list = Array.isArray(data) ? data : (Array.isArray(data?.results) ? data.results : null);
+  } catch (_) {
+    list = null;
+  }
   if (list) {
     for (const item of list) {
-      if (item?.videoRenderer) fromVideo(item.videoRenderer);
-      else fromVideo(item);
+      try {
+        if (item?.videoRenderer) safeFromVideo(item.videoRenderer);
+        else safeFromVideo(item);
+      } catch (_) { /* skip unreadable item */ }
       if (results.length >= limit) break;
     }
-    return results;
+    if (results.length) return results;
+    // An empty parsed list can mean the cast dropped
+    // the real nodes — fall through to the raw walk.
   }
   // Raw youtubei JSON: walk for videoRenderer nodes (the
   // scrape parser's shape).
@@ -1158,28 +1216,86 @@ function parseInnertubeSearchItems(data, limit = 6) {
     if (!node || results.length >= limit) return;
     if (Array.isArray(node)) return node.forEach(walk);
     if (typeof node !== "object") return;
-    if (node.videoRenderer?.videoId) {
-      fromVideo(node.videoRenderer);
-      return;
-    }
-    Object.values(node).forEach(walk);
+    try {
+      if (node.videoRenderer?.videoId) {
+        safeFromVideo(node.videoRenderer);
+        return;
+      }
+    } catch (_) { /* unreadable node: keep walking */ }
+    let values = [];
+    try { values = Object.values(node); } catch (_) { return; }
+    values.forEach(walk);
   };
-  walk(data);
+  try { walk(data); } catch (_) { /* parser must never throw */ }
   return results;
+}
+
+// v2.9.71: raw youtubei search fallback. youtubei.js's
+// parsed Search can throw a cast error on node shapes
+// it does not know (SearchMobileHeader); the raw
+// /search response still carries plain videoRenderer
+// JSON, which the tolerant parser above walks.
+async function rawInnertubeSearch(client, keyword, deps = {}) {
+  const timeoutMs = deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS;
+  if (client?.actions?.execute) {
+    const response = await withTimeout(
+      client.actions.execute("/search", {
+        query: keyword,
+        client: deps.innertubeSearchClientType || "VISIONOS"
+      }),
+      timeoutMs,
+      "Innertube raw search",
+      deps.signal
+    );
+    return response?.data ?? response;
+  }
+  const getJson = deps.fetchJson || fetchJson;
+  const apiKey = client?.session?.api_key || client?.session?.key || deps.innertubeApiKey || "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+  return getJson(`https://www.youtube.com/youtubei/v1/search?key=${encodeURIComponent(apiKey)}`, {
+    method: "POST",
+    body: {
+      context: {
+        client: {
+          clientName: deps.innertubeSearchClientType || "VISIONOS",
+          clientVersion: "0.1",
+          hl: "en",
+          gl: "US"
+        }
+      },
+      query: keyword
+    },
+    timeoutMs,
+    deadlineAt: deps.resolverDeadlineAt,
+    signal: deps.signal
+  });
 }
 
 async function searchViaInnertube(keyword, limit, deps = {}) {
   const timeoutMs = deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS;
   const client = await getInnertubeClient(deps.innertubeSearchClientType || "VISIONOS", deps);
-  const search = await withTimeout(
-    client.search(keyword, { type: "video" }),
-    timeoutMs,
-    "Innertube search",
-    deps.signal
-  );
-  const results = parseInnertubeSearchItems(search, limit);
-  if (!results.length) throw new Error("No suitable format found");
-  return results;
+  let searchErr = null;
+  try {
+    const search = await withTimeout(
+      client.search(keyword, { type: "video" }),
+      timeoutMs,
+      "Innertube search",
+      deps.signal
+    );
+    const results = parseInnertubeSearchItems(search, limit);
+    if (results.length) return results;
+    searchErr = new Error("No suitable format found");
+  } catch (err) {
+    searchErr = err;
+  }
+  // v2.9.71: cast/parse failures (SearchMobileHeader)
+  // fall back to the raw response walk instead of
+  // failing the source.
+  try {
+    const raw = await rawInnertubeSearch(client, keyword, deps);
+    const results = parseInnertubeSearchItems(raw, limit);
+    if (results.length) return results;
+  } catch (_) { /* keep the original search error */ }
+  throw searchErr || new Error("No suitable format found");
 }
 
 async function searchViaInvidious(keyword, limit, deps = {}) {
@@ -2422,8 +2538,11 @@ function withTimeout(promise, ms, label, signal) {
 async function withAbortTimeout(fn, ms, label, parentSignal) {
   const controller = new AbortController();
   const link = linkAbort(controller, parentSignal);
+  // v2.9.71: the deadline timer stays ref'd — an unref'd
+  // timer can lose to a quiet event loop and let a
+  // resolver outlive its per-resolver cap (Ohio cobalt
+  // logged ms=20102 against a 3000ms cap).
   const timer = ms && ms > 0 ? setTimeout(() => controller.abort(), ms) : null;
-  if (timer && timer.unref) timer.unref();
   try {
     return await withTimeout(Promise.resolve().then(() => fn(controller.signal)), ms, label, controller.signal);
   } finally {
@@ -3714,7 +3833,13 @@ const STALL_MIN_RATIO = 0.10;
 // Piped cmf proxy downloaded fast and full; Invidious
 // direct googlevideo works slower; Cobalt's tunnel
 // returned 0 bytes — cobalt is last resort now.
-const RESOLVER_PRIORITY = { piped: 0, invidious: 1, innertube: 2, ytdl: 3, api: 4, ytdlp: 5, cobalt: 6 };
+// v2.9.71 (Ohio live 2026-12-20 10:59-11:02): Invidious
+// is unreachable from Ohio (chocolatemoo ECONNREFUSED,
+// darkness timeouts) while cmf, Cobalt tunnels and the
+// MP4 API all answered — Invidious ranks below
+// cmf/cobalt/api now; it stays in the race for hosts
+// where it answers.
+const RESOLVER_PRIORITY = { piped: 0, cobalt: 1, api: 2, innertube: 3, ytdl: 4, ytdlp: 5, invidious: 6 };
 const FAST_RESOLVE_DEADLINE_MS = RESOLVE_BUDGET_MS;
 const FAST_RESOLVE_HARD_DEADLINE_MS = RESOLVE_BUDGET_MS;
 const FAST_SIZE_TARGET_BYTES = 12 * 1024 * 1024;
@@ -4180,13 +4305,30 @@ function fastCandidate(base) {
 // → … → cobalt last), then the per-source kind preference
 // (piped proxy first, invidious direct first), then 360p
 // before 480p, then estimated size.
+// v2.9.71 (Ohio live): a 720p proxy answered 403 while
+// lower/direct candidates sat unattempted behind it.
+// Attempt band is now kind×height: proxy ≤480p first,
+// then direct ≤480p, then unknown-height, then proxy
+// >480p, then direct >480p — a proxy 403 falls through
+// to a reachable lower/direct candidate in the same
+// round instead of burning attempts on 720p proxies.
+function fastAttemptBand(candidate) {
+  const kind = candidate?.urlKind || urlKindOf(candidate?.probeUrl || candidate?.url || candidate?.videoUrl || "", candidate?.source);
+  const height = Number(candidate?.height) || 0;
+  if (height > 0 && height <= 480) return kind === "proxy" ? 0 : 1;
+  if (height > 480) return kind === "proxy" ? 3 : 4;
+  return 2;
+}
+
 function orderFastCandidates(candidates) {
-  const band = (c) => (c.height > 0 && c.height <= 360 ? 0 : c.height === 480 ? 1 : c.height > 480 ? 3 : 2);
   const priorityOf = (c) => RESOLVER_PRIORITY[c.source] ?? 9;
   return [...candidates].sort((a, b) =>
     priorityOf(a) - priorityOf(b) ||
+    fastAttemptBand(a) - fastAttemptBand(b) ||
     kindRankOf(a) - kindRankOf(b) ||
-    band(a) - band(b) ||
+    // Within a band the smaller height downloads first
+    // (360p before 480p), then the smaller estimate.
+    (a.height || 9999) - (b.height || 9999) ||
     (a.estBytes || Infinity) - (b.estBytes || Infinity));
 }
 
@@ -4512,22 +4654,31 @@ async function verifyCobaltTunnel(url, deps = {}) {
 // a probe-able single candidate at the requested quality.
 async function cobaltResolveTunnel(base, videoId, quality, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
+  // v2.9.71: POST + tunnel verify share ONE deadline —
+  // the verify used to re-arm a fresh 4s cap on top of
+  // the POST's clock, so a slow POST plus a silent
+  // tunnel stacked past the per-resolver cap.
+  const deadlineAt = deps.resolverDeadlineAt
+    ?? (Date.now() + (deps.cobaltResolveTimeoutMs ?? COBALT_RESOLVE_MS.video));
   const data = await getJson(`${base}/`, {
     method: "POST",
     body: cobaltPayload(videoId, "video", quality),
     headers: { "Content-Type": "application/json" },
     timeoutMs: deps.cobaltResolveTimeoutMs ?? COBALT_RESOLVE_MS.video,
+    deadlineAt,
     signal: deps.signal
   });
   let url = data?.url || null;
   if (!url && Array.isArray(data?.picker)) url = data.picker.find((p) => p?.url)?.url || null;
   if (!url) throw new Error(data?.error?.code || "API did not return a download link");
   if (cobaltVerifyEnabled(deps)) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) throw timeoutError("Cobalt resolve");
     await verifyCobaltTunnel(url, {
       ...deps,
       cobaltTunnelVerifyMs: Math.min(
         deps.cobaltTunnelVerifyMs ?? COBALT_TUNNEL_VERIFY_MS,
-        deps.cobaltResolveTimeoutMs ?? COBALT_TUNNEL_VERIFY_MS
+        remainingMs
       )
     });
   }
@@ -4588,6 +4739,9 @@ async function resolveFastCandidates(videoId, deps = {}) {
           : (rdeps.resolveTimeoutMs ?? perResolverMs);
         const data = await getJson(pathFor(base), {
           timeoutMs: instanceTimeoutMs,
+          // v2.9.71: instance retries share the resolver
+          // deadline instead of re-arming per attempt.
+          deadlineAt: rdeps.resolverDeadlineAt,
           signal: signal || rdeps.signal
         });
         const candidates = buildCandidates(data, base);
@@ -4631,7 +4785,10 @@ async function resolveFastCandidates(videoId, deps = {}) {
           try {
             const { url, title } = await cobaltResolveTunnel(base, videoId, quality, {
               ...rdeps,
-              cobaltResolveTimeoutMs: Math.min(rdeps.cobaltResolveTimeoutMs ?? perResolverMs, remaining)
+              cobaltResolveTimeoutMs: Math.min(rdeps.cobaltResolveTimeoutMs ?? perResolverMs, remaining),
+              // v2.9.71: every instance + verify shares the
+              // resolver's one deadline.
+              resolverDeadlineAt: startedAt + perResolverMs
             });
             recordInstanceResult("cobalt", base, true, Date.now() - startedAt, rdeps);
             collected.push(fastCandidate({
@@ -4824,7 +4981,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
       const timeoutMs = resolver.id === "ytdlp"
         ? Math.min(ytdlpTimeoutMs, perResolverMs, remainingBudget(resolveStartedAt, budgetMs))
         : perResolverMs;
-      withAbortTimeout((signal) => resolver.run({ ...deps, signal }), timeoutMs, `${resolver.id} resolve`, budgetController.signal)
+      withAbortTimeout((signal) => resolver.run({ ...deps, signal, resolverDeadlineAt: startedAt + timeoutMs }), timeoutMs, `${resolver.id} resolve`, budgetController.signal)
         .then((candidates) => {
           results[i] = { ok: true, candidates };
           if (finished) return;
@@ -5018,12 +5175,17 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
     return await downloadFastCandidateInner(candidate, videoId, dest, deps, ctx);
   } catch (err) {
     const status = errorStatus(err);
-    const direct = status === 400 && candidate.urlKind === "proxy" && !ctx._directRetried
+    // v2.9.71: a proxy 403 (Ohio live: 720p pipedproxy
+    // attempts 1-3 all 403) retries the direct URL in
+    // the same attempt, exactly like the HTTP 400 shape
+    // — the direct googlevideo URL is a different
+    // surface and often serves where the proxy refuses.
+    const direct = (status === 400 || status === 403) && candidate.urlKind === "proxy" && !ctx._directRetried
       ? fastDirectVariant(candidate)
       : null;
     if (!direct) throw err;
     const log = ctx.log || deps.log || ((line) => console.log(line));
-    log(`[ZK FastVideo] proxy HTTP 400 source=${candidate.source} kind=${candidate.kind} height=${candidate.height || "?"} retrying direct`);
+    log(`[ZK FastVideo] proxy HTTP ${status} source=${candidate.source} kind=${candidate.kind} height=${candidate.height || "?"} retrying direct`);
     return downloadFastCandidateInner(direct, videoId, dest, deps, { ...ctx, _directRetried: true });
   }
 }
@@ -5306,15 +5468,33 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       reason: c.probe?.ok ? null : shortReason(c.probe?.error)
     }));
 
-  // Probe the first two candidates in parallel (2s cap):
+  // Probe the first candidates in parallel (2s cap):
   // enough to rank the likely winners without delaying the
-  // download behind a long probe phase.
-  await Promise.all(candidates.slice(0, 2).map((c) => runProbe(c)));
+  // download behind a long probe phase. v2.9.71: probe
+  // up to 3 concurrently (the attempt cap) so one
+  // candidate's probe timeout never serialize-rejects a
+  // source while its siblings sit unopened (Ohio: piped
+  // pair probe timeout, then serial 403 attempts).
+  await Promise.all(candidates.slice(0, deps.fastProbeParallel ?? 3).map((c) => runProbe(c)));
 
   const ranked = rankFastCandidates(candidates.filter((c) => probedIds.has(c.id)), deps.rankOpts || {});
   const probeBypass = !ranked.length;
   const rankedIds = new Set(ranked.map((c) => c.id));
   const attempts = [...ranked, ...candidates.filter((c) => !rankedIds.has(c.id))].slice(0, FAST_MAX_ATTEMPTS);
+  // v2.9.71: a candidate whose PROBE met a proxy 403
+  // swaps to its direct variant before the attempt —
+  // the proxy surface already refused; the direct URL
+  // is a different surface.
+  for (let ai = 0; ai < attempts.length; ai++) {
+    const c = attempts[ai];
+    if (c.urlKind === "proxy" && errorStatus(c.probe?.error) === 403) {
+      const direct = fastDirectVariant(c);
+      if (direct) {
+        log(`[ZK FastVideo] probe proxy HTTP 403 source=${c.source} kind=${c.kind} height=${c.height || "?"} attempting direct`);
+        attempts[ai] = direct;
+      }
+    }
+  }
   if (probeBypass) {
     log(`[ZK FastVideo] probe gate bypass: probes failed; attempting ${attempts.length} downloads by resolver priority (probe failure never blocks download)`);
   }
@@ -5384,6 +5564,19 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       const switching = (err.code === "ZK_COLLAPSE" || err.code === "ZK_STALL") && i < attempts.length - 1;
       log(`[ZK FastVideo] attempt ${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} failed: ${shortReason(err)}${switching ? " (switching candidate)" : ""}`);
       attemptFailures.push({ source: candidate.source, label: candidate.label || candidate.source, reason: shortReason(err) });
+      // v2.9.71: a proxy 403 re-orders the remaining
+      // attempts by attempt band (proxy ≤480, direct
+      // ≤480, proxy 720, direct 720) so the next try is
+      // a reachable lower/direct candidate, not another
+      // 720p proxy (Ohio attempts 1-3 all 403'd).
+      if (errorStatus(err) === 403 && candidate.urlKind === "proxy" && i < attempts.length - 1) {
+        const rest = attempts.splice(i + 1).sort((a, b) =>
+          fastAttemptBand(a) - fastAttemptBand(b) ||
+          (RESOLVER_PRIORITY[a.source] ?? 9) - (RESOLVER_PRIORITY[b.source] ?? 9) ||
+          (a.estBytes || Infinity) - (b.estBytes || Infinity));
+        attempts.push(...rest);
+        log(`[ZK FastVideo] proxy 403 — remaining attempts re-ordered next=${attempts[i + 1].source}/${attempts[i + 1].urlKind || "?"}/${attempts[i + 1].height || "?"}`);
+      }
     }
   }
   const err = lastErr || new Error("Fast video download failed");
@@ -6203,6 +6396,9 @@ async function resolveSingViaPiped(videoId, deps = {}) {
       timeoutMs: deps.singRound === 2
         ? (deps.round2PipedTimeoutMs ?? 4000)
         : (deps.singResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS),
+      // v2.9.71: shared resolver deadline — retries draw
+      // from the same remaining budget.
+      deadlineAt: deps.resolverDeadlineAt,
       signal: signal || deps.signal
     });
     const candidates = (Array.isArray(data?.audioStreams) ? data.audioStreams : [])
@@ -6233,7 +6429,7 @@ async function resolveSingViaInvidious(videoId, deps = {}) {
   return raceInstances("invidious", instances, async (base, signal) => {
     const data = await getJson(
       `${base}/api/v1/videos/${videoId}?fields=title,lengthSeconds,adaptiveFormats,formatStreams`,
-      { timeoutMs: deps.singResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, signal: signal || deps.signal }
+      { timeoutMs: deps.singResolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deadlineAt: deps.resolverDeadlineAt, signal: signal || deps.signal }
     );
     const candidates = (Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [])
       .filter((f) => f?.url && /^audio\//i.test(f.type || ""))
@@ -6299,7 +6495,11 @@ function singCandidatesFromInnertube(resolved) {
 }
 
 async function resolveSingViaInnertube(videoId, deps = {}) {
-  const timeoutMs = deps.singInnertubeTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS;
+  // v2.9.71: the client walk draws from the shared
+  // resolver deadline when one is set.
+  const timeoutMs = deps.resolverDeadlineAt
+    ? Math.max(1, Math.min(deps.singInnertubeTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deps.resolverDeadlineAt - Date.now()))
+    : (deps.singInnertubeTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS);
   if (deps.innertubeResolve) {
     const resolved = await withTimeout(deps.innertubeResolve(videoId, "audio"), timeoutMs, "Innertube resolve", deps.signal);
     const candidates = singCandidatesFromInnertube(resolved);
@@ -6334,7 +6534,13 @@ async function resolveSingViaInnertube(videoId, deps = {}) {
 async function resolveSingViaCobalt(videoId, deps = {}) {
   const getJson = deps.fetchJson || fetchJson;
   const instances = orderInstances("cobalt", instancePool("cobalt", deps), deps);
-  const cobaltBudgetMs = deps.singCobaltTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS;
+  // v2.9.71: ONE deadline for every instance POST +
+  // tunnel verify + retry (Ohio: cobalt logged
+  // ms=20102/27798 against 3000/8000 caps because each
+  // step re-armed its own clock).
+  const cobaltDeadlineAt = deps.resolverDeadlineAt
+    ?? (Date.now() + (deps.singCobaltTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS));
+  const cobaltBudgetMs = Math.max(1, cobaltDeadlineAt - Date.now());
   const cobaltStartedAt = Date.now();
   // v2.9.62: round 2 collects tunnel candidates from up to
   // 3 instances — live SG, the single cobalt tunnel's open
@@ -6359,6 +6565,7 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
         },
         headers: { "Content-Type": "application/json" },
         timeoutMs: Math.min(cobaltBudgetMs, remainingBudget(cobaltStartedAt, cobaltBudgetMs)),
+        deadlineAt: cobaltDeadlineAt,
         signal: deps.signal
       });
       let url = data?.url || null;
@@ -6368,11 +6575,15 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
       // it counts as a candidate (empty tunnel = fall
       // through to the next instance).
       if (cobaltVerifyEnabled(deps)) {
+        // v2.9.71: verify draws from the same deadline —
+        // no fresh 4s on top of a slow POST.
+        const verifyRemainingMs = cobaltDeadlineAt - Date.now();
+        if (verifyRemainingMs <= 0) throw timeoutError("Cobalt resolve");
         await verifyCobaltTunnel(url, {
           ...deps,
           cobaltTunnelVerifyMs: Math.min(
             deps.cobaltTunnelVerifyMs ?? COBALT_TUNNEL_VERIFY_MS,
-            Math.max(1, remainingBudget(cobaltStartedAt, cobaltBudgetMs))
+            verifyRemainingMs
           )
         });
       }
@@ -6392,7 +6603,11 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
 
 async function resolveSingViaApi(videoId, deps = {}) {
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: deps.singApiTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, signal: deps.signal }));
+  // v2.9.71: shared resolver deadline bounds the API call.
+  const apiTimeoutMs = deps.resolverDeadlineAt
+    ? Math.max(1, Math.min(deps.singApiTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deps.resolverDeadlineAt - Date.now()))
+    : (deps.singApiTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS);
+  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: apiTimeoutMs, signal: deps.signal }));
   const apiResult = await resolveApi(videoUrl, "audio");
   if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
   return {
@@ -6426,7 +6641,9 @@ async function resolveSingViaYtDlp(videoId, deps = {}) {
   // 10s yt-dlp resolve allowance.
   const dumpTotalMs = Math.min(
     deps.round2YtDlpResolveTimeoutMs ?? ROUND2_YTDLP_RESOLVE_TIMEOUT_MS,
-    deps.singYtDlpCapMs ?? Infinity
+    deps.singYtDlpCapMs ?? Infinity,
+    // v2.9.71: shared resolver deadline.
+    deps.resolverDeadlineAt ? Math.max(1, deps.resolverDeadlineAt - Date.now()) : Infinity
   );
   const dump = await ytDlpDumpWithClients(
     videoId,
@@ -6628,161 +6845,154 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       : deps.singInnertubeTimeoutMs
   };
   const startedAt = Date.now();
+  const roundDeadlineAt = startedAt + deadlineMs;
   const controller = new AbortController();
   const link = linkAbort(controller, deps.signal);
   const failures = opts.failuresRef || [];
-  const pending = new Map();
-  const resolverStartedAt = new Map();
-  resolvers.forEach((resolver, i) => {
-    resolverStartedAt.set(i, Date.now());
-    pending.set(i, withAbortTimeout(
-      (signal) => resolver.run(videoId, { ...deps, signal }),
-      perResolverMs,
-      `${resolver.id} resolve`,
-      controller.signal
-    ).then((value) => ({ i, ok: true, value }), (err) => ({ i, ok: false, err })));
-  });
-
-  // v2.9.65: opens are a ROUND-level budget, not per
-  // resolver. Live round 2 (18:38 +06): invidious settled
-  // with 9 candidates and its opens consumed the round —
-  // resolveMs=34099 against a 12000 budget, legacy left
-  // with budgetMs=0. Now: at most SING_MAX_OPENS_PER_ROUND
-  // opens per round, round-robin across settled resolvers
-  // (best candidate of each first), every open capped at
-  // min(4s, remaining round budget), and the whole round
-  // additionally wrapped in an outer rejecting race by
-  // resolveSingAudio. A proxy open rejected with HTTP 400
-  // retries the candidate's direct URL once inside the
-  // same open slot.
   const maxOpens = deps.singMaxOpensPerRound ?? SING_MAX_OPENS_PER_ROUND;
-  let opensUsed = 0;
-  const openQueue = [];
-  const doOpen = (candidate, capMs, extraDeps = {}) => withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
-    ...deps,
-    ...extraDeps,
-    signal,
-    singOpenBudgetMs: capMs,
-    singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, capMs),
-    singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, capMs)
-  }), capMs, "Sing stream open", deps.signal), capMs, "Sing stream open");
-  // v2.9.67: a stalled proxied open (timeout / fetch
-  // failure, not an HTTP answer, not empty/invalid media)
-  // earns ONE fresh-connection retry inside the same open
-  // slot; a dead/empty tunnel never revives, so those
-  // break immediately.
-  const isStallishOpenError = (err) => {
-    if (errorStatus(err)) return false;
-    const msg = String(err?.message || err || "");
-    if (/empty|invalid media|too large/i.test(msg)) return false;
-    return /stall|timed?\s*out|timeout|abort|fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg);
-  };
-  const tryOpenCandidate = async (entry) => {
-    const { resolver, value, durationSeconds } = entry;
-    const candidate = entry.ranked[entry.idx];
-    const openAttempts = candidate.urlKind === "proxy" ? 2 : 1;
-    for (let attempt = 1; attempt <= openAttempts; attempt++) {
-      const remainingMs = remainingBudget(startedAt, deadlineMs);
-      if (remainingMs <= 0) return null;
-      const capMs = Math.min(deps.singOpenCapMs ?? SING_OPEN_CAP_MS, remainingMs);
-      try {
-        let effective = candidate;
-        let opened;
+
+  // v2.9.71: event-driven round with a hard budget
+  // timer (mirrors the video round that settles at
+  // budget+500). Ohio live: cobalt logged ms=20102
+  // against a 3000ms cap and the round logged
+  // resolveMs=20103/27798 against 6000/12000 budgets —
+  // the old loop only processed settles between serial
+  // opens, so a resolver that settled at its cap was
+  // logged (and its candidates opened) only after the
+  // opens ahead of it drained. Now: every resolver
+  // settles in its own handler at its real settle time,
+  // each resolver shares ONE deadline
+  // (min(perResolverMs, round remaining)) that aborts
+  // its in-flight HTTP, opens run in parallel (up to
+  // maxOpens) the moment a resolver settles — piped's
+  // best candidate opens immediately instead of waiting
+  // for the round — and a ref'd budget timer finishes
+  // the round at deadlineMs with pending resolvers
+  // aborted, never awaited.
+  return await new Promise((resolveRound) => {
+    const pending = new Set();
+    const openQueue = [];
+    let opensUsed = 0;
+    let activeOpens = 0;
+    let finished = false;
+
+    const budgetTimer = setTimeout(() => {
+      if (finished) return;
+      slog(`resolve deadline round=${round} pending=${[...pending].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
+      finish(null);
+    }, deadlineMs);
+
+    function finish(won) {
+      if (finished) {
+        // A parallel open that completed after the win:
+        // its stream/tee must not leak.
+        if (won?.stream) {
+          try { won.stream.destroy(); } catch (_) {}
+          if (won.tee?.path) fs.remove(won.tee.path).catch(() => {});
+        }
+        return;
+      }
+      finished = true;
+      clearTimeout(budgetTimer);
+      slog(`resolve budget round=${round} resolveBudgetMs=${deadlineMs} perResolverMs=${perResolverMs} abortedResolvers=${pending.size} resolveMs=${Date.now() - startedAt}`);
+      controller.abort(new Error("Sing resolve settled"));
+      link.unlink();
+      if (won) return resolveRound(won);
+      const err = aggregateSourceError(
+        failures.length ? failures : [{ source: "sing", label: "Song sources", reason: "network timeout" }],
+        "All sing resolve sources failed"
+      );
+      err.singFailures = failures;
+      resolveRound(err);
+    }
+
+    const maybeFinish = () => {
+      if (finished) return;
+      if (pending.size === 0 && activeOpens === 0 && (openQueue.length === 0 || opensUsed >= maxOpens)) {
+        finish(null);
+      }
+    };
+
+    const doOpen = (candidate, capMs, extraDeps = {}) => withHardCap(withAbortTimeout((signal) => openSingStream(candidate, {
+      ...deps,
+      ...extraDeps,
+      signal,
+      singOpenBudgetMs: capMs,
+      singHeaderTimeoutMs: Math.min(deps.singHeaderTimeoutMs ?? SING_HEADER_TIMEOUT_MS, capMs),
+      singFirstByteTimeoutMs: Math.min(deps.singFirstByteTimeoutMs ?? SING_FIRST_BYTE_TIMEOUT_MS, capMs)
+    }), capMs, "Sing stream open", controller.signal), capMs, "Sing stream open");
+    // v2.9.67: a stalled proxied open (timeout / fetch
+    // failure, not an HTTP answer, not empty/invalid media)
+    // earns ONE fresh-connection retry inside the same open
+    // slot; a dead/empty tunnel never revives, so those
+    // break immediately.
+    const isStallishOpenError = (err) => {
+      if (errorStatus(err)) return false;
+      const msg = String(err?.message || err || "");
+      if (/empty|invalid media|too large/i.test(msg)) return false;
+      return /stall|timed?\s*out|timeout|abort|fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg);
+    };
+
+    const tryOpenCandidate = async (entry) => {
+      const { resolver, value, durationSeconds } = entry;
+      const candidate = entry.ranked[entry.idx];
+      const openAttempts = candidate.urlKind === "proxy" ? 2 : 1;
+      for (let attempt = 1; attempt <= openAttempts; attempt++) {
+        if (finished) return null;
+        const remainingMs = remainingBudget(startedAt, deadlineMs);
+        if (remainingMs <= 0) return null;
+        const capMs = Math.min(deps.singOpenCapMs ?? SING_OPEN_CAP_MS, remainingMs);
         try {
-          opened = await doOpen(candidate, capMs, attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {});
-        } catch (openErr) {
-          const status = errorStatus(openErr);
-          if (status !== 400 || !candidate.directUrl || candidate.directUrl === candidate.url) throw openErr;
-          slog(`resolve proxy HTTP 400 source=${resolver.id} retrying direct`);
-          const retryRemainingMs = remainingBudget(startedAt, deadlineMs);
-          if (retryRemainingMs <= 0) throw openErr;
-          effective = { ...candidate, url: candidate.directUrl, urlKind: "direct" };
-          opened = await doOpen(effective, Math.min(capMs, retryRemainingMs));
-        }
-        const resolveMs = Date.now() - startedAt;
-        slog(`resolve round=${round} winner=${resolver.id} kind=${effective.urlKind} bitrateKbps=${effective.bitrateKbps || "?"} estMB=${effective.estBytes ? (effective.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size} opensUsed=${opensUsed}`);
-        return {
-          source: resolver.id,
-          label: resolver.label,
-          title: value.title || null,
-          durationSeconds,
-          candidate: effective,
-          stream: opened.stream,
-          tee: opened.tee,
-          streamStartedAt: opened.streamStartedAt,
-          resolveMs,
-          streamMs: opened.streamMs,
-          failures
-        };
-      } catch (err) {
-        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
-        slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)} ${failSuffix(err, hostOfUrl(candidate.url))}`);
-        if (!isStallishOpenError(err)) break;
-      }
-    }
-    return null;
-  };
-
-  // One settled resolver -> failures entry or open-queue
-  // entry. Extracted so the loop can drain every resolver
-  // that settled during a long open before picking the
-  // next open (v2.9.67 evidence-rank pick needs the full
-  // settled set, not just the first processed).
-  const processSettled = (settled) => {
-    pending.delete(settled.i);
-    const resolver = resolvers[settled.i];
-    const resolverMs = Date.now() - (resolverStartedAt.get(settled.i) || startedAt);
-    if (!settled.ok) {
-      // v2.9.61: per-resolver outcome at info level — a
-      // failed round 1 now says exactly which sources
-      // failed and why, instead of one aggregate line.
-      slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)} ${failSuffix(settled.err, resolverDnsHost(resolver.id, deps))}`);
-      failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
-      return;
-    }
-    const value = settled.value || {};
-    slog(`resolver round=${round} ${resolver.id} ok candidates=${Array.isArray(value.candidates) ? value.candidates.length : 0} ms=${resolverMs}`);
-    const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
-    const ranked = rankSingCandidates(value.candidates, durationSeconds, resolver.id)
-      .slice(0, deps.singMaxOpenCandidates ?? 3);
-    if (!ranked.length) {
-      failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
-      return;
-    }
-    openQueue.push({ resolver, value, durationSeconds, ranked, idx: 0 });
-  };
-
-  try {
-    while (pending.size || openQueue.length) {
-      // v2.9.69: hard settle — the round deadline is
-      // checked at the top of every pass, not only in
-      // the pending-wait branch, so resolveMs can never
-      // stretch past budget+500ms (Ohio round 2 logged
-      // resolveMs=36403 against a 12000 budget while a
-      // 30.3s event-loop block starved the timers).
-      if (Date.now() - startedAt >= deadlineMs) {
-        slog(`resolve deadline round=${round} pending=${[...pending.keys()].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
-        break;
-      }
-      // v2.9.67: drain resolvers that settled while the
-      // previous open was in flight, so the evidence-rank
-      // pick below sees every settled candidate.
-      for (const [i, p] of [...pending]) {
-        const s = await Promise.race([p, Promise.resolve(null)]);
-        if (s) {
-          processSettled(s);
-          // v2.9.69: yield between settled resolvers so
-          // CPU-heavy resolver work cannot starve the
-          // round clocks.
-          await yieldLoop();
+          let effective = candidate;
+          let opened;
+          try {
+            opened = await doOpen(candidate, capMs, attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {});
+          } catch (openErr) {
+            const status = errorStatus(openErr);
+            // v2.9.71: proxy 403 retries the direct URL
+            // in the same slot, like the HTTP 400 shape.
+            if ((status !== 400 && status !== 403) || !candidate.directUrl || candidate.directUrl === candidate.url) throw openErr;
+            slog(`resolve proxy HTTP ${status} source=${resolver.id} retrying direct`);
+            const retryRemainingMs = remainingBudget(startedAt, deadlineMs);
+            if (retryRemainingMs <= 0) throw openErr;
+            effective = { ...candidate, url: candidate.directUrl, urlKind: "direct" };
+            opened = await doOpen(effective, Math.min(capMs, retryRemainingMs));
+          }
+          const resolveMs = Date.now() - startedAt;
+          slog(`resolve round=${round} winner=${resolver.id} kind=${effective.urlKind} bitrateKbps=${effective.bitrateKbps || "?"} estMB=${effective.estBytes ? (effective.estBytes / 1048576).toFixed(1) : "?"} durationSec=${durationSeconds || "?"} resolveMs=${resolveMs} streamMs=${opened.streamMs} resolveBudgetMs=${deadlineMs} abortedResolvers=${pending.size} opensUsed=${opensUsed}`);
+          return {
+            source: resolver.id,
+            label: resolver.label,
+            title: value.title || null,
+            durationSeconds,
+            candidate: effective,
+            stream: opened.stream,
+            tee: opened.tee,
+            streamStartedAt: opened.streamStartedAt,
+            resolveMs,
+            streamMs: opened.streamMs,
+            failures
+          };
+        } catch (err) {
+          if (finished) return null;
+          failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
+          slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)} ${failSuffix(err, hostOfUrl(candidate.url))}`);
+          if (!isStallishOpenError(err)) break;
         }
       }
-      if (openQueue.length && opensUsed < maxOpens) {
-        // v2.9.67: opens go to the best evidence-ranked
-        // settled resolver first (piped cmf proxy →
-        // invidious direct → … → cobalt last), FIFO within
-        // a rank — settle order alone let a fast-settling
-        // weak source burn the round's opens.
+      return null;
+    };
+
+    // v2.9.71: opens pump in parallel — up to maxOpens
+    // concurrent stream-opens, first bytes win. A slow
+    // candidate's 4s cap no longer serializes the round
+    // behind it (Ohio: piped candidate rejected at cap
+    // while other candidates sat unopened).
+    const pumpOpens = () => {
+      while (!finished && activeOpens < maxOpens && opensUsed < maxOpens && openQueue.length) {
+        // Best evidence-ranked entry first (piped cmf →
+        // cobalt → api → … → invidious last), FIFO
+        // within a rank.
         let pickIdx = 0;
         for (let qi = 1; qi < openQueue.length; qi++) {
           const rankOf = (e) => RESOLVER_PRIORITY[e.resolver.id] ?? 9;
@@ -6790,47 +7000,79 @@ async function runSingResolveRound(videoId, deps, opts, round) {
         }
         const [entry] = openQueue.splice(pickIdx, 1);
         opensUsed++;
-        const won = await tryOpenCandidate(entry);
-        if (won) return won;
-        entry.idx++;
-        if (entry.idx < entry.ranked.length && opensUsed < maxOpens) openQueue.push(entry);
-        // Let timers fire between opens — CPU-heavy resolver
-        // work (decipher) must not starve the round clocks.
-        await yieldLoop();
-        continue;
+        activeOpens++;
+        tryOpenCandidate(entry)
+          .then((won) => {
+            activeOpens--;
+            if (won) return finish(won);
+            if (finished) return;
+            entry.idx++;
+            if (entry.idx < entry.ranked.length && opensUsed < maxOpens) openQueue.push(entry);
+            pumpOpens();
+            maybeFinish();
+          })
+          .catch(() => {
+            activeOpens--;
+            if (finished) return;
+            pumpOpens();
+            maybeFinish();
+          });
       }
-      if (!pending.size) break;
-      const remaining = deadlineMs - (Date.now() - startedAt);
-      if (remaining <= 0) {
-        slog(`resolve deadline round=${round} pending=${[...pending.keys()].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
-        break;
+      maybeFinish();
+    };
+
+    const processSettled = (settled) => {
+      pending.delete(settled.i);
+      const resolver = resolvers[settled.i];
+      const resolverMs = Date.now() - (settled.startedAt || startedAt);
+      if (finished) return;
+      if (!settled.ok) {
+        slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)} ${failSuffix(settled.err, resolverDnsHost(resolver.id, deps))}`);
+        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
+        maybeFinish();
+        return;
       }
-      const settled = await Promise.race([
-        ...pending.values(),
-        new Promise((resolve) => {
-          // v2.9.69: ref'd timer — the deadline race must
-          // fire even when nothing else keeps the loop
-          // alive.
-          setTimeout(() => resolve(null), remaining);
-        })
-      ]);
-      if (!settled) {
-        slog(`resolve deadline round=${round} pending=${[...pending.keys()].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
-        break;
+      const value = settled.value || {};
+      slog(`resolver round=${round} ${resolver.id} ok candidates=${Array.isArray(value.candidates) ? value.candidates.length : 0} ms=${resolverMs}`);
+      const durationSeconds = Number(value.durationSeconds || opts.durationSeconds || 0);
+      const ranked = rankSingCandidates(value.candidates, durationSeconds, resolver.id)
+        .slice(0, deps.singMaxOpenCandidates ?? 3);
+      if (!ranked.length) {
+        failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(new Error("No suitable format found")) });
+        maybeFinish();
+        return;
       }
-      processSettled(settled);
-    }
-  } finally {
-    slog(`resolve budget round=${round} resolveBudgetMs=${deadlineMs} perResolverMs=${perResolverMs} abortedResolvers=${pending.size} resolveMs=${Date.now() - startedAt}`);
-    controller.abort(new Error("Sing resolve settled"));
-    link.unlink();
-  }
-  const err = aggregateSourceError(
-    failures.length ? failures : [{ source: "sing", label: "Song sources", reason: "network timeout" }],
-    "All sing resolve sources failed"
-  );
-  err.singFailures = failures;
-  throw err;
+      openQueue.push({ resolver, value, durationSeconds, ranked, idx: 0 });
+      // v2.9.71: open immediately on settle — piped's
+      // best candidate starts downloading while slower
+      // resolvers are still pending for fallback.
+      pumpOpens();
+    };
+
+    resolvers.forEach((resolver, i) => {
+      const resolverStartedAt = Date.now();
+      pending.add(i);
+      // v2.9.71: ONE deadline per resolver =
+      // min(perResolverMs, round remaining); the abort
+      // signal + resolverDeadlineAt make every inner
+      // step (POST, verify, retry, instance walk) draw
+      // from it.
+      const resolverDeadlineAt = Math.min(resolverStartedAt + perResolverMs, roundDeadlineAt);
+      withAbortTimeout(
+        (signal) => resolver.run(videoId, { ...deps, signal, resolverDeadlineAt }),
+        Math.max(1, resolverDeadlineAt - resolverStartedAt),
+        `${resolver.id} resolve`,
+        controller.signal
+      ).then(
+        (value) => processSettled({ i, ok: true, value, startedAt: resolverStartedAt }),
+        (err) => processSettled({ i, ok: false, err, startedAt: resolverStartedAt })
+      );
+    });
+    if (!resolvers.length) finish(null);
+  }).then((result) => {
+    if (result instanceof Error) throw result;
+    return result;
+  });
 }
 
 // Two-round sing resolve (v2.9.49): round 1 keeps the ~5s
@@ -7543,6 +7785,7 @@ module.exports = {
   MEDIA_RETRY_DELAY_MS,
   INSTANCE_FAIL_COOLDOWN_MS,
   INSTANCE_DNS_FAIL_COOLDOWN_MS,
+  COBALT_403_COOLDOWN_MS,
   isNetworkClassError,
   isAllNetworkClassFailure,
   CHUNK_TIMEOUT_MS,
@@ -7564,6 +7807,7 @@ module.exports = {
   pipedStreamPool,
   pipedSearchOnlyPool,
   searchViaInnertube,
+  rawInnertubeSearch,
   searchViaPipedSearchOnly,
   parseInnertubeSearchItems,
   fetchJson,
@@ -7575,6 +7819,7 @@ module.exports = {
   fastDirectVariant,
   rankSingCandidates,
   orderFastCandidates,
+  fastAttemptBand,
   LEGACY_VIDEO_BUDGET_MS,
   ytDlpDumpWithClients,
   resolveSingViaYtDlp,

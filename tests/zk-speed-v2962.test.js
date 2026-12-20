@@ -120,9 +120,14 @@ test("video order: proxy first, then 360p before 480p", () => {
     { source: "piped", kind: "pair", height: 360, urlKind: "proxy", estBytes: 300 },
     { source: "invidious", kind: "single", height: 360, urlKind: "direct", estBytes: 50 }
   ]);
+  // v2.9.71 spec change: attempt bands order
+  // proxy≤480 -> direct≤480 -> proxy720 -> direct720
+  // with 360p before 480p inside a band, and Invidious
+  // now ranks below Innertube (Ohio: chocolatemoo
+  // ECONNREFUSED, darkness timeouts).
   assert.deepEqual(
     ordered.map((c) => `${c.source}:${c.height}:${c.urlKind}`),
-    ["piped:360:proxy", "piped:480:proxy", "invidious:360:direct", "innertube:480:direct"]
+    ["piped:360:proxy", "piped:480:proxy", "innertube:480:direct", "invidious:360:direct"]
   );
 });
 

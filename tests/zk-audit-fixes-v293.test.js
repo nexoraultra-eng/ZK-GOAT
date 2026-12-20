@@ -446,9 +446,11 @@ test("tiktok: blocked search replies with a clear English message and link", asy
   );
   const text = replyText(message);
   assert.ok(text.includes("┌"), "zkBox tree-box style");
-  assert.match(text, /search server is blocking\/limiting bot requests/);
-  assert.match(text, /Try a direct video link/);
-  assert.match(text, /tiktok\.com\/search\?q=cat/);
+  // v2.9.71 spec change: the all-paths-failed error is
+  // one plain line with no links (the search-yourself
+  // URL line was dropped at ZK Zihad's direction).
+  assert.match(text, /TikTok search failed\. Try again in a bit\./);
+  assert.doesNotMatch(text, /https?:\/\//);
 });
 
 test("tiktok: search results render through run()", async () => {
@@ -459,7 +461,11 @@ test("tiktok: search results render through run()", async () => {
   ]);
   await tiktok._test.run({ event: EVENT, args: ["search", "cat"], message, commandName: "tiktok" }, { fetchImpl, sleep: async () => {}, onReplyRegistry: new Map() });
   assert.match(replyText(message), /TikTok Search: cat/);
-  assert.match(replyText(message), /Cat Lover/);
+  // v2.9.71 spec change: list rows are the cleaned
+  // title only — no author line ("Cat video #cat" ->
+  // "Cat video").
+  assert.match(replyText(message), /1\. Cat video/);
+  assert.doesNotMatch(replyText(message), /Cat Lover/);
   assert.match(replyText(message), /Reply with a number/);
 });
 

@@ -12,9 +12,18 @@
  *     free daily IP limit was exhausted from the dev VM, so
  *     Lovetik leads. tiklydown/agatz/dreaded were down,
  *     ryzendesu 401, siputzx 404, musicaldown POST failed.
- *   Search: TikWM /challenge/search + /challenge/posts
- *     (cursor paging; /feed/search fallback). No other
- *     keyless search API answered (douyin.wtf 404).
+ *   Search (v2.9.71, VM-probed 2026-12-20): TikWM
+ *     /feed/search GET with a browser UA first (POST
+ *     answers a Cloudflare challenge from datacenter
+ *     IPs; CF HTML/empty counts as failure), then the
+ *     challenge path over GET — /challenge/search
+ *     (keyword + space-stripped variant, best challenge
+ *     by view_count among name-similar) ->
+ *     /challenge/posts count=10 with cursor paging —
+ *     then the older POST challenge flow as last
+ *     fallback. 1 req/s pacing between TikWM calls.
+ *     Lists and captions show the cleaned title only
+ *     (no hashtags/mentions/URLs, no links anywhere).
  *
  * Usage:
  *   _tiktok <tiktok url>   → direct download
@@ -30,7 +39,6 @@ const {
   sendWithAttachments,
   cleanupFiles,
   truncate,
-  formatNumber,
   formatBytes,
   safeErrorMessage,
   LIMITS
@@ -169,9 +177,33 @@ async function tikwmPost(pathName, params, deps = {}) {
   return data;
 }
 
+// v2.9.71: list/caption titles are the cleaned title
+// only — hashtags, @mentions and URLs stripped, extra
+// whitespace collapsed; nothing left -> "TikTok video".
+function cleanTikTokTitle(title) {
+  const cleaned = String(title || "")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/www\.\S+/gi, " ")
+    .replace(/#\S+/g, " ")
+    .replace(/@\S+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || "TikTok video";
+}
+
 function normalizeSearchVideo(video) {
   if (!video || typeof video !== "object") return video;
-  return { ...video, id: video.id || video.video_id || "" };
+  const author = typeof video.author === "string"
+    ? { unique_id: video.author.replace(/^@/, ""), nickname: video.author }
+    : video.author;
+  return {
+    ...video,
+    id: video.id || video.video_id || "",
+    title: String(video.title || ""),
+    author,
+    play: video.play || video.play_url || video.url || "",
+    cover: video.cover || video.origin_cover || ""
+  };
 }
 
 // ZK Bot v2.9.3 (audit fix, live-tested 2026-12-18): TikWM
@@ -214,8 +246,32 @@ async function searchViaChallenge(keyword, deps = {}) {
   return { ...page, challengeId: String(best.id), feed: false };
 }
 
+// v2.9.71: TikWM GET helper. The POST endpoints answer
+// a Cloudflare challenge page from datacenter IPs (VM
+// evidence 2026-12-20); the GET endpoints answer JSON.
+// fetchJson already throws ZK_CLOUDFLARE on CF HTML and
+// ZK_BAD_JSON on an empty/non-JSON body, so both count
+// as failure here. Same 1 req/s rate-limit retry as
+// the POST helper.
+async function tikwmGet(pathName, params, deps = {}) {
+  const attempt = () => fetchJson(`${API_BASE}${pathName}`, {
+    params,
+    headers: { "User-Agent": BROWSER_UA_TT },
+    timeoutMs: deps.timeoutMs ?? 6000,
+    label: "TikTok search",
+    fetchImpl: deps.fetchImpl
+  });
+  let data = await attempt();
+  if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
+    await sleepMs(1500, deps);
+    data = await attempt();
+  }
+  if (data?.code !== 0) throw new Error(data?.msg || "TikTok search results not found");
+  return data;
+}
+
 async function feedSearchPage(keyword, cursor, deps = {}) {
-  const data = await tikwmPost("/feed/search", {
+  const data = await tikwmGet("/feed/search", {
     keywords: keyword,
     count: String(FETCH_COUNT),
     cursor: String(cursor || "0"),
@@ -234,6 +290,63 @@ async function searchViaFeed(keyword, deps = {}) {
   return { ...page, challengeId: null, feed: true };
 }
 
+// v2.9.71 challenge path over GET: challenge/search
+// with the keyword as-is and its space-stripped
+// variant (hashtags have no spaces), best challenge =
+// highest view_count among name-similar challenges,
+// then challenge/posts count=10 with cursor paging.
+const CHALLENGE_GET_COUNT = 10;
+
+function pickBestChallenge(challenges, keyword) {
+  const list = (Array.isArray(challenges) ? challenges : []).filter((c) => c && c.id != null);
+  if (!list.length) return null;
+  const wanted = String(keyword || "").toLowerCase().replace(/[#\s]+/g, "");
+  const nameOf = (c) => String(c.cha_name || "").toLowerCase().replace(/[#\s]+/g, "");
+  const similar = list.filter((c) => {
+    const name = nameOf(c);
+    return name && wanted && (name === wanted || name.includes(wanted) || wanted.includes(name));
+  });
+  const pool = similar.length ? similar : list;
+  return [...pool].sort((a, b) => (Number(b.view_count) || 0) - (Number(a.view_count) || 0))[0];
+}
+
+async function challengePostsGet(challengeId, cursor, deps = {}) {
+  const data = await tikwmGet("/challenge/posts", {
+    challenge_id: String(challengeId),
+    count: String(CHALLENGE_GET_COUNT),
+    cursor: String(cursor || "0")
+  }, deps);
+  return {
+    videos: (data.data?.videos || []).map(normalizeSearchVideo),
+    cursor: data.data?.cursor ?? null,
+    hasMore: Boolean(data.data?.hasMore)
+  };
+}
+
+async function searchViaChallengeGet(keyword, deps = {}) {
+  const variants = [...new Set([
+    String(keyword || "").trim(),
+    String(keyword || "").replace(/\s+/g, "")
+  ].filter(Boolean))];
+  const byId = new Map();
+  for (let i = 0; i < variants.length; i++) {
+    if (i > 0) await sleepMs(1100, deps);
+    const data = await tikwmGet("/challenge/search", {
+      keywords: variants[i],
+      count: "10",
+      cursor: "0"
+    }, deps);
+    for (const c of data.data?.challenge_list || []) {
+      if (c && c.id != null && !byId.has(String(c.id))) byId.set(String(c.id), c);
+    }
+  }
+  const best = pickBestChallenge([...byId.values()], keyword);
+  if (!best) return { videos: [], challengeId: null, cursor: null, hasMore: false, feed: false, challengeGet: true };
+  await sleepMs(1100, deps);
+  const page = await challengePostsGet(best.id, "0", deps);
+  return { ...page, challengeId: String(best.id), feed: false, challengeGet: true };
+}
+
 // v2.9.9 speed: 10-minute search cache (TikWM free tier is
 // rate-limited, so repeat searches should not re-spend it).
 const TIKTOK_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -247,27 +360,31 @@ async function searchSession(keyword, deps = {}) {
     const hit = tiktokSearchCache.get(key);
     if (hit && hit.expiresAt > now()) return hit.session;
   }
+  // v2.9.71 order: (a) feed/search GET, (b) challenge
+  // GET path, (c) the older POST challenge flow. First
+  // path with videos wins; a path answering empty or
+  // erroring falls through to the next.
   let lastErr = null;
-  try {
-    const session = await searchViaChallenge(keyword, deps);
-    if (session.videos.length) {
-      if (cacheOn) tiktokSearchCache.set(key, { session, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
-      return session;
+  let emptySession = null;
+  const paths = [
+    () => searchViaFeed(keyword, deps),
+    () => searchViaChallengeGet(keyword, deps),
+    () => searchViaChallenge(keyword, deps)
+  ];
+  for (const runPath of paths) {
+    try {
+      const session = await runPath();
+      if (session.videos.length) {
+        if (cacheOn) tiktokSearchCache.set(key, { session, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
+        return session;
+      }
+      if (!emptySession) emptySession = session;
+    } catch (err) {
+      lastErr = err;
     }
-  } catch (err) {
-    lastErr = err;
   }
-  try {
-    const session = await searchViaFeed(keyword, deps);
-    if (session.videos.length) {
-      if (cacheOn) tiktokSearchCache.set(key, { session, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
-      return session;
-    }
-    if (lastErr) throw lastErr;
-    return session;
-  } catch (err) {
-    throw lastErr && err?.code === "ZK_CLOUDFLARE" ? lastErr : err;
-  }
+  if (emptySession) return emptySession;
+  throw lastErr || new Error("TikTok search results not found");
 }
 
 async function searchVideos(keyword, deps = {}) {
@@ -282,8 +399,11 @@ async function fetchNextSessionPage(session, keyword, deps = {}) {
   }
   if (!session.challengeId) return { videos: [], challengeId: null, cursor: null, hasMore: false, feed: false };
   await sleepMs(1100, deps);
-  const page = await challengePosts(session.challengeId, session.cursor, deps);
-  return { ...page, challengeId: session.challengeId, feed: false };
+  // v2.9.71: GET-path sessions page over GET count=10.
+  const page = session.challengeGet
+    ? await challengePostsGet(session.challengeId, session.cursor, deps)
+    : await challengePosts(session.challengeId, session.cursor, deps);
+  return { ...page, challengeId: session.challengeId, feed: false, challengeGet: Boolean(session.challengeGet) };
 }
 
 function pickDownload(info) {
@@ -302,23 +422,13 @@ function videoUrlFor(info) {
   return info.id ? `https://www.tiktok.com/video/${info.id}` : "";
 }
 
+// v2.9.71: caption is the cleaned title only — no
+// author/stats lines and no links anywhere.
 function formatVideoCaption(info, chosen, noteLines = []) {
-  const author = info.author?.nickname || info.author?.unique_id || "Unknown";
-  const lines = [
-    { label: "Author", value: author },
-    ...(Number(info.duration) ? [{ label: "Duration", value: `${Number(info.duration)}s` }] : []),
-    { label: "Quality", value: chosen?.label || "Video" }
-  ];
-  if (info.play_count != null) lines.push({ label: "Views", value: formatNumber(info.play_count) });
-  if (info.digg_count != null) lines.push({ label: "Likes", value: formatNumber(info.digg_count) });
-  const link = videoUrlFor(info);
-  if (link) lines.push(`🔗 ${link}`);
-  const sections = [{ lines }];
-  if (noteLines.length) sections.push({ lines: noteLines });
   return zkBox({
-    title: truncate(info.title || "TikTok Video", 90),
+    title: truncate(cleanTikTokTitle(info.title), 90),
     icon: "🎵",
-    sections
+    sections: noteLines.length ? [{ lines: noteLines }] : []
   });
 }
 
@@ -336,10 +446,11 @@ function videoCoverUrl(video) {
 }
 
 function formatSearchResults(keyword, videos, { page = 1, hasNext = false } = {}) {
-  const lines = videos.slice(0, PAGE_SIZE).map((video, index) => {
-    const author = video.author?.nickname || video.author?.unique_id || "Unknown";
-    return `${index + 1}. ${truncate(video.title || "TikTok video", 80)} — ${author}`;
-  });
+  // v2.9.71: title only per row — no author, no stats,
+  // no links.
+  const lines = videos.slice(0, PAGE_SIZE).map((video, index) =>
+    `${index + 1}. ${truncate(cleanTikTokTitle(video.title), 80)}`
+  );
   const footer = [
     "👉 Reply with a number (1-10) — that video will download.",
     ...(hasNext ? ["⏭️ Reply \"next\" for the next 10."] : [])
@@ -394,6 +505,7 @@ async function sendSearchList(ctx, session, deps = {}) {
       cursor: session.cursor ?? null,
       hasMore: Boolean(session.hasMore),
       feed: Boolean(session.feed),
+      challengeGet: Boolean(session.challengeGet),
       page: session.page || 1,
       expiresAt: Date.now() + SESSION_TTL_MS
     });
@@ -416,8 +528,7 @@ async function runDownload(url, ctx, deps) {
   const caption = formatVideoCaption(info, chosen);
   if (chosen.size && chosen.size > LIMITS.video) {
     return message.reply(formatVideoCaption(info, chosen, [
-      `⚠️ Video is larger than Messenger's limit (${formatBytes(chosen.size)}).`,
-      `Direct link: ${chosen.url}`
+      `⚠️ Video is larger than Messenger's limit (${formatBytes(chosen.size)}).`
     ]));
   }
 
@@ -438,8 +549,7 @@ async function runDownload(url, ctx, deps) {
   } catch (err) {
     if (file?.path) await cleanupFiles(file.path, 0);
     return message.reply(formatVideoCaption(info, chosen, [
-      `⚠️ Could not send the attachment (${safeErrorMessage(err)}).`,
-      `Direct link: ${chosen.url}`
+      `⚠️ Could not send the attachment (${safeErrorMessage(err)}).`
     ]));
   }
 }
@@ -460,17 +570,8 @@ async function runSearch(ctx, keyword, deps) {
       return runDownload(url, ctx, deps);
     }
   } catch (err) {
-    const blocked =
-      err?.code === "ZK_CLOUDFLARE" ||
-      err?.status === 403 ||
-      /403|cloudflare|block|limit/i.test(String(err?.message || ""));
-    const headline = blocked
-      ? "The TikTok search server is blocking/limiting bot requests right now, so I could not get search results."
-      : "Could not search TikTok right now (the server may be busy).";
-    return message.reply(errorBox(
-      "TikTok Search",
-      `${headline}\nTry a direct video link: _tiktok <tiktok link>\nSearch yourself: https://www.tiktok.com/search?q=${encodeURIComponent(keyword)}`
-    ));
+    // v2.9.71: one plain line, no links.
+    return message.reply(errorBox("TikTok Search", "TikTok search failed. Try again in a bit."));
   }
 }
 
@@ -527,6 +628,7 @@ async function handleReply(ctx, deps = {}) {
         cursor: Reply.cursor,
         hasMore: Reply.hasMore,
         feed: Reply.feed,
+        challengeGet: Reply.challengeGet,
         videos
       };
       if (!videos.length && session.hasMore && session.cursor != null) {
@@ -556,7 +658,7 @@ async function handleReply(ctx, deps = {}) {
     if (!url) throw new Error("video link not found");
     return await runDownload(url, ctx, deps);
   } catch (err) {
-    return message.reply(errorBox("TikTok", `${safeErrorMessage(err, "Could not download this video")}${url ? `\nLink: ${url}` : ""}`));
+    return message.reply(errorBox("TikTok", safeErrorMessage(err, "Could not download this video")));
   }
 }
 
@@ -597,7 +699,12 @@ module.exports = {
     searchVideos,
     searchSession,
     searchViaChallenge,
+    searchViaChallengeGet,
     searchViaFeed,
+    tikwmGet,
+    pickBestChallenge,
+    challengePostsGet,
+    cleanTikTokTitle,
     fetchNextSessionPage,
     normalizeSearchVideo,
     isRateLimitMsg,

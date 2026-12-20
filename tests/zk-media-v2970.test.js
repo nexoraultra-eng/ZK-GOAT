@@ -57,7 +57,7 @@ function mediaMessage(events) {
 }
 
 test("constants: v2.9.70 caps, pools and pauses", () => {
-  assert.equal(require("../package.json").version, "2.9.70");
+  assert.equal(require("../package.json").version, "2.9.71");
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 3000);
   assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 4000);
   assert.equal(zkMedia.SEARCH_ROUND2_DELAY_MS, 3000);

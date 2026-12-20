@@ -317,6 +317,18 @@ const API_MIN_GAP_MS = 150;
 const API_WINDOW_MS = 10 * 1000;
 const API_MAX_PER_WINDOW = 12;
 const API_TIMEOUT_MS = 8000;
+// v2.9.71: catalog reads (search/list/home) tolerate
+// the store API's free-instance wake-up: 20s timeout
+// with one retry after 3s, and the last successful
+// catalog responses are cached in memory (30-min TTL)
+// so a waking/erroring API serves the stale catalog
+// instead of the 37-entry local seed (Ohio live
+// 2026-12-20: bot showed total 37 during the API's
+// ~6-min boot recovery). Install/remove/upload/like
+// stay live-only — no stale installs.
+const CATALOG_TIMEOUT_MS = 20000;
+const CATALOG_RETRY_DELAY_MS = 3000;
+const CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
 
 function storeApiBase(deps = {}) {
   if (deps.cloud === false) return "";
@@ -409,7 +421,7 @@ async function storeRequest(method, pathSuffix, opts = {}, deps = {}) {
 
   const attempt = async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.apiTimeoutMs ?? API_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? deps.apiTimeoutMs ?? API_TIMEOUT_MS);
     try {
       const res = await fetchImpl(url, { method, headers, body, signal: controller.signal });
       const text = res && typeof res.text === "function" ? await res.text() : "";
@@ -452,8 +464,46 @@ async function storeRequest(method, pathSuffix, opts = {}, deps = {}) {
       apiState(deps).blockedUntil = 0;
       return scheduleApi(deps, attempt);
     }
+    // v2.9.71: catalog reads retry once after 3s on a
+    // timeout/network failure — the first request is
+    // what wakes a spun-down free instance, so the
+    // retry often lands on a booting (or booted) API.
+    if (opts.retryOnTimeout && isCatalogTimeoutError(err)) {
+      await sleepMs(opts.retryDelayMs ?? deps.catalogRetryDelayMs ?? CATALOG_RETRY_DELAY_MS, deps);
+      return scheduleApi(deps, attempt);
+    }
     throw err;
   }
+}
+
+function isCatalogTimeoutError(err) {
+  if (!err || err.code === "ZK_STORE_RATE_LIMITED" || err.code === "ZK_STORE_API_ERROR") return false;
+  if (err.name === "AbortError") return true;
+  const text = `${err.code || ""} ${err.message || err}`;
+  return /abort|timed?\s*out|timeout|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|network|socket|other side closed/i.test(text);
+}
+
+// v2.9.71: last-successful catalog cache. Lives on the
+// apiState so production shares one cache and tests
+// isolate by passing their own apiState.
+function catalogCache(deps = {}) {
+  const state = apiState(deps);
+  if (!state.catalogCache) state.catalogCache = new Map();
+  return state.catalogCache;
+}
+
+function catalogCacheSet(deps, key, value) {
+  catalogCache(deps).set(key, { at: nowMs(deps), value });
+}
+
+function catalogCacheGet(deps, key) {
+  const hit = catalogCache(deps).get(key);
+  if (!hit) return null;
+  return { ...hit, ageMs: Math.max(0, nowMs(deps) - hit.at), fresh: nowMs(deps) - hit.at <= (deps.catalogCacheTtlMs ?? CATALOG_CACHE_TTL_MS) };
+}
+
+function catalogCacheKey(kind, parts) {
+  return `${kind}:${parts.map((p) => String(p ?? "")).join("|")}`;
 }
 
 function cloudList(data) {
@@ -508,7 +558,12 @@ async function searchCloud(query, opts = {}, deps = {}) {
   if (framework) params.framework = framework;
   if (kind) params.kind = kind;
   if (opts.category) params.category = opts.category;
-  const data = await storeRequest("GET", "/miraistore/search", { params, clientFp: opts.senderID }, deps);
+  const data = await storeRequest("GET", "/miraistore/search", {
+    params,
+    clientFp: opts.senderID,
+    timeoutMs: deps.catalogTimeoutMs ?? CATALOG_TIMEOUT_MS,
+    retryOnTimeout: true
+  }, deps);
   const { entries, total } = cloudEntries(data, deps);
   const pages = Math.max(1, Math.ceil(total / limit));
   return { entries, total, page: Math.min(page, pages), pages, pageSize: limit, source: "cloud" };
@@ -524,14 +579,24 @@ async function listCloud(opts = {}, deps = {}) {
     framework: opts.framework || "goat",
     kind: opts.kind || "command"
   };
-  const data = await storeRequest("GET", "/miraistore/list", { params, clientFp: opts.senderID }, deps);
+  const data = await storeRequest("GET", "/miraistore/list", {
+    params,
+    clientFp: opts.senderID,
+    timeoutMs: deps.catalogTimeoutMs ?? CATALOG_TIMEOUT_MS,
+    retryOnTimeout: true
+  }, deps);
   const { entries, total } = cloudEntries(data, deps);
   const pages = Math.max(1, Math.ceil(total / limit));
   return { entries, total, page: Math.min(page, pages), pages, pageSize: limit, source: "cloud" };
 }
 
 async function trendingCloud(limit = 5, deps = {}) {
-  const data = await storeRequest("GET", "/miraistore/trending", { params: { limit }, clientFp: deps.senderID }, deps);
+  const data = await storeRequest("GET", "/miraistore/trending", {
+    params: { limit },
+    clientFp: deps.senderID,
+    timeoutMs: deps.catalogTimeoutMs ?? CATALOG_TIMEOUT_MS,
+    retryOnTimeout: true
+  }, deps);
   return cloudEntries(data, deps).entries.slice(0, limit);
 }
 
@@ -539,7 +604,12 @@ async function todayCloud(deps = {}) {
   const data = await storeRequest(
     "GET",
     "/miraistore/list",
-    { params: { limit: 50, framework: "goat" }, clientFp: deps.senderID },
+    {
+      params: { limit: 50, framework: "goat" },
+      clientFp: deps.senderID,
+      timeoutMs: deps.catalogTimeoutMs ?? CATALOG_TIMEOUT_MS,
+      retryOnTimeout: true
+    },
     deps
   );
   const today = new Date(nowMs(deps)).toDateString();
@@ -744,17 +814,43 @@ function localFilter(entries, opts = {}) {
 }
 
 // Remote-first search/list with the local index as fallback.
+// v2.9.71: a successful cloud catalog response is
+// cached; when the API times out/errors (free instance
+// waking, boot recovery), the cached catalog is served
+// stale instead of the 37-entry local seed. The seed
+// is only the fallback when no cache exists yet.
 async function searchStore(query, opts = {}, deps = {}) {
   const page = Math.max(1, Number(opts.page) || 1);
   const localSearch = async () =>
     searchIndex(localFilter(await getIndex(deps), { ...opts, aliasQuery: query }), opts.author ? "" : query, page);
   if (cloudEnabled(deps)) {
+    const cacheKey = catalogCacheKey("search", [
+      String(query || "").toLowerCase(), page, opts.limit || PAGE_SIZE,
+      opts.author || "", opts.bucket || "", opts.framework || "", opts.kind || "",
+      opts.category || "", opts.alias ? 1 : ""
+    ]);
     try {
       const cloud = await searchCloud(query, { ...opts, page }, deps);
-      if (cloud.total > 0 || opts.cloudOnly) return { ...cloud, results: cloud.entries, all: cloud.entries, query: String(query || "") };
+      if (cloud.total > 0 || opts.cloudOnly) {
+        if (cloud.total > 0) catalogCacheSet(deps, cacheKey, cloud);
+        return { ...cloud, results: cloud.entries, all: cloud.entries, query: String(query || "") };
+      }
       const local = await localSearch();
       return { ...local, source: "local-fallback", cloudEmpty: true };
     } catch (err) {
+      const cached = catalogCacheGet(deps, cacheKey);
+      if (cached) {
+        console.log(`[ZK GoatStore] catalog cache served search ageMs=${cached.ageMs} fresh=${cached.fresh} reason=${String((err && err.message) || err).slice(0, 60)}`);
+        return {
+          ...cached.value,
+          results: cached.value.entries,
+          all: cached.value.entries,
+          query: String(query || ""),
+          source: "cloud-cache",
+          stale: true,
+          cloudError: err
+        };
+      }
       const local = await localSearch();
       return { ...local, source: "local-fallback", cloudError: err };
     }
@@ -767,10 +863,27 @@ async function listStore(opts = {}, deps = {}) {
   const page = Math.max(1, Number(opts.page) || 1);
   const kind = opts.kind || "command";
   if (cloudEnabled(deps)) {
+    const cacheKey = catalogCacheKey("list", [kind, page, opts.limit || PAGE_SIZE, opts.framework || "goat"]);
     try {
       const cloud = await listCloud({ ...opts, page, kind }, deps);
-      if (cloud.total > 0) return { ...cloud, results: cloud.entries, all: cloud.entries, query: "" };
+      if (cloud.total > 0) {
+        catalogCacheSet(deps, cacheKey, cloud);
+        return { ...cloud, results: cloud.entries, all: cloud.entries, query: "" };
+      }
     } catch (err) {
+      const cached = catalogCacheGet(deps, cacheKey);
+      if (cached) {
+        console.log(`[ZK GoatStore] catalog cache served list ageMs=${cached.ageMs} fresh=${cached.fresh} reason=${String((err && err.message) || err).slice(0, 60)}`);
+        return {
+          ...cached.value,
+          results: cached.value.entries,
+          all: cached.value.entries,
+          query: "",
+          source: "cloud-cache",
+          stale: true,
+          cloudError: err
+        };
+      }
       const local = searchIndex((await getIndex(deps)).filter((e) => e.kind === kind), "", page);
       return { ...local, source: "local-fallback", cloudError: err };
     }
@@ -781,10 +894,20 @@ async function listStore(opts = {}, deps = {}) {
 
 async function homeCloudData(deps = {}) {
   if (!cloudEnabled(deps)) return { online: false, total: 0, today: [], trending: [] };
+  const cacheKey = catalogCacheKey("home", ["command"]);
   try {
     const list = await listCloud({ limit: 1, kind: "command" }, deps);
+    if (list.total > 0) catalogCacheSet(deps, cacheKey, { total: list.total });
     return { online: true, total: list.total, today: [], trending: [] };
   } catch (err) {
+    // v2.9.71: serve the last known catalog total while
+    // the API wakes — the home screen must not drop to
+    // the 37-entry seed total.
+    const cached = catalogCacheGet(deps, cacheKey);
+    if (cached && cached.value.total > 0) {
+      console.log(`[ZK GoatStore] catalog cache served home total=${cached.value.total} ageMs=${cached.ageMs} fresh=${cached.fresh}`);
+      return { online: true, stale: true, total: cached.value.total, today: [], trending: [], error: err };
+    }
     return { online: false, total: 0, today: [], trending: [], error: err };
   }
 }
@@ -1266,6 +1389,9 @@ module.exports = {
   removeInstalled,
   loadInstalled,
   publishCommand,
+  CATALOG_CACHE_TTL_MS,
+  CATALOG_TIMEOUT_MS,
+  CATALOG_RETRY_DELAY_MS,
   // Cloud store API client
   storeApiBase,
   cloudEnabled,
@@ -1291,6 +1417,9 @@ module.exports = {
     BLOCK_RULES,
     resetRemoteCache: () => { remoteCache = { at: 0, url: "", entries: [] }; },
     resetApiState: () => { apiState.shared = { times: [], chain: Promise.resolve(), blockedUntil: 0 }; },
+    resetCatalogCache: (deps = {}) => { catalogCache(deps).clear(); },
+    catalogCacheGet,
+    isCatalogTimeoutError,
     cloudEntries,
     stampZkUpload,
     safeStoreName
