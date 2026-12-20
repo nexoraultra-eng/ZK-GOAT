@@ -43,8 +43,12 @@ function tmpDest(ext = "bin") {
   return path.join(os.tmpdir(), `zk-v2967-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`);
 }
 
-test("constants: search cap 2.5s, 256KB first chunks to 2MB, cobalt last", () => {
-  assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 2500);
+test("constants: search cap 3s/4s rounds, 256KB first chunks to 2MB, cobalt last", () => {
+  // v2.9.70: round-aware search caps (3000 round 1,
+  // 4000 round 2) replace the single 2.5s cap.
+  assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 3000);
+  assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 4000);
+  assert.equal(zkMedia.SEARCH_ROUND2_DELAY_MS, 3000);
   assert.equal(zkMedia.FIRST_CHUNK_BYTES, 256 * 1024);
   assert.equal(zkMedia.FIRST_CHUNK_REGION_BYTES, 2 * MB);
   assert.equal(zkMedia.RESOLVER_PRIORITY.piped, 0);
@@ -424,17 +428,23 @@ test("sing round 2 starts on cached lists: hanging refresh never blocks it", asy
 
 test("search: hanging sources settle at the per-source hard cap", async () => {
   const startedAt = Date.now();
+  let pipedCalls = 0;
   await assert.rejects(
     zkMedia.searchYouTube("gaan", 6, {
       searchCapMs: 300,
-      pipedSearch: () => hang(),
+      // v2.9.70: all-timeout round 1 now retries as
+      // round 2 after a pause — keep the pause tiny so
+      // the cap arithmetic stays readable.
+      searchRound2DelayMs: 50,
+      pipedSearch: () => { pipedCalls++; return hang(); },
       invidiousSearch: () => hang(),
       scrapeSearch: () => hang()
     }),
     /All search sources failed/
   );
   const elapsed = Date.now() - startedAt;
-  assert.ok(elapsed < 1200, `search settled in ${elapsed}ms (cap 300)`);
+  assert.equal(pipedCalls, 2, "round 2 re-asked after the all-timeout round 1");
+  assert.ok(elapsed < 1200, `search settled in ${elapsed}ms (cap 300 x2 rounds + 50 pause)`);
 });
 
 test("search: fast source wins while hanging sources are capped in background", async () => {

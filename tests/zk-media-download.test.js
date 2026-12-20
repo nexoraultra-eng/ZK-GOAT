@@ -325,7 +325,10 @@ test("pickInvidiousFormats: audio prefers audio/mp4 by bitrate, appends latest_v
     "m4a128",
     "m4a48",
     "opus",
-    "https://inv.example/latest_version?id=vid12345678&itag=140"
+    // v2.9.70: proxy-enabled instances get the local=true
+    // proxied latest_version; proxy-broken ones (darkness)
+    // keep the bare redirect (covered in v2970 tests).
+    "https://inv.example/latest_version?id=vid12345678&itag=140&local=true"
   ]);
   const video = zkMedia.pickInvidiousFormats(data, "video", "vid12345678", "https://inv.example");
   assert.equal(video[0].url, "muxed18");

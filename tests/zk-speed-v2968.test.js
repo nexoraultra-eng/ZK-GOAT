@@ -44,14 +44,15 @@ function networkAggregate() {
   return err;
 }
 
-test("constants: raised retry totals, 3s delay, DoH caps, 10-min DNS cooldown", () => {
+test("constants: raised retry totals, 3s delay, DoH caps, 30-min DNS cooldown", () => {
   assert.equal(zkMedia.SING_TOTAL_BUDGET_MS, 30000);
   assert.equal(zkMedia.VIDEO_TOTAL_BUDGET_MS, 45000);
   assert.equal(zkMedia.SING_RETRY_TOTAL_BUDGET_MS, 45000);
   assert.equal(zkMedia.VIDEO_RETRY_TOTAL_BUDGET_MS, 60000);
   assert.equal(zkMedia.MEDIA_RETRY_DELAY_MS, 3000);
   assert.equal(zkMedia.INSTANCE_FAIL_COOLDOWN_MS, 5 * 60 * 1000);
-  assert.equal(zkMedia.INSTANCE_DNS_FAIL_COOLDOWN_MS, 10 * 60 * 1000);
+  // v2.9.70: ENOTFOUND cooldown raised 10 -> 30 minutes.
+  assert.equal(zkMedia.INSTANCE_DNS_FAIL_COOLDOWN_MS, 30 * 60 * 1000);
   assert.equal(zkWeb.DOH_TIMEOUT_MS, 1500);
   assert.equal(zkWeb.DOH_CACHE_TTL_MS, 5 * 60 * 1000);
   assert.equal(zkWeb.CONNECT_TIMEOUT_MS, 3000);
@@ -170,7 +171,7 @@ test("connect timeout wiring: dispatcher options + agents use DoH lookup", () =>
 
 // ---------- ENOTFOUND cooldown ----------
 
-test("ENOTFOUND parks an instance for 10 minutes; generic failure 5", () => {
+test("ENOTFOUND parks an instance for 30 minutes; generic failure 5", () => {
   const health = new Map();
   const now = 1000000;
   const deps = { instanceHealth: health, now: () => now };
@@ -178,7 +179,7 @@ test("ENOTFOUND parks an instance for 10 minutes; generic failure 5", () => {
   dnsErr.cause = Object.assign(new Error("getaddrinfo ENOTFOUND dead.example"), { code: "ENOTFOUND" });
   zkMedia.recordInstanceResult("piped", "https://dead.example", false, 100, deps, dnsErr);
   const dead = health.get("piped:https://dead.example");
-  assert.equal(dead.failUntil, now + 10 * 60 * 1000);
+  assert.equal(dead.failUntil, now + 30 * 60 * 1000);
   assert.equal(dead.lastErrorCode, "ENOTFOUND");
 
   zkMedia.recordInstanceResult("piped", "https://slow.example", false, 100, deps, new Error("network timeout"));
@@ -223,6 +224,7 @@ test("fetchAndSend video: all-network failure retries once (retry=1) and wins", 
       { type: "video", videoId: "abc12345678", title: "Match", message: mediaMessage(events), event: { messageID: "u1" } },
       {
         mediaRetryDelayMs: 10,
+        allTimeoutDownloadPauseMs: 10,
         videoTotalBudgetMs: 5000,
         videoRetryTotalBudgetMs: 10000,
         downloadWithSources: async ({ dest }) => {
@@ -250,6 +252,9 @@ test("fetchAndSend sing: all-network failure retries once inside the raised tota
     { type: "audio", videoId: "abc12345678", title: "Gaan", message: mediaMessage(events), event: { messageID: "u1" }, searchMs: 0 },
     {
       mediaRetryDelayMs: 10,
+      // v2.9.70: all-timeout failures pause 5s by default;
+      // the test budget needs the short test pause.
+      allTimeoutDownloadPauseMs: 10,
       singTotalBudgetMs: 2000,
       singRetryTotalBudgetMs: 6000,
       downloadWithSources: async ({ dest }, deps) => {
@@ -292,6 +297,7 @@ test("fetchAndSend: mixed failures never retry; second network failure stops", a
       { type: "video", videoId: "abc12345678", title: "Match", message: mediaMessage([]), event: { messageID: "u1" } },
       {
         mediaRetryDelayMs: 1,
+        allTimeoutDownloadPauseMs: 1,
         downloadWithSources: async () => {
           netCalls++;
           throw networkAggregate();

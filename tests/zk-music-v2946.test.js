@@ -164,6 +164,11 @@ test("engine: async invisible verdict resends via alternate route after the ack"
 test("command: audio lands before verify; invisible resends async", async () => {
   const restore = mockAudioFetch();
   try {
+    // Warm the one-time undici dispatcher/stream setup so
+    // the 120ms budget measures send-first-verify-later,
+    // not module init on a slow host.
+    const zkWeb = require("../scripts/cmds/assets/zkWeb.js");
+    await zkWeb.fetchStream("https://audio.example/warm.m4a", { timeoutMs: 5000 }).catch(() => {});
     const captured = [];
     const message = mockMessage(captured, []);
     let verifyCalls = 0;

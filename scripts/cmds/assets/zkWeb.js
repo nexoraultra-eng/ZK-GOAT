@@ -111,9 +111,14 @@ function getDnsMode(hostname) {
 }
 
 function defaultSystemLookupAddresses(hostname) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     dns.lookup(hostname, { family: 4, all: true }, (err, addresses) => {
-      if (err || !Array.isArray(addresses)) return resolve([]);
+      // v2.9.70: surface the error instead of flattening it
+      // to an empty answer — the race below must tell a
+      // system ENOTFOUND apart from "no A record" so it
+      // waits for a pending DoH rescue instead of failing.
+      if (err) return reject(err);
+      if (!Array.isArray(addresses)) return resolve([]);
       resolve(addresses
         .filter((a) => a && net.isIP(a.address) === 4)
         .map((a) => ({ address: a.address, family: 4 })));
@@ -148,26 +153,43 @@ async function resolveHostAddresses(hostname, opts = {}) {
   const dohPromise = (dohEnabled() || opts.fetchImpl)
     ? withDnsCap(dohLookupAddresses(host, opts.fetchImpl || globalThis.fetch), dohTimeoutMs)
     : Promise.resolve([]);
+  // v2.9.70: Ohio round-2 evidence — refreshed instances
+  // failed ENOTFOUND with dnsMode=system while DoH could
+  // have answered. A system lookup that ERRORS (or returns
+  // empty) must never settle the race as failed while DoH
+  // is still pending inside its cap: the lookup fails only
+  // when BOTH paths settled empty/errored (the DoH cap
+  // expiry counts as its settle). A DoH rescue records
+  // dnsMode=doh via the winner below.
   const systemPromise = Promise.resolve()
     .then(() => systemLookup(host))
-    .then((addresses) => (Array.isArray(addresses) ? addresses : []))
-    .catch(() => []);
+    .then((addresses) => ({ addresses: Array.isArray(addresses) ? addresses : [], err: null }))
+    .catch((err) => ({ addresses: [], err }));
   const winner = await new Promise((resolve) => {
-    let settled = 0;
+    let dohSettled = false;
+    let systemSettled = false;
     let done = false;
-    const onSettle = (addresses, mode) => {
+    const finish = (addresses, mode) => {
       if (done) return;
-      settled++;
-      if (addresses && addresses.length) {
-        done = true;
-        resolve({ addresses, mode });
-      } else if (settled === 2) {
-        done = true;
-        resolve({ addresses: [], mode: "system" });
-      }
+      done = true;
+      resolve({ addresses, mode });
     };
-    dohPromise.then((a) => onSettle(a, "doh"), () => onSettle([], "doh"));
-    systemPromise.then((a) => onSettle(a, "system"), () => onSettle([], "system"));
+    const maybeFail = () => {
+      if (dohSettled && systemSettled) finish([], "system");
+    };
+    dohPromise.then((a) => {
+      dohSettled = true;
+      if (a && a.length) finish(a, "doh");
+      else maybeFail();
+    }, () => {
+      dohSettled = true;
+      maybeFail();
+    });
+    systemPromise.then(({ addresses }) => {
+      systemSettled = true;
+      if (addresses && addresses.length) finish(addresses, "system");
+      else maybeFail();
+    });
   });
   if (winner.addresses.length) {
     dnsCache.set(host, { expiresAt: Date.now() + DOH_CACHE_TTL_MS, addresses: winner.addresses });
