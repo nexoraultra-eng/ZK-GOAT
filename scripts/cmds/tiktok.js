@@ -12,18 +12,20 @@
  *     free daily IP limit was exhausted from the dev VM, so
  *     Lovetik leads. tiklydown/agatz/dreaded were down,
  *     ryzendesu 401, siputzx 404, musicaldown POST failed.
- *   Search (v2.9.71, VM-probed 2026-12-20): TikWM
- *     /feed/search GET with a browser UA first (POST
- *     answers a Cloudflare challenge from datacenter
- *     IPs; CF HTML/empty counts as failure), then the
- *     challenge path over GET — /challenge/search
+ *   Search (v2.9.73, Ohio live 2026-12-20 12:37):
+ *     tikwm fast-refuses the Ohio IP (ZK_CLOUDFLARE /
+ *     ZK_HTTP in ~300ms) while VM calls succeed, so the
+ *     challenge GET path leads with one fresh-socket
+ *     retry after a 3s pause — /challenge/search
  *     (keyword + space-stripped variant, best challenge
  *     by view_count among name-similar) ->
  *     /challenge/posts count=10 with cursor paging —
- *     then the older POST challenge flow as last
- *     fallback. 1 req/s pacing between TikWM calls.
- *     Lists and captions show the cleaned title only
- *     (no hashtags/mentions/URLs, no links anywhere).
+ *     then /feed/search GET, then a Bing videos
+ *     fallback (video ids from Bing HTML, titles from
+ *     the tikwm video-info GET), then the older POST
+ *     challenge flow. 1 req/s pacing between TikWM
+ *     calls. Lists and captions show the cleaned title
+ *     only (no hashtags/mentions/URLs, no links).
  *
  * Usage:
  *   _tiktok <tiktok url>   → direct download
@@ -32,6 +34,7 @@
  */
 
 const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
+const zkWeb = require("./assets/zkWeb.js");
 const {
   fetchJson,
   fetchText,
@@ -42,7 +45,7 @@ const {
   formatBytes,
   safeErrorMessage,
   LIMITS
-} = require("./assets/zkWeb.js");
+} = zkWeb;
 const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.js");
 
 const API_BASE = "https://www.tikwm.com/api";
@@ -259,7 +262,11 @@ async function tikwmGet(pathName, params, deps = {}) {
     headers: { "User-Agent": BROWSER_UA_TT },
     timeoutMs: deps.timeoutMs ?? 6000,
     label: "TikTok search",
-    fetchImpl: deps.fetchImpl
+    fetchImpl: deps.fetchImpl,
+    // v2.9.73: the challenge-path retry rides a brand-new
+    // single-connection dispatcher — Ohio's pooled socket
+    // to tikwm can be the blocked/stalled one.
+    ...(deps.freshSocket ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
   });
   let data = await attempt();
   if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
@@ -349,6 +356,102 @@ async function searchViaChallengeGet(keyword, deps = {}) {
   return { ...page, challengeId: String(best.id), feed: false, challengeGet: true };
 }
 
+// v2.9.73: Ohio 12:37 — tikwm answered ZK_CLOUDFLARE /
+// ZK_HTTP within ~300ms on every path while the same
+// calls succeed from the VM: the Ohio egress IP (or its
+// pooled socket) is being refused fast. The challenge
+// path retries ONCE after a 3s pause on a fresh socket
+// before the search falls through to feed/Bing.
+const TIKWM_RETRY_PAUSE_MS = 3000;
+
+function isTikwmBlockError(err) {
+  return err?.code === "ZK_HTTP" || err?.code === "ZK_CLOUDFLARE";
+}
+
+async function searchViaChallengeWithRetry(keyword, deps = {}) {
+  try {
+    return await searchViaChallengeGet(keyword, deps);
+  } catch (err) {
+    if (!isTikwmBlockError(err) || deps.disableTikwmRetry) throw err;
+    const pauseMs = deps.tikwmRetryPauseMs ?? TIKWM_RETRY_PAUSE_MS;
+    ttLog(deps, `search path=challenge retry=1 afterMs=${pauseMs} reason=${ttReason(err)}`);
+    await sleepMs(pauseMs, deps);
+    return searchViaChallengeGet(keyword, { ...deps, freshSocket: true });
+  }
+}
+
+// v2.9.73 Bing videos fallback: when tikwm refuses the
+// Ohio IP on every path, Bing's videos search still
+// returns TikTok video ids in its HTML (VM evidence
+// 2026-12-20). Ids come out in document order; titles
+// (and play URLs) come from the tikwm video-info GET,
+// which answers from Ohio even when search does not.
+// Number replies download through the existing flow.
+const BING_MAX_IDS = 10;
+
+function parseBingTikTokIds(html, max = BING_MAX_IDS) {
+  const ids = [];
+  const seen = new Set();
+  const re = /video\/(\d{15,20})/g;
+  let m;
+  const text = String(html || "");
+  while ((m = re.exec(text)) !== null && ids.length < max) {
+    if (seen.has(m[1])) continue;
+    seen.add(m[1]);
+    ids.push(m[1]);
+  }
+  return ids;
+}
+
+async function fetchVideoInfoGet(url, deps = {}) {
+  const data = await fetchJson(`${API_BASE}/`, {
+    params: { url, hd: "1" },
+    headers: { "User-Agent": BROWSER_UA_TT },
+    timeoutMs: deps.timeoutMs ?? 8000,
+    label: "TikTok API",
+    fetchImpl: deps.fetchImpl,
+    ...(deps.freshSocket ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
+  });
+  if (data?.code !== 0 || !data?.data) {
+    throw new Error(data?.msg || "TikTok video info not found");
+  }
+  return data.data;
+}
+
+async function searchViaBing(keyword, deps = {}) {
+  const html = await fetchText(
+    `https://www.bing.com/videos/search?q=${encodeURIComponent(`${keyword} tiktok`)}`,
+    {
+      headers: { "User-Agent": BROWSER_UA_TT },
+      timeoutMs: deps.bingTimeoutMs ?? 8000,
+      label: "TikTok search (Bing)",
+      fetchImpl: deps.fetchImpl
+    }
+  );
+  const ids = parseBingTikTokIds(html, deps.bingMaxIds ?? BING_MAX_IDS);
+  const videos = [];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    // tikwm pacing: ≥1s between info calls.
+    if (i > 0) await sleepMs(deps.tikwmPacingMs ?? 1100, deps);
+    let info = null;
+    try {
+      info = await fetchVideoInfoGet(`https://www.tiktok.com/@_/video/${id}`, deps);
+    } catch (_) {
+      try {
+        info = await fetchVideoInfo(`https://www.tiktok.com/@_/video/${id}`, deps);
+      } catch (_) { /* keep the id: lovetik can still resolve it on download */ }
+    }
+    videos.push(normalizeSearchVideo({
+      ...(info || {}),
+      id: info?.id || id,
+      title: info?.title || "",
+      author: info?.author || { unique_id: "", nickname: "TikTok" }
+    }));
+  }
+  return { videos, challengeId: null, cursor: null, hasMore: false, feed: false, bing: true };
+}
+
 // v2.9.9 speed: 10-minute search cache (TikWM free tier is
 // rate-limited, so repeat searches should not re-spend it).
 const TIKTOK_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -371,15 +474,20 @@ async function searchSession(keyword, deps = {}) {
     const hit = tiktokSearchCache.get(key);
     if (hit && hit.expiresAt > now()) return hit.session;
   }
-  // v2.9.71 order: (a) feed/search GET, (b) challenge
-  // GET path, (c) the older POST challenge flow. First
-  // path with videos wins; a path answering empty or
-  // erroring falls through to the next.
+  // v2.9.73 order (Ohio 12:37: tikwm fast-refuses the
+  // Ohio IP with ZK_CLOUDFLARE/ZK_HTTP while VM calls
+  // succeed): (a) challenge GET path with one
+  // fresh-socket retry on a block error, (b) feed/search
+  // GET, (c) Bing videos fallback (ids from Bing HTML,
+  // titles from tikwm video-info GET), (d) the older
+  // POST challenge flow. First path with videos wins;
+  // a path answering empty or erroring falls through.
   let lastErr = null;
   let emptySession = null;
   const paths = [
+    { id: "challenge", run: () => searchViaChallengeWithRetry(keyword, deps) },
     { id: "feed", run: () => searchViaFeed(keyword, deps) },
-    { id: "challenge", run: () => searchViaChallengeGet(keyword, deps) },
+    { id: "bing", run: () => searchViaBing(keyword, deps) },
     { id: "posts", run: () => searchViaChallenge(keyword, deps) }
   ];
   for (const path of paths) {
@@ -719,7 +827,13 @@ module.exports = {
     searchSession,
     searchViaChallenge,
     searchViaChallengeGet,
+    searchViaChallengeWithRetry,
     searchViaFeed,
+    searchViaBing,
+    parseBingTikTokIds,
+    fetchVideoInfoGet,
+    isTikwmBlockError,
+    TIKWM_RETRY_PAUSE_MS,
     tikwmGet,
     pickBestChallenge,
     challengePostsGet,

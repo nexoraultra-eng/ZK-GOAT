@@ -99,7 +99,9 @@ test("pickBestChallenge: highest view_count among name-similar", () => {
   assert.equal(pick([], "iron man"), null);
 });
 
-test("search: feed CF falls to challenge GET path, videos mapped", async () => {
+// v2.9.73 spec change: challenge GET path leads now;
+// feed is only reached when challenge fails/empties.
+test("search: challenge GET path leads, videos mapped", async () => {
   const sleeps = [];
   const { fetchImpl, calls } = tikwmFetch([
     ["/feed/search", CF_PAGE],
@@ -156,8 +158,9 @@ test("search: feed CF falls to challenge GET path, videos mapped", async () => {
   assert.equal(session.hasMore, true);
 
   const paths = calls.map((c) => new URL(c.url).pathname);
-  assert.equal(paths[0], "/api/feed/search", "feed GET tried first");
-  assert.ok(paths.includes("/api/challenge/search"));
+  // v2.9.73 spec change: challenge first, feed untouched.
+  assert.equal(paths[0], "/api/challenge/search", "challenge GET tried first");
+  assert.equal(paths.includes("/api/feed/search"), false, "feed not spent when challenge answers");
   assert.ok(paths.includes("/api/challenge/posts"));
   const searchUrls = calls.filter((c) => c.url.includes("/challenge/search")).map((c) => decodeURIComponent(c.url));
   assert.ok(searchUrls.some((u) => u.includes("keywords=iron man") || u.includes("keywords=iron+man")), "keyword as-is searched");
@@ -168,8 +171,13 @@ test("search: feed CF falls to challenge GET path, videos mapped", async () => {
   assert.ok(sleeps.includes(1100), "1 req/s pacing between TikWM calls");
 });
 
-test("search: feed GET with videos wins without touching the challenge path", async () => {
+// v2.9.73 spec change: feed is second now — it wins
+// only after the challenge path fails/empties.
+test("search: challenge empty falls to feed GET with videos", async () => {
   const { fetchImpl, calls } = tikwmFetch([
+    ["/challenge/search", makeResponse({
+      json: { code: 0, msg: "success", data: { challenge_list: [] } }
+    })],
     ["/feed/search", makeResponse({
       json: { code: 0, msg: "success", data: { videos: [{ id: "555", title: "Feed hit #x", author: { unique_id: "a" } }] } }
     })]
@@ -177,7 +185,9 @@ test("search: feed GET with videos wins without touching the challenge path", as
   const session = await tiktok._test.searchSession("cat", { fetchImpl, sleep: async () => {} });
   assert.equal(session.feed, true);
   assert.equal(session.videos[0].id, "555");
-  assert.equal(calls.length, 1, "challenge path not spent when feed answers");
+  const paths = calls.map((c) => new URL(c.url).pathname);
+  assert.equal(paths[0], "/api/challenge/search", "challenge tried before feed");
+  assert.ok(paths.includes("/api/feed/search"));
 });
 
 test("next page: challenge GET session pages over GET with the cursor", async () => {

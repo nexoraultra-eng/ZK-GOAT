@@ -40,6 +40,14 @@ const net = require("net");
 // DoH fails or returns no A record. TCP connect gets a
 // 3s undici connectTimeout so dead hosts fail fast.
 const DOH_TIMEOUT_MS = 1500;
+// v2.9.73: the system side of the DNS race gets its own
+// hard cap. Ohio 2026-12-20 12:37: a hanging dns.lookup
+// settled ENOTFOUND only after 24009ms — the race waited
+// for BOTH paths to settle, so one hung glibc lookup
+// stalled every search source for 24s against a 5s cap.
+// A system lookup that has not answered in 2s settles
+// as a failure; DoH (1.5s cap) usually wins first.
+const SYSTEM_DNS_CAP_MS = 2000;
 const DOH_CACHE_TTL_MS = 5 * 60 * 1000;
 const CONNECT_TIMEOUT_MS = 3000;
 const DOH_ENDPOINTS = [
@@ -129,11 +137,27 @@ function defaultSystemLookupAddresses(hostname) {
 function withDnsCap(promise, ms) {
   let timer = null;
   const cap = new Promise((resolve) => {
+    // v2.9.73: ref'd — a DNS cap must fire even when the
+    // loop is otherwise quiet; an unref'd timer loses to
+    // a hung lookup and the race outlives its budget.
     timer = setTimeout(() => resolve([]), ms);
-    if (timer && typeof timer.unref === "function") timer.unref();
   });
   return Promise.race([Promise.resolve(promise).catch(() => []), cap])
     .finally(() => clearTimeout(timer));
+}
+
+// v2.9.73: settle the system lookup as a failure at the
+// cap instead of waiting out glibc's ~20s+ resolver
+// timeout (Ohio: ENOTFOUND after 24009ms).
+function capSystemLookup(promise, ms) {
+  let timer = null;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({
+      addresses: [],
+      err: Object.assign(new Error(`DNS lookup timed out after ${ms}ms`), { code: "ZK_DNS_TIMEOUT" })
+    }), ms);
+  });
+  return Promise.race([promise, cap]).finally(() => clearTimeout(timer));
 }
 
 // Race DoH against the system resolver. Returns
@@ -149,6 +173,7 @@ async function resolveHostAddresses(hostname, opts = {}) {
   }
   if (cached) dnsCache.delete(host);
   const dohTimeoutMs = opts.dohTimeoutMs ?? DOH_TIMEOUT_MS;
+  const systemDnsCapMs = opts.systemDnsCapMs ?? SYSTEM_DNS_CAP_MS;
   const systemLookup = opts.systemLookup || defaultSystemLookupAddresses;
   const dohPromise = (dohEnabled() || opts.fetchImpl)
     ? withDnsCap(dohLookupAddresses(host, opts.fetchImpl || globalThis.fetch), dohTimeoutMs)
@@ -161,10 +186,17 @@ async function resolveHostAddresses(hostname, opts = {}) {
   // when BOTH paths settled empty/errored (the DoH cap
   // expiry counts as its settle). A DoH rescue records
   // dnsMode=doh via the winner below.
-  const systemPromise = Promise.resolve()
-    .then(() => systemLookup(host))
-    .then((addresses) => ({ addresses: Array.isArray(addresses) ? addresses : [], err: null }))
-    .catch((err) => ({ addresses: [], err }));
+  // v2.9.73: the system side settles as a failure at its
+  // own 2s cap — "both settled" can no longer mean
+  // waiting out a hung glibc lookup (Ohio 12:37:
+  // ENOTFOUND at 24009ms inside a 5000ms search cap).
+  const systemPromise = capSystemLookup(
+    Promise.resolve()
+      .then(() => systemLookup(host))
+      .then((addresses) => ({ addresses: Array.isArray(addresses) ? addresses : [], err: null }))
+      .catch((err) => ({ addresses: [], err })),
+    systemDnsCapMs
+  );
   const winner = await new Promise((resolve) => {
     let dohSettled = false;
     let systemSettled = false;
@@ -172,8 +204,16 @@ async function resolveHostAddresses(hostname, opts = {}) {
     const finish = (addresses, mode) => {
       if (done) return;
       done = true;
+      clearTimeout(raceCapTimer);
       resolve({ addresses, mode });
     };
+    // Belt and braces: the whole race settles empty at
+    // max(doh, system) cap + slack even if a path's own
+    // settle bookkeeping ever misses.
+    const raceCapTimer = setTimeout(
+      () => finish([], "system"),
+      Math.max(dohTimeoutMs, systemDnsCapMs) + 250
+    );
     const maybeFail = () => {
       if (dohSettled && systemSettled) finish([], "system");
     };
@@ -273,11 +313,24 @@ function dohLookup(hostname, options, callback) {
   }
   resolveHostAddresses(hostname)
     .then(({ addresses }) => {
-      if (!addresses.length) return ipv4Lookup(hostname, opts, callback);
+      // v2.9.73: an empty race means BOTH capped paths
+      // failed — fail the lookup fast (ENOTFOUND) so the
+      // connect attempt dies inside its budget instead
+      // of re-entering an uncapped system lookup that
+      // can hang ~24s (the Ohio 12:37 search leak).
+      if (!addresses.length) {
+        return callback(Object.assign(
+          new Error(`getaddrinfo ENOTFOUND ${normalizeDnsHost(hostname)}`),
+          { code: "ENOTFOUND", hostname: normalizeDnsHost(hostname) }
+        ));
+      }
       if (opts.all) return callback(null, addresses.map((a) => ({ ...a })));
       return callback(null, addresses[0].address, 4);
     })
-    .catch(() => ipv4Lookup(hostname, opts, callback));
+    .catch((err) => callback(err instanceof Error ? err : Object.assign(
+      new Error(`getaddrinfo ENOTFOUND ${normalizeDnsHost(hostname)}`),
+      { code: "ENOTFOUND", hostname: normalizeDnsHost(hostname) }
+    )));
 }
 
 const ipv4HttpsAgent = new https.Agent({ keepAlive: true, family: 4, lookup: dohLookup });
@@ -832,6 +885,7 @@ module.exports = {
   clearDohCache,
   clearDnsCache: clearDohCache,
   DOH_TIMEOUT_MS,
+  SYSTEM_DNS_CAP_MS,
   DOH_CACHE_TTL_MS,
   DOH_ENDPOINTS,
   CONNECT_TIMEOUT_MS,

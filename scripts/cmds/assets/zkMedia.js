@@ -848,20 +848,43 @@ function freshAgents() {
   };
 }
 
+// v2.9.73: combine a caller's abort signal (the search
+// round deadline) with the per-attempt timeout — a
+// scrape fetch that ignores the round signal keeps its
+// socket (and its FAIL ms) alive past the round cap.
+function combinedTimeoutSignal(timeoutMs, callerSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(timeoutError("Request")); } catch (_) {}
+  }, Math.max(1, timeoutMs));
+  const onAbort = () => {
+    try { controller.abort(callerSignal?.reason); } catch (_) {}
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) onAbort();
+    else callerSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  controller.signal.addEventListener("abort", () => {
+    clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener("abort", onAbort);
+  }, { once: true });
+  return controller.signal;
+}
+
 async function httpGetText(url, timeoutMs = 3000, opts = {}) {
   return withFreshSocketRetry(async (fresh) => {
     if (opts.deadlineAt) timeoutMs = Math.max(1, Math.min(timeoutMs, opts.deadlineAt - Date.now()));
     if (typeof fetch === "function") {
       const res = await mediaFetch(url, {
         headers: { "User-Agent": UA },
-        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
+        signal: combinedTimeoutSignal(timeoutMs, opts.signal),
         ...(fresh ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
       }, opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {});
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     }
     const res = await axios.get(url, {
-      headers: { "User-Agent": UA }, timeout: timeoutMs,
+      headers: { "User-Agent": UA }, timeout: timeoutMs, signal: opts.signal,
       ...(fresh ? freshAgents() : { httpsAgent: zkWeb.ipv4HttpsAgent, httpAgent: zkWeb.ipv4HttpAgent })
     });
     return String(res.data);
@@ -874,7 +897,7 @@ async function httpGetJson(url, timeoutMs = 3000, opts = {}) {
     if (typeof fetch === "function") {
       const res = await mediaFetch(url, {
         headers: { "User-Agent": UA },
-        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
+        signal: combinedTimeoutSignal(timeoutMs, opts.signal),
         ...(fresh ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
       }, opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {});
       const text = await res.text();
@@ -888,7 +911,7 @@ async function httpGetJson(url, timeoutMs = 3000, opts = {}) {
       return data;
     }
     const res = await axios.get(url, {
-      headers: { "User-Agent": UA }, timeout: timeoutMs,
+      headers: { "User-Agent": UA }, timeout: timeoutMs, signal: opts.signal,
       ...(fresh ? freshAgents() : { httpsAgent: zkWeb.ipv4HttpsAgent, httpAgent: zkWeb.ipv4HttpAgent })
     });
     return res.data;
@@ -1052,7 +1075,14 @@ const SEARCH_TIMEOUT_MS = 3000;
 const SEARCH_SOURCE_CAP_MS = 5000;
 const SEARCH_ROUND2_SOURCE_CAP_MS = 5000;
 const SEARCH_ROUND2_DELAY_MS = 2000;
-const SEARCH_TOTAL_CAP_MS = 12000;
+// v2.9.73: blackhole ride-out round 3. Ohio 12:37: both
+// rounds died all-network-timeout inside a longer egress
+// blackhole — after an 8s pause on a flushed DNS cache
+// one more capped round runs before the error reply.
+// Worst-case total = 5000+2000+5000+8000+5000.
+const SEARCH_ROUND3_SOURCE_CAP_MS = 5000;
+const SEARCH_ROUND3_DELAY_MS = 8000;
+const SEARCH_TOTAL_CAP_MS = 25000;
 
 // Race one source's instances: tryOne(base) resolves with results
 // or throws. Resolves with the first success; rejects with the
@@ -1290,7 +1320,15 @@ async function searchViaInnertube(keyword, limit, deps = {}) {
   const timeoutMs = searchDeadlineAt
     ? Math.max(1, Math.min(deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, searchDeadlineAt - Date.now()))
     : (deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS);
-  const client = await getInnertubeClient(deps.innertubeSearchClientType || "VISIONOS", deps);
+  // v2.9.73: client creation rides the same deadline —
+  // an unbounded getInnertubeClient await could outlive
+  // the round cap before the timed search even starts.
+  const client = await withTimeout(
+    getInnertubeClient(deps.innertubeSearchClientType || "VISIONOS", deps),
+    searchDeadlineAt ? Math.max(1, searchDeadlineAt - Date.now()) : timeoutMs,
+    "Innertube client",
+    deps.signal
+  );
   let searchErr = null;
   try {
     const search = await withTimeout(
@@ -1467,15 +1505,44 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
   const groupLabel = { piped: "Piped server", invidious: "Invidious server", youtube: "YouTube direct" };
 
   const runRound = (round) => new Promise((resolve, reject) => {
-    const capMs = round === 2
-      ? (deps.searchRound2CapMs ?? deps.searchCapMs ?? SEARCH_ROUND2_SOURCE_CAP_MS)
-      : (deps.searchCapMs ?? SEARCH_SOURCE_CAP_MS);
+    const capMs = round === 3
+      ? (deps.searchRound3CapMs ?? deps.searchCapMs ?? SEARCH_ROUND3_SOURCE_CAP_MS)
+      : round === 2
+        ? (deps.searchRound2CapMs ?? deps.searchCapMs ?? SEARCH_ROUND2_SOURCE_CAP_MS)
+        : (deps.searchCapMs ?? SEARCH_SOURCE_CAP_MS);
     const roundDeadlineAt = Date.now() + capMs;
+    // v2.9.73: ONE deadline per round, enforced by abort
+    // — not just by inner clocks. Ohio 12:37: round-2
+    // sources logged ms=24012 against a 5000 cap because
+    // per-instance walks and DNS lookups kept running
+    // after the outer hard cap settled the source. The
+    // round controller aborts at the deadline and every
+    // nested walk (instance race, fresh-socket retry,
+    // scrape fetch) rides this signal, so attempts die
+    // at the cap and their FAIL ms stays ≤ cap+slack.
+    const roundController = new AbortController();
+    const roundAbortTimer = setTimeout(() => {
+      try { roundController.abort(timeoutError("Search round")); } catch (_) {}
+    }, capMs);
+    const onParentAbort = () => {
+      try { roundController.abort(deps.signal?.reason); } catch (_) {}
+    };
+    if (deps.signal) {
+      if (deps.signal.aborted) onParentAbort();
+      else deps.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const settleRound = () => {
+      clearTimeout(roundAbortTimer);
+      if (deps.signal) deps.signal.removeEventListener("abort", onParentAbort);
+    };
+    const roundResolve = (value) => { settleRound(); resolve(value); };
+    const roundReject = (err) => { settleRound(); reject(err); };
     const roundDeps = {
       ...deps,
       searchRound: round,
       searchDeadlineAt: roundDeadlineAt,
       deadlineAt: roundDeadlineAt,
+      signal: roundController.signal,
       // Inner per-attempt clocks ride the round cap so a
       // 2s answer is never cut by a stale 1.5s inner clock
       // while the outer cap allows 3s (v2.9.70).
@@ -1502,7 +1569,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
           if (found?.length) {
             done = true;
             try { console.log(`[ZK Media] search winner=${source.id} searchMs=${Date.now() - searchStartedAt} results=${found.length} round=${round}`); } catch (_) {}
-            resolve(found);
+            roundResolve(found);
             return;
           }
           const err = new Error("No suitable format found");
@@ -1511,7 +1578,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
           settled++;
           if (settled === sources.length) {
             done = true;
-            reject(aggregateSourceError(groupOrder.filter((g) => groupFailures.has(g)).map((g) => groupFailures.get(g)), "All search sources failed"));
+            roundReject(aggregateSourceError(groupOrder.filter((g) => groupFailures.has(g)).map((g) => groupFailures.get(g)), "All search sources failed"));
           }
         })
         .catch((err) => {
@@ -1521,7 +1588,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
           settled++;
           if (settled === sources.length) {
             done = true;
-            reject(aggregateSourceError(groupOrder.filter((g) => groupFailures.has(g)).map((g) => groupFailures.get(g)), "All search sources failed"));
+            roundReject(aggregateSourceError(groupOrder.filter((g) => groupFailures.has(g)).map((g) => groupFailures.get(g)), "All search sources failed"));
           }
         });
     });
@@ -1540,7 +1607,25 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
     try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
     await sleepMs(retryDelayMs, deps.signal);
     if (deps.signal?.aborted) throw round1Err;
-    results = await runRound(2);
+    try {
+      results = await runRound(2);
+    } catch (round2Err) {
+      // v2.9.73 blackhole ride-out: Ohio's egress can
+      // blackhole longer than rounds 1+2 combined
+      // (12:37 both rounds all-timeout). One more round
+      // after an 8s pause on a flushed DNS cache before
+      // the error reply.
+      const failures2 = round2Err.failures || [];
+      if (deps.disableSearchRound3 || deps.signal?.aborted || !allNetworkTimeoutFailures(failures2)) {
+        throw round2Err;
+      }
+      const rideOutDelayMs = deps.searchRound3DelayMs ?? SEARCH_ROUND3_DELAY_MS;
+      try { console.log(`[ZK Media] search round=2 all-network-timeout — flushing DNS cache, round 3 after ${rideOutDelayMs}ms`); } catch (_) {}
+      try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
+      await sleepMs(rideOutDelayMs, deps.signal);
+      if (deps.signal?.aborted) throw round2Err;
+      results = await runRound(3);
+    }
   }
 
   if (cacheOn && results.length) {
@@ -7716,6 +7801,55 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
   });
 }
 
+// v2.9.73: sing blackhole ride-out. Search succeeded
+// but every resolver/download died network-timeout
+// (Ohio egress blackhole) — one automatic FULL retry
+// after an 8s pause with a fresh budget before the
+// error reply. The retry's search rides the 10-minute
+// search cache, so it costs no new search round. The
+// internal fetchAndSend retry already ran inside the
+// first attempt; this outer retry exists because the
+// blackhole outlasts the raised 45s budget.
+const SING_BLACKHOLE_RETRY_DELAY_MS = 8000;
+
+function isSingBlackholeFailure(err) {
+  if (!err) return false;
+  if (Array.isArray(err.failures) && err.failures.length) {
+    return allNetworkTimeoutFailures(err.failures);
+  }
+  return isAllNetworkClassFailure(err) && /network timeout|timed?\s*out/i.test(shortReason(err));
+}
+
+async function singFetchWithBlackholeRetry(fetchArgs, deps = {}, research = null) {
+  try {
+    return await (deps.fetchAndSend || fetchAndSend)(fetchArgs, deps);
+  } catch (err) {
+    if (deps.disableSingBlackholeRetry || deps.signal?.aborted || !isSingBlackholeFailure(err)) throw err;
+    const pauseMs = deps.singBlackholeRetryDelayMs ?? SING_BLACKHOLE_RETRY_DELAY_MS;
+    try {
+      console.log(`[ZK Sing] resolve all-network-timeout — full retry after ${pauseMs}ms (search from cache)`);
+    } catch (_) {}
+    await sleepMs(pauseMs, deps.signal);
+    if (deps.signal?.aborted) throw err;
+    let retryArgs = fetchArgs;
+    if (typeof research === "function") {
+      try {
+        const fresh = await research();
+        if (fresh?.id) {
+          retryArgs = {
+            ...fetchArgs,
+            videoId: fresh.id,
+            title: fresh.title ?? fetchArgs.title,
+            channel: fresh.channel ?? fetchArgs.channel,
+            durationSeconds: fresh.durationSeconds ?? fetchArgs.durationSeconds
+          };
+        }
+      } catch (_) { /* cache research failed: retry the same pick */ }
+    }
+    return (deps.fetchAndSend || fetchAndSend)(retryArgs, deps);
+  }
+}
+
 async function handleRequest({ type, args, message, event, commandName, api }, deps = {}) {
   const isAudio = type === "audio";
   // v2.9.47: _sing follows the _music flow — a bare query
@@ -7772,7 +7906,7 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
   if (isAudio && !count) {
     const picked = results[0];
     try {
-      return await fetchAndSend({
+      return await singFetchWithBlackholeRetry({
         type,
         videoId: picked.id,
         title: picked.title,
@@ -7782,7 +7916,13 @@ async function handleRequest({ type, args, message, event, commandName, api }, d
         api,
         searchMs,
         durationSeconds: parseDurationToSeconds(picked.time)
-      }, deps);
+      }, deps, async () => {
+        // Cache-hit research: same normalized query, so
+        // the retry re-picks without a new search round.
+        const again = await (deps.searchYouTube || searchYouTube)(query, limit, searchDeps);
+        const top = again?.[0];
+        return top ? { ...top, durationSeconds: parseDurationToSeconds(top.time) } : null;
+      });
     } catch (err) {
       return message.reply(downloadErrorBox(type, err));
     }
@@ -7849,18 +7989,22 @@ async function handleReply({ type, event, message, Reply, api }, deps = {}) {
   }
 
   const picked = results[choice - 1];
+  const fetchArgs = {
+    type,
+    videoId: picked.id,
+    title: picked.title,
+    channel: picked.channel,
+    message,
+    event,
+    api,
+    searchMs: Reply.searchMs || 0,
+    durationSeconds: parseDurationToSeconds(picked.time)
+  };
   try {
-    await fetchAndSend({
-      type,
-      videoId: picked.id,
-      title: picked.title,
-      channel: picked.channel,
-      message,
-      event,
-      api,
-      searchMs: Reply.searchMs || 0,
-      durationSeconds: parseDurationToSeconds(picked.time)
-    }, deps);
+    // v2.9.73: sing number-picks get the same blackhole
+    // ride-out as bare sing (same pick, fresh budget).
+    if (type === "audio") await singFetchWithBlackholeRetry(fetchArgs, deps);
+    else await fetchAndSend(fetchArgs, deps);
   } catch (err) {
     return message.reply(downloadErrorBox(type, err));
   }
@@ -7972,6 +8116,12 @@ module.exports = {
   isPipedProxyCandidate,
   SEARCH_ROUND2_SOURCE_CAP_MS,
   SEARCH_ROUND2_DELAY_MS,
+  SEARCH_ROUND3_SOURCE_CAP_MS,
+  SEARCH_ROUND3_DELAY_MS,
+  SING_BLACKHOLE_RETRY_DELAY_MS,
+  singFetchWithBlackholeRetry,
+  isSingBlackholeFailure,
+  clearSearchCache,
   ALL_TIMEOUT_DOWNLOAD_PAUSE_MS,
   FRESH_SOCKET_RETRY_DELAY_MS,
   PIPED_STREAM_INSTANCES,

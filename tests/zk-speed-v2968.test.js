@@ -118,9 +118,12 @@ test("dohLookup: DoH failure falls back to the system IPv4 lookup", async () => 
   const realFetch = globalThis.fetch;
   const realLookup = dns.lookup;
   globalThis.fetch = async () => { throw new Error("DoH down"); };
+  // v2.9.73 spec change: the race's system side calls
+  // dns.lookup with all:true (and a 2s cap), so the stub
+  // honors the real all:true contract.
   dns.lookup = (hostname, options, callback) => {
     if (typeof options === "function") { callback = options; options = {}; }
-    if (options.family === 4) return callback(null, "203.0.113.7", 4);
+    if (options.all) return callback(null, [{ address: "203.0.113.7", family: 4 }]);
     return callback(null, "203.0.113.7", 4);
   };
   try {
@@ -140,8 +143,12 @@ test("dohLookup: hanging DoH settles at the 1.5s cap, then system fallback", asy
   const realFetch = globalThis.fetch;
   const realLookup = dns.lookup;
   globalThis.fetch = () => new Promise(() => {}); // ignores abort
+  // v2.9.73 spec change: system side of the race uses
+  // all:true and wins immediately when it answers; the
+  // lookup no longer waits out the DoH cap first.
   dns.lookup = (hostname, options, callback) => {
     if (typeof options === "function") { callback = options; options = {}; }
+    if (options.all) return callback(null, [{ address: "203.0.113.8", family: 4 }]);
     return callback(null, "203.0.113.8", 4);
   };
   try {
@@ -151,7 +158,7 @@ test("dohLookup: hanging DoH settles at the 1.5s cap, then system fallback", asy
     });
     const elapsed = Date.now() - startedAt;
     assert.equal(result, "203.0.113.8");
-    assert.ok(elapsed >= 1400 && elapsed < 2600, `DoH cap held (${elapsed}ms)`);
+    assert.ok(elapsed < 2600, `hanging DoH never stalls the lookup (${elapsed}ms)`);
   } finally {
     globalThis.fetch = realFetch;
     dns.lookup = realLookup;

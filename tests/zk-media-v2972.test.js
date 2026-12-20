@@ -30,12 +30,14 @@ const tmpDest = (ext = "mp4") =>
   path.join(os.tmpdir(), `zk-v2972-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`);
 
 test("constants: v2.9.72 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.72");
+  assert.equal(require("../package.json").version, "2.9.73"); // v2.9.73 spec change: version bump
   assert.equal(zkMedia.FAST_PROBE_PHASE_CAP_MS, 4000);
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_DELAY_MS, 2000);
-  assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 12000);
+  // v2.9.73 spec change: round 3 ride-out makes the
+  // worst-case total 5000+2000+5000+8000+5000=25000.
+  assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 25000);
 });
 
 function fastDeps(candidates, over = {}) {
@@ -118,6 +120,9 @@ test("search total cap: hanging sources settle round1+pause+round2 inside budget
       searchCapMs: 200,
       searchRound2CapMs: 200,
       searchRound2DelayMs: 100,
+      // v2.9.73 spec change: round 3 ride-out runs too.
+      searchRound3CapMs: 200,
+      searchRound3DelayMs: 100,
       pipedSearch: hang,
       innertubeSearch: async () => { throw timeoutErr(); },
       invidiousSearch: hang,
@@ -127,7 +132,7 @@ test("search total cap: hanging sources settle round1+pause+round2 inside budget
     /failed/i
   );
   const elapsed = Date.now() - startedAt;
-  assert.ok(elapsed >= 450 && elapsed < 1500, `two capped rounds + pause, took ${elapsed}ms`);
+  assert.ok(elapsed >= 750 && elapsed < 2000, `three capped rounds + pauses, took ${elapsed}ms`);
 });
 
 test("legacy deadline: hanging racers abort at legacy budget + 500", async () => {
@@ -379,9 +384,11 @@ test("tiktok search logs per path; download logs winner source", async () => {
   };
   const session = await tiktok._test.searchSession("iron man", deps);
   assert.equal(session.videos.length, 1);
-  assert.ok(logs.some((l) => /\[ZK TikTok\] search path=feed ms=\d+ FAIL reason=/.test(l)), logs.join("\n"));
+  // v2.9.73 spec change: challenge path leads now, so
+  // feed is never reached when challenge answers.
   assert.ok(logs.some((l) => /\[ZK TikTok\] search path=challenge-posts ms=\d+ results=1/.test(l)), logs.join("\n"));
   assert.ok(logs.some((l) => /\[ZK TikTok\] search path=challenge ms=\d+ results=1/.test(l)), logs.join("\n"));
+  assert.equal(logs.some((l) => /search path=feed/.test(l)), false, logs.join("\n"));
 
   const dlLogs = [];
   const replies = [];

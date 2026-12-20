@@ -448,6 +448,9 @@ test("search: hanging sources settle at the per-source hard cap", async () => {
       // round 2 after a pause — keep the pause tiny so
       // the cap arithmetic stays readable.
       searchRound2DelayMs: 50,
+      // v2.9.73 spec change: round 3 ride-out after an
+      // 8s pause — keep that pause tiny here too.
+      searchRound3DelayMs: 50,
       pipedSearch: () => { pipedCalls++; return hang(); },
       invidiousSearch: () => hang(),
       scrapeSearch: () => hang()
@@ -455,8 +458,8 @@ test("search: hanging sources settle at the per-source hard cap", async () => {
     /All search sources failed/
   );
   const elapsed = Date.now() - startedAt;
-  assert.equal(pipedCalls, 2, "round 2 re-asked after the all-timeout round 1");
-  assert.ok(elapsed < 1200, `search settled in ${elapsed}ms (cap 300 x2 rounds + 50 pause)`);
+  assert.equal(pipedCalls, 3, "rounds 2+3 re-asked after all-timeout rounds");
+  assert.ok(elapsed < 1600, `search settled in ${elapsed}ms (cap 300 x3 rounds + 50+50 pauses)`);
 });
 
 test("search: fast source wins while hanging sources are capped in background", async () => {
