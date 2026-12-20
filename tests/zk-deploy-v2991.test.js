@@ -21,7 +21,7 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8");
 const exists = (p) => fs.existsSync(path.join(ROOT, p));
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "2.9.94");
+	assert.equal(require("../package.json").version, "2.9.95");
 	assert.equal(require("../package.json").main, "index.js");
 	assert.ok(exists("index.js"), "npm start entry index.js exists");
 });
@@ -188,7 +188,7 @@ test("shell scripts are bash -n clean and executable", () => {
 });
 
 test("README deploy sections name the set-first items", () => {
-	for (const f of ["README_ZK.md", "README.md"]) {
+	for (const f of ["README.md"]) { // README_ZK merged into README.md (cleanup 2026-12-20)
 		const s = read(f);
 		assert.match(s, /ZK_FCA_ENGINE=zk/, `${f}: engine`);
 		assert.match(s, /account\.txt/, `${f}: cookie file`);

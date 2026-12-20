@@ -150,7 +150,7 @@
 		"step2": "adminBot array te tomar Facebook UID boshao",
 		"step3": "npm install, tarpor npm start",
 		"antiSuspend": "Bot ek server/IP theke chalao, cookie share koiro na, /guard diye session check koro, /guard backup diye backup rakho",
-		"hosting": "DEPLOY.md dekho — Docker, Render, Railway, VPS (PM2) shob ready ache",
+		"hosting": "README.md dekho — Docker, Render, Railway, VPS (PM2) shob ready ache",
 		"prefix": "Prefix change korte chaile upore 'prefix' value change koro"
 	}
 }

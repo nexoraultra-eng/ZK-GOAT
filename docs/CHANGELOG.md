@@ -1,5 +1,113 @@
 # ZK Bot Changelog
 
+## v2.9.95 — Upload deep-parse + diagnostics (2026-12-20, built; deploys with next account)
+
+- FCA ZK upload: deep payload error/id parse (`payloadError=<code>:<msg>` in logs), legacy query-string defaults + field order alignment, checkpoint/auth upload errors classified as hard stops.
+
+## v2.9.94 — FCA ZK upload wire fix (2026-12-20)
+
+- Upload posts to `upload.facebook.com/ajax/mercury/upload.php` with file field `upload_1024` + `voice_clip`, FB error detail (`fb_error_<code>:<msg>`), audio mime/extension sniffing.
+
+## v2.9.93 — Attachment detection for all send shapes (2026-12-20)
+
+- Every attachment shape (stream/array/url/buffer/path + `attachments` key) detected before send; thrown sends check history, retry alternate route, verify; music awaits verified delivery before ✅.
+
+## v2.9.92 — Attachment delivery fix + shell/test scripts (2026-12-20)
+
+- Upload-once shared across routes, Mercury-first attachment route, fetch-back delivery verification (✅ only when verified); run.sh/Procfile/install-vps.sh + scripts/ check/test utilities shipped.
+
+## v2.9.91 — Shell/npm run + test files (2026-12-20)
+
+- run.sh, Procfile, install-vps.sh, Replit/Railway configs, scripts/check-fca.sh (`npm list | grep fca`), test-commands/test-apis/test-login/test-all.
+
+## v2.9.90 — Anti-checkpoint hardening (2026-12-20)
+
+- Login budget 1 full login per rolling 2h (fresh cookie / valid warm probe bypass), checkpoint quiet mode 24h, reconnect ladder 5–60s with storm spacing, send pacing ≥1200ms/thread and ≤12/min, info cache 30min, boot jitter 5–20s, failure-driven dtsg refresh.
+
+## v2.9.89 — Angry-react delivery fix; fca-zk ^2.5.0 workspace listing (2026-12-20)
+
+- Reaction self-filter keys on the reactor, so admin 😡 on a bot message reaches the unsend handler; package.json lists `"fca-zk": "^2.5.0"` via npm workspaces.
+
+## v2.9.88 — FCA ZK event coverage (2026-12-20)
+
+- Reaction userID/senderID contract fixed (reactor vs author), member-add welcome routing for `ParticipantsAddedToGroupThread`, admin-text log fields from `delta.type`/`untypedData`, `api.editMessage` (LS label 742) and `api.getMessage` implemented, fca-zk named local package.
+
+## v2.9.87 — fca-nx removed; FCA ZK is the only engine (2026-12-20)
+
+- fca-nx dependency and adapter removed; engine renamed ZK FCA → **FCA ZK** (`fb-chat-api/fca-zk/`, author ZK Zihad).
+
+## v2.9.86 — FCA ZK thread routing fix (2026-12-20)
+
+- Real Mercury thread spellings (`threadKey.threadFbId` / `otherUserFbId`) fix empty threadID; ClientPayload normalization for replies/reactions/unsends/edits.
+
+## v2.9.85 — FCA ZK MQTT CONNECT fix; FCA ZK live (2026-12-20)
+
+- CONNECT fixed to MQIsdp level 3 with no password flag and numeric aid — connack ok, FCA ZK live-proven for session/MQTT/receive; FastVideo round-2 gets a fresh budget.
+
+## v2.9.84 — Autolink http-links only (2026-12-20)
+
+- Autolink triggers only on http links (body text or share attachments with real site hostnames); direct picture/video attachments never trigger.
+
+## v2.9.83 — Cricket command added (2026-12-20)
+
+- ZK Zihad's cricket file added (aliases cric/score), code verbatim, simple design.
+
+## v2.9.82 — Video timeout-retry; autolink share trigger (2026-12-20)
+
+- FastVideo timeout-retry attempts + fresh round 2; autolink reads share-attachment links and races site/API downloads in parallel.
+
+## v2.9.81 — Autolink byte-identical (2026-12-20)
+
+- ZK Zihad's autolink file restored exactly as given (original caption, SHOW_ERRORS=true).
+
+## v2.9.80 — Autolink added (2026-12-20)
+
+- ZK Zihad's autolink command added with simple-design touches (superseded by v2.9.81 verbatim restore).
+
+## v2.9.79 — Video piped-first proxy-only (2026-12-20)
+
+- Piped-first resolve, proxy-only attempts (direct googlevideo 403s from Ohio), all-403 round-2 re-resolve, video cache by videoId:height.
+
+## v2.9.78 — Failures react ❌ only; song cache (2026-12-20)
+
+- Media failures react ❌ with no error text; single shared outcome across routes; song cache by videoId; sing ladder to result #2.
+
+## v2.9.77 — Parallel chunked downloads (2026-12-20)
+
+- Range-probe parallel chunk downloads with byte verification; TikTok SD-first + top-3 prefetch; search blackhole auto-retry; warm keep-alive.
+
+## v2.9.76 — TikTok real search + next page (2026-12-20)
+
+- Apex tikwm host first, real challenge search with cursor paging, react/next edits the same message to the next page, Bing tiktok-only pool.
+
+## v2.9.75 — Search/resolve hard settle (2026-12-20)
+
+- 26s search deadline enforced end-to-end, resolver hard-cap race, yt-dlp process-group kill, TikTok titles-first list.
+
+## v2.9.74 — Media dedupe gate (2026-12-20)
+
+- Per-user one heavy job + duplicate suppression (⏳ only); sing 64kbps/≤4MB picks; TikTok Bing real titles + preview collage; send verify.
+
+## v2.9.73 — Search deadline integrity (2026-12-20)
+
+- System DNS lookup 2s cap, blackhole round-3 ride-out, TikTok Bing videos fallback, sing full retry on all-timeout resolve.
+
+## v2.9.72 — Probe cap + install guard (2026-12-20)
+
+- Video probe 4s wall cap + size discipline, sing search 12s cap, GoatStore install guard (built-ins cannot be shadowed), GoatStore react edits same message to next page.
+
+## v2.9.71 — Resolver hard deadlines; GoatStore stale cache (2026-12-20)
+
+- Shared resolver deadlines, parallel candidate opens, video attempt bands, GoatStore client serves 30-min stale catalog instead of the 37 seed, TikTok challenge search + title-only lists.
+
+## v2.9.70 — Media API rework (2026-12-20)
+
+- Search order cmf → Innertube VISIONOS → chocolatemoo with retry, cmf-only Piped streams, Cobalt cjs.nz added, DoH-rescue DNS, fresh-socket retry.
+
+## v2.9.69 — DNS race + hard settle (2026-12-20)
+
+- DoH/system DNS race, hard round settle, yt-dlp kill clock from call time, Cobalt tunnel byte-verify.
+
 ## v2.9.68 — Sing/video round 5: DoH DNS, network retry, connect timeout (2026-12-19)
 
 - **Why:** live logs 19:37–19:39 +06 after v2.9.67: many hosts **ENOTFOUND** — Render Singapore's system DNS resolution itself is failing — with cmf/darkness intermittent timeouts and darkness answering its API while the direct download timed out. ZK Zihad's screenshots: sing "Search failed… network timeout", video "download failed" — "Duita file hocche nah" (neither file works).
