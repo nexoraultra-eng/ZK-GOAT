@@ -1,6 +1,6 @@
 {
   "name": "zk-goatbot",
-  "version": "2.9.90",
+  "version": "2.9.92",
   "description": "ZK Bot v2 — Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad: song/video download with music cover stickers, Messenger send effects (FCA ZK), session guard anti-suspend, refreshed APIs and ready hosting configs.",
   "main": "index.js",
   "engines": {
@@ -64,6 +64,18 @@
   },
   "scripts": {
     "start": "node --max-old-space-size=384 index.js",
+    "run": "bash run.sh",
+    "install:prod": "npm install --omit=dev --no-audit --no-fund",
+    "test": "node --test tests/*.test.js",
+    "test:commands": "bash scripts/test-commands.sh",
+    "test:apis": "bash scripts/test-apis.sh",
+    "test:login": "bash scripts/test-login.sh",
+    "test:all": "bash scripts/test-all.sh",
+    "check:fca": "bash scripts/check-fca.sh",
+    "check:all": "bash scripts/check-all.sh",
+    "status": "bash scripts/status.sh",
+    "update": "bash scripts/update.sh",
+    "setup:vps": "bash install-vps.sh",
     "dev": "set NODE_ENV=development&& node index.js",
     "prod": "set NODE_ENV=production&& node index.js"
   },

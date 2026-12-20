@@ -571,7 +571,12 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			try {
 				const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 				logSendResult("http", startedAt, effectName, "mqtt-disconnected", effectMeta);
-				return finishResult(result, threadID);
+				// v2.9.92: attachment sends must verify as
+				// delivered before counting as success.
+				const verified = await finishAttachmentSend(result, out, threadID, startedAt, () =>
+					rawSend.call(api, attemptOut(), threadID, null, replyToMessage, isSingleUser)
+				);
+				return finishResult(verified, threadID);
 			} catch (httpErr) {
 				const classified = zkErrors.classifyError(httpErr);
 				logSendResult("failed", startedAt, effectName, classified.class, effectMeta);
@@ -581,8 +586,25 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		try {
 			const result = await rawSend.call(api, attemptOut(), threadID, null, replyToMessage, isSingleUser);
 			logSendResult("mqtt", startedAt, effectName, null, effectMeta);
-			return finishResult(result, threadID);
+			// v2.9.92: attachment sends must verify as
+			// delivered; a confirmed-missing verdict retries
+			// once via the alternate route (Mercury <-> LS).
+			const verified = await finishAttachmentSend(result, out, threadID, startedAt, () => {
+				if ((result && result.route) === "mercury") {
+					return rawSend.call(api, { ...attemptOut(), zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser);
+				}
+				return httpSend(stripEffectFields(attemptOut()), threadID, replyToMessage, isSingleUser);
+			});
+			return finishResult(verified, threadID);
 		} catch (err) {
+			// v2.9.92: an unverified attachment already spent
+			// its one alternate-route retry inside
+			// finishAttachmentSend — never re-enter the
+			// fallback chain (that would send a third copy).
+			if (err && err.code === "ZK_ATTACH_UNVERIFIED") {
+				logSendResult("failed", startedAt, effectName, "network", effectMeta);
+				throw err;
+			}
 			const classified = zkErrors.classifyError(err);
 			if (err && typeof err === "object" && !err.zkErrorClass) {
 				try { err.zkErrorClass = classified.class; } catch (_) { /* frozen error */ }
@@ -597,7 +619,10 @@ function adaptApi(api, deps = {}, engine = "zk") {
 				try {
 					const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 					logSendResult("http", startedAt, effectName, classified.class, effectMeta);
-					return finishResult(result, threadID);
+					const verified = await finishAttachmentSend(result, out, threadID, startedAt, () =>
+						rawSend.call(api, { ...attemptOut(), zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser)
+					);
+					return finishResult(verified, threadID);
 				} catch (httpErr) {
 					const httpClassified = zkErrors.classifyError(httpErr);
 					logSendResult("failed", startedAt, effectName, httpClassified.class, effectMeta);
@@ -768,6 +793,112 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		return attachments.length > 0;
 	}
 	api.zkVerifySent = verifyMusicSent;
+
+	// v2.9.92: attachment delivery verification. Live
+	// 2026-12-20: _music sends acked at upload time while
+	// nothing landed in the thread, and the command still
+	// reacted ✅. An attachment send now counts as success
+	// only when a fetch-back finds our message with an
+	// attachment in the thread history. A confirmed-missing
+	// verdict retries once via the alternate route; still
+	// missing throws ZK_ATTACH_UNVERIFIED so callers react
+	// ❌ (media rule: no error text). History being
+	// unavailable is "skip" — never fail a send on verify
+	// infrastructure.
+	function attachKindOf(out) {
+		const list = !out || out.attachment == null ? [] : Array.isArray(out.attachment) ? out.attachment : [out.attachment];
+		if (!list.length) return null;
+		let kind = "file";
+		try {
+			kind = zkErrors.detectAttachmentKind(list[0]) || "file";
+		} catch (_) { /* keep file */ }
+		return kind === "audio" || kind === "video" ? kind : "file";
+	}
+
+	function logAttachFinal(kind, route, ok, verify, startedAt) {
+		try {
+			log.info("sendMessage", `[ZK Send] attach kind=${kind} route=${route} ok=${ok ? "yes" : "no"} verify=${verify} ms=${Date.now() - startedAt} (ZK Bot)`);
+		} catch (_) { /* logging must never break a send */ }
+	}
+
+	async function fetchHistoryForVerify(threadID) {
+		if (!rawGetThreadHistory) return null;
+		try {
+			const history = await rawGetThreadHistory.call(api, String(threadID), 15, null);
+			return Array.isArray(history) ? history : null;
+		} catch (_) {
+			return null;
+		}
+	}
+
+	function historyHasAttachment(history, messageID, sinceMs) {
+		if (!Array.isArray(history)) return false;
+		if (messageID) {
+			const mine = history.find((m) => m && String(m.messageID) === String(messageID));
+			if (mine) return (Array.isArray(mine.attachments) ? mine.attachments : []).length > 0;
+		}
+		// LS/HTTP fallbacks can return an otid instead of the
+		// real mid — scan for our own recent attachment
+		// message instead of trusting the returned id.
+		const botID = typeof api.getCurrentUserID === "function" ? String(api.getCurrentUserID() || "") : "";
+		const floor = (Number(sinceMs) || 0) - 5000;
+		return history.some((m) => {
+			if (!m || !m.messageID) return false;
+			if (botID && String(m.senderID || "") !== botID) return false;
+			const ts = Number(m.timestamp);
+			if (Number.isFinite(ts) && ts > 0 && ts < floor) return false;
+			return (Array.isArray(m.attachments) ? m.attachments : []).length > 0;
+		});
+	}
+
+	async function verifyAttachmentDelivery(result, threadID, sinceMs) {
+		if (!rawGetThreadHistory) return "skip";
+		const delay1 = deps.attachVerifyDelayMs != null ? deps.attachVerifyDelayMs : 1000;
+		const delay2 = deps.attachVerifyRetryDelayMs != null ? deps.attachVerifyRetryDelayMs : 2000;
+		const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+		if (delay1 > 0) await sleep(delay1);
+		let history = await fetchHistoryForVerify(threadID);
+		if (!history) return "skip";
+		if (historyHasAttachment(history, result && result.messageID, sinceMs)) return "ok";
+		if (delay2 > 0) await sleep(delay2);
+		history = await fetchHistoryForVerify(threadID);
+		if (!history) return "skip";
+		return historyHasAttachment(history, result && result.messageID, sinceMs) ? "ok" : "fail";
+	}
+
+	async function finishAttachmentSend(result, out, threadID, startedAt, retryFn) {
+		const kind = attachKindOf(out);
+		if (!kind) return result;
+		const route = (result && result.route) || "mqtt";
+		const verdict = await verifyAttachmentDelivery(result, threadID, startedAt);
+		logAttachFinal(kind, route, true, verdict, startedAt);
+		if (verdict !== "fail") {
+			if (result && typeof result === "object") result.verified = verdict === "ok";
+			return result;
+		}
+		let retryResult;
+		try {
+			retryResult = await retryFn();
+		} catch (retryErr) {
+			logAttachFinal(kind, route, false, "fail", startedAt);
+			const err = new Error("Attachment send could not be verified as delivered");
+			err.zkErrorClass = "network";
+			err.code = "ZK_ATTACH_UNVERIFIED";
+			err.cause = retryErr;
+			throw err;
+		}
+		const retryRoute = (retryResult && retryResult.route) || "mercury";
+		const verdict2 = await verifyAttachmentDelivery(retryResult, threadID, startedAt);
+		logAttachFinal(kind, retryRoute, verdict2 !== "fail", verdict2, startedAt);
+		if (verdict2 === "fail") {
+			const err = new Error("Attachment send could not be verified as delivered");
+			err.zkErrorClass = "network";
+			err.code = "ZK_ATTACH_UNVERIFIED";
+			throw err;
+		}
+		if (retryResult && typeof retryResult === "object") retryResult.verified = verdict2 === "ok";
+		return retryResult;
+	}
 
 	function musicGraphqlShim() {
 		if (!rawMusicHttpPost) return null;

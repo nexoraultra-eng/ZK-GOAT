@@ -42,6 +42,46 @@ Dead API gula replace kore free/no-key API bosano hoise:
 ### 🚀 Hosting ready (4 target)
 **Railway, Render, Replit, VPS** — shob config ready. Shob jaygay secret (cookie/UID) environment variable diye boshe, repo te file edit korte hoy na. Details: **DEPLOY.md** (Railway phone guide: **docs/RAILWAY_DEPLOY.md**, VPS guide: **docs/VPS_DEPLOY.md**)
 
+---
+
+## 🚀 Deploy / Run files (v2.9.91)
+
+### Age ja ja set korte hobe (shob target-e common)
+1. **Cookie:** bot alt-account-er cookie `account.txt`-e boshao — ba hosting-er env var-e `FB_COOKIE` / `FB_APPSTATE` boshao (jekono ekta; env poddhotii safe, cookie GitHub-e uthbe na)
+2. **config.json:** bot-er `name`, `prefix`, ar `adminBot` array-te tomar Facebook UID boshao
+3. **Engine:** `ZK_FCA_ENGINE=zk` rakho (FCA ZK — ekmatro engine; `legacy` dile purono bundled engine)
+
+### Run / deploy file gula
+| File | Kaj |
+|---|---|
+| `run.sh` | Node ≥18 check + `npm install --omit=dev` (workspace-aware: FCA ZK link shoho) + `node index.js` start |
+| `Procfile` | `web: node index.js` (Heroku-style host) |
+| `.replit` + `replit.nix` | Replit: Run button = `bash run.sh`, Node 20 + canvas library |
+| `railway.json` | Railway: Dockerfile build, start = `bash run.sh`, 1 replica |
+| `render.yaml` + `Dockerfile` | Render: Docker web service, env var prompt, `/healthz` check |
+| `install-vps.sh` | Ubuntu VPS: Node 20 + PM2 + canvas lib install, bot PM2-te start |
+| `ecosystem.config.js` | VPS PM2 config (`.env` load, autorestart) |
+
+### Target onujayi short step
+- **Render:** New → Blueprint → repo connect (`render.yaml` auto) → `FB_COOKIE`/`ADMIN_UID` boshao → deploy. Free plan ghumay — UptimeRobot diye `/uptime` ping dao.
+- **Replit:** Create → Import from GitHub → Secrets-e `FB_COOKIE`/`ADMIN_UID` boshao → **Run** chap dao (`bash run.sh` cholbe). 24/7 chaile Reserved VM deploy.
+- **Railway:** New Project → Deploy from GitHub repo → Variables-e `FB_COOKIE`/`ADMIN_UID` boshao → deploy (`bash run.sh` start hobe).
+- **VPS:** `git clone <repo> /opt/zk-bot && cd /opt/zk-bot && bash install-vps.sh` → `.env`/`account.txt` + `config.json` boshao → `pm2 restart zk-bot --update-env`.
+
+### Utility scripts (`scripts/` folder)
+```bash
+bash scripts/check-fca.sh   # node -v, npm list | grep fca, npm ls fca-zk, require('fca-zk') load test
+bash scripts/test.sh        # full test suite (node --test tests/*.test.js)
+bash scripts/status.sh      # /uptime check + process check (BOT_URL env / arg)
+bash scripts/update.sh      # git pull + npm install --omit=dev + PM2 restart hint
+bash scripts/check-all.sh   # FCA check + config sanity + tests (account.txt content dekhay na)
+bash scripts/test-commands.sh  # shob command/event file node --check (syntax, OK/FAIL count)
+bash scripts/test-apis.sh      # GoatStore healthz (total shoho) + Piped + TikWM ping
+bash scripts/test-login.sh     # account.txt key-name check (value dekhay na) + config ready kina
+bash scripts/test-all.sh       # shob test ekshathe + summary table
+```
+npm diyeo chole: `npm run check:fca`, `npm run check:all`, `npm run status`, `npm test`, `npm run test:commands`, `npm run test:apis`, `npm run test:login`, `npm run test:all`, `npm run run` (run.sh), `npm run install:prod`.
+
 ### ⚙️ FCA ZK
 `fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
 

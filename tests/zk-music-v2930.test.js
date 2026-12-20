@@ -284,7 +284,11 @@ test("command: native ack with verify unavailable is accepted (no duplicate)", a
   assert.deepEqual(reactions, ["⏳", "✅"]);
 });
 
-test("command: audio routes confirmed invisible end in caption text, never silence", async () => {
+// v2.9.92 spec change: confirmed-invisible audio ends in
+// a ❌ reaction, not caption text (media rule: failures
+// react ❌ only; the engine verifies delivery before
+// resolving, so ✅ is only for verified sends).
+test("command: audio routes confirmed invisible end in ❌ reaction, no caption text", async () => {
   const restore = mockFetchMedia();
   try {
     const captured = [];
@@ -308,14 +312,13 @@ test("command: audio routes confirmed invisible end in caption text, never silen
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
     // v2.9.46: resends are async — wait for the chain
-    // (stream invisible -> file invisible -> caption).
-    for (let i = 0; i < 100 && captured.length < 3; i++) {
+    // (stream invisible -> file invisible -> ❌ reaction).
+    for (let i = 0; i < 200 && reactions[reactions.length - 1] !== "❌"; i++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(stickerCalls, 0, "no native attempt without native ids");
-    assert.equal(captured.length, 3, "stream audio, file audio, then caption text floor");
-    assert.equal(String(captured[2]), "🎵 Mehbooba - Singer");
-    assert.deepEqual(reactions, ["⏳", "✅"]);
+    assert.equal(captured.length, 2, "stream audio, then file audio — no caption text floor");
+    assert.deepEqual(reactions, ["⏳", "✅", "❌"]);
   } finally {
     restore();
   }

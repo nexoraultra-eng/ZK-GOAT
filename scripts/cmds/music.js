@@ -329,12 +329,6 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
     return { ...textSent, via: "caption-text", streamMs: 0, uploadMs: 0 };
   }
 
-  const captionFloor = async () => {
-    const textSent = await withTimeout(message.reply(caption), SEND_TIMEOUT_MS, "Music caption send");
-    if (guard) guard.markReplied();
-    return { ...textSent, via: "caption-text" };
-  };
-
   // v2.9.46 send-first-verify-later: the ack returns
   // to the user immediately; the fetch-back verify
   // runs in the background and only a
@@ -352,6 +346,12 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
       return verdict;
     })().catch((err) => {
       mlog(`${stage} async verify FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
+      // v2.9.92: a confirmed-invisible audio whose resend
+      // also failed is a failure — ❌ reaction, no caption
+      // text (media rule). The engine now verifies before
+      // resolving, so this only fires when its verify was
+      // unavailable and the async check caught the miss.
+      fireFailReaction({ message, event, api });
       return null;
     });
     return p;
@@ -382,14 +382,25 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
       const uploadMs = Date.now() - uploadStartedAt;
       if (guard) guard.markReplied();
       mlog(`audio-file sent messageID=${(sent && sent.messageID) || "?"} uploadMs=${uploadMs}`);
-      const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-file", captionFloor);
+      // v2.9.92: confirmed-invisible file audio -> ❌
+      // reaction only; the caption-text floor is gone for
+      // send failures (kept only when no preview exists).
+      const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-file", async () => {
+        mlog(`audio-file async invisible — fail react`);
+        fireFailReaction({ message, event, api });
+        return null;
+      });
       return { ...sent, via: "audio-file", uploadMs, pendingVerify };
     } catch (err) {
       if (err && err.code === "ZK_WATCHDOG") throw err;
       if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
       throwIfWatchdog();
-      mlog(`audio-file FAIL reason=${String((err && err.message) || err).slice(0, 80)} — caption floor`);
-      return captionFloor();
+      // v2.9.92: both audio routes failed (the engine
+      // throws ZK_ATTACH_UNVERIFIED when delivery cannot
+      // be verified) — surface the failure so the caller
+      // reacts ❌ instead of sending caption text.
+      mlog(`audio-file FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
+      throw err;
     } finally {
       if (files.length) await cleanupFiles(files, 5000).catch(() => {});
     }

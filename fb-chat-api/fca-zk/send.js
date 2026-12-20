@@ -510,8 +510,23 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     };
   }
 
+  // v2.9.92: a stream can be drained only once. Route
+  // fallbacks (LS -> MQTT -> Mercury) used to re-upload the
+  // same stream object and read 0 bytes, so every fallback
+  // failed with an unknown upload error. Cache the drained
+  // bytes per stream object and reuse them on re-upload.
+  const streamFileCache = new WeakMap();
+
   async function attachmentToFile(attachment) {
     if (attachment == null) throw validationError("Attachment should not be empty");
+    if (
+      attachment &&
+      typeof attachment === "object" &&
+      (typeof attachment.pipe === "function" || typeof attachment.on === "function") &&
+      streamFileCache.has(attachment)
+    ) {
+      return { ...streamFileCache.get(attachment) };
+    }
     let buffer = null;
     let filename = "";
     let contentType = "";
@@ -582,7 +597,15 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     if (!contentType) contentType = mimeForFilename(filename);
     const check = zkErrors.validateAttachments([{ size: buffer.length, filename }]);
     if (!check.ok) throw validationError(check.error);
-    return { buffer, filename, contentType };
+    const file = { buffer, filename, contentType };
+    if (
+      attachment &&
+      typeof attachment === "object" &&
+      (typeof attachment.pipe === "function" || typeof attachment.on === "function")
+    ) {
+      streamFileCache.set(attachment, file);
+    }
+    return file;
   }
 
   function findUploadMetadata(parsed, depth) {
@@ -853,7 +876,19 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return payload;
   }
 
-  async function sendViaLs(msg, threadID, replyToMessage, isSingleUser, otid) {
+  // v2.9.92: attachment route log line. verify is filled
+  // in by the zkEngine adapter's fetch-back check; the
+  // engine-level route attempts log verify=skip.
+  function logAttachRoute(uploaded, route, ok, startedAt) {
+    if (!Array.isArray(uploaded) || !uploaded.length) return;
+    const rawKind = String((uploaded[0] && uploaded[0].kind) || "file");
+    const kind = rawKind === "audio" || rawKind === "video" ? rawKind : "file";
+    logEffectSend(
+      `[ZK Send] attach kind=${kind} route=${route} ok=${ok ? "yes" : "no"} verify=skip ms=${Date.now() - startedAt}`
+    );
+  }
+
+  async function sendViaLs(msg, threadID, replyToMessage, isSingleUser, otid, preUploaded) {
     const mqtt = mqttOf();
     if (!lsAvailable(mqtt)) {
       const err = new Error("MQTT not connected");
@@ -861,7 +896,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       err.code = "MQTT_NOT_CONNECTED";
       throw err;
     }
-    const uploaded = await uploadAll(msg.attachment);
+    const uploaded = preUploaded || (await uploadAll(msg.attachment));
     const payload = buildLsSendPayload(msg, threadID, { otid, replyToMessage, isSingleUser, uploaded });
     if (!payload) {
       const err = new Error("Message shape is not LS-sendable");
@@ -884,11 +919,12 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return {
       threadID: (ack && ack.threadID) || threadID,
       messageID: (ack && ack.messageID) || payload.otid,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      route: "ls"
     };
   }
 
-  async function sendViaMqtt(msg, threadID, replyToMessage, isSingleUser, otid) {
+  async function sendViaMqtt(msg, threadID, replyToMessage, isSingleUser, otid, preUploaded) {
     const mqtt = mqttOf();
     if (!mqtt || !mqttConnected(mqtt)) {
       const err = new Error("MQTT not connected");
@@ -896,7 +932,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       err.code = "MQTT_NOT_CONNECTED";
       throw err;
     }
-    const uploaded = await uploadAll(msg.attachment);
+    const uploaded = preUploaded || (await uploadAll(msg.attachment));
     const offlineId = otid || generateOfflineThreadingId();
     const payload = {
       body: msg.body,
@@ -911,7 +947,15 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     if (msg.sticker != null && String(msg.sticker) !== "") {
       payload.sticker_id = String(msg.sticker);
     }
-    if (uploaded.length) payload.attachment_ids = uploaded.map((u) => u.id);
+    if (uploaded.length) {
+      // v2.9.92: media on /send_message2 needs send_type 3
+      // plus attachment_fbids (the LS/avatar field name);
+      // attachment_ids alone with send_type 1 was silently
+      // dropped by the server — no ack, no delivery.
+      payload.send_type = 3;
+      payload.attachment_fbids = uploaded.map((u) => String(u.id));
+      payload.attachment_ids = uploaded.map((u) => u.id);
+    }
     const replyId = replyToMessage || msg.replyToMessage || msg.repliedToMessageId;
     if (replyId) payload.reply_to_message_id = String(replyId);
     if (msg.mentionsList.length) payload.mentions = msg.mentionsList;
@@ -940,7 +984,8 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return {
       threadID,
       messageID: (ack && ack.messageID) || offlineId,
-      timestamp: (ack && ack.timestamp) || Date.now()
+      timestamp: (ack && ack.timestamp) || Date.now(),
+      route: "mqtt"
     };
   }
 
@@ -1024,8 +1069,8 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return "";
   }
 
-  async function sendViaHttp(msg, threadID, replyToMessage, isSingleUser) {
-    const uploaded = await uploadAll(msg.attachment);
+  async function sendViaHttp(msg, threadID, replyToMessage, isSingleUser, preUploaded) {
+    const uploaded = preUploaded || (await uploadAll(msg.attachment));
     const formBody = msg.body;
     const offlineId = generateOfflineThreadingId();
     const form = commonForm({
@@ -1075,7 +1120,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
 
     const parsed = await postForm(SEND_URL, form);
     const messageID = findMessageId(parsed, 0) || offlineId;
-    return { threadID, messageID, timestamp: Date.now() };
+    return { threadID, messageID, timestamp: Date.now(), route: "mercury" };
   }
 
   // ---------- public send API ----------
@@ -1111,26 +1156,84 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       const normalized = normalizeMessage(msg);
       return withSeasonalFallback(normalized, async (mm) => {
         const mqtt = mqttOf();
+        const startedAt = Date.now();
+        // v2.9.92: upload ONCE per send attempt and share
+        // the uploaded ids across every route. The old
+        // per-route uploadAll re-drained streams on
+        // fallback (0 bytes -> unknown upload error), which
+        // is why LS-fallback attachment sends all failed.
+        const uploaded = mm.attachment.length ? await uploadAll(mm.attachment) : [];
+        const otid = generateOfflineThreadingId();
+        const hardStop = (err) => {
+          const cls = (err && err.zkErrorClass) || null;
+          return cls === "auth" || cls === "checkpoint" || cls === "rate-limit";
+        };
+        const tryRoute = async (route, fn) => {
+          try {
+            const result = await fn();
+            logAttachRoute(uploaded, route, true, startedAt);
+            return result;
+          } catch (err) {
+            logAttachRoute(uploaded, route, false, startedAt);
+            throw err;
+          }
+        };
+        if (uploaded.length) {
+          // v2.9.92: attachments go Mercury-first. The LS
+          // label-46 media task (send_type 3) is rejected
+          // for uploaded audio (live 2026-12-20: ls
+          // fallback reason=unknown on every _music send),
+          // while /messaging/send/ with *_ids is the proven
+          // legacy attachment wire. LS and MQTT stay as
+          // fallbacks with the same uploaded ids + otid.
+          // zkAttachRoute="ls" (adapter verify-retry) skips
+          // Mercury so the retry is a genuinely alternate
+          // route.
+          const routes = [];
+          if (mm.zkAttachRoute !== "ls") {
+            routes.push(["mercury", () => sendViaHttp(mm, tid, replyToMessage, isSingleUser, uploaded)]);
+          }
+          if (lsAvailable(mqtt)) {
+            routes.push(["ls", () => sendViaLs(mm, tid, replyToMessage, isSingleUser, otid, uploaded)]);
+          }
+          if (mqtt && mqttConnected(mqtt)) {
+            routes.push(["mqtt", () => sendViaMqtt(mm, tid, replyToMessage, isSingleUser, otid, uploaded)]);
+          }
+          if (!routes.length) {
+            routes.push(["mercury", () => sendViaHttp(mm, tid, replyToMessage, isSingleUser, uploaded)]);
+          }
+          let lastErr = null;
+          for (const [route, fn] of routes) {
+            try {
+              return await tryRoute(route, fn);
+            } catch (err) {
+              if (hardStop(err)) throw err;
+              lastErr = err;
+              logEffectSend(
+                `[ZK Send] attach fallback route=${route} reason=${(err && err.code) || (err && err.zkErrorClass) || "unknown"} detail=${String((err && err.message) || err || "").slice(0, 80)}`
+              );
+            }
+          }
+          throw lastErr;
+        }
         if (lsAvailable(mqtt)) {
           // Native LS send first. One otid is minted per attempt
           // and reused by the legacy fallback so the server can
           // dedupe if the LS task actually landed.
-          const otid = generateOfflineThreadingId();
           try {
-            return await sendViaLs(mm, tid, replyToMessage, isSingleUser, otid);
+            return await sendViaLs(mm, tid, replyToMessage, isSingleUser, otid, uploaded);
           } catch (err) {
-            const cls = (err && err.zkErrorClass) || null;
-            if (cls === "auth" || cls === "checkpoint" || cls === "rate-limit") throw err;
+            if (hardStop(err)) throw err;
             logEffectSend(
-              `[ZK Send] ls fallback wire=mqtt reason=${(err && err.code) || cls || "unknown"}`
+              `[ZK Send] ls fallback wire=mqtt reason=${(err && err.code) || (err && err.zkErrorClass) || "unknown"} detail=${String((err && err.message) || err || "").slice(0, 80)}`
             );
-            return sendViaMqtt(mm, tid, replyToMessage, isSingleUser, otid);
+            return sendViaMqtt(mm, tid, replyToMessage, isSingleUser, otid, uploaded);
           }
         }
         if (mqtt && mqttConnected(mqtt)) {
-          return sendViaMqtt(mm, tid, replyToMessage, isSingleUser);
+          return sendViaMqtt(mm, tid, replyToMessage, isSingleUser, otid, uploaded);
         }
-        return sendViaHttp(mm, tid, replyToMessage, isSingleUser);
+        return sendViaHttp(mm, tid, replyToMessage, isSingleUser, uploaded);
       });
     })().catch((e) => { throw classifiedError(e); });
     return dual(promise, callback);

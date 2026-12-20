@@ -45,6 +45,25 @@ Tutorial has been uploaded on YouTube
 Summary instructions:
 - See [here](https://github.com/ntkhang03/Goat-Bot-V2/blob/main/STEP_INSTALL.md)
 
+## 🚀 **ZK Bot deploy / run files**
+This fork (ZK Bot by ZK Zihad, based on Goat-Bot-V2 by NTKhang) ships ready run/deploy files. Full Bangla guide: [README_ZK.md](README_ZK.md) · [DEPLOY.md](DEPLOY.md)
+
+**Set these first (every target):**
+1. Bot alt-account cookie in `account.txt` — or env var `FB_COOKIE` / `FB_APPSTATE` on the host (safer; never commit a real cookie)
+2. `config.json`: bot `name`, `prefix`, and your Facebook UID in `adminBot`
+3. `ZK_FCA_ENGINE=zk` (FCA ZK engine)
+
+| Target | How |
+|---|---|
+| Local / any shell | `bash run.sh` (Node ≥18 check + `npm install --omit=dev` + start) |
+| Render | New → Blueprint → connect repo (`render.yaml`), set `FB_COOKIE`/`ADMIN_UID` |
+| Replit | Import from GitHub → Secrets `FB_COOKIE`/`ADMIN_UID` → Run (`bash run.sh`) |
+| Railway | Deploy from GitHub repo → Variables `FB_COOKIE`/`ADMIN_UID` (start: `bash run.sh`) |
+| VPS (Ubuntu) | `bash install-vps.sh` (Node 20 + PM2), then `pm2 logs zk-bot` |
+| Heroku-style | `Procfile` → `web: node index.js` |
+
+Utility scripts: `bash scripts/check-fca.sh` (FCA ZK load test), `bash scripts/test.sh`, `bash scripts/status.sh`, `bash scripts/update.sh`, `bash scripts/check-all.sh`, `bash scripts/test-commands.sh` (command syntax), `bash scripts/test-apis.sh` (GoatStore/Piped/TikWM ping), `bash scripts/test-login.sh` (cookie/config readiness, key names only), `bash scripts/test-all.sh` (everything + summary).
+
 
 
 ## 💡 **How it works?**

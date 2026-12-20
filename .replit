@@ -7,7 +7,7 @@
 # uptime pinger (e.g. UptimeRobot) hitting the repl URL every 5 minutes.
 
 entrypoint = "index.js"
-run = "node index.js"
+run = "bash run.sh"
 
 [nix]
 channel = "stable-24_05"
@@ -17,7 +17,7 @@ channel = "stable-24_05"
 # connected to Facebook MQTT continuously).
 [deployment]
 deploymentTarget = "vm"
-run = ["node", "index.js"]
+run = ["bash", "run.sh"]
 
 [env]
 # Dashboard/uptime port. Replit injects PORT in deployments; 3001 is the
