@@ -6,7 +6,7 @@
 
 **Messenger chatbot by ZK Zihad**
 
-Engine: **FCA ZK 2.5.0** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
+Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Bot](https://img.shields.io/badge/Bot-v2.9.96-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
@@ -15,7 +15,7 @@ Engine: **FCA ZK 2.5.0** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot
 
 ```text
 ╔══════════════════════════════════════╗
-║   🐐  ZK GOAT BOT  •  FCA ZK 2.5.0  ║
+║     🐐  ZK GOAT BOT  •  FCA ZK      ║
 ║        Fast • Simple • Original      ║
 ╚══════════════════════════════════════╝
 ```
@@ -101,6 +101,6 @@ Base framework: Goat-Bot-V2 by NTKhang (see LICENSE). ZK Bot commands and FCA ZK
 
 <div align="center">
 
-**Made by ZK Zihad • FCA ZK 2.5.0 • Base: Goat-Bot-V2 by NTKhang**
+**Made by ZK Zihad • FCA ZK • Base: Goat-Bot-V2 by NTKhang**
 
 </div>
