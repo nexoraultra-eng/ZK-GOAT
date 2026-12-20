@@ -1,13 +1,33 @@
-# ZK Bot
+<div align="center">
 
-Messenger chatbot by **ZK Zihad**. Engine: **FCA ZK 2.5.0** (original, by ZK Zihad). Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang.
+# 🐐 ZK GOAT BOT 💀
 
-## Requirements
+**Messenger chatbot by ZK Zihad**
+
+Engine: **FCA ZK 2.5.0** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
+
+[![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v2.9.96-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
+[![Commands](https://img.shields.io/badge/Commands-97-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+
+```text
+╔══════════════════════════════════════╗
+║   🐐  ZK GOAT BOT  •  FCA ZK 2.5.0  ║
+║        Fast • Simple • Original      ║
+╚══════════════════════════════════════╝
+```
+
+</div>
+
+---
+
+## 📦 Requirements
 
 - Node.js 18 or newer (20 recommended)
 - A separate Facebook account for the bot (never your main account)
 
-## Setup
+## ⚙️ Setup
 
 ```bash
 git clone https://github.com/ventronai/zk-bot.git
@@ -19,20 +39,20 @@ npm install
 2. In `config.json` set the bot `name`, `prefix` (default `_`), and your Facebook UID in `adminBot`.
 3. Keep `ZK_FCA_ENGINE=zk` (FCA ZK is the only engine; `legacy` is a rollback).
 
-## Run
+## ▶️ Run
 
 ```bash
 npm start          # or: bash run.sh
 ```
 
-## Deploy
+## 🚀 Deploy
 
 - **Render:** connect the repo (Dockerfile + `render.yaml` included), set env, deploy.
 - **Railway:** deploy from GitHub (`railway.json` included), set env.
 - **Replit:** import from GitHub, add Secrets, press Run.
 - **VPS:** `bash install-vps.sh` (Node 20 + PM2).
 
-## Commands
+## 🧩 Commands
 
 | Command | What it does |
 |---|---|
@@ -52,7 +72,7 @@ npm start          # or: bash run.sh
 | `_pending` | Approve pending requests (admin) |
 | `_namaz`, `_quran`, `_lyrics`, `_pinterest`, `_gpt`, `_fact`, `_joke`, `_quote`, `_define`, `_currency`, `_calc`, `_qr`, `_wallpaper`, `_meme` | Info and fun commands |
 
-## Rules
+## 📜 Rules
 
 - The cookie lives only in `account.txt` or host env. Never share it, never commit it to a public repo.
 - Never run the same cookie on two servers at once.
@@ -62,7 +82,7 @@ npm start          # or: bash run.sh
 - Media failures show only a ❌ reaction, no error text.
 - Native text effects / avatar effects / music stickers: FCA ZK contains the native code paths; live proof pending (commands return only after live native rendering is proven).
 
-## Scripts
+## 🛠️ Scripts
 
 ```bash
 bash scripts/check-fca.sh      # npm list | grep fca + FCA ZK load test
@@ -71,6 +91,14 @@ bash scripts/status.sh         # /uptime check
 bash scripts/update.sh         # git pull + install + restart
 ```
 
-## License
+## ❤️ Credits
 
 Base framework: Goat-Bot-V2 by NTKhang (see LICENSE). ZK Bot commands and FCA ZK: ZK Zihad.
+
+---
+
+<div align="center">
+
+**Made by ZK Zihad • FCA ZK 2.5.0 • Base: Goat-Bot-V2 by NTKhang**
+
+</div>
