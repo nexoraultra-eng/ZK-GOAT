@@ -1,5 +1,7 @@
 <div align="center">
 
+![ZK GOAT BOT](assets/banner.svg)
+
 # 🐐 ZK GOAT BOT 💀
 
 **Messenger chatbot by ZK Zihad**
