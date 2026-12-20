@@ -394,6 +394,17 @@ function message(api, event) {
 			err = utils.removeHomeDir(`${err.name || err.error}: ${err.message}`);
 		return await api.sendMessage(utils.getText("utils", "errorOccurred", err), event.threadID, event.messageID);
 	}
+	// v2.9.93: attachment send failures must REACH the
+	// caller. The legacy swallow below turned a thrown
+	// media send into `undefined`, which _music read as
+	// "sent" (messageID=?) and reacted ✅ with no audio in
+	// chat (live 2026-12-20 21:53). Text sends keep the
+	// legacy best-effort behavior; a form carrying an
+	// attachment (either key spelling) rethrows so media
+	// commands run their alternate route / ❌ path.
+	const formHasAttachment = (form) => Boolean(
+		form && typeof form === "object" && (form.attachment != null || form.attachments != null)
+	);
 	return {
 		send: async (form, callback) => {
 			try {
@@ -406,6 +417,7 @@ function message(api, event) {
 					setErrorUptime();
 					throw err;
 				}
+				if (formHasAttachment(form)) throw err;
 			}
 		},
 		reply: async (form, callback) => {
@@ -419,6 +431,7 @@ function message(api, event) {
 					setErrorUptime();
 					throw err;
 				}
+				if (formHasAttachment(form)) throw err;
 			}
 		},
 		unsend: async (messageID, callback) => api.__zkUnsendThreadAware

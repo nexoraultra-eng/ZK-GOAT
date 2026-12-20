@@ -418,13 +418,18 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       out.body = String(out.emoji);
     }
     out.body = out.body == null ? "" : String(out.body);
-    const attachments =
-      out.attachment == null
-        ? []
-        : Array.isArray(out.attachment)
-          ? out.attachment
-          : [out.attachment];
+    // v2.9.93: fold the `attachments` (plural) key in as
+    // well — no key spelling may bypass the attachment
+    // routes (Mercury-first + upload-once).
+    const rawAttachment = out.attachment != null ? out.attachment : out.attachments;
+    const attachments = (rawAttachment == null
+      ? []
+      : Array.isArray(rawAttachment)
+        ? rawAttachment
+        : [rawAttachment]
+    ).filter((a) => a != null && a !== "");
     out.attachment = attachments;
+    delete out.attachments;
     if (attachments.length) {
       const validation = zkErrors.validateAttachments(attachments);
       if (!validation.ok) throw validationError(validation.error);
@@ -592,6 +597,18 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     }
     if (!buffer) {
       throw validationError("Attachment should be a stream, buffer, file path or URL");
+    }
+    if (buffer.length === 0) {
+      // v2.9.93: a 0-byte upload (drained/empty stream,
+      // empty download) used to reach Facebook and come
+      // back as an opaque "unknown" failure with no
+      // attachment log line. Fail fast as a network-class
+      // error so the adapter's alternate route + verify
+      // (and the caller's ❌) engage instead.
+      const emptyErr = new Error("Attachment is empty (0 bytes)");
+      emptyErr.zkErrorClass = "network";
+      emptyErr.code = "ZK_ATTACH_EMPTY";
+      throw emptyErr;
     }
     if (!filename) filename = "file";
     if (!contentType) contentType = mimeForFilename(filename);
@@ -882,7 +899,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
   function logAttachRoute(uploaded, route, ok, startedAt) {
     if (!Array.isArray(uploaded) || !uploaded.length) return;
     const rawKind = String((uploaded[0] && uploaded[0].kind) || "file");
-    const kind = rawKind === "audio" || rawKind === "video" ? rawKind : "file";
+    const kind = rawKind === "image" ? "photo" : rawKind === "audio" || rawKind === "video" ? rawKind : "file";
     logEffectSend(
       `[ZK Send] attach kind=${kind} route=${route} ok=${ok ? "yes" : "no"} verify=skip ms=${Date.now() - startedAt}`
     );
@@ -1162,7 +1179,25 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
         // per-route uploadAll re-drained streams on
         // fallback (0 bytes -> unknown upload error), which
         // is why LS-fallback attachment sends all failed.
-        const uploaded = mm.attachment.length ? await uploadAll(mm.attachment) : [];
+        let uploaded = [];
+        if (mm.attachment.length) {
+          try {
+            uploaded = await uploadAll(mm.attachment);
+          } catch (uploadErr) {
+            // v2.9.93: an upload failure happens BEFORE the
+            // route loop, so no "[ZK Send] attach" line was
+            // ever logged for it (live 21:53: zero attach
+            // lines on a failed _music send). Log it as the
+            // attachment failure it is, then rethrow for
+            // the adapter's alternate route + verify.
+            const rawKind = String(zkErrors.detectAttachmentKind(mm.attachment[0]) || "file");
+            const kind = rawKind === "image" ? "photo" : rawKind === "audio" || rawKind === "video" ? rawKind : "file";
+            logEffectSend(
+              `[ZK Send] attach kind=${kind} route=upload ok=no verify=fail ms=${Date.now() - startedAt} detail=${String((uploadErr && uploadErr.message) || uploadErr || "").slice(0, 80)}`
+            );
+            throw uploadErr;
+          }
+        }
         const otid = generateOfflineThreadingId();
         const hardStop = (err) => {
           const cls = (err && err.zkErrorClass) || null;

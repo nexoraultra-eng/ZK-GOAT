@@ -268,12 +268,23 @@ function kindFromContentType(ct) {
 }
 
 function detectAttachmentKind(att) {
-  if (!att || typeof att !== "object") return "file";
+  if (att == null) return "file";
+  // v2.9.93: URL/path string attachments (music-engine
+  // fallback sends the preview URL string) carry their
+  // kind in the extension — a bare string used to fall
+  // through to "file", hiding audio/video from the
+  // attachment routing + verify logs.
+  if (typeof att === "string") {
+    const clean = att.split(/[?#]/)[0];
+    const ext = clean.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "");
+    return EXT_KIND[ext] || "file";
+  }
+  if (typeof att !== "object") return "file";
   const fromType = kindFromContentType(
-    att.contentType || att.content_type || (att.headers && (att.headers["content-type"] || att.headers["Content-Type"]))
+    att.contentType || att.content_type || att.mimeType || (att.headers && (att.headers["content-type"] || att.headers["Content-Type"]))
   );
   if (fromType) return fromType;
-  const name = String(att.path || att.filename || att.name || att.fileName || "");
+  const name = String(att.path || att.filename || att.name || att.fileName || att.url || "");
   const ext = name.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "");
   if (EXT_KIND[ext]) return EXT_KIND[ext];
   if (att.kind && ATTACHMENT_LIMITS[att.kind]) return att.kind;

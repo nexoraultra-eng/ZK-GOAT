@@ -311,14 +311,15 @@ test("command: audio routes confirmed invisible end in ❌ reaction, no caption 
       zkVerifySent: async () => false
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-    // v2.9.46: resends are async — wait for the chain
-    // (stream invisible -> file invisible -> ❌ reaction).
-    for (let i = 0; i < 200 && reactions[reactions.length - 1] !== "❌"; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // v2.9.93 spec change: the verify verdict is awaited
+    // inline (stream invisible -> file invisible -> ❌),
+    // so no ✅ is ever fired for an undelivered send —
+    // v2.9.46's async chain reacted ✅ first, then ❌.
     assert.equal(stickerCalls, 0, "no native attempt without native ids");
     assert.equal(captured.length, 2, "stream audio, then file audio — no caption text floor");
-    assert.deepEqual(reactions, ["⏳", "✅", "❌"]);
+    assert.equal(reactions[0], "⏳");
+    assert.equal(reactions[reactions.length - 1], "❌", `reactions: ${reactions.join(",")}`);
+    assert.ok(!reactions.includes("✅"), "no ✅ on an undelivered send");
   } finally {
     restore();
   }

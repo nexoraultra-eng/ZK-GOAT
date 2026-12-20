@@ -161,16 +161,12 @@ test("engine: async invisible verdict resends via alternate route after the ack"
 
 // ---------- command: async verify + timing + reaction ----------
 
-test("command: audio lands before verify; invisible resends async", async () => {
+test("command: verify verdict awaited; invisible resends inline before success", async () => {
   const restore = mockAudioFetch();
   try {
-    // Warm the one-time undici dispatcher/stream setup so
-    // the 120ms budget measures send-first-verify-later,
-    // not module init on a slow host.
-    const zkWeb = require("../scripts/cmds/assets/zkWeb.js");
-    await zkWeb.fetchStream("https://audio.example/warm.m4a", { timeoutMs: 5000 }).catch(() => {});
     const captured = [];
-    const message = mockMessage(captured, []);
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
     let verifyCalls = 0;
     const api = {
       searchMusic: async () => ({
@@ -186,9 +182,13 @@ test("command: audio lands before verify; invisible resends async", async () => 
     const started = Date.now();
     await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
     const elapsed = Date.now() - started;
-    assert.equal(captured.length, 1, "first audio sent");
-    assert.ok(elapsed < 120, `command returned in ${elapsed}ms, verify still pending`);
-    assert.ok(await waitFor(() => captured.length === 2), "async resend sent the alternate route");
+    // v2.9.93 spec change: the command no longer returns
+    // on the upload ack — it awaits the 120ms verify,
+    // resends via the alternate route inline, and only
+    // then finishes (✅ after the resend verifies).
+    assert.equal(captured.length, 2, "stream audio, then inline alternate-route resend");
+    assert.ok(elapsed >= 120, `command awaited verify (${elapsed}ms)`);
+    assert.deepEqual(reactions, ["⏳", "✅"]);
   } finally {
     restore();
   }

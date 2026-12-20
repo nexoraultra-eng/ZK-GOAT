@@ -1,6 +1,10 @@
 // ============================================
 //  MUSIC.JS — fast 30s preview audio search/send
 //  Author : ZK Zihad
+//  v2.9.93: the verified delivery result is awaited
+//  before success — an upload ack (or a swallowed send
+//  error returning undefined) no longer counts as
+//  "sent", so ✅ means the audio is in the thread.
 //  v2.9.46 speed round 2 (ZK Zihad: "aro speed Koro
 //  1sec,2sec"): send-first-verify-later — the ack
 //  returns immediately and the fetch-back verify runs
@@ -329,32 +333,30 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
     return { ...textSent, via: "caption-text", streamMs: 0, uploadMs: 0 };
   }
 
-  // v2.9.46 send-first-verify-later: the ack returns
-  // to the user immediately; the fetch-back verify
-  // runs in the background and only a
-  // confirmed-invisible verdict resends via the
-  // alternate route (then the caption floor).
-  // User-perceived latency = search + stream headers
-  // + upload, never the verify.
-  const scheduleVerify = (messageID, stage, onInvisible) => {
-    const p = (async () => {
-      const verdict = await verifyVisible(api, event.threadID, messageID, stage);
-      if (verdict === false) {
-        mlog(`${stage} async resend start`);
-        return onInvisible();
-      }
-      return verdict;
-    })().catch((err) => {
-      mlog(`${stage} async verify FAIL reason=${String((err && err.message) || err).slice(0, 80)}`);
-      // v2.9.92: a confirmed-invisible audio whose resend
-      // also failed is a failure — ❌ reaction, no caption
-      // text (media rule). The engine now verifies before
-      // resolving, so this only fires when its verify was
-      // unavailable and the async check caught the miss.
-      fireFailReaction({ message, event, api });
-      return null;
-    });
-    return p;
+  // v2.9.93: the verified result is AWAITED before this
+  // command may succeed (and ✅). v2.9.46's
+  // send-first-verify-later let an upload ack count as
+  // "sent": live 2026-12-20 21:53 the send threw inside
+  // the engine, utils.message.reply swallowed it into
+  // `undefined`, and the fire-and-forget verify (no
+  // messageID -> null verdict) let the command react ✅
+  // with no audio in chat. Now: a missing messageID is a
+  // failure, the engine's verifyVerdict (ok/skip) is
+  // honored, and any other result runs the fetch-back
+  // verify inline — confirmed-invisible walks to the
+  // alternate route, and a failed alternate route throws
+  // so the caller reacts ❌.
+  const noAckError = (stage) => {
+    const err = new Error(`Music ${stage} send returned no messageID`);
+    err.zkErrorClass = "network";
+    err.code = "ZK_SEND_NO_ACK";
+    return err;
+  };
+  const awaitVerified = async (sent, stage) => {
+    if (!sent || !sent.messageID) throw noAckError(stage);
+    if (sent.verifyVerdict === "ok" || sent.verified === true) return true;
+    if (sent.verifyVerdict === "skip") return null;
+    return verifyVisible(api, event.threadID, sent.messageID, stage);
   };
 
   const routeB = async () => {
@@ -380,17 +382,20 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
         "Music audio send"
       );
       const uploadMs = Date.now() - uploadStartedAt;
-      if (guard) guard.markReplied();
       mlog(`audio-file sent messageID=${(sent && sent.messageID) || "?"} uploadMs=${uploadMs}`);
-      // v2.9.92: confirmed-invisible file audio -> ❌
-      // reaction only; the caption-text floor is gone for
-      // send failures (kept only when no preview exists).
-      const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-file", async () => {
-        mlog(`audio-file async invisible — fail react`);
-        fireFailReaction({ message, event, api });
-        return null;
-      });
-      return { ...sent, via: "audio-file", uploadMs, pendingVerify };
+      // v2.9.93: await the delivery verdict — a
+      // confirmed-invisible file audio throws so the
+      // caller reacts ❌ (no caption-text floor for send
+      // failures; kept only when no preview exists).
+      const verdict = await awaitVerified(sent, "audio-file");
+      if (verdict === false) {
+        const err = new Error("Music audio-file send could not be verified as delivered");
+        err.zkErrorClass = "network";
+        err.code = "ZK_ATTACH_UNVERIFIED";
+        throw err;
+      }
+      if (guard) guard.markReplied();
+      return { ...sent, via: "audio-file", uploadMs, pendingVerify: Promise.resolve(verdict) };
     } catch (err) {
       if (err && err.code === "ZK_WATCHDOG") throw err;
       if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
@@ -425,10 +430,18 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
       "Music audio send"
     );
     const uploadMs = Date.now() - uploadStartedAt;
-    if (guard) guard.markReplied();
     mlog(`audio-stream sent messageID=${(sent && sent.messageID) || "?"} streamMs=${streamMs} uploadMs=${uploadMs}`);
-    const pendingVerify = scheduleVerify(sent && sent.messageID, "audio-stream", routeB);
-    return { ...sent, via: "audio-stream", streamMs, uploadMs, pendingVerify };
+    // v2.9.93: await the verdict before claiming success.
+    // Confirmed-invisible (or no ack at all) walks to
+    // route B inline; only a verified/skip verdict lets
+    // the command finish (and ✅).
+    const verdict = await awaitVerified(sent, "audio-stream");
+    if (verdict === false) {
+      mlog(`audio-stream invisible — alternate route`);
+      return routeB();
+    }
+    if (guard) guard.markReplied();
+    return { ...sent, via: "audio-stream", streamMs, uploadMs, pendingVerify: Promise.resolve(verdict) };
   } catch (err) {
     if (err && err.code === "ZK_WATCHDOG") throw err;
     if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;

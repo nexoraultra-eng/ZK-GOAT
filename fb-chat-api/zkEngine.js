@@ -530,13 +530,28 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		}
 		const { out, effectName, requestedEffect, wireId, wire, avatarEffect } = normalizeOutgoing(msg);
 		const effectMeta = { requestedEffect, wireId, wire, avatarEffect };
-		if (out.attachment) {
-			const validation = zkErrors.validateAttachments(out.attachment);
+		// v2.9.93: attachment detection runs BEFORE any send
+		// attempt and is logged, so a media send can never
+		// silently bypass the Mercury-first + verify path
+		// (live 2026-12-20 21:53: _music failed with zero
+		// "[ZK Send] attach" lines). Detection covers every
+		// shape call sites use: a single stream (music
+		// Transform, fs.ReadStream), an array of streams
+		// (sendWithAttachments, thumbnails), a URL/path
+		// string (music-engine fallback), a Buffer, and
+		// {buffer|data|path|url} objects — under either the
+		// `attachment` or `attachments` key.
+		const attachInfo = detectAttachments(out);
+		if (attachInfo) {
+			out.attachment = attachInfo.list.length === 1 && !attachInfo.wasArray ? attachInfo.list[0] : attachInfo.list;
+			delete out.attachments;
+			const validation = zkErrors.validateAttachments(attachInfo.list);
 			if (!validation.ok) {
 				const err = new Error(validation.error);
 				err.zkErrorClass = "validation";
 				throw err;
 			}
+			logAttachDetect(attachInfo);
 		}
 		const attemptOut = () => out;
 		// v2.9.28 anti-suspension send pacing: shape bursts
@@ -559,10 +574,10 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			const pacer = getSendPacer();
 			if (pacer) await pacer.acquire(threadID);
 		} catch (_) { /* pacing must never break a send */ }
-		return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta);
+		return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta, attachInfo);
 	}
 
-	async function doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta) {
+	async function doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta, attachInfo) {
 		// MQTT known-disconnected: the publish could only queue and
 		// time out — go straight to HTTP (effects are MQTT-only,
 		// so the HTTP send is plain; the user still gets a reply).
@@ -579,6 +594,7 @@ function adaptApi(api, deps = {}, engine = "zk") {
 				return finishResult(verified, threadID);
 			} catch (httpErr) {
 				const classified = zkErrors.classifyError(httpErr);
+				if (attachInfo) logAttachFinal(attachInfo.kind, "mercury", false, "fail", startedAt);
 				logSendResult("failed", startedAt, effectName, classified.class, effectMeta);
 				throw httpErr;
 			}
@@ -611,6 +627,54 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			}
 			if (classified.class === "auth" || classified.class === "checkpoint")
 				zkErrors.setSessionState("dead", classified.class);
+			// v2.9.93: attachment sends that THROW never reached
+			// finishAttachmentSend in v2.9.92 (it only ran on
+			// success), so an "unknown" upload/send failure
+			// skipped the alternate route + verify entirely —
+			// and utils.message.reply swallowed the throw into
+			// a fake success (✅ with no audio, live 21:53).
+			// An attachment failure now: (1) checks history —
+			// the send may have landed despite the throw (lost
+			// ack); (2) else tries ONE alternate-route send
+			// (Mercury HTTP, else LS-forced raw) and verifies
+			// it; (3) still unproven -> ZK_ATTACH_UNVERIFIED
+			// so callers react ❌. Auth/checkpoint/rate-limit
+			// hard-stop (fallbackHelps excludes them).
+			if (attachInfo && fallbackHelps(classified)) {
+				const landed = await findLandedAttachment(threadID, startedAt);
+				if (landed) {
+					logAttachFinal(attachInfo.kind, "mqtt", true, "ok", startedAt);
+					logSendResult("mqtt", startedAt, effectName, classified.class, effectMeta);
+					return finishResult({ ...landed, verified: true, verifyVerdict: "ok" }, threadID);
+				}
+				try {
+					const altResult = httpAvailable()
+						? await httpSend(stripEffectFields(attemptOut()), threadID, replyToMessage, isSingleUser)
+						: await rawSend.call(api, { ...attemptOut(), zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser);
+					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class, effectMeta);
+					const verified = await finishAttachmentSend(altResult, out, threadID, startedAt, () =>
+						rawSend.call(api, { ...attemptOut(), zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser)
+					);
+					return finishResult(verified, threadID);
+				} catch (altErr) {
+					if (altErr && altErr.code === "ZK_ATTACH_UNVERIFIED") {
+						logSendResult("failed", startedAt, effectName, "network", effectMeta);
+						throw altErr;
+					}
+					logAttachFinal(attachInfo.kind, "mercury", false, "fail", startedAt);
+					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(altErr).class, effectMeta);
+					const unverified = new Error("Attachment send could not be verified as delivered");
+					unverified.zkErrorClass = "network";
+					unverified.code = "ZK_ATTACH_UNVERIFIED";
+					unverified.cause = altErr;
+					throw unverified;
+				}
+			}
+			if (attachInfo) {
+				// Hard-stop classes never retry — but the
+				// failure still logs as an attachment failure.
+				logAttachFinal(attachInfo.kind, "mqtt", false, "fail", startedAt);
+			}
 			// One immediate HTTP attempt on ack timeout / network
 			// failure — never a second trip through the MQTT chain.
 			if ((isAckTimeout(err) || classified.class === "network") && fallbackHelps(classified) && httpAvailable()) {
@@ -637,7 +701,12 @@ function adaptApi(api, deps = {}, engine = "zk") {
 						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
 						: await rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
 					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class, effectMeta);
-					return finishResult(result, threadID);
+					// v2.9.93: an effect+attachment fallback is
+					// still an attachment send — verify it.
+					const verified = await finishAttachmentSend(result, out, threadID, startedAt, () =>
+						rawSend.call(api, { ...attemptOut(), zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser)
+					);
+					return finishResult(verified, threadID);
 				} catch (plainErr) {
 					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class, effectMeta);
 					throw plainErr;
@@ -652,7 +721,10 @@ function adaptApi(api, deps = {}, engine = "zk") {
 						? await httpSend(plain, threadID, replyToMessage, isSingleUser)
 						: await rawSend.call(api, plain, threadID, null, replyToMessage, isSingleUser);
 					logSendResult(httpAvailable() ? "http" : "mqtt", startedAt, effectName, classified.class, effectMeta);
-					return finishResult(result, threadID);
+					const verified = await finishAttachmentSend(result, out, threadID, startedAt, () =>
+						rawSend.call(api, { ...attemptOut(), zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser)
+					);
+					return finishResult(verified, threadID);
 				} catch (plainErr) {
 					logSendResult("failed", startedAt, effectName, zkErrors.classifyError(plainErr).class, effectMeta);
 					throw plainErr;
@@ -670,13 +742,19 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		const startedAt = Date.now();
 		const { out, effectName, requestedEffect, wireId, wire, avatarEffect } = normalizeOutgoing(msg);
 		const effectMeta = { requestedEffect, wireId, wire, avatarEffect };
-		if (out.attachment) {
-			const validation = zkErrors.validateAttachments(out.attachment);
+		// v2.9.93: the direct-HTTP path detects + verifies
+		// attachments exactly like doSend — no bypass.
+		const attachInfo = detectAttachments(out);
+		if (attachInfo) {
+			out.attachment = attachInfo.list.length === 1 && !attachInfo.wasArray ? attachInfo.list[0] : attachInfo.list;
+			delete out.attachments;
+			const validation = zkErrors.validateAttachments(attachInfo.list);
 			if (!validation.ok) {
 				const err = new Error(validation.error);
 				err.zkErrorClass = "validation";
 				throw err;
 			}
+			logAttachDetect(attachInfo);
 		}
 		if (!httpAvailable()) {
 			const err = new Error("HTTP send (OldMessage) is unavailable");
@@ -687,8 +765,13 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		try {
 			const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 			logSendResult("http", startedAt, effectName, null, effectMeta);
-			return finishResult(result, threadID);
+			const verified = await finishAttachmentSend(result, out, threadID, startedAt, () =>
+				rawSend.call(api, { ...plain, zkAttachRoute: "ls" }, threadID, null, replyToMessage, isSingleUser)
+			);
+			return finishResult(verified, threadID);
 		} catch (err) {
+			if (attachInfo && !(err && err.code === "ZK_ATTACH_UNVERIFIED"))
+				logAttachFinal(attachInfo.kind, "mercury", false, "fail", startedAt);
 			logSendResult("failed", startedAt, effectName, zkErrors.classifyError(err).class, effectMeta);
 			throw err;
 		}
@@ -805,14 +888,67 @@ function adaptApi(api, deps = {}, engine = "zk") {
 	// ❌ (media rule: no error text). History being
 	// unavailable is "skip" — never fail a send on verify
 	// infrastructure.
-	function attachKindOf(out) {
-		const list = !out || out.attachment == null ? [] : Array.isArray(out.attachment) ? out.attachment : [out.attachment];
-		if (!list.length) return null;
+	// v2.9.93: one attachment detector for every send path.
+	// Shapes in use across the bot (grep 2026-12-20):
+	//  - stream: music's fetchStream Transform (filename +
+	//    contentType props), fs.createReadStream (autolink,
+	//    tiktok, sing/video via zkMedia, avatar, gpt),
+	//    zkMedia resolved.stream, collage streams;
+	//  - array: sendWithAttachments multi-file, ytb
+	//    thumbnails, emojimix/appstore/rank image lists,
+	//    callad/notification getStreamsFromAttachment;
+	//  - url: music-engine fallback preview URL string,
+	//    {url} objects from store-installed commands;
+	//  - buffer: avatar-effect WebP Buffer, {buffer|data};
+	//  - path: {path, filename} objects, local path strings.
+	// The `attachments` (plural) key is folded in too, so
+	// no key spelling can bypass Mercury-first + verify.
+	function attachmentShapeOf(att) {
+		if (Buffer.isBuffer(att) || att instanceof Uint8Array) return "buffer";
+		if (typeof att === "string") return /^https?:\/\//i.test(att) ? "url" : "path";
+		if (!att || typeof att !== "object") return "object";
+		if (typeof att.pipe === "function" || typeof att.on === "function" || typeof att[Symbol.asyncIterator] === "function") return "stream";
+		if (Buffer.isBuffer(att.buffer) || Buffer.isBuffer(att.data) || typeof att.arrayBuffer === "function") return "buffer";
+		if (typeof att.url === "string" && /^https?:\/\//i.test(att.url)) return "url";
+		if (typeof att.path === "string" && att.path) return "path";
+		return "object";
+	}
+
+	function attachKindLabel(att) {
 		let kind = "file";
 		try {
-			kind = zkErrors.detectAttachmentKind(list[0]) || "file";
+			kind = zkErrors.detectAttachmentKind(att) || "file";
 		} catch (_) { /* keep file */ }
+		if (kind === "image") return "photo";
 		return kind === "audio" || kind === "video" ? kind : "file";
+	}
+
+	function detectAttachments(out) {
+		if (!out || typeof out !== "object") return null;
+		const raw = out.attachment != null ? out.attachment : out.attachments;
+		if (raw == null) return null;
+		const wasArray = Array.isArray(raw);
+		const list = (wasArray ? raw : [raw]).filter((a) => a != null && a !== "");
+		if (!list.length) return null;
+		return {
+			list,
+			wasArray,
+			kind: attachKindLabel(list[0]),
+			shape: wasArray ? "array" : attachmentShapeOf(list[0])
+		};
+	}
+
+	api.__zkDetectAttachments = detectAttachments;
+
+	function logAttachDetect(attachInfo) {
+		try {
+			log.info("sendMessage", `[ZK Send] attach-detect kind=${attachInfo.kind} shape=${attachInfo.shape} count=${attachInfo.list.length} (ZK Bot)`);
+		} catch (_) { /* logging must never break a send */ }
+	}
+
+	function attachKindOf(out) {
+		const info = detectAttachments(out);
+		return info ? info.kind : null;
 	}
 
 	function logAttachFinal(kind, route, ok, verify, startedAt) {
@@ -851,6 +987,27 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		});
 	}
 
+	// v2.9.93: after a THROWN attachment send, the message
+	// may still have landed (lost ack). Scan history for
+	// our own recent attachment message before sending a
+	// second copy. Resolves { messageID, threadID } or
+	// null; never throws.
+	async function findLandedAttachment(threadID, sinceMs) {
+		const history = await fetchHistoryForVerify(threadID);
+		if (!history) return null;
+		const botID = typeof api.getCurrentUserID === "function" ? String(api.getCurrentUserID() || "") : "";
+		const floor = (Number(sinceMs) || 0) - 5000;
+		for (const m of history) {
+			if (!m || !m.messageID) continue;
+			if (botID && String(m.senderID || "") !== botID) continue;
+			const ts = Number(m.timestamp);
+			if (Number.isFinite(ts) && ts > 0 && ts < floor) continue;
+			if ((Array.isArray(m.attachments) ? m.attachments : []).length > 0)
+				return { messageID: String(m.messageID), threadID: String(threadID), timestamp: ts || Date.now(), route: "mqtt" };
+		}
+		return null;
+	}
+
 	async function verifyAttachmentDelivery(result, threadID, sinceMs) {
 		if (!rawGetThreadHistory) return "skip";
 		const delay1 = deps.attachVerifyDelayMs != null ? deps.attachVerifyDelayMs : 1000;
@@ -873,7 +1030,14 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		const verdict = await verifyAttachmentDelivery(result, threadID, startedAt);
 		logAttachFinal(kind, route, true, verdict, startedAt);
 		if (verdict !== "fail") {
-			if (result && typeof result === "object") result.verified = verdict === "ok";
+			if (result && typeof result === "object") {
+				result.verified = verdict === "ok";
+				// v2.9.93: callers (music) must distinguish a
+				// proven delivery ("ok") from an unavailable
+				// history ("skip") — both may ✅, but only
+				// "ok" is proof.
+				result.verifyVerdict = verdict;
+			}
 			return result;
 		}
 		let retryResult;
@@ -896,7 +1060,10 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			err.code = "ZK_ATTACH_UNVERIFIED";
 			throw err;
 		}
-		if (retryResult && typeof retryResult === "object") retryResult.verified = verdict2 === "ok";
+		if (retryResult && typeof retryResult === "object") {
+			retryResult.verified = verdict2 === "ok";
+			retryResult.verifyVerdict = verdict2;
+		}
 		return retryResult;
 	}
 
