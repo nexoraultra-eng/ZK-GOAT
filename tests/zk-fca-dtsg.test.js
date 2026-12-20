@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA fb_dtsg round-2 tests (v2.7.3): extraction patterns with
+ * FCA ZK fb_dtsg round-2 tests (v2.7.3): extraction patterns with
  * names, multi-surface token hunt, fail-fast login (no shallow OK),
  * GraphQL form completeness, for(;;); stripping, and non-JSON body
  * forensics/classification.
@@ -10,10 +10,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { extractFbDtsg, extractFbDtsgWithPattern, classifyHomepage, loginWithAppState } = require("../fb-chat-api/zk-fca/login");
-const { buildCommonForm, computeJazoest, parseFacebookJson, createHttpClient } = require("../fb-chat-api/zk-fca/http");
-const { createGraphql, bodyForensics, htmlFailureClass } = require("../fb-chat-api/zk-fca/graphql");
-const { createSession } = require("../fb-chat-api/zk-fca/session");
+const { extractFbDtsg, extractFbDtsgWithPattern, classifyHomepage, loginWithAppState } = require("../fb-chat-api/fca-zk/login");
+const { buildCommonForm, computeJazoest, parseFacebookJson, createHttpClient } = require("../fb-chat-api/fca-zk/http");
+const { createGraphql, bodyForensics, htmlFailureClass } = require("../fb-chat-api/fca-zk/graphql");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
 
 const APP_STATE = [
 	{ key: "c_user", value: "111", domain: "facebook.com", path: "/" },

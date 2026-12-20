@@ -239,7 +239,7 @@ test("loadScripts reuses in-memory content and writes only on change", () => {
 // ---------- 5. Footer removal + long-reply caps ----------
 
 test("music caption and image cards carry no footer branding", () => {
-	const music = fs.readFileSync(path.join(FORK, "fb-chat-api/zk-fca/music.js"), "utf8");
+	const music = fs.readFileSync(path.join(FORK, "fb-chat-api/fca-zk/music.js"), "utf8");
 	assert.ok(!music.includes('lines.push("ZK Bot • by ZK Zihad")'));
 	const zkFcaSrc = fs.readFileSync(path.join(FORK, "scripts/cmds/assets/zkFca.js"), "utf8");
 	assert.ok(!zkFcaSrc.includes('fillText("ZK Bot • by ZK Zihad"'));

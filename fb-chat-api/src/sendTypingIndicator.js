@@ -4,7 +4,7 @@ const utils = require("../utils");
 const log = require("npmlog");
 const { classifyError, formatErrorForLog } = require("./zkErrors");
 
-// ZK FCA hardening: typing indicators are cosmetic. This module must
+// FCA ZK hardening: typing indicators are cosmetic. This module must
 // NEVER throw synchronously and must invoke the caller's callback
 // exactly once, so a typing failure can never break a command.
 // The public surface is unchanged: sendTypingIndicator(threadID,

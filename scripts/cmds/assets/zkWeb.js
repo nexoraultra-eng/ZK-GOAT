@@ -855,7 +855,7 @@ async function downloadToTemp(url, options = {}) {
 // the moment headers land, so the Messenger upload starts
 // while the bytes are still downloading (no temp-file
 // round trip). The stream carries filename/contentType
-// properties: fca-nx keys the upload media type off them
+// properties: the former nx engine keys the upload media type off them
 // (a bare stream would upload as a generic file), and ZK
 // FCA's attachmentToFile reads the same properties. A
 // byte-counting transform enforces the size cap while

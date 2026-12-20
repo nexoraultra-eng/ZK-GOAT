@@ -37,8 +37,8 @@ services:
       # Optional: Telegram bot token for session-error alerts
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      # FCA engine (v2.5.0): zk = ZK FCA original engine by ZK Zihad (live test),
-      # nx = fca-nx 7.7.0 (fallback), legacy = bundled ZK fb-chat-api
+      # FCA engine (v2.5.0): zk = FCA ZK original engine by ZK Zihad (live test),
+      # zk = FCA ZK (only adapted engine; nx removed v2.9.87), legacy = bundled ZK fb-chat-api
       - key: ZK_FCA_ENGINE
         value: zk
       # Optional non-secret overrides (safe to keep as-is)

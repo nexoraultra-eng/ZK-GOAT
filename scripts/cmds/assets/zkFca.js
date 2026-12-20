@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA helper — by ZK Zihad
+ * FCA ZK helper — by ZK Zihad
  * Messenger send effects, stickers, human-like typing delay,
  * music cover sticker cards and session safety helpers for ZK Bot.
  */
@@ -9,7 +9,7 @@
 const fs = require("fs-extra");
 const path = require("path");
 
-// ZK FCA hardening: shared error classification lives in the FCA layer
+// FCA ZK hardening: shared error classification lives in the FCA layer
 // so send/listen/script paths all classify identically. The fallback
 // stub keeps this helper loadable even if the FCA file moves.
 let zkErrors;
@@ -362,7 +362,7 @@ function fallbackHelps(classified) {
 }
 
 function logEffectInfo(text) {
-  try { global.utils?.log?.info("ZK FCA", text); } catch (_) {}
+  try { global.utils?.log?.info("FCA ZK", text); } catch (_) {}
 }
 
 /**
@@ -371,7 +371,7 @@ function logEffectInfo(text) {
  * retries happen inside fb-chat-api's sendMessage, so they are not
  * duplicated here.)
  *
- * Effects only animate on plain-text sends (fca-nx drops them on
+ * Effects only animate on plain-text sends (the former nx engine drops them on
  * attachment/sticker/emoji/location sends). With an explicit
  * attachment the attachment is sent plain and the effect is skipped
  * (info log), unless the caller opts in with `effectFollowUp: true`
@@ -442,7 +442,7 @@ async function sendWithEffect({ api, message, event, body, effect, attachment, e
     try {
       if (api && typeof api.zkSendHttp === "function" && event?.threadID) {
         const result = await api.zkSendHttp(plain, event.threadID, event.messageID);
-        try { global.utils?.log?.info("ZK FCA", `[ZK Send] effect fallback via=http class=${classified.class}`); } catch (_) {}
+        try { global.utils?.log?.info("FCA ZK", `[ZK Send] effect fallback via=http class=${classified.class}`); } catch (_) {}
         return result;
       }
       if (message && typeof message.reply === "function") return await message.reply(plain);
@@ -831,7 +831,7 @@ module.exports = {
   warmUpCanvas,
   backupAppState,
   checkSessionLive,
-  // ZK FCA hardening (additive — existing exports unchanged)
+  // FCA ZK hardening (additive — existing exports unchanged)
   classifyError,
   safeTyping,
   safeTypingEnd,

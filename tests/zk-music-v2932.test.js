@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const musicEngine = require("../fb-chat-api/zk-fca/music");
+const musicEngine = require("../fb-chat-api/fca-zk/music");
 
 function fakeSession() {
   return { userID: "61597621354473" };

@@ -9,19 +9,19 @@
  * messages from anyone else are never touched.
  *
  * Reaction events do NOT all carry the same fields:
- *   - fca-nx (nx engine): senderID = the reacted message's
+ *   - the former nx engine (nx engine): senderID = the reacted message's
  *     AUTHOR, userID = the reactor (deltaMessageReaction
  *     senderId/userId). So senderID === botID proves the
  *     message is the bot's — no fetch needed.
- *   - ZK FCA: senderID = userID = the reactor; no author
+ *   - FCA ZK: senderID = userID = the reactor; no author
  *     info, so ownership falls back to (1) a sent-message
  *     registry (handlerEvents wraps message.reply/send) and
  *     (2) api.getMessage(threadID, messageID) sender/author
- *     compared with the bot's own ID (ZK FCA has no
+ *     compared with the bot's own ID (FCA ZK has no
  *     getMessage, so the registry is its path).
  * If ownership cannot be proven, nothing is unsent.
  *
- * Unsend wire: fca-nx unsendMessage(messageID, threadID)
+ * Unsend wire: the former nx engine unsendMessage(messageID, threadID)
  * needs the threadID (LS task label 33 thread_key); the
  * legacy/ZK unsendMessage(messageID) does not. zkEngine's
  * adapter normalizes both to (messageID, threadID,
@@ -35,8 +35,8 @@
  *   [ZK Angry] userID=.. role=.. own=.. via=.. action=..
  * so live behavior is visible in the Render logs.
  *
- * Angry = 😡 (U+1F621); ZK FCA also exposes the numeric
- * reactionID (5 = angry, see fb-chat-api/zk-fca/events.js).
+ * Angry = 😡 (U+1F621); FCA ZK also exposes the numeric
+ * reactionID (5 = angry, see fb-chat-api/fca-zk/events.js).
  */
 
 const ANGRY_EMOJI = "\u{1F621}"; // 😡
@@ -144,9 +144,9 @@ async function proveBotOwnMessage(api, event, botID) {
   const messageID = String((event && event.messageID) || "");
   if (!messageID) return { own: false, via: "none" };
   const bot = botID == null ? "" : String(botID);
-  // fca-nx reaction shape: senderID = message author,
+  // the former nx engine reaction shape: senderID = message author,
   // userID = reactor. Author proof only counts when the two
-  // differ (ZK FCA sets both to the reactor).
+  // differ (FCA ZK sets both to the reactor).
   if (bot && event.senderID != null && event.userID != null
     && String(event.senderID) === bot
     && String(event.userID) !== String(event.senderID))

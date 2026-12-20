@@ -300,7 +300,7 @@ test("zkSendHttp sends plain over HTTP and logs the result", async () => {
 	assert.ok(log.lines.some((l) => l.includes("[ZK Send] via=http")));
 });
 
-test("isAckTimeout recognises fca-nx ack-timeout shapes", () => {
+test("isAckTimeout recognises the former nx engine ack-timeout shapes", () => {
 	assert.equal(zkEngine.isAckTimeout({ error: "Timeout waiting for ACK" }), true);
 	assert.equal(zkEngine.isAckTimeout(new Error("MQTT sendMessage timed out after 18000ms")), true);
 	assert.equal(zkEngine.isAckTimeout(new Error("effect not supported here")), false);

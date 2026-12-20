@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA — Messenger send effects support
+ * FCA ZK — Messenger send effects support
  * Original code by ZK Zihad for ZK Bot (Goat-Bot-V2 fork)
  *
  * Messenger message effects (iPhone-style send effects).
@@ -10,12 +10,12 @@
  *   - Text effects are Messenger "power-up" messages. The
  *     numeric ids come from mautrix/facebook's captured
  *     message_powerup_data enum and match Nexus-FCA's
- *     live-verified list (also fca-nx EFFECT_IDS):
+ *     live-verified list (also the former nx engine EFFECT_IDS):
  *     love=1, gift_wrap=2, celebration=3, fire=4. The LS
  *     send payload (task label 46) carries the numeric
  *     power_up_style plus metadata_dataclass.power_up
  *     .power_up_style (named: LOVE / GIFTWRAP /
- *     CELEBRATION / FIRE); ZK FCA sends those fields and
+ *     CELEBRATION / FIRE); FCA ZK sends those fields and
  *     keeps text_effect_id alongside for Mercury paths.
  *     magic/sparkles=5 has no captured power-up entry, so
  *     it stays an unverified candidate with a verified

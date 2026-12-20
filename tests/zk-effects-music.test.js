@@ -5,8 +5,8 @@ const assert = require("node:assert/strict");
 
 const zkTextEffects = require("../fb-chat-api/src/zkTextEffects");
 const zkFca = require("../scripts/cmds/assets/zkFca.js");
-const { createSender } = require("../fb-chat-api/zk-fca/send");
-const musicEngine = require("../fb-chat-api/zk-fca/music");
+const { createSender } = require("../fb-chat-api/fca-zk/send");
+const musicEngine = require("../fb-chat-api/fca-zk/music");
 const zkEngine = require("../fb-chat-api/zkEngine");
 const uptimeCmd = require("../scripts/cmds/uptime.js");
 // prefix.js captures global.utils at load time.
@@ -133,7 +133,7 @@ test("sendWithEffect with an avatar effect name sends plain (v2.9.7 defensive)",
   assert.equal(captured[0].body, "hahaha");
 });
 
-// ---------- ZK FCA sender: seasonal fallback + avatar shape ----------
+// ---------- FCA ZK sender: seasonal fallback + avatar shape ----------
 
 function fakeSession() {
   return {
@@ -236,19 +236,25 @@ test("zkEngine zk: avatar effect name sends plain (v2.9.7)", async () => {
   assert.equal(captured[0].body, "hi");
 });
 
-test("zkEngine nx: avatar name sends plain, seasonal degrades, magic plain (v2.9.7)", async () => {
+test("zkEngine FCA ZK: avatar name sends plain, seasonal + magic map to ids (v2.9.87)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  zkEngine.adaptApi(api, {}, "nx");
+  zkEngine.adaptApi(api, {}, "zk");
   await api.sendMessage({ body: "hi", effect: "avatar_love" }, "t1");
-  assert.equal(captured[0].effect, undefined, "avatar effects removed: plain send");
+  assert.equal(captured[0].text_effect_id, undefined, "avatar effects removed: plain send");
   assert.equal(captured[0].attachment, undefined, "no composited WebP attachment");
   assert.equal(captured[0].body, "hi");
   await api.sendMessage({ body: "hi", effect: "halloween" }, "t1");
-  assert.equal(captured[1].effect, "FIRE");
+  assert.equal(captured[1].text_effect_id, "4", "seasonal degrades to fire id");
   await api.sendMessage({ body: "hi", effect: "magic" }, "t1");
-  assert.equal(captured[2].effect, undefined);
-  assert.deepEqual(zkEngine.NX_WIRE_IDS, { LOVE: 1, GIFT_WRAP: 2, CELEBRATION: 3, FIRE: 4 });
+  assert.equal(captured[2].text_effect_id, "5", "FCA ZK sends magic natively");
+  assert.deepEqual(zkEngine.EFFECT_ID_BY_NAME, {
+    love: "1", hearts: "1", heart: "1", gift: "2", present: "2", box: "2",
+    giftbox: "2", gift_wrap: "2", fire: "4", flame: "4", hot: "4",
+    confetti: "3", party: "3", celebrate: "3", celebration: "3",
+    halloween: "4", nom_nom_dash: "3", new_years: "3",
+    valentines_day: "1", anti_valentines: "4", magic: "5", sparkles: "5", star: "5"
+  });
   assert.equal(zkEngine.NX_AVATAR_FALLBACK, undefined, "avatar fallback map removed");
 });
 
@@ -565,7 +571,11 @@ test("music parseArgs handles -c forms", () => {
   assert.deepEqual(musicCmd._test.parseArgs(["-c", "99", "x"]), { count: 10, query: "x" });
 });
 
-// ---------- v2.9.2: nx URL-attachment silent-drop fix ----------
+// ---------- v2.9.87: FCA ZK URL-attachment passthrough ----------
+// The removed nx engine silently dropped URL strings, so the
+// adapter pre-downloaded them (v2.9.2). FCA ZK's sender
+// downloads URL attachments itself (fca-zk/send.js
+// attachmentToFile), so the adapter passes them through.
 
 function drainStream(stream) {
   return new Promise((resolve, reject) => {
@@ -585,62 +595,52 @@ function fakeFetchOk(bodyText, contentType) {
   });
 }
 
-test("nx adapter: URL-string attachment is downloaded and sent as a stream (v2.9.2)", async () => {
+test("FCA ZK adapter: URL-string attachment passes through to the sender (v2.9.87)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("fake-jpeg-bytes", "image/jpeg") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("fake-jpeg-bytes", "image/jpeg") }, "zk");
   await api.sendMessage({ body: "caption", attachment: ["https://img.example/cover.jpg"] }, "t1");
   assert.equal(captured.length, 1);
-  const att = captured[0].attachment;
-  assert.ok(att && typeof att.pipe === "function", "attachment reaches fca-nx as a readable stream, not a URL string");
-  const bytes = await drainStream(att);
-  assert.equal(bytes.toString(), "fake-jpeg-bytes");
+  assert.deepEqual(captured[0].attachment, ["https://img.example/cover.jpg"], "URL reaches FCA ZK's sender, which downloads it itself");
 });
 
-test("nx adapter: URL attachment download failure rejects instead of silently succeeding (v2.9.2)", async () => {
+test("FCA ZK adapter: URL attachment is not pre-downloaded at the adapter (v2.9.87)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  const fetchImpl = async () => ({ ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) });
-  zkEngine.adaptApi(api, { fetchImpl }, "nx");
-  await assert.rejects(
-    api.sendMessage({ body: "caption", attachment: ["https://img.example/missing.jpg"] }, "t1"),
-    (err) => err.zkErrorClass === "network"
-  );
-  assert.equal(captured.length, 0, "nothing was handed to fca-nx to silently drop");
+  let fetchCalls = 0;
+  const fetchImpl = async () => { fetchCalls++; return { ok: false, status: 404, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) }; };
+  zkEngine.adaptApi(api, { fetchImpl }, "zk");
+  await api.sendMessage({ body: "caption", attachment: ["https://img.example/missing.jpg"] }, "t1");
+  assert.equal(fetchCalls, 0, "adapter does not fetch; FCA ZK's sender owns the download + its error");
+  assert.deepEqual(captured[0].attachment, ["https://img.example/missing.jpg"]);
 });
 
-test("nx adapter: partial attachment failure sends what downloaded (v2.9.2)", async () => {
+test("FCA ZK adapter: multiple URL attachments pass through together (v2.9.87)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  const fetchImpl = async (url) => {
-    if (String(url).includes("preview")) return { ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => Buffer.alloc(0) };
-    return { ok: true, status: 200, headers: { get: () => "image/jpeg" }, arrayBuffer: async () => Buffer.from("cover-bytes") };
-  };
-  zkEngine.adaptApi(api, { fetchImpl }, "nx");
+  zkEngine.adaptApi(api, {}, "zk");
   await api.sendMessage(
     { body: "caption", attachment: ["https://img.example/cover.jpg", "https://audio.example/preview.m4a"] },
     "t1"
   );
-  const att = captured[0].attachment;
-  assert.ok(att && typeof att.pipe === "function", "the surviving cover is sent as a stream");
-  assert.equal((await drainStream(att)).toString(), "cover-bytes");
+  assert.deepEqual(captured[0].attachment, ["https://img.example/cover.jpg", "https://audio.example/preview.m4a"]);
 });
 
-test("nx adapter: sendMusicSticker fallback sends one audio stream (v2.9.41)", async () => {
+test("FCA ZK adapter: sendMusicSticker fallback sends one audio URL (v2.9.87)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "zk");
   const result = await api.sendMusicSticker(
     { title: "It's You", artist: "Ali Gatie", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
     "t1",
     { replyToMessage: "e1" }
   );
   assert.equal(result.via, "fallback");
-  // v2.9.41: audio-only — one preview stream, no cover.
+  // v2.9.41: audio-only — one preview, no cover. v2.9.87:
+  // the preview URL passes to FCA ZK's sender, which
+  // downloads it (no adapter temp stream anymore).
   assert.equal(captured.length, 1);
-  const att = captured[0].attachment;
-  assert.ok(att && typeof att.pipe === "function", "fallback attachment is a stream");
-  await drainStream(att);
+  assert.equal(captured[0].attachment, "https://audio.example/p.m4a");
   assert.equal(String(captured[0].body), "🎵 It's You - Ali Gatie");
 });
 

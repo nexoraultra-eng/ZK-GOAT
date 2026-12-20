@@ -4,10 +4,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 
-const zk = require("../fb-chat-api/zk-fca");
-const { createSession, normalizeAppState } = require("../fb-chat-api/zk-fca/session");
-const { extractFbDtsg, classifyHomepage } = require("../fb-chat-api/zk-fca/login");
-const { parseDelta, parseMqttPayload } = require("../fb-chat-api/zk-fca/events");
+const zk = require("../fb-chat-api/fca-zk");
+const { createSession, normalizeAppState } = require("../fb-chat-api/fca-zk/session");
+const { extractFbDtsg, classifyHomepage } = require("../fb-chat-api/fca-zk/login");
+const { parseDelta, parseMqttPayload } = require("../fb-chat-api/fca-zk/events");
 const zkEngine = require("../fb-chat-api/zkEngine");
 
 const APP_STATE = [
@@ -527,56 +527,56 @@ test("actions: message request, reaction, unsend, nickname, color forms", async 
 
 test("engine: zk selection, load-failure chain, auth does not fall through", async () => {
 	assert.equal(zkEngine.normalizeEngineName("zk"), "zk");
-	assert.equal(zkEngine.normalizeEngineName("zk-fca"), "zk");
-	assert.equal(zkEngine.normalizeEngineName("bogus"), "legacy");
+	assert.equal(zkEngine.normalizeEngineName("fca-zk"), "zk");
+	// v2.9.87 spec change: nx removed — unknown values
+	// resolve to zk, not legacy.
+	assert.equal(zkEngine.normalizeEngineName("bogus"), "zk");
+	assert.equal(zkEngine.normalizeEngineName("nx"), "zk");
 
-	const legacyLogin = (c, o, cb) => cb(null, {
-		getCurrentUserID: () => "legacy",
-		getAppState: () => [],
-		listenMqtt: () => ({ stopListening: (cb2) => cb2 && cb2() })
-	});
-
-	// zk load failure -> nx
-	let nxCalled = false;
-	const nxLogin = (c, o, cb) => {
-		nxCalled = true;
+	let legacyCalled = false;
+	const legacyLogin = (c, o, cb) => {
+		legacyCalled = true;
 		cb(null, {
-			getCurrentUserID: () => "nx",
+			getCurrentUserID: () => "legacy",
 			getAppState: () => [],
 			listenMqtt: () => ({ stopListening: (cb2) => cb2 && cb2() })
 		});
 	};
+
+	// v2.9.87: FCA ZK load failure -> legacy directly
+	// (the old zk -> nx -> legacy chain lost its nx hop).
 	const engineLogin = zkEngine.createEngineLogin(legacyLogin, {
 		env: { ZK_FCA_ENGINE: "zk" },
-		loadZkLogin: () => { throw new Error("zk module broken"); },
-		loadNxLogin: () => nxLogin
+		loadZkLogin: () => { throw new Error("zk module broken"); }
 	});
 	const api = await engineLogin({ appState: APP_STATE }, {});
-	assert.equal(nxCalled, true);
-	assert.equal(api.zkEngine, "nx");
+	assert.equal(legacyCalled, true);
+	assert.equal(api.zkEngine, "legacy");
 
-	// zk auth failure -> no nx fallback
-	nxCalled = false;
+	// FCA ZK auth failure -> no fallback at all
+	legacyCalled = false;
 	const authLogin = zkEngine.createEngineLogin(legacyLogin, {
 		env: { ZK_FCA_ENGINE: "zk" },
 		loadZkLogin: () => (c, o, cb) => {
 			const err = new Error("Session not accepted (logged out or cookie expired)");
 			err.zkErrorClass = "auth";
 			cb(err);
-		},
-		loadNxLogin: () => nxLogin
+		}
 	});
 	await assert.rejects(authLogin({ appState: APP_STATE }, {}), (e) => e.zkErrorClass === "auth");
-	assert.equal(nxCalled, false);
+	assert.equal(legacyCalled, false);
 
-	// zk + nx load failure -> legacy
-	const legacyEngine = zkEngine.createEngineLogin(legacyLogin, {
-		env: { ZK_FCA_ENGINE: "zk" },
-		loadZkLogin: () => { throw new Error("zk broken"); },
-		loadNxLogin: () => { throw new Error("nx broken"); }
+	// ZK_FCA_ENGINE=nx -> FCA ZK login (nx removed)
+	const nxEnvLogin = zkEngine.createEngineLogin(legacyLogin, {
+		env: { ZK_FCA_ENGINE: "nx" },
+		loadZkLogin: () => (c, o, cb) => cb(null, {
+			getCurrentUserID: () => "zk",
+			getAppState: () => [],
+			listenMqtt: () => ({ stopListening: (cb2) => cb2 && cb2() })
+		})
 	});
-	const legacyApi = await legacyEngine({ appState: APP_STATE }, {});
-	assert.equal(legacyApi.zkEngine, "legacy");
+	const zkApi = await nxEnvLogin({ appState: APP_STATE }, {});
+	assert.equal(zkApi.zkEngine, "zk");
 });
 
 test("engine: zk effect mapping keeps magic=5 through the adapter", async () => {

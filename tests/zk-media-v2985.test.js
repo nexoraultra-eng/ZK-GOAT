@@ -33,7 +33,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const netTimeout = () => new Error("Download timeout");
 
 test("constants: v2.9.85", () => {
-  assert.equal(require("../package.json").version, "2.9.86"); // v2.9.86 spec change: version bump (ZK FCA event threadID fix)
+  assert.equal(require("../package.json").version, "2.9.87"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
 });
 
 function fastDeps(over = {}) {

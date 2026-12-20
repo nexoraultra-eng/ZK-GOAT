@@ -1,69 +1,63 @@
 "use strict";
 
 /**
- * ZK FCA engine adapter (by ZK Zihad, v2.3.5; ZK engine v2.5.0)
+ * FCA ZK engine adapter (by ZK Zihad)
  *
- * The bundled legacy fb-chat-api is aging: on Render its login
- * handshake succeeds but Facebook refuses the session for messaging
- * (getSeqId 1357004 / probe httpStatus=0, dtsgFound=no) and its
- * credential POSTs are rejected with bare HTTP 400s. fca-nx 7.x is
- * the maintained fork whose login/session/MQTT flows track current
- * Facebook behaviour, so v2.3.5 swaps the login+listen engine to
- * fca-nx behind this adapter while preserving the exact api.*
- * surface GoatBot commands and bot/login/login.js already use.
- * v2.5.0 adds ZK FCA (fb-chat-api/zk-fca), ZK Zihad's original
- * appstate/GraphQL/MQTT engine, behind the same adapter. ZK is
- * opt-in (ZK_FCA_ENGINE=zk) until it is live-proven; nx stays the
- * default and the load-failure fallback chain is zk -> nx ->
- * legacy. Login/auth failures never fall through to another
- * engine (extra login attempts deepen checkpoints).
+ * v2.9.87: the nx package and the nx engine were removed
+ * at ZK Zihad's request (remove the nx package, only
+ * FCA ZK thakbe"). FCA ZK (fb-chat-api/fca-zk, ZK Zihad's
+ * original appstate/GraphQL/MQTT engine) is now the only
+ * adapted engine; the bundled legacy fb-chat-api remains
+ * available via ZK_FCA_ENGINE=legacy and as the load-failure
+ * fallback. ZK_FCA_ENGINE=nx (or any unknown value) is
+ * treated as zk with a log line. Login/auth failures never
+ * fall through to another engine (extra login attempts
+ * deepen checkpoints).
  *
+ * This adapter preserves the exact api.* surface GoatBot
+ * commands and bot/login/login.js already use:
  *   - login({ appState }, options, callback) — same signature;
  *     credential fallback stays in login.js (it produces an
  *     appstate, then this adapter logs in with it)
- *   - api.zkVerifyMessagingSession() — verifies via fca-nx's own
- *     getSeqID + MQTT connect (healthy = /t_ms sync received),
- *     rejecting auth/checkpoint exactly like the legacy probe so
- *     login.js recovery wiring is unchanged. On success the probe
- *     listener is KEPT and adopted by the main listenMqtt call
- *     (v2.3.6 probe handover — stop/start raced fca-nx's async
- *     MQTT end and poisoned the real listener)
- *   - api.listenMqtt(callback) — fca-nx control signals are mapped
- *     to the legacy shapes: ready -> { type: "zk_listen_healthy" },
- *     account_inactive -> session-dead error (zkSessionDead +
- *     zkErrorClass), stop_listen -> stop_listen; raw start/stop
- *     operations are serialized through one queue with generation
- *     guards (exactly one raw listener at a time), and the
- *     watchdog treats a connected MQTT client as healthy instead
- *     of stop_listen-ing it
- *   - api.sendMessage(msg, threadID, callback, replyToMessage) —
- *     ZK effect names map to fca-nx effects (love->LOVE,
- *     gift->GIFT_WRAP, fire->FIRE, confetti->CELEBRATION; magic/
- *     sparkles has no fca-nx equivalent and sends plain), with the
- *     legacy plain-send fallback on effect/sticker failure and
- *     attachment size pre-checks preserved. Generic
- *     avatar_* effect names still resolve to no effect and
- *     send plain (v2.9.7); native avatar effects returned
- *     in v2.9.36 through the dedicated api.sendAvatarEffect
- *     surface (shared ZK avatar core on nx/legacy, ZK FCA's
- *     own on zk) behind the _avt command.
- *   - api.sendTypingIndicator(threadID, callback) -> end(cb) —
- *     legacy contract restored over fca-nx's (threadID, isTyping)
- *   - api.getAppState() normalised to the legacy key/value shape;
- *     api.httpPostFormData aliased to fca-nx postFormData;
+ *   - api.zkVerifyMessagingSession() — verifies via FCA ZK's
+ *     own getSeqID + MQTT connect (healthy = /t_ms sync
+ *     received), rejecting auth/checkpoint exactly like the
+ *     legacy probe so login.js recovery wiring is unchanged.
+ *     On success the probe listener is KEPT and adopted by
+ *     the main listenMqtt call (probe handover — stop/start
+ *     races poisoned the real listener in v2.3.6)
+ *   - api.listenMqtt(callback) — FCA ZK control signals are
+ *     mapped to the legacy shapes: ready ->
+ *     { type: "zk_listen_healthy" }, account_inactive ->
+ *     session-dead error (zkSessionDead + zkErrorClass),
+ *     stop_listen -> stop_listen; raw start/stop operations
+ *     are serialized through one queue with generation guards
+ *     (exactly one raw listener at a time), and the watchdog
+ *     treats a connected MQTT client as healthy instead of
+ *     stop_listen-ing it
+ *   - api.sendMessage(msg, threadID, callback, replyToMessage)
+ *     — ZK effect names/ids map to numeric Messenger effect
+ *     ids (love=1, gift=2, celebration=3, fire=4,
+ *     magic/sparkles=5) sent natively by FCA ZK, with the
+ *     legacy plain-send fallback on effect/sticker failure
+ *     and attachment size pre-checks preserved. Native
+ *     avatar effects run through api.sendAvatarEffect
+ *     (FCA ZK's own avatar core) behind the _avt command.
+ *   - api.sendTypingIndicator(threadID, callback) -> end(cb)
+ *     — legacy contract
+ *   - api.getAppState() normalised to the legacy key/value
+ *     shape; api.httpPostFormData aliased to postFormData;
  *     api.stopListening/stopListeningAsync always present
  *
- * Engine selection: ZK_FCA_ENGINE=zk|nx|legacy (default nx). If
- * the requested engine fails to load on a host, the adapter logs a
- * sanitised summary and falls back zk -> nx -> legacy instead of
- * crashing. fca-nx's own auto-update, credential
- * auto-login, remote control and E2EE are disabled via
- * fca-config.json — session recovery remains owned by
- * bot/login/zkRecovery.js (autoReconnect is forced off unless
- * ZK_FCA_AUTO_RECONNECT=1).
+ * Engine selection: ZK_FCA_ENGINE=zk|legacy (default zk).
+ * If FCA ZK fails to load on a host, the adapter logs a
+ * sanitised summary and falls back to legacy instead of
+ * crashing. Session recovery remains owned by
+ * bot/login/zkRecovery.js (autoReconnect is forced off
+ * unless ZK_FCA_AUTO_RECONNECT=1).
  *
- * SECURITY: appstate/cookie VALUES are never logged here — only
- * key names, counts, classes and sanitised messages.
+ * SECURITY: appstate/cookie VALUES are never logged here —
+ * only key names, counts, classes and sanitised messages.
  */
 
 const { EventEmitter } = require("events");
@@ -85,55 +79,33 @@ try { zkAntiSuspend = require("../bot/login/zkAntiSuspend.js"); } catch (_) { zk
 const ZK_CANONICAL_UA = zkFingerprint ? zkFingerprint.ZK_USER_AGENT
 	: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-// v2.9.7: avatar effects removed. Text effects map to the
-// verified fca-nx power-up ids (LOVE=1, GIFT_WRAP=2,
-// CELEBRATION=3, FIRE=4); every send logs the requested
-// effect and the wire id actually used.
-const NX_EFFECT_NAMES = new Set([
-	"LOVE", "GIFT_WRAP", "CELEBRATION", "FIRE"
-]);
-
-const NX_WIRE_IDS = {
-	LOVE: 1,
-	GIFT_WRAP: 2,
-	CELEBRATION: 3,
-	FIRE: 4
-};
-
-// ZK effect ids (zkTextEffects, v2.9.5): 1 love, 2 gift,
-// 3 celebration, 4 fire, 5 sparkles/magic (unverified) —
-// the captured power-up enum, identical to fca-nx's ids.
-// fca-nx has no sparkles equivalent.
-const NX_EFFECT_BY_LEGACY_ID = {
-	"1": "LOVE",
-	"2": "GIFT_WRAP",
-	"3": "CELEBRATION",
-	"4": "FIRE"
-};
-
-const NX_EFFECT_BY_NAME = {
-	love: "LOVE",
-	hearts: "LOVE",
-	heart: "LOVE",
-	gift: "GIFT_WRAP",
-	present: "GIFT_WRAP",
-	box: "GIFT_WRAP",
-	giftbox: "GIFT_WRAP",
-	gift_wrap: "GIFT_WRAP",
-	fire: "FIRE",
-	flame: "FIRE",
-	hot: "FIRE",
-	confetti: "CELEBRATION",
-	party: "CELEBRATION",
-	celebrate: "CELEBRATION",
-	celebration: "CELEBRATION",
-	// v2.9.7: avatar effects removed (no avatar_* entries).
-	halloween: "FIRE",
-	nom_nom_dash: "CELEBRATION",
-	new_years: "CELEBRATION",
-	valentines_day: "LOVE",
-	anti_valentines: "FIRE"
-	// magic / sparkles / star: no fca-nx equivalent -> plain send
+// Text effect ids (zkTextEffects): 1 love, 2 gift,
+// 3 celebration, 4 fire, 5 sparkles/magic. FCA ZK sends
+// these numeric ids natively; names resolve to ids here.
+const EFFECT_ID_BY_NAME = {
+	love: "1",
+	hearts: "1",
+	heart: "1",
+	gift: "2",
+	present: "2",
+	box: "2",
+	giftbox: "2",
+	gift_wrap: "2",
+	fire: "4",
+	flame: "4",
+	hot: "4",
+	confetti: "3",
+	party: "3",
+	celebrate: "3",
+	celebration: "3",
+	halloween: "4",
+	nom_nom_dash: "3",
+	new_years: "3",
+	valentines_day: "1",
+	anti_valentines: "4",
+	magic: "5",
+	sparkles: "5",
+	star: "5"
 };
 
 const LEGACY_EFFECT_KEYS = [
@@ -143,25 +115,31 @@ const LEGACY_EFFECT_KEYS = [
 ];
 
 function normalizeEngineName(value) {
-	if (value == null || String(value).trim() === "") return "nx";
+	// v2.9.87: nx was removed. Default and every unknown or
+	// nx-flavoured value resolve to zk (createEngineLogin
+	// logs the removal when such a value was configured).
+	if (value == null || String(value).trim() === "") return "zk";
 	const v = String(value).trim().toLowerCase();
-	if (["zk", "zk-fca", "zkfca", "own", "custom"].includes(v)) return "zk";
-	if (["nx", "fca-nx", "fcanx", "new"].includes(v)) return "nx";
 	if (["legacy", "old", "classic"].includes(v)) return "legacy";
-	return "legacy";
+	return "zk";
 }
 
-const ZK_EFFECT_BY_NX_NAME = {
-	LOVE: "1",
-	GIFT_WRAP: "2",
-	CELEBRATION: "3",
-	FIRE: "4",
-};
+function isRemovedEngineName(value) {
+	if (value == null || String(value).trim() === "") return false;
+	const v = String(value).trim().toLowerCase();
+	if (["zk", "fca-zk", "fcazk", "own", "custom"].includes(v)) return false;
+	if (["legacy", "old", "classic"].includes(v)) return false;
+	return true;
+}
 
 function resolveZkEffectId(msg) {
 	if (!msg || typeof msg !== "object") return null;
-	if (typeof msg.effect === "string" && ZK_EFFECT_BY_NX_NAME[msg.effect.trim().toUpperCase()])
-		return ZK_EFFECT_BY_NX_NAME[msg.effect.trim().toUpperCase()];
+	if (typeof msg.effect === "string") {
+		const byName = EFFECT_ID_BY_NAME[msg.effect.trim().toLowerCase()];
+		if (byName) return byName;
+		const info = resolveEffectInfo(msg.effect.trim());
+		if (info && EFFECT_ID_BY_NAME[info.name]) return EFFECT_ID_BY_NAME[info.name];
+	}
 	return getTextEffectId(msg);
 }
 
@@ -170,23 +148,6 @@ function stripEffectFields(out) {
 	delete plain.effect;
 	for (const key of LEGACY_EFFECT_KEYS) delete plain[key];
 	return plain;
-}
-
-function resolveNxEffect(msg) {
-	if (!msg || typeof msg !== "object") return null;
-	// v2.9.7: avatar_* names are not in the catalog, so
-	// they resolve to no effect and send plain.
-	if (typeof msg.effect === "string") {
-		const raw = msg.effect.trim();
-		if (NX_EFFECT_NAMES.has(raw.toUpperCase())) return raw.toUpperCase();
-		const byName = NX_EFFECT_BY_NAME[raw.toLowerCase()];
-		if (byName) return byName;
-		const info = resolveEffectInfo(raw);
-		if (info && NX_EFFECT_BY_NAME[info.name]) return NX_EFFECT_BY_NAME[info.name];
-	}
-	const legacyId = getTextEffectId(msg);
-	if (legacyId && NX_EFFECT_BY_LEGACY_ID[legacyId]) return NX_EFFECT_BY_LEGACY_ID[legacyId];
-	return null;
 }
 
 function normalizeAppState(appState) {
@@ -244,27 +205,6 @@ function normalizeGetAppState(raw) {
 	return [...byKey.values()];
 }
 
-function mapNxOptions(options, env = process.env) {
-	const src = options && typeof options === "object" ? options : {};
-	const out = {};
-	for (const key of ["online", "selfListen", "selfListenEvent", "listenEvents", "listenTyping", "updatePresence", "forceLogin", "autoMarkRead"]) {
-		if (typeof src[key] === "boolean") out[key] = src[key];
-	}
-	if (typeof src.proxy === "string" && src.proxy) out.proxy = src.proxy;
-	// v2.9.28: ONE consistent desktop User-Agent on every
-	// engine path (zkFingerprint). A divergent config UA (the
-	// old Android string) is replaced, never rotated — a
-	// session whose UA changes between requests reads as
-	// automation to Facebook.
-	out.userAgent = ZK_CANONICAL_UA;
-	// ZK recovery (bot/login/zkRecovery.js) owns re-login backoff;
-	// fca-nx internal reconnect would double-drive recovery.
-	out.autoReconnect = env && env.ZK_FCA_AUTO_RECONNECT === "1" ? Boolean(src.autoReconnect) : false;
-	// Healthy-listen detection depends on the ready signal.
-	out.emitReady = true;
-	return out;
-}
-
 function mapZkOptions(options, env = process.env) {
 	const src = options && typeof options === "object" ? options : {};
 	const out = {};
@@ -274,8 +214,8 @@ function mapZkOptions(options, env = process.env) {
 	]) {
 		if (typeof src[key] === "boolean") out[key] = src[key];
 	}
-	// v2.9.28: same canonical desktop UA as the nx path (see
-	// mapNxOptions) — engine flips must not change fingerprint.
+	// v2.9.28: one canonical desktop UA on every path —
+	// engine flips must not change fingerprint.
 	out.userAgent = ZK_CANONICAL_UA;
 	if (typeof src.proxy === "string" && src.proxy) out.proxy = src.proxy;
 	if (typeof src.logLevel === "string" && src.logLevel) out.logLevel = src.logLevel;
@@ -318,11 +258,11 @@ function classifyEngineLoginError(err) {
 }
 
 /**
- * Map one fca-nx listen callback invocation to the legacy shapes
+ * Map one FCA ZK listen callback invocation to the legacy shapes
  * bot/login/login.js consumes. Returns { kind, error, event } with
  * kind: healthy | session-dead | stop | error | event.
  */
-function mapListenSignal(err, event, engine = "nx") {
+function mapListenSignal(err, event, engine = "zk") {
 	if ((err && err.type === "ready") || (event && event.type === "ready"))
 		return { kind: "healthy", error: null, event: { type: "zk_listen_healthy", engine } };
 	if (err && err.type === "account_inactive")
@@ -362,8 +302,9 @@ function fallbackHelps(classified) {
 		&& classified.class !== "rate-limit";
 }
 
-function adaptApi(api, deps = {}, engine = "nx") {
-	const engineName = ["zk", "nx"].includes(engine) ? engine : "nx";
+function adaptApi(api, deps = {}, engine = "zk") {
+	// v2.9.87: FCA ZK is the only adapted engine.
+	const engineName = "zk";
 	const env = deps.env || process.env;
 	const log = deps.log || require("npmlog");
 	const verifyTimeoutMs = deps.verifyTimeoutMs || 60000;
@@ -401,15 +342,13 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		deadNotified: false,
 		stopped: true,
 		watchdog: null,
-		// v2.3.6: listen/stop lifecycle serialization. fca-nx ends its
-		// MQTT client asynchronously (unsubscribe up to 5s, then
-		// client.end) and only resets its internal _ending flag when
-		// that finishes; a listen started before then sees
-		// "getSeqID skipped - ending" and stays dead (autoReconnect
-		// is off, so nothing retries). All raw start/stop operations
-		// therefore run through one promise queue, each listen gets a
-		// generation, and a stop only resolves once fca-nx's own end
-		// callback fired.
+		// v2.3.6: listen/stop lifecycle serialization. The raw
+		// engine ends its MQTT client asynchronously, and a
+		// listen started before that finishes can stay dead
+		// (autoReconnect is off, so nothing retries). All raw
+		// start/stop operations therefore run through one
+		// promise queue, each listen gets a generation, and a
+		// stop only resolves once the raw end callback fired.
 		gen: 0,
 		rawGen: 0,
 		queue: Promise.resolve(),
@@ -438,7 +377,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	};
 
 	api.setOptions = function (options) {
-		if (rawSetOptions) rawSetOptions(engineName === "zk" ? mapZkOptions(options, env) : mapNxOptions(options, env));
+		if (rawSetOptions) rawSetOptions(mapZkOptions(options, env));
 	};
 
 	api.sendTypingIndicator = function (threadID, callback) {
@@ -467,63 +406,31 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		};
 	};
 
-	// fca-nx only applies effects to plain-text sends (no sticker,
-	// emoji, location or attachment) and warns "effect ignored"
-	// otherwise. Mirror that rule here so the drop is deliberate
-	// and logged once at info level instead of warning per send.
-	function isPlainTextSend(out) {
-		return !out.sticker && !out.emoji && !out.location && !out.attachment;
-	}
-
-
 	function normalizeOutgoing(msg) {
 		const source = typeof msg === "string" ? { body: msg } : (msg && typeof msg === "object" ? msg : { body: msg });
-		if (engineName === "zk") {
-			// ZK FCA speaks numeric Messenger effect ids natively,
-			// including magic/sparkles (5), which fca-nx lacks.
-			const effectInfo = getEffectInfo(source);
-			const effectId = resolveZkEffectId(source);
-			const out = stripEffectFields(source);
-			if (effectId) {
-				out.text_effect_id = effectId;
-				out.text_effect_ids = [effectId];
-			}
-			return {
-				out,
-				effectName: effectInfo ? effectInfo.name : effectId ? `zk-effect-${effectId}` : null,
-				effectId,
-				requestedEffect: effectInfo ? effectInfo.name : null,
-				wireId: effectId || null,
-				wire: null,
-				avatarEffect: null
-			};
+		// FCA ZK speaks numeric Messenger effect ids natively,
+		// including magic/sparkles (5).
+		const effectInfo = getEffectInfo(source);
+		const effectId = resolveZkEffectId(source);
+		const out = stripEffectFields(source);
+		if (effectId) {
+			out.text_effect_id = effectId;
+			out.text_effect_ids = [effectId];
 		}
-		const resolvedEffect = resolveNxEffect(source);
-		const requestedInfo = getEffectInfo(source);
-		const requestedEffect = requestedInfo ? requestedInfo.name : null;
-		const out = { ...source };
-		for (const key of LEGACY_EFFECT_KEYS) delete out[key];
-		let effectName = resolvedEffect;
-		if (effectName && !isPlainTextSend(out)) {
-			log.info("sendMessage", `[ZK Send] effect skipped (non-plain send) effect=${effectName} (ZK Bot)`);
-			effectName = null;
-		}
-		if (effectName) out.effect = effectName;
-		else delete out.effect;
 		return {
 			out,
-			effectName,
-			requestedEffect,
-			wireId: effectName ? (NX_WIRE_IDS[effectName] ?? null) : null,
+			effectName: effectInfo ? effectInfo.name : effectId ? `zk-effect-${effectId}` : null,
+			effectId,
+			requestedEffect: effectInfo ? effectInfo.name : null,
+			wireId: effectId || null,
 			wire: null,
 			avatarEffect: null
 		};
 	}
 
-	// v2.3.7 send reliability: fca-nx's MQTT send waits 18s for an
-	// ack, soft-retries once (up to 25s) and only then falls back
-	// to its HTTP OldMessage path — live _effect replies took
-	// ~45s through that chain. The adapter now: (1) sends straight
+	// v2.3.7 send reliability: an MQTT send can wait ~18s for
+	// an ack before falling back to the HTTP OldMessage path
+	// — live _effect replies took ~45s through that chain. The adapter now: (1) sends straight
 	// over HTTP when the MQTT client is known-disconnected, (2)
 	// makes ONE immediate HTTP attempt on ack-timeout/network
 	// failure instead of re-entering the MQTT chain for fallbacks,
@@ -576,193 +483,12 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		return result;
 	}
 
-	// v2.9.2 (_music silence root cause): fca-nx's MQTT send
-	// (src/api/socket/sendMessage.js sendViaMqtt) only uploads
-	// attachment items that are readable streams or [name, id]
-	// pre-uploaded pairs. A plain http(s) URL string matches
-	// NEITHER branch and is silently skipped: send_type stays 3,
-	// attachment_fbids is deleted when empty, the ack still
-	// succeeds — the send "works" but nothing visible lands and
-	// no error ever reaches the caller's fallback. (OldMessage
-	// at least rejects non-streams, but MQTT is primary and it
-	// never errors.) Working commands (sing/sticker/songinfo)
-	// all pass fs.createReadStream; _music's fallback passed
-	// cover/preview URL strings. Fix at the adapter so every
-	// caller is protected: on nx, URL-string (and Buffer / local
-	// path) attachments are downloaded/written to temp files and
-	// sent as fresh read streams per attempt; anything that
-	// cannot become a stream raises a classified error instead
-	// of being silently dropped. ZK FCA's own sender downloads
-	// URLs itself, so the zk engine path is untouched.
-	const NX_ATTACHMENT_TIMEOUT_MS = 8000;
-	const NX_ATTACHMENT_MAX_BYTES = 26 * 1024 * 1024;
-
-	function isHttpUrlString(value) {
-		return typeof value === "string" && /^https?:\/\//i.test(value);
-	}
-
-	function isStreamLike(value) {
-		return Boolean(value && typeof value === "object" && typeof value.pipe === "function");
-	}
-
-	function nxAttachmentError(message, cls) {
-		const err = new Error(message);
-		err.zkErrorClass = cls || "network";
-		return err;
-	}
-
-	function nxAttachmentExt(contentType, url) {
-		const ct = String(contentType || "").toLowerCase();
-		if (ct.includes("image/png")) return ".png";
-		if (ct.includes("image/jpeg") || ct.includes("image/jpg")) return ".jpg";
-		if (ct.includes("image/gif")) return ".gif";
-		if (ct.includes("image/webp")) return ".webp";
-		if (ct.includes("video/mp4")) return ".mp4";
-		if (ct.includes("audio/mpeg")) return ".mp3";
-		if (ct.includes("audio/mp4")) return ".m4a";
-		try {
-			const ext = path.extname(new URL(url).pathname).toLowerCase();
-			if (/^\.[a-z0-9]{2,5}$/.test(ext)) return ext;
-		} catch (_) { /* fall through */ }
-		return ".bin";
-	}
-
-	async function downloadNxAttachment(url) {
-		const fetchFn = deps.fetchImpl || (typeof fetch === "function" ? fetch : null);
-		if (!fetchFn) throw nxAttachmentError("fetch is unavailable for attachment download");
-		const controller = typeof AbortController === "function" ? new AbortController() : null;
-		const timer = controller ? setTimeout(() => controller.abort(), NX_ATTACHMENT_TIMEOUT_MS) : null;
-		if (timer && typeof timer.unref === "function") timer.unref();
-		let res;
-		try {
-			res = await fetchFn(url, {
-				headers: { "User-Agent": "ZKBot/2.9" },
-				redirect: "follow",
-				signal: controller ? controller.signal : undefined
-			});
-		} catch (err) {
-			if (controller && controller.signal.aborted)
-				throw nxAttachmentError(`Attachment download timed out after ${NX_ATTACHMENT_TIMEOUT_MS}ms`);
-			const classified = zkErrors.classifyError(err);
-			throw nxAttachmentError(classified.message || "Attachment download failed", classified.class);
-		} finally {
-			if (timer) clearTimeout(timer);
-		}
-		if (!res || !res.ok)
-			throw nxAttachmentError(`Attachment download failed (HTTP ${res ? res.status : "no response"})`);
-		const declared = Number(res.headers && typeof res.headers.get === "function" ? res.headers.get("content-length") : 0);
-		if (declared && declared > NX_ATTACHMENT_MAX_BYTES) {
-			const err = nxAttachmentError("Attachment exceeds the Messenger size limit", "validation");
-			throw err;
-		}
-		const contentType = res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "";
-		const filePath = path.join(
-			os.tmpdir(),
-			`zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${nxAttachmentExt(contentType, url)}`
-		);
-		// v2.9.22: stream to disk with a byte counter instead of
-		// buffering the whole body (Buffer.from(arrayBuffer())
-		// held up to 26MB in memory and stalled the event loop
-		// on the 0.5-CPU host during media sends).
-		try {
-			const { pipeline } = require("stream/promises");
-			const { Transform, Readable } = require("stream");
-			let downloaded = 0;
-			const counter = new Transform({
-				transform(chunk, enc, cb) {
-					downloaded += chunk.length;
-					if (downloaded > NX_ATTACHMENT_MAX_BYTES) {
-						return cb(nxAttachmentError("Attachment exceeds the Messenger size limit", "validation"));
-					}
-					cb(null, chunk);
-				}
-			});
-			const bodyStream = res.body && typeof res.body.getReader === "function"
-				? Readable.fromWeb(res.body)
-				: res.body && typeof res.body.pipe === "function"
-					? res.body
-					: typeof res.arrayBuffer === "function"
-						// Non-streaming fetch impls (test fakes) only
-						// expose arrayBuffer; real fetch always streams.
-						? Readable.from(Buffer.from(await res.arrayBuffer()))
-						: null;
-			if (!bodyStream) throw nxAttachmentError("Attachment download was empty");
-			await pipeline(bodyStream, counter, fs.createWriteStream(filePath));
-			if (!downloaded) throw nxAttachmentError("Attachment download was empty");
-		} catch (err) {
-			await fs.promises.unlink(filePath).catch(() => {});
-			if (err && err.zkErrorClass) throw err;
-			const classified = zkErrors.classifyError(err);
-			throw nxAttachmentError(classified.message || "Attachment download failed", classified.class);
-		}
-		return filePath;
-	}
-
-	// Resolve an nx attachment field into { passthrough, files }:
-	// streams and [name, id] pairs pass through untouched; URL
-	// strings, Buffers and local paths become temp files (a fresh
-	// read stream is minted per send attempt, so HTTP fallbacks
-	// never re-upload a consumed stream). Partial download
-	// failure sends what succeeded; total failure throws the
-	// first classified error so the caller's fallback fires.
-	async function resolveNxAttachments(attachment) {
-		const list = Array.isArray(attachment) ? attachment : [attachment];
-		const passthrough = [];
-		const files = [];
-		// Only adapter-created temp files are cleaned up — a
-		// caller-supplied local path must never be deleted.
-		const tempFiles = [];
-		let firstError = null;
-		for (const item of list) {
-			if (item == null || item === "") continue;
-			if (isStreamLike(item) || (Array.isArray(item) && typeof item[0] === "string")) {
-				passthrough.push(item);
-				continue;
-			}
-			try {
-				if (Buffer.isBuffer(item)) {
-					// v2.9.5: sniff magic bytes for the extension —
-					// fca-nx's upload keys the media type off the
-					// stream path, and a .bin avatar WebP would
-					// upload as a generic file instead of an image.
-					const ext =
-						item.length >= 12 && item.toString("ascii", 0, 4) === "RIFF" && item.toString("ascii", 8, 12) === "WEBP" ? ".webp"
-						: item.length >= 4 && item[0] === 0x89 && item.toString("ascii", 1, 4) === "PNG" ? ".png"
-						: item.length >= 3 && item[0] === 0xff && item[1] === 0xd8 ? ".jpg"
-						: item.length >= 4 && item.toString("ascii", 0, 4) === "GIF8" ? ".gif"
-						: ".bin";
-					const filePath = path.join(os.tmpdir(), `zk-nx-att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
-					await fs.promises.writeFile(filePath, item);
-					files.push(filePath);
-					tempFiles.push(filePath);
-				} else if (isHttpUrlString(item)) {
-					const filePath = await downloadNxAttachment(item);
-					files.push(filePath);
-					tempFiles.push(filePath);
-				} else if (typeof item === "string") {
-					if (!fs.existsSync(item))
-						throw nxAttachmentError("Attachment file not found", "validation");
-					files.push(item);
-				} else {
-					throw nxAttachmentError("Attachment must be a readable stream, URL, Buffer or file path", "validation");
-				}
-			} catch (err) {
-				if (!firstError) firstError = err;
-			}
-		}
-		if (!passthrough.length && !files.length && firstError) throw firstError;
-		if (firstError)
-			log.warn("sendMessage", `One attachment could not be prepared [${firstError.zkErrorClass || "unknown"}] — sending the rest (ZK Bot)`);
-		return { passthrough, files, tempFiles };
-	}
-
-	function cleanupNxTempFiles(files) {
-		if (!files || !files.length) return;
-		const timer = setTimeout(() => {
-			for (const file of files) fs.promises.unlink(file).catch(() => {});
-		}, 5000);
-		if (timer && typeof timer.unref === "function") timer.unref();
-	}
+	// Attachments pass straight to FCA ZK's sender, which
+	// downloads URL strings / writes Buffers / reads local
+	// paths itself (fca-zk/send.js attachmentToFile). The
+	// adapter-level temp-stream resolution that the removed
+	// nx engine needed (it silently dropped URL strings) was
+	// deleted in v2.9.87.
 
 	async function doSend(msg, threadID, replyToMessage, isSingleUser) {
 		const startedAt = Date.now();
@@ -781,23 +507,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				throw err;
 			}
 		}
-		// v2.9.2: on nx, URL/Buffer/path attachments become temp
-		// files up front (see resolveNxAttachments) and every
-		// attempt mints fresh read streams — fca-nx would
-		// otherwise silently drop URL strings and report success.
-		let nxTempFiles = [];
-		let attemptOut = () => out;
-		if (engineName === "nx" && out.attachment) {
-			const resolved = await resolveNxAttachments(out.attachment);
-			nxTempFiles = resolved.tempFiles;
-			attemptOut = () => {
-				const items = [...resolved.passthrough, ...nxTempFiles.map((f) => fs.createReadStream(f))];
-				const fresh = { ...out };
-				if (items.length) fresh.attachment = items.length === 1 ? items[0] : items;
-				else delete fresh.attachment;
-				return fresh;
-			};
-		}
+		const attemptOut = () => out;
 		// v2.9.28 anti-suspension send pacing: shape bursts
 		// (≥800ms between sends per thread, ~20 sends/minute
 		// globally, queueing) while a lone reply still goes
@@ -818,11 +528,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			const pacer = getSendPacer();
 			if (pacer) await pacer.acquire(threadID);
 		} catch (_) { /* pacing must never break a send */ }
-		try {
-			return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta);
-		} finally {
-			cleanupNxTempFiles(nxTempFiles);
-		}
+		return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta);
 	}
 
 	async function doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta) {
@@ -901,7 +607,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		}
 	}
 
-	// Direct HTTP send (fca-nx OldMessage, /messaging/send/) for
+	// Direct HTTP send (FCA ZK OldMessage, /messaging/send/) for
 	// callers that already know MQTT failed — e.g. zkFca's effect
 	// fallback — so they don't re-enter the 18s+25s MQTT ack chain.
 	api.zkSendHttp = async function (msg, threadID, replyToMessage, isSingleUser) {
@@ -921,20 +627,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			err.zkErrorClass = "unknown";
 			throw err;
 		}
-		// v2.9.2: OldMessage rejects non-stream attachments
-		// outright, so URL strings get the same temp-stream
-		// treatment as the MQTT path on nx.
-		let nxTempFiles = [];
-		let sendOut = out;
-		if (engineName === "nx" && out.attachment) {
-			const resolved = await resolveNxAttachments(out.attachment);
-			nxTempFiles = resolved.tempFiles;
-			const items = [...resolved.passthrough, ...nxTempFiles.map((f) => fs.createReadStream(f))];
-			sendOut = { ...out };
-			if (items.length) sendOut.attachment = items.length === 1 ? items[0] : items;
-			else delete sendOut.attachment;
-		}
-		const plain = stripEffectFields(sendOut);
+		const plain = stripEffectFields(out);
 		try {
 			const result = await httpSend(plain, threadID, replyToMessage, isSingleUser);
 			logSendResult("http", startedAt, effectName, null, effectMeta);
@@ -942,14 +635,12 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		} catch (err) {
 			logSendResult("failed", startedAt, effectName, zkErrors.classifyError(err).class, effectMeta);
 			throw err;
-		} finally {
-			cleanupNxTempFiles(nxTempFiles);
 		}
 	};
 
-	// v2.3.8: thread-folder APIs for the pending command. fca-nx
-	// ships getThreadList + handleMessageRequest, but their error
-	// shapes are raw; wrap both so callers always get a classified
+	// v2.3.8: thread-folder APIs for the pending command.
+	// getThreadList + handleMessageRequest error shapes are
+	// raw; wrap both so callers always get a classified
 	// error (zkErrorClass) and either a callback or a promise,
 	// matching the legacy surface. Session-dead classes also mark
 	// the session state, like sendMessage does.
@@ -1005,18 +696,19 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		return wrapThreadCall(rawHandleMessageRequest, "handleMessageRequest", [threadID, Boolean(accept)], callback);
 	};
 
-	// v2.8.0 music: ZK FCA ships searchMusic/sendMusicSticker.
-	// On nx/legacy the adapter supplies the same surface so
-	// _music works on every engine.
-	// v2.9.8: the nx/legacy surface now runs the shared ZK
-	// music core (fb-chat-api/zk-fca/music.js) instead of an
+	// v2.8.0 music: FCA ZK ships searchMusic/sendMusicSticker.
+	// The adapter supplies the same surface so _music works
+	// on every engine.
+	// v2.9.8: the surface runs the shared ZK
+	// music core (fb-chat-api/fca-zk/music.js) instead of an
 	// iTunes-only shim: Facebook GraphQL music search through
 	// an httpPost shim (best effort, timed), native music
 	// sticker via Lightspeed label-46 tasks on api.lsTask
 	// (sticker send_type 2, then media re-share send_type 3),
 	// then the cover + 30s preview fallback. The sender shim
-	// resolves URL attachments to read streams itself (fca-nx
-	// silently drops URL strings) and cleans its temp files.
+	// resolves URL attachments itself (FCA ZK's sender
+	// downloads URL strings; the removed nx engine silently
+	// dropped them).
 	const rawSearchMusic = typeof api.searchMusic === "function" ? api.searchMusic : null;
 	const rawSendMusicSticker = typeof api.sendMusicSticker === "function" ? api.sendMusicSticker : null;
 	const rawLsTask = typeof api.lsTask === "function" ? api.lsTask : null;
@@ -1080,29 +772,17 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	}
 
 	const musicSender = {
-		sendMessage: async (form, threadID, callback, replyToMessage, isSingleUser) => {
-			let out = form;
-			let tempFiles = [];
-			if (form && form.attachment) {
-				const resolved = await resolveNxAttachments(form.attachment);
-				tempFiles = resolved.tempFiles;
-				const items = [...resolved.passthrough, ...resolved.files.map((f) => fs.createReadStream(f))];
-				out = { ...form };
-				if (items.length) out.attachment = items.length === 1 ? items[0] : items;
-				else delete out.attachment;
-			}
-			try {
-				return await api.sendMessage(out, threadID, null, replyToMessage, isSingleUser);
-			} finally {
-				cleanupNxTempFiles(tempFiles);
-			}
-		}
+		// FCA ZK's sender resolves URL/Buffer/path attachments
+		// itself, so the music core's forms go straight through
+		// the adapter-wrapped send.
+		sendMessage: async (form, threadID, callback, replyToMessage, isSingleUser) =>
+			api.sendMessage(form, threadID, null, replyToMessage, isSingleUser)
 	};
 
 	let sharedMusic = null;
 	function getSharedMusic() {
 		if (!sharedMusic) {
-			const { createMusic } = require("./zk-fca/music");
+			const { createMusic } = require("./fca-zk/music");
 			sharedMusic = createMusic({}, null, musicGraphqlShim(), musicSender, {
 				fetchImpl: deps.fetchImpl || null,
 				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
@@ -1170,10 +850,10 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		return promise;
 	};
 
-	// v2.9.36 avatar effects: ZK FCA ships sendAvatarEffect
-	// natively; on nx/legacy the adapter supplies the same
+	// v2.9.36 avatar effects: FCA ZK ships sendAvatarEffect
+	// natively; the adapter supplies the same
 	// surface from the shared ZK avatar core
-	// (fb-chat-api/zk-fca/avatarEffect.js): bot profile
+	// (fb-chat-api/fca-zk/avatarEffect.js): bot profile
 	// picture fetch (silhouette rejected), animated-WebP
 	// compositing, native LS avatar task (send_type 9 /
 	// source 65556) on api.lsTask, fetch-back verified,
@@ -1185,7 +865,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	const rawUploadAttachment = typeof api.uploadAttachment === "function" ? api.uploadAttachment : null;
 
 	// v2.9.39: is this history attachment renderable
-	// evidence for an avatar send? fca-nx's history
+	// evidence for an avatar send? Thread history
 	// formatter only knows MessageImage /
 	// MessageAnimatedImage / MessageVideo / MessageFile /
 	// MessageAudio; a native avatar send lands as a
@@ -1263,7 +943,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			}
 			return rawUploadAttachment.call(api, attachment);
 		},
-		// api.sendMessage is the adapter-wrapped send: nx
+		// api.sendMessage is the adapter-wrapped send:
 		// Buffer attachments become .webp streams there,
 		// pacing and effect mapping apply.
 		sendMessage: (form, threadID, callback, replyToMessage, isSingleUser) =>
@@ -1273,7 +953,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	let sharedAvatar = null;
 	function getSharedAvatar() {
 		if (!sharedAvatar) {
-			const { createAvatarEffect } = require("./zk-fca/avatarEffect");
+			const { createAvatarEffect } = require("./fca-zk/avatarEffect");
 			sharedAvatar = createAvatarEffect({}, null, null, avatarSender, {
 				fetchImpl: deps.fetchImpl || null,
 				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
@@ -1293,13 +973,11 @@ function adaptApi(api, deps = {}, engine = "nx") {
 			opts = {};
 		}
 		// v2.9.39 routing: avatar sends go to the avatar
-		// core ONLY — never the music surface. The raw
-		// engine implementation is trusted only on the zk
-		// engine (ZK FCA's own avatar core); on nx/legacy
-		// the shared ZK avatar core always runs, so a
-		// foreign sendAvatarEffect on the raw api can never
-		// reroute _avt into music-shaped sends.
-		const useRawAvatar = engineName === "zk" && Boolean(rawSendAvatarEffect);
+		// core ONLY — never the music surface. FCA ZK's own
+		// raw sendAvatarEffect is trusted when present;
+		// otherwise the shared ZK avatar core runs, so _avt
+		// can never reroute into music-shaped sends.
+		const useRawAvatar = Boolean(rawSendAvatarEffect);
 		try {
 			log.info("avatarEffect", `[ZK Avatar] route engine=${engineName} core=${useRawAvatar ? "zk-native" : "shared"} (ZK Bot)`);
 		} catch (_) { /* logging must never break a send */ }
@@ -1313,15 +991,16 @@ function adaptApi(api, deps = {}, engine = "nx") {
 	};
 
 	api.listAvatarEffects = function () {
-		const { listAvatarEffects } = require("./zk-fca/avatarEffect");
+		const { listAvatarEffects } = require("./fca-zk/avatarEffect");
 		return listAvatarEffects();
 	};
 
 	// v2.9.15 unsend: normalize unsendMessage across engines.
-	// fca-nx unsendMessage(messageID, threadID, callback)
-	// needs threadID (LS label-33 thread_key) — without it
-	// the task is ignored and its promise never settles.
-	// ZK FCA unsendMessage(messageID, callback) takes no
+	// Some engines' unsendMessage(messageID, threadID,
+	// callback) needs threadID (LS label-33 thread_key) —
+	// without it the task is ignored and its promise never
+	// settles. FCA ZK unsendMessage(messageID, callback)
+	// takes no
 	// threadID. Callers (utils message.unsend, angry-react
 	// unsend) always pass (messageID, threadID, callback);
 	// this wrapper routes by the raw function's arity and
@@ -1377,9 +1056,10 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		log.info("listenMqtt", `[ZK Listen] ${message} (ZK Bot)`);
 	}
 
-	// Serialize every raw fca-nx start/stop so a new listen can
+	// Serialize every raw start/stop so a new listen can
 	// never begin while a previous stop is still ending inside
-	// fca-nx (its _ending flag would skip getSeqID and, with
+	// the raw engine (its ending flag would skip getSeqID
+	// and, with
 	// autoReconnect off, the listener would stay dead).
 	function enqueue(op) {
 		const run = () => Promise.resolve().then(op);
@@ -1444,7 +1124,8 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		state.watchdog = setTimeout(() => {
 			state.watchdog = null;
 			if (gen !== state.gen || state.stopped || state.healthy || state.deadNotified) return;
-			// fca-nx knows its own socket state: a connected MQTT
+			// The raw engine knows its own socket state: a
+			// connected MQTT
 			// client is healthy even if /t_ms (the ready signal) is
 			// slow, so never stop_listen a connected listener.
 			let connected = false;
@@ -1463,10 +1144,10 @@ function adaptApi(api, deps = {}, engine = "nx") {
 		if (state.watchdog && typeof state.watchdog.unref === "function") state.watchdog.unref();
 	}
 
-	// Stop the raw fca-nx listener of one generation and resolve
-	// only when fca-nx's own end callback fired (its _ending flag
+	// Stop the raw the former nx engine listener of one generation and resolve
+	// only when the former nx engine's own end callback fired (its _ending flag
 	// is reset by then). Idempotent per generation: a second stop
-	// never re-invokes fca-nx's stopListening.
+	// never re-invokes the former nx engine's stopListening.
 	function rawStop(gen) {
 		if (!state.rawEmitter || state.rawGen !== gen) return Promise.resolve();
 		if (state.stopPromise && state.stopGen === gen) return state.stopPromise;
@@ -1487,7 +1168,8 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				listenLog(`stop completed gen=${gen}`);
 				resolve();
 			};
-			// Hard cap only against a truly stuck emitter; fca-nx
+			// Hard cap only against a truly stuck emitter; the
+			// raw engine
 			// ends in ~5s worst case (unsubscribe timeout), so 30s
 			// keeps the next listen safely behind the real end.
 			const cap = setTimeout(() => {
@@ -1578,7 +1260,8 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				deliver(gen, err, null);
 				return;
 			}
-			// fca-nx installs its own api.stopListening during
+			// The raw engine installs its own api.stopListening
+			// during
 			// listen; capture it for rawStop, then restore ours.
 			if (typeof api.stopListening === "function" && api.stopListening !== emitter.stopListening)
 				state.rawStop = api.stopListening;
@@ -1616,7 +1299,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 				} else {
 					// Success: KEEP the listener alive for the main
 					// listen call to adopt (probe handover) — the
-					// old stop-then-relisten raced fca-nx's async
+					// old stop-then-relisten raced the raw engine's async
 					// end and poisoned the real listener.
 					state.probeHeld = true;
 					resolve(value);
@@ -1647,7 +1330,7 @@ function adaptApi(api, deps = {}, engine = "nx") {
 					// v2.8.9: a network-class probe error must never
 					// kill a session whose MQTT socket is actually
 					// connected (same rule as the listen watchdog):
-					// fca-nx knows its own socket state, and a
+					// The raw engine knows its own socket state, and a
 					// connected client proves the session was
 					// accepted. Auth/checkpoint still reject.
 					if (cls === "network") {
@@ -1799,7 +1482,7 @@ function attachLegacyAvatar(api, deps = {}) {
 	let core = null;
 	function getCore() {
 		if (!core) {
-			const { createAvatarEffect } = require("./zk-fca/avatarEffect");
+			const { createAvatarEffect } = require("./fca-zk/avatarEffect");
 			core = createAvatarEffect({}, null, null, legacySender, {
 				fetchImpl: deps.fetchImpl || null,
 				lsTask: null,
@@ -1827,7 +1510,7 @@ function attachLegacyAvatar(api, deps = {}) {
 		return promise;
 	};
 	api.listAvatarEffects = function () {
-		const { listAvatarEffects } = require("./zk-fca/avatarEffect");
+		const { listAvatarEffects } = require("./fca-zk/avatarEffect");
 		return listAvatarEffects();
 	};
 	api.zkVerifyAvatarSent = verifySent;
@@ -1838,12 +1521,9 @@ function attachLegacyAvatar(api, deps = {}) {
 function createEngineLogin(legacyLogin, deps = {}) {
 	const env = deps.env || process.env;
 	const log = deps.log || require("npmlog");
-	const loadNxLogin = typeof deps.loadNxLogin === "function"
-		? deps.loadNxLogin
-		: () => require("fca-nx");
 	const loadZkLogin = typeof deps.loadZkLogin === "function"
 		? deps.loadZkLogin
-		: () => require("./zk-fca");
+		: () => require("./fca-zk");
 
 	return function engineLogin(credentials, options, callback) {
 		if (typeof options === "function") {
@@ -1857,7 +1537,9 @@ function createEngineLogin(legacyLogin, deps = {}) {
 			});
 		}
 		const engine = normalizeEngineName(env.ZK_FCA_ENGINE);
-		log.info("zkEngine", `FCA engine: ${engine} (ZK_FCA_ENGINE=${env.ZK_FCA_ENGINE || "default"}) (ZK Bot)`);
+		if (isRemovedEngineName(env.ZK_FCA_ENGINE))
+			log.info("zkEngine", `[FCA ZK] nx engine removed — using zk (ZK_FCA_ENGINE=${env.ZK_FCA_ENGINE}) (ZK Bot)`);
+		log.info("zkEngine", `FCA engine: ${engine === "legacy" ? "legacy" : "FCA ZK"} (ZK_FCA_ENGINE=${env.ZK_FCA_ENGINE || "default"}) (ZK Bot)`);
 
 		const callLegacy = () => {
 			// Legacy keeps its own built-in lifecycle; tag the engine
@@ -1891,7 +1573,7 @@ function createEngineLogin(legacyLogin, deps = {}) {
 
 		const loginWith = (engineName, loginFn) => {
 			log.info("zkEngine", `${engineName} login with appstate keys: ${keyNames.join(", ") || "(none)"} (values not logged) (ZK Bot)`);
-			const mappedOptions = engineName === "zk" ? mapZkOptions(options, env) : mapNxOptions(options, env);
+			const mappedOptions = mapZkOptions(options, env);
 			let settled = false;
 			const done = (err, api) => {
 				if (settled) return;
@@ -1934,18 +1616,12 @@ function createEngineLogin(legacyLogin, deps = {}) {
 			return loginFn;
 		};
 
-		if (engine === "zk") {
-			const zkLogin = loadEngine("zk", loadZkLogin);
-			if (zkLogin) return loginWith("zk", zkLogin);
-			log.error("zkEngine", "ZK FCA unavailable — falling back to nx engine (ZK Bot)");
-		}
-
-		const nxLogin = loadEngine("nx", loadNxLogin);
-		if (!nxLogin) {
-			log.error("zkEngine", "fca-nx unavailable — falling back to legacy engine (ZK Bot)");
+		const zkLogin = loadEngine("zk", loadZkLogin);
+		if (!zkLogin) {
+			log.error("zkEngine", "FCA ZK unavailable — falling back to legacy engine (ZK Bot)");
 			return callLegacy();
 		}
-		return loginWith("nx", nxLogin);
+		return loginWith("zk", zkLogin);
 	};
 }
 
@@ -1954,18 +1630,16 @@ module.exports = {
 	adaptApi,
 	attachLegacyAvatar,
 	normalizeEngineName,
+	isRemovedEngineName,
 	normalizeAppState,
 	normalizeGetAppState,
-	mapNxOptions,
 	mapZkOptions,
 	ZK_CANONICAL_UA,
-	resolveNxEffect,
-	NX_WIRE_IDS,
+	EFFECT_ID_BY_NAME,
 	resolveZkEffectId,
 	stripEffectFields,
 	mapListenSignal,
 	classifyEngineLoginError,
-	classifyNxLoginError: classifyEngineLoginError,
 	sessionDeadError,
 	// v2.3.7 send reliability (exported for tests)
 	isAckTimeout: (err) => /timeout waiting for ack|mqtt sendmessage timed out|ack timeout|mqtt response timeout/i.test(String((err && (err.error || err.message)) || err || ""))

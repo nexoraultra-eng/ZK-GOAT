@@ -1,11 +1,11 @@
 "use strict";
 
 /**
- * ZK v2.7.2 — ZK FCA MQTT listener fix regressions.
+ * ZK v2.7.2 — FCA ZK MQTT listener fix regressions.
  *
  * Live failure being pinned: with ZK_FCA_ENGINE=zk the login
  * succeeded but every listen generation stopped ~1s later as
- * class=network, while the same session worked on fca-nx. Root
+ * class=network, while the same session worked on the former nx engine. Root
  * causes: getSeqID used /api/graphql/ doc_id+variables (the seq
  * doc is served by /api/graphqlbatch/ with a `queries` batch
  * param), and the MQTT connect missed gateway parameters (cid,
@@ -19,13 +19,13 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 
-const { createSession } = require("../fb-chat-api/zk-fca/session");
-const { createHttpClient } = require("../fb-chat-api/zk-fca/http");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
+const { createHttpClient } = require("../fb-chat-api/fca-zk/http");
 const {
 	createGraphql,
 	buildSeqBatchForm,
 	parseBatchResponse
-} = require("../fb-chat-api/zk-fca/graphql");
+} = require("../fb-chat-api/fca-zk/graphql");
 const {
 	createMqttListener,
 	buildUsername,
@@ -33,7 +33,7 @@ const {
 	buildSyncQueuePayload,
 	classifyMqttError,
 	SUBSCRIBE_TOPICS
-} = require("../fb-chat-api/zk-fca/mqtt");
+} = require("../fb-chat-api/fca-zk/mqtt");
 
 const APP_STATE = [
 	{ key: "c_user", value: "111", domain: "facebook.com", path: "/" },

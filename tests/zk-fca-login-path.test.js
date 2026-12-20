@@ -1,10 +1,10 @@
 "use strict";
 
 /**
- * ZK FCA login-path tests (v2.8.4): checkpoint classification must
+ * FCA ZK login-path tests (v2.8.4): checkpoint classification must
  * not false-positive on bare "checkpoint" substrings inside
  * logged-in script data (live v2.8.3: markers=loggedIn+checkpoint,
- * dtsgFound=no on a session fca-nx logged in with), fb_dtsg is
+ * dtsgFound=no on a session the former nx engine logged in with), fb_dtsg is
  * extracted before the verdict, page fetches use the
  * browser-navigation header profile, surfaces are tried
  * least-challenging first, and the full exported cookie set is
@@ -14,9 +14,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { classifyHomepage, loginWithAppState, tokenSurfaces, MOBILE_UA } = require("../fb-chat-api/zk-fca/login");
-const { createSession } = require("../fb-chat-api/zk-fca/session");
-const { createHttpClient } = require("../fb-chat-api/zk-fca/http");
+const { classifyHomepage, loginWithAppState, tokenSurfaces, MOBILE_UA } = require("../fb-chat-api/fca-zk/login");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
+const { createHttpClient } = require("../fb-chat-api/fca-zk/http");
 
 const FULL_APP_STATE = [
 	{ key: "c_user", value: "111", domain: "facebook.com", path: "/" },

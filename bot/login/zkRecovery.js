@@ -55,7 +55,7 @@ const CHECKPOINT_QUIET_MS = quietMsFromEnv();
 const MAX_ATTEMPTS_PER_HOUR = 2;
 const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
 // v2.8.9: plain re-listen (stop_listen transport failures) also
-// backs off gently. Live 2026-12-18: the ZK FCA test churned
+// backs off gently. Live 2026-12-18: the FCA ZK test churned
 // listener generations 1-40+ at a fixed 30s cadence — every
 // re-listen is a fresh getSeqID + MQTT connect against Facebook,
 // so a flagged account gets hammered. Ladder 30s -> 2m -> 5m ->

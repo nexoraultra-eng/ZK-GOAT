@@ -51,7 +51,7 @@ const MAX_ROUNDS = 5;
 const DEFAULT_UA = "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36";
 // v2.9.28: canonical desktop fingerprint (zkFingerprint) for the www flow.
 // The mbasic flow keeps a mobile UA: mbasic is a mobile surface and a
-// desktop UA there is a shape no real browser sends (same rule as ZK FCA).
+// desktop UA there is a shape no real browser sends (same rule as FCA ZK).
 const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const FLOWS = {

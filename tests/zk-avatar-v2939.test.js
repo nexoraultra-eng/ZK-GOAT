@@ -4,10 +4,10 @@
 // sends were discarded and duplicated through the plain
 // attachment fallback (rendered as a static-looking
 // composite, "not native"). Root causes pinned here:
-//   - fca-nx history formats a landed native avatar
+//   - the former nx engine history formats a landed native avatar
 //     (SelfieSticker typename) as an unknown-type error
 //     object, which the verifier treated as invisible;
-//   - fca-nx lsTask rejects when its ack extraction
+//   - the former nx engine lsTask rejects when its ack extraction
 //     finds no ids, even when Facebook accepted the send;
 //   - the adapter trusted any raw sendAvatarEffect, and
 //     the legacy engine had no avatar surface at all.
@@ -21,7 +21,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const avatarEngine = require("../fb-chat-api/zk-fca/avatarEffect");
+const avatarEngine = require("../fb-chat-api/fca-zk/avatarEffect");
 const zkEngine = require("../fb-chat-api/zkEngine");
 
 const BOT_ID = "61597621354473";
@@ -88,7 +88,7 @@ function fakeCoreDeps(photo, overrides = {}) {
 
 // ---------- routing ----------
 
-test("nx routing: shared avatar core runs, raw sendAvatarEffect and music are never touched", async () => {
+test("FCA ZK routing without raw sendAvatarEffect: shared avatar core runs, music never touched", async () => {
   const photo = await photoBuffer();
   const rawAvatarCalls = [];
   const musicCalls = [];
@@ -107,21 +107,20 @@ test("nx routing: shared avatar core runs, raw sendAvatarEffect and music are ne
     ],
     sendMessage: async () => ({ messageID: "raw1", threadID: "t1" }),
     OldMessage: async () => ({ messageID: "raw2", threadID: "t1" }),
-    // A foreign raw implementation must not reroute _avt.
-    sendAvatarEffect: async (...args) => {
-      rawAvatarCalls.push(args);
-      return { via: "music-fallback", messageID: "wrong" };
-    },
+    // v2.9.87: FCA ZK is the only engine, so its raw
+    // sendAvatarEffect is trusted when present (see the zk
+    // routing test). This test covers the shared-core path:
+    // no raw sendAvatarEffect on the api.
     sendMusicSticker: async (...args) => {
       musicCalls.push(args);
       throw new Error("music must not be called for avatar sends");
     }
   };
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetch(photo) }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetch(photo) }, "zk");
   const result = await api.sendAvatarEffect("anger", "t1", { text: "hahah" });
   assert.equal(result.via, "avatar-ls");
   assert.equal(result.verified, true);
-  assert.equal(rawAvatarCalls.length, 0, "raw sendAvatarEffect must not run on nx");
+  assert.equal(rawAvatarCalls.length, 0, "no raw sendAvatarEffect exists to run");
   assert.equal(musicCalls.length, 0, "music surface must not run for avatar sends");
   assert.equal(lsCalls.length, 1);
   const payload = JSON.parse(lsCalls[0].tasks[0].payload);
@@ -129,7 +128,7 @@ test("nx routing: shared avatar core runs, raw sendAvatarEffect and music are ne
   assert.equal(payload.source, 65556);
 });
 
-test("zk routing: ZK FCA's own raw sendAvatarEffect is trusted", async () => {
+test("zk routing: FCA ZK's own raw sendAvatarEffect is trusted", async () => {
   const rawCalls = [];
   const api = {
     getCurrentUserID: () => BOT_ID,
@@ -149,7 +148,7 @@ test("zk routing: ZK FCA's own raw sendAvatarEffect is trusted", async () => {
 
 // ---------- verification ----------
 
-test("nx verifier: unknown-type attachment object counts as landed, bare file does not", async () => {
+test("FCA ZK verifier: unknown-type attachment object counts as landed, bare file does not", async () => {
   const api = {
     getCurrentUserID: () => BOT_ID,
     getAppState: () => [{ key: "c_user", value: BOT_ID }],
@@ -161,13 +160,13 @@ test("nx verifier: unknown-type attachment object counts as landed, bare file do
     sendMessage: async () => ({ messageID: "raw1", threadID: "t1" }),
     OldMessage: async () => ({ messageID: "raw2", threadID: "t1" })
   };
-  zkEngine.adaptApi(api, {}, "nx");
+  zkEngine.adaptApi(api, {}, "zk");
   assert.equal(await api.zkVerifyAvatarSent("t1", "m1"), true);
   assert.equal(await api.zkVerifyAvatarSent("t1", "m2"), false);
   assert.equal(await api.zkVerifyAvatarSent("t1", "m3"), false);
 });
 
-test("nx scan: finds recent bot message with unknown-type attachment, ignores others", async () => {
+test("FCA ZK scan: finds recent bot message with unknown-type attachment, ignores others", async () => {
   const now = Date.now();
   const api = {
     getCurrentUserID: () => BOT_ID,
@@ -180,7 +179,7 @@ test("nx scan: finds recent bot message with unknown-type attachment, ignores ot
     sendMessage: async () => ({ messageID: "raw1", threadID: "t1" }),
     OldMessage: async () => ({ messageID: "raw2", threadID: "t1" })
   };
-  zkEngine.adaptApi(api, {}, "nx");
+  zkEngine.adaptApi(api, {}, "zk");
   const hit = await api.zkScanAvatarSent("t1", now - 1000);
   assert.deepEqual(hit, { messageID: "landed" });
   assert.equal(await api.zkScanAvatarSent("t1", now + 60 * 1000), null);

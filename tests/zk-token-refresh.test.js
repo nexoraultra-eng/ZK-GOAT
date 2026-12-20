@@ -1,9 +1,9 @@
 "use strict";
 
 /**
- * ZK Bot v2.8.3 — ZK FCA session-token refresh tests (by ZK Zihad).
+ * ZK Bot v2.8.3 — FCA ZK session-token refresh tests (by ZK Zihad).
  *
- * While ZK FCA is logged in and listening healthily, a gentle
+ * While FCA ZK is logged in and listening healthily, a gentle
  * timer re-fetches fb_dtsg and persists the appstate through the
  * session store only when the cookie set changed. Refresh is
  * skipped in checkpoint-quiet mode or while the listener is
@@ -24,9 +24,9 @@ const {
 	resolveTokenRefreshMs,
 	appStateFingerprint,
 	DEFAULT_TOKEN_REFRESH_MS
-} = require(path.join(FORK, "fb-chat-api/zk-fca/tokenRefresh.js"));
+} = require(path.join(FORK, "fb-chat-api/fca-zk/tokenRefresh.js"));
 const quiet = require(path.join(FORK, "bot/login/zkCheckpointQuiet.js"));
-const zkFca = require(path.join(FORK, "fb-chat-api/zk-fca/index.js"));
+const zkFca = require(path.join(FORK, "fb-chat-api/fca-zk/index.js"));
 
 const COOKIE_A = [
 	{ key: "c_user", value: "1000" },
@@ -334,7 +334,7 @@ test("index wiring: buildApi exposes zkTokenRefresh and stopListening stops it",
 });
 
 test("index wiring: lifecycle signals start/stop the refresher", () => {
-	const src = fs.readFileSync(path.join(FORK, "fb-chat-api/zk-fca/index.js"), "utf8");
+	const src = fs.readFileSync(path.join(FORK, "fb-chat-api/fca-zk/index.js"), "utf8");
 	assert.match(src, /observeListenSignal\(err\)/);
 	assert.match(src, /err\.type === "ready"[\s\S]{0,120}tokenRefresher\.start\(\)/);
 	assert.match(src, /err\.type === "account_inactive"[\s\S]{0,120}tokenRefresher\.stop\("account_inactive"\)/);

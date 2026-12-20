@@ -1,6 +1,6 @@
 "use strict";
 
-// v2.9.36: native avatar effects rebuilt in ZK FCA.
+// v2.9.36: native avatar effects rebuilt in FCA ZK.
 // Pins: effect catalog/aliases, LS payload shape
 // (send_type 9 / source 65556 / string attachment_fbids),
 // animated-WebP muxer structure, profile-picture fetch
@@ -16,8 +16,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const avatarEngine = require("../fb-chat-api/zk-fca/avatarEffect");
-const { createSender } = require("../fb-chat-api/zk-fca/send");
+const avatarEngine = require("../fb-chat-api/fca-zk/avatarEffect");
+const { createSender } = require("../fb-chat-api/fca-zk/send");
 const zkEngine = require("../fb-chat-api/zkEngine");
 
 const BOT_ID = "61597621354473";
@@ -406,7 +406,7 @@ test("ZK sender uploadAttachment: bare WebP Buffer is typed as an image", async 
 
 // ---------- nx adapter ----------
 
-test("nx adapter: sendAvatarEffect runs the shared core over lsTask", async () => {
+test("FCA ZK adapter: sendAvatarEffect runs the shared core over lsTask", async () => {
   const photo = await photoBuffer();
   const lsCalls = [];
   const api = {
@@ -444,7 +444,7 @@ test("nx adapter: sendAvatarEffect runs the shared core over lsTask", async () =
   assert.deepEqual(payload.attachment_fbids, ["777001"]);
 });
 
-test("nx adapter: avatar verify rejects a message without a renderable attachment", async () => {
+test("FCA ZK adapter: avatar verify rejects a message without a renderable attachment", async () => {
   const api = {
     getCurrentUserID: () => BOT_ID,
     getAppState: () => [{ key: "c_user", value: BOT_ID }],
@@ -456,7 +456,7 @@ test("nx adapter: avatar verify rejects a message without a renderable attachmen
     sendMessage: async () => ({ messageID: "raw1", threadID: "t1" }),
     OldMessage: async () => ({ messageID: "raw2", threadID: "t1" })
   };
-  zkEngine.adaptApi(api, {}, "nx");
+  zkEngine.adaptApi(api, {}, "zk");
   assert.equal(await api.zkVerifyAvatarSent("t1", "m1"), false);
   assert.equal(await api.zkVerifyAvatarSent("t1", "m2"), false);
   assert.equal(await api.zkVerifyAvatarSent("t1", "m3"), true);

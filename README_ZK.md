@@ -1,7 +1,7 @@
 # 🤖 ZK Bot v2 — Messenger Chatbot (GoatBot Fork)
 
 **Owner:** ZK Zihad
-**Base:** [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang — original author er credit ar LICENSE file obosshoi rekho. Customization command plugin + ZK FCA layer diye kora.
+**Base:** [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang — original author er credit ar LICENSE file obosshoi rekho. Customization command plugin + FCA ZK layer diye kora.
 
 ---
 
@@ -42,16 +42,16 @@ Dead API gula replace kore free/no-key API bosano hoise:
 ### 🚀 Hosting ready (4 target)
 **Railway, Render, Replit, VPS** — shob config ready. Shob jaygay secret (cookie/UID) environment variable diye boshe, repo te file edit korte hoy na. Details: **DEPLOY.md** (Railway phone guide: **docs/RAILWAY_DEPLOY.md**, VPS guide: **docs/VPS_DEPLOY.md**)
 
-### ⚙️ ZK FCA
+### ⚙️ FCA ZK
 `fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
 
-v2.3.5 theke login+listen engine default **fca-nx 7.7.0** (`fb-chat-api/zkEngine.js` adapter; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti nx te chole, magic plain jay. Details: **docs/CHANGELOG.md**
+v2.9.87 theke login+listen engine shudu **FCA ZK** (ZK Zihad er nijer engine, `fb-chat-api/fca-zk/`; nx package bad dewa hoise; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti/magic numeric id diye FCA ZK native pathay. Details: **docs/CHANGELOG.md**
 
-**v2.5.0 — ZK FCA (nijer engine):** `fb-chat-api/zk-fca/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). Ekhon opt-in: `ZK_FCA_ENGINE=zk` dile cholbe; default ekhono nx, karon ZK engine er live Messenger test baki. Live test pass korle default zk hobe. Load fail hole fallback: zk → nx → legacy. Details: **docs/CHANGELOG.md**
+**v2.5.0 — FCA ZK (nijer engine):** `fb-chat-api/fca-zk/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). v2.9.85-86 te live-proven (login, MQTT connack, message receive, command reply) hoye v2.9.87 te default + ekmatro adapted engine. Load fail hole fallback: zk → legacy. Details: **docs/CHANGELOG.md**
 
 **v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **docs/CHANGELOG.md**
 
-**v2.8.0 — Effect + music sticker upgrade:** effect ekhon 14 ta — text (love, gift_wrap, fire, celebration, magic), seasonal (halloween, nom_nom_dash, new_years, valentines_day, anti_valentines — candidate id, na cholle verified fallback), avatar (avatar_love/anger/laugh/cry — bot avatar image + closest effect; nx te native AVATAR_*). `_effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback, avatar effect e message na dileo chole. `_uptime` reply random avatar effect shoho jay, `prefix` reply random text effect shoho (upstream file, NTKhang credit thakbe). Notun `_music` command: `_music <song>` best match music sticker pathay, `_music -c <n> <song>` cover thumbnail shoho list dey — reply diye number dile oi gan jay. ZK FCA te `api.searchMusic` (Facebook GraphQL best-effort → iTunes fallback, rate-limit mapping shoho) ar `api.sendMusicSticker` (native payload best-effort, na hole cover + preview fallback) add hoise. Live effect animation ar native music sticker payload deploy test e verify hobe. Details: **docs/CHANGELOG.md**
+**v2.8.0 — Effect + music sticker upgrade:** effect ekhon 14 ta — text (love, gift_wrap, fire, celebration, magic), seasonal (halloween, nom_nom_dash, new_years, valentines_day, anti_valentines — candidate id, na cholle verified fallback), avatar (avatar_love/anger/laugh/cry — bot avatar image + closest effect; nx te native AVATAR_*). `_effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback, avatar effect e message na dileo chole. `_uptime` reply random avatar effect shoho jay, `prefix` reply random text effect shoho (upstream file, NTKhang credit thakbe). Notun `_music` command: `_music <song>` best match music sticker pathay, `_music -c <n> <song>` cover thumbnail shoho list dey — reply diye number dile oi gan jay. FCA ZK te `api.searchMusic` (Facebook GraphQL best-effort → iTunes fallback, rate-limit mapping shoho) ar `api.sendMusicSticker` (native payload best-effort, na hole cover + preview fallback) add hoise. Live effect animation ar native music sticker payload deploy test e verify hobe. Details: **docs/CHANGELOG.md**
 
 **v2.7.1 — Bump (forward) command:** message e reply diye `_bump` dile forward hobe — target na dile bot admin er inbox e, `_bump <threadID>` dile oi thread e, `_bump all` (sudhu bot admin) bot er sob thread e (max 20, delay soho). Text, attachment ar sticker forward hoy; attachment na gele text + note jay. Cooldown: single 30s, all 5 min. Details: **docs/CHANGELOG.md**
 
@@ -201,9 +201,9 @@ bot/login/zkCredentialFallback.js — password login fallback + checkpoint pause
 bot/login/zkSessionStore.js     — atomic session save + backup preference (v2.4.0)
 bot/login/zkSessionStatus.js    — /uptime session status (online/checkpoint/recovery) (v2.4.0)
 bot/login/zkAntiSuspend.js      — reply jitter + MQTT restart floor helpers (v2.4.0)
-fb-chat-api/src/zkTextEffects.js — ZK FCA effect support
-fb-chat-api/zk-fca/             — ZK FCA original engine (v2.5.0): session/http/login/graphql/info/events/mqtt/send/actions/index
-fb-chat-api/zkEngine.js        — engine adapter (nx default, zk opt-in, legacy rollback; load-failure fallback zk → nx → legacy)
+fb-chat-api/src/zkTextEffects.js — FCA ZK effect support
+fb-chat-api/fca-zk/             — FCA ZK original engine (v2.5.0): session/http/login/graphql/info/events/mqtt/send/actions/index
+fb-chat-api/zkEngine.js        — engine adapter (FCA ZK default, legacy rollback; load-failure fallback zk → legacy)
 Dockerfile / railway.json / render.yaml — Railway + Render hosting
 .replit / replit.nix — Replit hosting (Node 20 + canvas library)
 docker-compose.yml / ecosystem.config.js / deploy/zk-bot.service — VPS hosting

@@ -10,7 +10,7 @@ const zkErrors = require("./zkErrors");
 const zkForensics = require("./zkForensics");
 const { createReconnectController } = require("./zkReconnect");
 
-// ZK FCA hardening (see ZK_FCA.md):
+// FCA ZK hardening (see FCA_ZK.md):
 //  - mqtt.js built-in reconnect is DISABLED (reconnectPeriod: 0); all
 //    reconnects go through one zkReconnect controller stored on ctx:
 //    exponential backoff 2s->120s with ±30% jitter, single timer,
@@ -950,7 +950,7 @@ function markDelivery(ctx, api, threadID, messageID) {
 
 // ZK v2.3.4: probe form builder at module scope so offline tests can
 // pin the doc_id/params Facebook currently expects (verified against
-// fca-nx 7.7.0's getSeqID: same doc_id — ours was not stale).
+// the former nx engine 7.7.0's getSeqID: same doc_id — ours was not stale).
 const SEQID_DOC_ID = "3336396659757871";
 
 function buildSeqIdProbeForm(ctxLike) {
@@ -999,7 +999,7 @@ module.exports = function (defaultFuncs, api, ctx) {
 	// post-login verification in bot/login/login.js tests exactly the
 	// call that failed live (1357004 "Not logged in").
 	//
-	// ZK v2.3.4 audit vs fca-nx 7.7.0 (reference only): the doc_id
+	// ZK v2.3.4 audit vs the former nx engine 7.7.0 (reference only): the doc_id
 	// 3336396659757871 is the SAME one current maintained FCA uses —
 	// not stale. Two probe-form gaps fixed here: `av` fell back to
 	// nothing for user accounts (pageID unset) and fb_dtsg relied

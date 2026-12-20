@@ -12,7 +12,7 @@
 //
 //  Uses api.getThreadList(limit, null, ["PENDING","OTHER"]) and
 //  api.handleMessageRequest(threadID, accept). Both exist on the
-//  legacy fb-chat-api and on fca-nx (normalised by zkEngine).
+//  legacy fb-chat-api and on the former nx engine (normalised by zkEngine).
 //  The last list is cached per sender (5 min TTL) so the number
 //  in approve/reject resolves to the thread the admin saw. The
 //  list message also registers an onReply handler (GoatBot

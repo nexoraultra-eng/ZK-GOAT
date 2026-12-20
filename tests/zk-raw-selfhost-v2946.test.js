@@ -24,7 +24,7 @@ const goatCore = require("../scripts/cmds/assets/zkGoatStore.js");
 function tmpRoot() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zk-raw-self-"));
   fs.mkdirSync(path.join(root, "scripts", "cmds"), { recursive: true });
-  fs.mkdirSync(path.join(root, "fb-chat-api", "zk-fca"), { recursive: true });
+  fs.mkdirSync(path.join(root, "fb-chat-api", "fca-zk"), { recursive: true });
   fs.mkdirSync(path.join(root, "database"), { recursive: true });
   fs.writeFileSync(path.join(root, "scripts", "cmds", "music.js"), "// music command\nmodule.exports = {};\n");
   fs.writeFileSync(path.join(root, "scripts", "cmds", "config.json"), "{\"secret\":true}");

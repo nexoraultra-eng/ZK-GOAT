@@ -1,10 +1,10 @@
 "use strict";
 
 /**
- * ZK v2.8.6 — ZK FCA MQTT connect-path fix regressions.
+ * ZK v2.8.6 — FCA ZK MQTT connect-path fix regressions.
  *
  * Live failure being pinned: on Render Singapore with the same
- * cookie the nx engine connected with, ZK FCA login + getSeqID
+ * cookie the nx engine connected with, FCA ZK login + getSeqID
  * succeeded but edge-chat closed every MQTT generation before
  * CONNACK ("mqtt step=close healthy=no", class=network).
  * Causes fixed: the Android mobile session UA rode the WS
@@ -38,7 +38,7 @@ const assert = require("node:assert/strict");
 const { WebSocketServer } = require("ws");
 const mqttPacket = require("mqtt-packet");
 
-const { createSession } = require("../fb-chat-api/zk-fca/session");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
 const {
 	createMqttListener,
 	buildUsername,
@@ -46,7 +46,7 @@ const {
 	buildConnectOptions,
 	mqttUserAgent,
 	isMobileUserAgent
-} = require("../fb-chat-api/zk-fca/mqtt");
+} = require("../fb-chat-api/fca-zk/mqtt");
 
 const APP_STATE = [
 	{ key: "c_user", value: "111", domain: "facebook.com", path: "/" },

@@ -7,7 +7,7 @@ const os = require("os");
 const path = require("path");
 
 const catalog = require("../scripts/cmds/assets/zkMusicCatalog");
-const musicEngine = require("../fb-chat-api/zk-fca/music");
+const musicEngine = require("../fb-chat-api/fca-zk/music");
 const musicCmd = require("../scripts/cmds/music");
 
 function tempCatalogPath() {

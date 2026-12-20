@@ -1,1 +1,1 @@
-{"antiGetInfo":{"AntiGetThreadInfo":false,"AntiGetUserInfo":false},"apiKey":"","apiServer":"","autoLogin":false,"autoUpdate":false,"credentials":{"email":"","password":"","twofactor":""},"e2ee":false,"mqtt":{"enabled":true,"reconnectInterval":3600},"remoteControl":{"autoReconnect":false,"enabled":false,"token":"","url":""}}
+{}

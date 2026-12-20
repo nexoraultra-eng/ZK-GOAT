@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA hardening — MQTT reconnect controller (by ZK Zihad)
+ * FCA ZK hardening — MQTT reconnect controller (by ZK Zihad)
  *
  * Replaces the old "on error: end() + immediately recurse" behaviour,
  * which could spin in a tight crash/reconnect loop on any transient

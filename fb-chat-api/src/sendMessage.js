@@ -6,7 +6,7 @@ const { getTextEffectId } = require("./zkTextEffects");
 const zkErrors = require("./zkErrors");
 const fs = require("fs");
 
-// ZK FCA hardening (see ZK_FCA.md):
+// FCA ZK hardening (see FCA_ZK.md):
 //  - transient (network / 5xx / rate-limit) send failures retry ONCE
 //    with jittered backoff; auth/checkpoint failures never retry
 //  - an effect send that fails (non-auth) falls back to a plain send
@@ -24,7 +24,7 @@ const allowedProperties = {
 	body: true,
 	mentions: true,
 	location: true,
-	// ZK FCA: Messenger send effects (confetti, hearts, fire, gift, sparkles)
+	// FCA ZK: Messenger send effects (confetti, hearts, fire, gift, sparkles)
 	effect: true,
 	textEffect: true,
 	text_effect: true,
@@ -345,7 +345,7 @@ module.exports = function (defaultFuncs, api, ctx) {
 		cb();
 	}
 
-	// ZK FCA: Messenger text/screen effects — hearts(1), gift(2), fire(3),
+	// FCA ZK: Messenger text/screen effects — hearts(1), gift(2), fire(3),
 	// confetti(4), sparkles(5). Clients that support effects play the
 	// animation; others simply show the message normally.
 	function handleEffect(msg, form, callback, cb) {

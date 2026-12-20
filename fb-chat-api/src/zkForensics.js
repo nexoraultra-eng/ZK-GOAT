@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA — login/probe forensics (by ZK Zihad, v2.3.5)
+ * FCA ZK — login/probe forensics (by ZK Zihad, v2.3.5)
  *
  * Live evidence this addresses (Render, v2.3.4, after the user approved
  * the Facebook login alert): the getSeqId probe still failed with
@@ -169,7 +169,7 @@ function collectPageMarkers(html) {
 	// "checkpoint" (flags.checkpoint) appears inside ordinary
 	// logged-in home HTML script data, so it must never decide a
 	// checkpoint verdict alone — live v2.8.3 classified a session
-	// fca-nx logged in with as checkpoint (markers=
+	// the former nx engine logged in with as checkpoint (markers=
 	// loggedIn+checkpoint, title="Facebook") and never extracted
 	// fb_dtsg. Strong evidence = identity-confirmation content, a
 	// checkpoint form/title, or an account-locked/suspended notice.

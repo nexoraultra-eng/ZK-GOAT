@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK FCA hardening — shared error classification (by ZK Zihad)
+ * FCA ZK hardening — shared error classification (by ZK Zihad)
  *
  * Central place used by the send path (sendMessage.js), the listen path
  * (listenMqtt.js), the typing path (sendTypingIndicator.js) and the
@@ -92,7 +92,7 @@ function collectText(err, depth = 0) {
   if (err.error != null && typeof err.error !== "object") parts.push(String(err.error));
   if (err.code) parts.push(String(err.code));
   if (err.type) parts.push(String(err.type));
-  // ZK v2.3.5: fca-nx account_inactive events carry the machine
+  // ZK v2.3.5: the former nx engine account_inactive events carry the machine
   // reason here (verification_required / login_blocked /
   // not_logged_in / auth_error) — classify on it too.
   if (err.reason) parts.push(String(err.reason));

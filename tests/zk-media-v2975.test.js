@@ -33,7 +33,7 @@ async function captureLogs(fn) {
 }
 
 test("constants: v2.9.75 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.86"); // v2.9.86 spec change: version bump (ZK FCA event threadID fix)
+  assert.equal(require("../package.json").version, "2.9.87"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
   assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 26000);
 });
 

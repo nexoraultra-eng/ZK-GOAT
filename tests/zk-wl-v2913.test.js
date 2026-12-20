@@ -280,7 +280,7 @@ test("angry: after restart (empty registry) getMessage author proof unsends", as
   const unsentCalls = [];
   const api = {
     getCurrentUserID: () => "bot1",
-    // fca-nx event-type messages expose author, regular ones senderID
+    // the former nx engine event-type messages expose author, regular ones senderID
     getMessage: async (tid, mid) => ({ author: "bot1", messageID: mid }),
     __zkUnsendThreadAware: true,
     unsendMessage: async (messageID, threadID) => { unsentCalls.push([messageID, threadID]); }

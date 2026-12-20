@@ -5,7 +5,7 @@
  *
  * Live lesson (2026-12-18, Render): the same Ohio IP logged in
  * fine at 06:54 and the bot replied — the checkpoint returned
- * only after a morning of repeated ZK FCA test logins. Login
+ * only after a morning of repeated FCA ZK test logins. Login
  * churn, not the IP alone, trips Facebook's checkpoint. Yet the
  * old waiting mode retried a checkpointed login every
  * 10 -> 30 -> 60 minutes, and every restart/deploy made a fresh

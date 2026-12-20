@@ -15,7 +15,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const musicEngine = require("../fb-chat-api/zk-fca/music");
+const musicEngine = require("../fb-chat-api/fca-zk/music");
 const musicCmd = require("../scripts/cmds/music.js");
 
 function fakeSession() {

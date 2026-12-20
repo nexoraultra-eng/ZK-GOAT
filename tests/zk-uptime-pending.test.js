@@ -421,7 +421,7 @@ test("pending: reply action API error is classified and list stays active", asyn
 
 // ---------- zkEngine wrappers ----------
 
-function fakeNxApi(overrides = {}) {
+function fakeEngineApi(overrides = {}) {
 	return {
 		listenMqtt: () => ({ stopListening: (cb) => cb && cb() }),
 		sendMessage: async () => ({ messageID: "x" }),
@@ -441,7 +441,7 @@ function fakeLog() {
 }
 
 test("zkEngine: getThreadList wrapper resolves via promise and callback", async () => {
-	const api = zkEngine.adaptApi(fakeNxApi(), { log: fakeLog() });
+	const api = zkEngine.adaptApi(fakeEngineApi(), { log: fakeLog() });
 	const data = await api.getThreadList(10, null, ["PENDING"]);
 	assert.deepEqual(data, [{ threadID: "1" }]);
 	const viaCb = await new Promise((resolve, reject) =>
@@ -451,13 +451,13 @@ test("zkEngine: getThreadList wrapper resolves via promise and callback", async 
 
 test("zkEngine: handleMessageRequest wrapper passes boolean and classifies errors", async () => {
 	const seen = [];
-	const api = zkEngine.adaptApi(fakeNxApi({
+	const api = zkEngine.adaptApi(fakeEngineApi({
 		handleMessageRequest: (id, accept, cb) => { seen.push({ id, accept }); cb(null); }
 	}), { log: fakeLog() });
 	await api.handleMessageRequest("42", true);
 	assert.deepEqual(seen, [{ id: "42", accept: true }]);
 
-	const failing = zkEngine.adaptApi(fakeNxApi({
+	const failing = zkEngine.adaptApi(fakeEngineApi({
 		handleMessageRequest: (id, accept, cb) => cb({ error: "Not logged in" })
 	}), { log: fakeLog() });
 	await assert.rejects(
@@ -467,7 +467,7 @@ test("zkEngine: handleMessageRequest wrapper passes boolean and classifies error
 });
 
 test("zkEngine: missing thread APIs reject with classified error, not crash", async () => {
-	const api = zkEngine.adaptApi(fakeNxApi({ getThreadList: undefined, handleMessageRequest: undefined }), { log: fakeLog() });
+	const api = zkEngine.adaptApi(fakeEngineApi({ getThreadList: undefined, handleMessageRequest: undefined }), { log: fakeLog() });
 	await assert.rejects(() => api.getThreadList(10, null, ["PENDING"]), (err) => err.zkErrorClass === "unknown");
 	await assert.rejects(() => api.handleMessageRequest("1", true), (err) => err.zkErrorClass === "unknown");
 });

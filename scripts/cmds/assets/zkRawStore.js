@@ -60,7 +60,7 @@ const ALLOWED_ROOTS = ["scripts", "fb-chat-api"];
 const NAME_SEARCH_DIRS = [
   path.join("scripts", "cmds"),
   path.join("scripts", "cmds", "assets"),
-  path.join("fb-chat-api", "zk-fca")
+  path.join("fb-chat-api", "fca-zk")
 ];
 const MAX_BYTES = 1024 * 1024;
 // Reply/typed code (v2.9.58) caps at 512KB — pasted
@@ -125,7 +125,7 @@ function checkCandidate(rootDir, relPosix) {
 
 // Resolve a user-supplied name/path to an allowed file.
 // Accepts: "music", "music.js", "_music",
-// "scripts/cmds/music.js", "fb-chat-api/zk-fca/music.js".
+// "scripts/cmds/music.js", "fb-chat-api/fca-zk/music.js".
 function resolveFile(input, deps = {}) {
   const rootDir = deps.rootDir || ROOT;
   const text = normalizeInput(input);

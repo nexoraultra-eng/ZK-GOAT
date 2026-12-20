@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK v2.9.86 — ZK FCA event threadID fix.
+ * ZK v2.9.86 — FCA ZK event threadID fix.
  *
  * Live failure being pinned (2026-12-20 19:09-19:26 +06, zk
  * engine): MQTT healthy, messages arrived with body/senderID/
@@ -10,7 +10,7 @@
  * before command resolution — zero CALL COMMAND, zero sends.
  *
  * Root cause: the real Mercury threadKey spells the group id
- * `threadFbId` and the 1:1 id `otherUserFbId`; ZK FCA's
+ * `threadFbId` and the 1:1 id `otherUserFbId`; FCA ZK's
  * extractThreadID only knew thread_fbid/threadFbid and
  * other_user_id/otherUserId. ClientPayload inner deltas
  * (replies/reactions/unsends) were also unhandled.
@@ -20,16 +20,16 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 
-const events = require("../fb-chat-api/zk-fca/events");
-const { createSession } = require("../fb-chat-api/zk-fca/session");
-const { createMqttListener } = require("../fb-chat-api/zk-fca/mqtt");
+const events = require("../fb-chat-api/fca-zk/events");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
+const { createMqttListener } = require("../fb-chat-api/fca-zk/mqtt");
 
 const ADMIN = "61591196174982";
 const BOT = "61597621354473";
 const GROUP = "4752447851652499";
 
 test("constants: v2.9.86", () => {
-	assert.equal(require("../package.json").version, "2.9.86");
+	assert.equal(require("../package.json").version, "2.9.87"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
 });
 
 // ---------------- LS / delta fixtures ----------------
@@ -286,7 +286,7 @@ test("mqtt: event routing log — first 5 + every empty-thread event", async () 
 	});
 	await sleep(30);
 
-	const eventLines = logs.filter((l) => l.includes("[ZK FCA] event thread="));
+	const eventLines = logs.filter((l) => l.includes("[FCA ZK] event thread="));
 	const routed = eventLines.filter((l) => l.includes(`thread=${ADMIN}`));
 	const empty = eventLines.filter((l) => l.includes("thread=EMPTY"));
 	assert.equal(routed.length, 5, `first-5 throttle: ${eventLines.join(" | ")}`);

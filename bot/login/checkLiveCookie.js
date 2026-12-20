@@ -44,7 +44,7 @@ const VALID_MARKERS = [
 // v2.8.9: the bare substring "checkpoint" is NOT a marker —
 // ordinary logged-in Facebook HTML contains it in script data,
 // and matching it caused the same false-positive class as the
-// v2.8.4 ZK FCA login bug (healthy sessions classified as
+// v2.8.4 FCA ZK login bug (healthy sessions classified as
 // checkpointed). Only checkpoint URLs and identity-confirmation
 // phrasing count.
 const CHECKPOINT_MARKERS = [

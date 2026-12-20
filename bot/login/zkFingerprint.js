@@ -11,7 +11,7 @@
  * the bot sent THREE different User-Agents depending on the
  * path: an Android Chrome 120 string from config.json (nx
  * engine + cookie pre-checks), a desktop Chrome 131 string
- * inside ZK FCA, and assorted fallbacks. No real browser
+ * inside FCA ZK, and assorted fallbacks. No real browser
  * changes UA between requests of one session.
  *
  * Rule from now on: every Facebook-facing request in every
@@ -21,7 +21,7 @@
  * desktop Chrome UA (what Chrome on Windows sends); bump the
  * Chrome major version here only, in one place, when it gets
  * stale — every consumer reads from this module or mirrors
- * the exact string (zk-fca/session.js keeps its own copy for
+ * the exact string (fca-zk/session.js keeps its own copy for
  * standalone use; tests assert the copies stay identical).
  *
  * Honest limit: a consistent fingerprint lowers one flag

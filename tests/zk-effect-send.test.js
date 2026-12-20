@@ -47,7 +47,7 @@ const baseEvent = () => ({
 // ---------- sendWithEffect: avatar names send plain (v2.9.7) ----------
 
 test("avatar effect name sends plain on every engine", async () => {
-  for (const engine of ["nx", "zk", "legacy"]) {
+  for (const engine of ["zk", "legacy"]) {
     const captured = [];
     const api = { zkEngine: engine, getCurrentUserID: () => "4242" };
     await zkFca.sendWithEffect({
@@ -68,7 +68,7 @@ test("avatar effect name sends plain on every engine", async () => {
 
 test("text effect still carries name + ids through sendWithEffect", async () => {
   const captured = [];
-  const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
+  const api = { zkEngine: "zk", getCurrentUserID: () => "4242" };
   await zkFca.sendWithEffect({
     api,
     message: mockMessage(captured),
@@ -85,7 +85,7 @@ test("text effect still carries name + ids through sendWithEffect", async () => 
 test("attachment + effect sends attachment plain, logs info once", async () => {
   infoLines.length = 0;
   const captured = [];
-  const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
+  const api = { zkEngine: "zk", getCurrentUserID: () => "4242" };
   const attachment = "https://example.com/cover.jpg";
   await zkFca.sendWithEffect({
     api,
@@ -107,7 +107,7 @@ test("attachment + effect sends attachment plain, logs info once", async () => {
 
 test("attachment + effect + effectFollowUp sends a follow-up effect text", async () => {
   const captured = [];
-  const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
+  const api = { zkEngine: "zk", getCurrentUserID: () => "4242" };
   const result = await zkFca.sendWithEffect({
     api,
     message: mockMessage(captured),
@@ -134,7 +134,7 @@ test("failed effect follow-up does not fail the attachment send", async () => {
       return { messageID: "sent-1", threadID: "t1" };
     }
   };
-  const api = { zkEngine: "nx", getCurrentUserID: () => "4242" };
+  const api = { zkEngine: "zk", getCurrentUserID: () => "4242" };
   const result = await zkFca.sendWithEffect({
     api,
     message,
@@ -160,7 +160,7 @@ function fakeLog() {
   };
 }
 
-function makeFakeNxApi() {
+function makeFakeApi() {
   const api = {
     _sent: [],
     getCurrentUserID: () => "100000000000001",
@@ -188,12 +188,12 @@ function makeFakeNxApi() {
   return api;
 }
 
-async function makeNxApi(extraDeps = {}) {
-  const nxApi = makeFakeNxApi();
+async function makeZkApi(extraDeps = {}) {
+  const fakeApi = makeFakeApi();
   const log = fakeLog();
-  // v2.9.2: the nx adapter downloads URL attachments to temp
-  // streams before sending (fca-nx silently drops URL
-  // strings), so the harness stubs fetch for attachment tests.
+  // v2.9.87: FCA ZK's sender downloads URL attachments
+  // itself, so the adapter passes them through unchanged;
+  // the fetch stub remains for the music-core paths.
   const fetchImpl = async () => ({
     ok: true,
     status: 200,
@@ -203,7 +203,7 @@ async function makeNxApi(extraDeps = {}) {
   const engineLogin = zkEngine.createEngineLogin(
     (creds, opts, cb) => cb(null, { legacy: true }),
     {
-      loadNxLogin: () => (creds, opts, cb) => cb(null, nxApi),
+      loadZkLogin: () => (creds, opts, cb) => cb(null, fakeApi),
       env: {},
       log,
       fetchImpl,
@@ -215,65 +215,67 @@ async function makeNxApi(extraDeps = {}) {
   const api = await new Promise((resolve, reject) => {
     engineLogin({ appState: [{ key: "c_user", value: "100000000000001", domain: "facebook.com", path: "/" }] }, {}, (err, a) => (err ? reject(err) : resolve(a)));
   });
-  return { api, nxApi, log };
+  return { api, fakeApi, log };
 }
 
 test("adapter: avatar effect names send plain, no attachment (v2.9.7)", async () => {
-  const { api, nxApi, log } = await makeNxApi();
+  const { api, fakeApi, log } = await makeZkApi();
   for (const requested of ["avatar_love", "avatar_anger", "avatar_laugh", "avatar_cry"]) {
-    nxApi._sent.length = 0;
+    fakeApi._sent.length = 0;
     log.lines.length = 0;
     await api.sendMessage({ body: "hi", effect: requested }, "123");
-    assert.equal(nxApi._sent[0].msg.effect, undefined, `${requested} sends no effect`);
-    assert.equal(nxApi._sent[0].msg.attachment, undefined, `${requested} sends no WebP attachment`);
-    assert.equal(nxApi._sent[0].msg.body, "hi", requested);
+    assert.equal(fakeApi._sent[0].msg.effect, undefined, `${requested} sends no effect`);
+    assert.equal(fakeApi._sent[0].msg.attachment, undefined, `${requested} sends no WebP attachment`);
+    assert.equal(fakeApi._sent[0].msg.body, "hi", requested);
     assert.ok(!log.lines.some((l) => l.includes("animated-webp") || l.includes("ls-avatar")), "no avatar wire in logs");
   }
 });
 
-test("adapter: real attachment + effect strips effect, URL attachment becomes a stream (v2.9.2)", async () => {
-  const { api, nxApi, log } = await makeNxApi();
+test("adapter: attachment + effect keeps FCA ZK effect id, URL passes through (v2.9.87)", async () => {
+  const { api, fakeApi, log } = await makeZkApi();
   await api.sendMessage({
     body: "caption",
     effect: "love",
     attachment: "https://example.com/cover.jpg"
   }, "123");
-  assert.equal(nxApi._sent[0].msg.effect, undefined);
-  const att = nxApi._sent[0].msg.attachment;
-  assert.ok(att && typeof att.pipe === "function", "URL attachment downloaded to a read stream for fca-nx");
-  att.resume();
-  const skipped = log.lines.filter((l) => l.includes("effect skipped (non-plain send) effect=LOVE"));
-  assert.equal(skipped.length, 1, "exactly one info line");
-  assert.ok(!log.lines.some((l) => l.includes("effect ignored")), "nx warn path never reached");
+  // v2.9.87 spec change: FCA ZK sends numeric effect ids
+  // natively and its sender downloads URL attachments
+  // itself — the adapter neither strips the effect nor
+  // pre-downloads the URL (that was the removed nx path).
+  assert.equal(fakeApi._sent[0].msg.text_effect_id, "1");
+  assert.equal(fakeApi._sent[0].msg.attachment, "https://example.com/cover.jpg");
+  assert.ok(log.lines.some((l) => l.includes("wireId=1")), "send log carries the wire id");
 });
 
-test("adapter: sticker + effect strips effect", async () => {
-  const { api, nxApi } = await makeNxApi();
+test("adapter: sticker + effect keeps FCA ZK effect id", async () => {
+  const { api, fakeApi } = await makeZkApi();
   await api.sendMessage({ sticker: "369239263222822", effect: "fire" }, "123");
-  assert.equal(nxApi._sent[0].msg.effect, undefined);
-  assert.equal(nxApi._sent[0].msg.sticker, "369239263222822");
+  assert.equal(fakeApi._sent[0].msg.text_effect_id, "4");
+  assert.equal(fakeApi._sent[0].msg.sticker, "369239263222822");
 });
 
 test("adapter: plain text effect still passes through (regression)", async () => {
-  const { api, nxApi } = await makeNxApi();
+  const { api, fakeApi } = await makeZkApi();
   await api.sendMessage({ body: "hi", effect: "love" }, "123");
-  assert.equal(nxApi._sent[0].msg.effect, "LOVE");
+  assert.equal(fakeApi._sent[0].msg.text_effect_id, "1");
 });
 
 test("adapter: text effects map to verified wire ids", async () => {
-  const { api, nxApi, log } = await makeNxApi();
+  const { api, fakeApi, log } = await makeZkApi();
+  // v2.9.87: FCA ZK wire shape is the numeric id itself,
+  // including magic=5 (the removed nx engine sent it plain).
   const cases = [
-    ["love", "LOVE", 1],
-    ["gift_wrap", "GIFT_WRAP", 2],
-    ["celebration", "CELEBRATION", 3],
-    ["fire", "FIRE", 4],
-    ["magic", undefined, null]
+    ["love", "1", 1],
+    ["gift_wrap", "2", 2],
+    ["celebration", "3", 3],
+    ["fire", "4", 4],
+    ["magic", "5", 5]
   ];
-  for (const [requested, wireName, wireId] of cases) {
-    nxApi._sent.length = 0;
+  for (const [requested, wireIdText, wireId] of cases) {
+    fakeApi._sent.length = 0;
     log.lines.length = 0;
     await api.sendMessage({ body: "hi", effect: requested }, "123");
-    assert.equal(nxApi._sent[0].msg.effect, wireName, `${requested} -> ${wireName}`);
-    if (wireId != null) assert.ok(log.lines.some((l) => l.includes(`wireId=${wireId}`)));
+    assert.equal(fakeApi._sent[0].msg.text_effect_id, wireIdText, `${requested} -> ${wireIdText}`);
+    assert.ok(log.lines.some((l) => l.includes(`wireId=${wireId}`)));
   }
 });

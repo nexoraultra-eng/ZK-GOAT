@@ -203,7 +203,7 @@
 ## v2.9.46 — Music speed round 2 (1-2s) + self-hosted raw links (2026-12-19)
 
 - **Why (music):** ZK Zihad: "Music file thik ache terpor Valo Kore thik Koro aro speed Koro 1sec,2sec" — _music works, make it land in 1-2 seconds.
-- **Send-first-verify-later (`fb-chat-api/zk-fca/music.js`, `scripts/cmds/music.js`):** sends return on ack immediately; the fetch-back verify runs in the background and only a confirmed-invisible verdict resends via the alternate route (native shape chain -> sender sticker -> streamed/file audio -> caption floor), with `[ZK Music] … async resend start` logging. The pending chain is exposed as `result.pendingVerify`. User-perceived latency is now search + stream headers + upload only — the 800ms verify no longer sits in front of the audio. `asyncVerify: false` keeps the old blocking verify for callers that need a settled verdict.
+- **Send-first-verify-later (`fb-chat-api/fca-zk/music.js`, `scripts/cmds/music.js`):** sends return on ack immediately; the fetch-back verify runs in the background and only a confirmed-invisible verdict resends via the alternate route (native shape chain -> sender sticker -> streamed/file audio -> caption floor), with `[ZK Music] … async resend start` logging. The pending chain is exposed as `result.pendingVerify`. User-perceived latency is now search + stream headers + upload only — the 800ms verify no longer sits in front of the audio. `asyncVerify: false` keeps the old blocking verify for callers that need a settled verdict.
 - **Search:** iTunes direct capped at **1.2s**; native grace **600ms -> 250ms**; whole race budget 2.6s -> **1.6s** (FB probe budget 1.2s/600ms per strategy, IG 1.2s/600ms); result cache **10min -> 30min**. iTunes/IG/preview fetches run over a shared **keep-alive undici Agent** (30s keep-alive, 8 connections), and `warmMusicConnections()` resolves DNS + opens TLS to `itunes.apple.com` / `audio-ssl.itunes.apple.com` at engine creation (skipped under the test runner / injected fetch; `ZK_MUSIC_WARM=0` disables). Command caps tighten to match: search 2s, send 6s, stream 4s, watchdog 10s. The ⏳ reaction was already fire-and-forget (v2.9.9) and is now test-pinned to never block search/send. Timing logs carry `searchMs streamMs uploadMs sendMs totalMs` (engine: `send done … uploadMs= sendMs=`).
 - **Why (raw):** live evidence — **every** public paste service fails from the Singapore host (paste.rs 400, ix.io no URL, sprunge 404, hastebin 401, 0x0.st fetch failed), so _raw could not produce links at all.
 - **Self-hosted raw (`bot/healthServer.js`, `scripts/cmds/assets/zkRawStore.js`):** the bot's own HTTP server now answers `GET /raw/<relPath>` as `text/plain` for allowlisted code files only (`scripts/`, `fb-chat-api/` .js/.md/.json; account.txt/config/session/.env/tmp/traversal/secret-shaped content all 404). `_raw`/`_store` return the deterministic self-hosted link (`ZK_RAW_BASE_URL`, else Render's `RENDER_EXTERNAL_URL`) **instantly with zero uploads**; the paste chain remains only as fallback when no public base URL is known. GoatStore `publish` now prefers the cloud store upload and falls back to the self-hosted link.
@@ -248,7 +248,7 @@
 
 - **Why:** ZK Zihad showed pastebin-raw style file cards (goatstore.js / autolink.js with raw URLs) and asked: "ei rokom raw file banao Jate command a raw link ber Kore dey" — a command that outputs a raw link for a file.
 - **Commands (new, author ZK Zihad, tree-box, English only):** `_raw <command>` (alias `rawlink`) uploads the file and replies with its raw link; `_store` (aliases `goatstore`, `rawstore`) lists stored links (name → link), `_store <command>` does the same as `_raw`, and `_store del <command>` removes a stored entry (admin, role ≥ 1; list/get stay role 0). This is the one command family allowed to show links — the raw link is the whole point; the no-links rule for search lists is unchanged.
-- **Core (`scripts/cmds/assets/zkRawStore.js`):** resolves a name (`music`, `music.js`, `_music`) or an explicit path (`fb-chat-api/zk-fca/music.js`) across `scripts/cmds/`, `scripts/cmds/assets/` and `fb-chat-api/zk-fca/` (explicit paths anywhere under `scripts/`/`fb-chat-api/`). Upload chain, first success wins, 10s timeout each: `ZK_PASTE_URL` env override (POST text, URL back) → paste.rs → dpaste.org (`/raw` appended) → ix.io → 0x0.st. Links cache in `database/zk-rawstore.json` keyed by file path + SHA-256 content hash, so repeat calls are instant and an edited file gets a fresh link. `[ZK Raw]` log lines record service/cache outcomes. On Render's ephemeral disk the cache resets per deploy (links re-upload on next call).
+- **Core (`scripts/cmds/assets/zkRawStore.js`):** resolves a name (`music`, `music.js`, `_music`) or an explicit path (`fb-chat-api/fca-zk/music.js`) across `scripts/cmds/`, `scripts/cmds/assets/` and `fb-chat-api/fca-zk/` (explicit paths anywhere under `scripts/`/`fb-chat-api/`). Upload chain, first success wins, 10s timeout each: `ZK_PASTE_URL` env override (POST text, URL back) → paste.rs → dpaste.org (`/raw` appended) → ix.io → 0x0.st. Links cache in `database/zk-rawstore.json` keyed by file path + SHA-256 content hash, so repeat calls are instant and an edited file gets a fresh link. `[ZK Raw]` log lines record service/cache outcomes. On Render's ephemeral disk the cache resets per deploy (links re-upload on next call).
 - **Safety:** only `.js`/`.md`/`.json` under `scripts/` and `fb-chat-api/`; `account.txt`, `*.session.json`, `config.json`, `.env`, anything under `tmp/`, path traversal, files over 1MB, and cookie-shaped content (fbstate JSON / `c_user=` strings) are all refused before any upload.
 - **Tests:** 11 new in `tests/zk-rawstore-v2942.test.js` (mocked paste services: resolve by name/path, blocklist + traversal, paste.rs success + hash cache + changed-file re-upload, dpaste fallback with `/raw`, ix.io→0x0.st fallthrough, all-fail error, `ZK_PASTE_URL` first, cookie-content refusal with zero uploads, `_raw` usage/success/not-found, `_store` list/get/member-delete-refused/admin-delete, configs). Live service choice is mock-verified only — if paste.rs is unreachable from Singapore, the chain falls through automatically, and `ZK_PASTE_URL` can pin a preferred endpoint without a code change.
 - **Live test:** `_raw music` → Raw Link box with a paste URL; `_raw music` again → same link instantly (cache); `_store` → the stored list; `_store del music` as admin → Deleted; `_raw config` → not found/refused.
@@ -258,7 +258,7 @@
 - **Why:** ZK Zihad: "Music file ta picture bad deo shudu audio 30sec to dey tahole speed diye Hobe 3 sec age" — drop the picture, send only the 30s audio, and make it land in ~3 seconds. The v2.9.40 flow searched sequentially (FB probe budget 12s, then iTunes 8s), downloaded cover + preview to temp files, sent two messages, and verified each with two 6s attempts — 10s+ end to end.
 - **Audio-only send:** `_music` now sends ONE attachment — the 30s preview — with the one-line caption `🎵 Title - Artist`. No cover image is fetched or sent anywhere (engine fallback, command fallback, and the `-c` list collage are all gone; the list is text-only numbered names, header "Reply with the number to send the song:"). The native Messenger sticker is attempted **only** when the track carries FB/IG/catalog native ids; every other track goes straight to audio.
 - **Streaming upload:** the preview streams into the Messenger upload (`fetchStream` in `scripts/cmds/assets/zkWeb.js` — body handed over at headers, byte-capped, filename/contentType hints so fca-nx types it as audio) instead of downloading to a temp file first. Route B (temp-file download + file stream, the proven v2.9.30 shape) stays as the alternate route.
-- **Concurrent search + cache (`fb-chat-api/zk-fca/music.js`):** native-id sources (configured FB doc → Instagram catalog → FB text probe) and iTunes now run **concurrently** inside one 2.6s budget: a native hit wins the moment it lands, an iTunes hit waits only a 600ms grace for a native hit, iTunes itself is capped at 2.5s, and the FB/IG budgets shrink to 2.2s (live runs showed FB answers inside ~1s). The probe stops between strategies once the race decides. Results cache 10 minutes per query (empty results 60s; in-flight searches dedupe). Session-dead verdicts from the native side stay authoritative; rate limits still mark the result.
+- **Concurrent search + cache (`fb-chat-api/fca-zk/music.js`):** native-id sources (configured FB doc → Instagram catalog → FB text probe) and iTunes now run **concurrently** inside one 2.6s budget: a native hit wins the moment it lands, an iTunes hit waits only a 600ms grace for a native hit, iTunes itself is capped at 2.5s, and the FB/IG budgets shrink to 2.2s (live runs showed FB answers inside ~1s). The probe stops between strategies once the race decides. Results cache 10 minutes per query (empty results 60s; in-flight searches dedupe). Session-dead verdicts from the native side stay authoritative; rate limits still mark the result.
 - **Fast verify:** fetch-back verification is ONE 800ms attempt (was 2 attempts × 6s + 1.5s delay). A slow history fetch resolves "unavailable" and the send ack is trusted (single-attachment sends are the proven shape); only a fast confirmed-invisible verdict resends once via the alternate route, then the caption-text floor. The LS native ack race tightens 8s → 2.5s; command caps tighten (search 3.5s, send stage 8s, watchdog 40s → 15s; adapter search 10s → 4s, sticker 25s → 12s).
 - **Timing logs:** `[ZK Music] search done … searchMs=`, `send done via=… sendMs=`, and command-level `timing query="…" searchMs=… sendMs=… totalMs=… via=…` (also `search cache hit`), so the 3s target is measurable from Render logs.
 - **Expected latency (common case):** catalog hit ≈ 0.5–1.4s total; iTunes ≈ search 0.4–1.2s (iTunes 0.3–0.8s + up to 0.6s native grace) + stream headers 0.1–0.3s + overlapped download/upload 0.4–0.9s + verify 0.2–0.8s ≈ **1.2–2.8s**; cache hit ≈ 0.7–1.7s. Worst bounded path (native timeout + both audio routes) ≈ 8.7s, inside the 15s watchdog. Live confirmation still needs ZK Zihad's retest judged on the `[ZK Music] timing` lines.
@@ -269,7 +269,7 @@
 
 - **Why:** ZK Zihad's calls after the native-effect live tests: "ekhon bad deo avatar, effect, aniwallpaper, Sticker command bad deo" (drop those commands), and "help file Amon kno admin a help cmd full dey members cmd full dey nah thik Koro help file sob cmd list aste Mani admin, members sobai" (help gave admins the full list but members a reduced one — the full list must come for everyone, admin and members alike).
 - **Help (`scripts/cmds/help.js`, 2.3 → 2.4):** the role filter on the command list is gone — `_help` now lists every command for every role, and `_help <command>` details were already visible to all. Execution role checks are untouched: an admin-only command still refuses a member when run (the handler's role gate reads each command's config role, which did not change). Help only lists and describes; it never grants permission. Layout unchanged (centered one-line category headers at width 28, one global column width, no blank lines).
-- **Removed commands (95 → 91):** `scripts/cmds/avt.js` (`_avt`/`avatarfx`), `scripts/cmds/effect.js` (`_effect`/`fx`/`texteffect`), `scripts/cmds/aniwallpaper.js` (`_aniwallpaper`/`aniwall`/`animewallpaper`/`waifu`), `scripts/cmds/sticker.js` (`_sticker`/`stk`). The FCA engine cores stay (ZK FCA avatar/music/text-effect systems in `fb-chat-api/zk-fca/` and the nx adapter surface are untouched — only the command files went), so native sends remain available to remaining commands. The slow-command pacing set in `bot/login/zkAntiSuspend.js` drops the two removed names it carried (`aniwallpaper`, `sticker`). `_avatar` (DiceBear cartoon avatar, a different command) stays.
+- **Removed commands (95 → 91):** `scripts/cmds/avt.js` (`_avt`/`avatarfx`), `scripts/cmds/effect.js` (`_effect`/`fx`/`texteffect`), `scripts/cmds/aniwallpaper.js` (`_aniwallpaper`/`aniwall`/`animewallpaper`/`waifu`), `scripts/cmds/sticker.js` (`_sticker`/`stk`). The FCA engine cores stay (FCA ZK avatar/music/text-effect systems in `fb-chat-api/fca-zk/` and the nx adapter surface are untouched — only the command files went), so native sends remain available to remaining commands. The slow-command pacing set in `bot/login/zkAntiSuspend.js` drops the two removed names it carried (`aniwallpaper`, `sticker`). `_avatar` (DiceBear cartoon avatar, a different command) stays.
 - **Tests:** new `tests/zk-help-v2940.test.js` (role 0 sees role-1/role-2 commands in the list, member/group-admin/bot-admin lists identical, role 0 can view an admin command's details, removed commands + aliases absent from the real registry and from help output, real role-0 list covers every loaded command with admin execution roles unchanged in config); role-filter assertions flipped in `tests/zk-box.test.js` and `tests/zk-help-v2924.test.js`; command-exclusive tests removed with their commands (`tests/zk-effect-v2938.test.js` deleted; `_avt` command tests cut from `zk-avatar-v2936`/`zk-avatar-v2939` — engine-core tests kept; sticker tests cut from `zk-api-reverify`; aniwallpaper test cut from `zk-commands-v270`; `sticker` dropped from the originals list in `zk-box`).
 - **Live test:** as a member, `_help` → the full list including OWNER/admin commands and the real total; `_help guard` → details box; `_avt`, `_effect`, `_aniwallpaper`, `_sticker` → "Command not found"; a member running an admin command (e.g. `_guard`) still gets the role refusal.
 
@@ -277,35 +277,35 @@
 
 - **Why:** ZK Zihad live-tested `_avt anger hahah` after setting the bot profile photo and got a static-looking composite with a reply quote — "eita native effect nah, messenger effect moto oita koro". The native LS avatar send was being thrown away by its own verification and duplicated through the plain attachment fallback.
 - **Root causes:** (1) fca-nx's thread-history formatter only knows MessageImage/MessageAnimatedImage/MessageVideo/MessageFile/MessageAudio; a landed native avatar send (SelfieSticker typename) comes back as `{ error: "Don't know about attachment type ..." }`, which the avatar verifier treated as invisible. (2) fca-nx's lsTask rejects when its ack extraction finds no ids at the expected step positions, even when Facebook accepted the send — the core treated that as a failed native attempt. (3) The adapter trusted any raw `sendAvatarEffect` on the engine api, and the legacy engine (which bypasses `adaptApi`) had no avatar surface at all, so `_avt` could not reach the avatar core there.
-- **Fix:** the avatar verifier now counts an unknown-type attachment object as landed evidence (a bare file with no URL still does not count); when the native ack is rejected/unusable or the by-id verify is negative, the core scans thread history for the newest bot-sent message with a renderable attachment (`verify=scan-visible`) before falling back, so a landed native effect is never duplicated; routing is explicit — the raw engine implementation is trusted only on the zk engine (ZK FCA's own core), nx/legacy always run the shared ZK avatar core, and avatar sends never touch the music surface (no fbMusicId guard, no cover/audio fallback stages; chain stays native LS avatar task → verify → same animated WebP as a normal attachment → verified text effect). The legacy engine now gets the shared avatar surface attached at login (Buffer→temp-stream upload/send adapters, history verify + scan; native LS unavailable there). `[ZK Avatar]` logs now record `route engine=… core=…` and `native wire=ls-avatar verify=visible|invisible|scan-visible|unavailable`.
+- **Fix:** the avatar verifier now counts an unknown-type attachment object as landed evidence (a bare file with no URL still does not count); when the native ack is rejected/unusable or the by-id verify is negative, the core scans thread history for the newest bot-sent message with a renderable attachment (`verify=scan-visible`) before falling back, so a landed native effect is never duplicated; routing is explicit — the raw engine implementation is trusted only on the zk engine (FCA ZK's own core), nx/legacy always run the shared ZK avatar core, and avatar sends never touch the music surface (no fbMusicId guard, no cover/audio fallback stages; chain stays native LS avatar task → verify → same animated WebP as a normal attachment → verified text effect). The legacy engine now gets the shared avatar surface attached at login (Buffer→temp-stream upload/send adapters, history verify + scan; native LS unavailable there). `[ZK Avatar]` logs now record `route engine=… core=…` and `native wire=ls-avatar verify=visible|invisible|scan-visible|unavailable`.
 - **Composite:** frame delay 90ms → 100ms (~10fps, infinite loop, replace blending — pinned by test); love hearts now float upward and fade like Messenger's own avatar effect instead of bobbing in place. Canvas stays circular avatar + per-effect decorations + text bubble.
-- **Tests:** 11 new in `tests/zk-avatar-v2939.test.js` (nx routing ignores a foreign raw sendAvatarEffect and never calls the music surface, zk routing trusts ZK FCA's core, `_avt` command routing, unknown-type verify, history scan hit/miss, ack-rejection → scan-visible with no duplicate fallback, verify-false → scan hit, scan-miss → WebP attachment fallback, session-dead no-scan/no-fallback, 12-frame/100ms/loop animation structure, legacy surface end-to-end).
+- **Tests:** 11 new in `tests/zk-avatar-v2939.test.js` (nx routing ignores a foreign raw sendAvatarEffect and never calls the music surface, zk routing trusts FCA ZK's core, `_avt` command routing, unknown-type verify, history scan hit/miss, ack-rejection → scan-visible with no duplicate fallback, verify-false → scan hit, scan-miss → WebP attachment fallback, session-dead no-scan/no-fallback, 12-frame/100ms/loop animation structure, legacy surface end-to-end).
 - **Live test:** `_avt anger hahah`, `_avt love` — judge by `[ZK Avatar] route … core=shared` + `native wire=ls-avatar verify=visible` (or `scan-visible`) in Render logs and the animated effect in chat; a `verify=invisible` followed by `attachment ack` means the native shape itself was refused server-side and needs a wire capture.
 
 ## v2.9.38 — _effect text-effects command returns (2026-12-19)
 
-- **Why:** ZK Zihad showed reference screenshots of Messenger's text effects (hearts bubble, giftwrap, celebration, fire) and said effects do not work for him — the engine power-ups existed (verified ids love=1, giftwrap=2, celebration=3, fire=4), but there was no command to reach them since `_effect` was removed in v2.9.9. The command returns as original ZK code (author ZK Zihad) on the native ZK FCA systems completed in v2.9.37.
+- **Why:** ZK Zihad showed reference screenshots of Messenger's text effects (hearts bubble, giftwrap, celebration, fire) and said effects do not work for him — the engine power-ups existed (verified ids love=1, giftwrap=2, celebration=3, fire=4), but there was no command to reach them since `_effect` was removed in v2.9.9. The command returns as original ZK code (author ZK Zihad) on the native FCA ZK systems completed in v2.9.37.
 - **Command (`scripts/cmds/effect.js`, new; aliases `fx`, `texteffect`; countDown 3, role 0):** `_effect` lists all ten effects in the ZK tree-box style (the four verified power-ups first, then magic and the five seasonal candidates that degrade to a verified effect when Facebook rejects them). Replying with a number (or an effect name) prompts "Send the text" — the same user's next message in that chat gets the effect through a 60-second author-locked session (replying to the prompt works too; `cancel` stops it; a fresh command call abandons it). `_effect <name> <text>` (or `<number>`) sends directly; `_effect <name>` alone goes straight to the text prompt. Names resolve through the shared catalog aliases (giftwrap, confetti, sparkles, flame, hearts, …); unknown names answer with the valid list; text is capped at 1000 characters.
 - **Native send + verification:** sends carry `effect` + `text_effect_id(s)` through `message.reply`, which the engine adapters normalize on every engine (nx power-up names, zk LS `text_effect_id` + captured power-up pair from v2.9.37, legacy Mercury fields). Every send is fetch-back verified against thread history (2 attempts; an unavailable history trusts the ack); a confirmed-invisible send or a non-session send failure falls back to plain text plus the short line "Effect did not show — sent as plain text.", so the command never ends silent and a bare ✅-only outcome stays impossible. Auth/checkpoint/rate-limit failures never fall back (session/busy lines instead). `[ZK Effect]` log lines record effect, id, verify verdict and fallback path. On nx, magic has no power-up equivalent and sends plain (engine honesty, unchanged); on zk it rides candidate id 5 with the celebration fallback.
 - **Session safety:** the pending-text session is keyed by thread+author, so another user's message can never consume it; onChat and onReply dedupe on the message id + session id so a reply-to-prompt cannot double-send; an expired plain message stays silent (it is just chat again), while an expired prompt reply answers "Effect session expired — send _effect again."
 - **Tests:** 28 new in `tests/zk-effect-v2938.test.js` (config/aliases, catalog order + verified ids, number/name/alias resolution, arg parsing, list registration, direct sends for all four verified effects + magic, unknown-effect box, prompt session creation, full reply-number flow, invalid/expired/author-locked replies, onChat other-user/expiry/command-abandon/cancel/dedupe, prompt-reply path, verify verdicts, invisible/network fallbacks, auth + rate-limit no-fallback, overlong text). Command count 94 → 95.
 - **Live test:** `_effect` → reply `1` → send `Hlw` (hearts bubble); `_effect fire Hlw`; `_fx giftwrap hello`; judge native rendering in chat and the `[ZK Effect] send ok … verify=` lines in Render logs.
 
-## v2.9.37 — ZK FCA native completeness: Lightspeed transport + native send/action wires (2026-12-19)
+## v2.9.37 — FCA ZK native completeness: Lightspeed transport + native send/action wires (2026-12-19)
 
-- **Why:** ZK Zihad's direction — "Fca native gula thik Koro": the native systems must live in ZK FCA itself so commands go native on his own engine, not only through fca-nx. Audit found the zk engine had no Lightspeed transport at all: music native attempts silently degraded to a `/send_message2` sticker_id send, avatar effects rode an unverified MQTT payload, text effects and stickers used legacy wires, reactions/unsend were Mercury-HTTP only, and `getThreadHistory` was a stub — so fetch-back verification could not run on zk. This round closes every one of those gaps.
-- **Lightspeed transport (`fb-chat-api/zk-fca/mqtt.js`):** `publishLsTask()` publishes the `/ls_req` envelope (`app_id 2220391788200892`, JSON payload `{tasks, epoch_id, version_id}`, incrementing `request_id`, `type 3`, qos 1) and routes `/ls_resp` acks by `request_id` (new `/ls_resp` subscription). Ack extraction follows the public step shapes (`send_message_mqtt` thread/message ids at `step[1][2][2][1][2]/[3]` with an optimistic-message walk fallback, reaction mid, unsend replacement body, generic ack for id-less tasks); an ack with nothing usable rejects `LS_TASK_REJECTED` so callers fall back, a missing ack rejects `LS_ACK_TIMEOUT`, and stop/teardown rejects every pending task. Task ids are reassigned incrementally (a fixed id across attempts risks server dedupe). `publishLsSignal()` covers the type-4 fire-and-forget envelope (typing). LS payloads are never logged.
-- **Native send (`fb-chat-api/zk-fca/send.js`):** `sendMessage` now tries the label-46 `SendMessageTask` first — send_type 1 text, 2 sticker (`sticker_id`), 3 media (`attachment_fbids`, incl. pre-uploaded `attachmentFbid`), `text_effect_id` + captured power-up pair merged into `metadata_dataclass` for verified effects 1–4 (unverified candidates keep the id only), `mention_data`, `reply_metadata`, `hot_emoji_size`, `location_data`, `mark_thread_read` from `autoMarkRead`. URL shares stay on the legacy path (the LS payload has no share field). An LS rejection/timeout falls back to `/send_message2` reusing the same otid (server dedupe); auth/checkpoint/rate-limit verdicts never fall back. Typing sends the native type-4 label-3 signal (`thread_key`, `is_group_thread`, `thread_type`) with the legacy `/thread_typing` + HTTP fallbacks behind it.
-- **Native actions (`fb-chat-api/zk-fca/actions.js`):** reactions ride LS label 29 (`thread_key` from the caller's threadID or the sender's last thread, `actor_id`, `reaction_style`, `send_attribution 65537`, queue `reaction:<mid>`); `unsendMessage` now declares `(messageID, threadID, callback)` so the zkEngine adapter routes the threadID, and rides LS label 33 (`thread_key`), returning the replacement body when the ack carries one; `markAsRead` publishes the native `/mark_thread` receipt. All three fall back to their Mercury forms on network-class LS failures and never on auth/checkpoint/rate-limit.
+- **Why:** ZK Zihad's direction — "Fca native gula thik Koro": the native systems must live in FCA ZK itself so commands go native on his own engine, not only through fca-nx. Audit found the zk engine had no Lightspeed transport at all: music native attempts silently degraded to a `/send_message2` sticker_id send, avatar effects rode an unverified MQTT payload, text effects and stickers used legacy wires, reactions/unsend were Mercury-HTTP only, and `getThreadHistory` was a stub — so fetch-back verification could not run on zk. This round closes every one of those gaps.
+- **Lightspeed transport (`fb-chat-api/fca-zk/mqtt.js`):** `publishLsTask()` publishes the `/ls_req` envelope (`app_id 2220391788200892`, JSON payload `{tasks, epoch_id, version_id}`, incrementing `request_id`, `type 3`, qos 1) and routes `/ls_resp` acks by `request_id` (new `/ls_resp` subscription). Ack extraction follows the public step shapes (`send_message_mqtt` thread/message ids at `step[1][2][2][1][2]/[3]` with an optimistic-message walk fallback, reaction mid, unsend replacement body, generic ack for id-less tasks); an ack with nothing usable rejects `LS_TASK_REJECTED` so callers fall back, a missing ack rejects `LS_ACK_TIMEOUT`, and stop/teardown rejects every pending task. Task ids are reassigned incrementally (a fixed id across attempts risks server dedupe). `publishLsSignal()` covers the type-4 fire-and-forget envelope (typing). LS payloads are never logged.
+- **Native send (`fb-chat-api/fca-zk/send.js`):** `sendMessage` now tries the label-46 `SendMessageTask` first — send_type 1 text, 2 sticker (`sticker_id`), 3 media (`attachment_fbids`, incl. pre-uploaded `attachmentFbid`), `text_effect_id` + captured power-up pair merged into `metadata_dataclass` for verified effects 1–4 (unverified candidates keep the id only), `mention_data`, `reply_metadata`, `hot_emoji_size`, `location_data`, `mark_thread_read` from `autoMarkRead`. URL shares stay on the legacy path (the LS payload has no share field). An LS rejection/timeout falls back to `/send_message2` reusing the same otid (server dedupe); auth/checkpoint/rate-limit verdicts never fall back. Typing sends the native type-4 label-3 signal (`thread_key`, `is_group_thread`, `thread_type`) with the legacy `/thread_typing` + HTTP fallbacks behind it.
+- **Native actions (`fb-chat-api/fca-zk/actions.js`):** reactions ride LS label 29 (`thread_key` from the caller's threadID or the sender's last thread, `actor_id`, `reaction_style`, `send_attribution 65537`, queue `reaction:<mid>`); `unsendMessage` now declares `(messageID, threadID, callback)` so the zkEngine adapter routes the threadID, and rides LS label 33 (`thread_key`), returning the replacement body when the ack carries one; `markAsRead` publishes the native `/mark_thread` receipt. All three fall back to their Mercury forms on network-class LS failures and never on auth/checkpoint/rate-limit.
 - **Thread history + verification (`graphql.js`, `info.js`, `index.js`):** `getThreadHistory` is real on zk — a generic `postBatch` graphqlbatch helper plus the long-lived `message_thread` doc (`1498317363570230`, env-overridable via `ZK_THREAD_HISTORY_DOC_ID`) formatted into GoatBot messages (photo/animated/video/audio/file/sticker/share attachments, mentions, thread-name/icon/subscribe/unsubscribe events; tolerant of odd nodes). The music and avatar cores now receive the real `lsTask` transport and history-backed `verifySent` verifiers on the zk engine (previously both were null there), and `api.lsTask` / `api.zkVerifySent` / `api.zkVerifyAvatarSent` are exposed for adapter parity.
-- **Readiness:** login/listen markers unchanged and re-verified offline (dtsg `me` class, getSeqID batch, ws-open/connack, `/t_ms` healthy, token refresh) — the existing zk-fca suites pass alongside the new one. Live-risk items for the zk flip stay: LS ack shapes are protocol-fact reconstructions (mocked, not live-captured), the history doc can rotate (env override ready), and native rendering (music vinyl, avatar send_type 9) is confirmed only by a live test judged on `[ZK Music]` / `[ZK Avatar]` verify log lines. The flip still waits for a stable session + ZK Zihad's go at flip time; nx remains live.
-- **Tests:** 27 new in `tests/zk-fca-native-v2937.test.js` (ack extraction fixed-positions/walk/rejection/reaction/unsend/generic, `/ls_resp` subscription + envelope + request/task id discipline, rejection/timeout/stop rejection, type-4 signal envelope, LS payload shapes for sticker/media/text/effect power-up/mentions/reply/emoji/location/url-refusal, LS success + same-otid fallback + auth no-fallback, typing signal, label-29/33 action wires + Mercury fallbacks, `/mark_thread` + fallback, history formatting + unavailable-doc error, end-to-end zk login: ready chain, native sticker, effect power-up, music native + history verify, reaction/unsend/typing/read wires, adapter unsend threadID routing + `zkVerifySent`).
+- **Readiness:** login/listen markers unchanged and re-verified offline (dtsg `me` class, getSeqID batch, ws-open/connack, `/t_ms` healthy, token refresh) — the existing fca-zk suites pass alongside the new one. Live-risk items for the zk flip stay: LS ack shapes are protocol-fact reconstructions (mocked, not live-captured), the history doc can rotate (env override ready), and native rendering (music vinyl, avatar send_type 9) is confirmed only by a live test judged on `[ZK Music]` / `[ZK Avatar]` verify log lines. The flip still waits for a stable session + ZK Zihad's go at flip time; nx remains live.
+- **Tests:** 27 new in `tests/fca-zk-native-v2937.test.js` (ack extraction fixed-positions/walk/rejection/reaction/unsend/generic, `/ls_resp` subscription + envelope + request/task id discipline, rejection/timeout/stop rejection, type-4 signal envelope, LS payload shapes for sticker/media/text/effect power-up/mentions/reply/emoji/location/url-refusal, LS success + same-otid fallback + auth no-fallback, typing signal, label-29/33 action wires + Mercury fallbacks, `/mark_thread` + fallback, history formatting + unavailable-doc error, end-to-end zk login: ready chain, native sticker, effect power-up, music native + history verify, reaction/unsend/typing/read wires, adapter unsend threadID routing + `zkVerifySent`).
 
-## v2.9.36 — Native avatar effects rebuilt in ZK FCA + _avt command (2026-12-19)
+## v2.9.36 — Native avatar effects rebuilt in FCA ZK + _avt command (2026-12-19)
 
-- **Why:** avatar effects were removed in v2.9.7 because they rendered a silhouette — the bot account had no profile picture and the old path composited Facebook's default placeholder. ZK Zihad's native-systems direction ("Age fca native gula system banao") brings them back as a proper ZK FCA system with the root cause fixed, not as an `_effect` add-on (the effect command stays removed).
+- **Why:** avatar effects were removed in v2.9.7 because they rendered a silhouette — the bot account had no profile picture and the old path composited Facebook's default placeholder. ZK Zihad's native-systems direction ("Age fca native gula system banao") brings them back as a proper FCA ZK system with the root cause fixed, not as an `_effect` add-on (the effect command stays removed).
 - **Protocol findings (public sources, facts only):** there is no numeric avatar wire id — the 1000–1003 ids in some FCA forks are unverified and never animated. A real Messenger avatar effect is an animated transparent WebP composited on the sending device (sender avatar + decorations + text bubble, empty body); receiving clients only play the attachment and do **not** composite the sender's current profile pic themselves. The send is a Lightspeed label-46 task (mautrix-meta `SendMessageTask` shape) with the community-captured avatar pair `send_type 9` / `source 65556`, string `attachment_fbids`, `sync_group 1`, empty text (full text only when the bubble truncated). mautrix-meta's published `SendType` enum (1/2/3/5/7) and `ThreadSourceType` list do not include 9/65556, so the pair stays captured-but-unpublished: the send tries it first, fetch-back verifies, and falls back to a normal attachment send, then a verified text effect. Received-side, mautrix-meta's `AttachmentType` carries a dedicated `SelfieSticker` value (10), consistent with avatar sends landing as their own attachment kind.
-- **ZK FCA core (`fb-chat-api/zk-fca/avatarEffect.js`, new):** `api.sendAvatarEffect(effect, threadID, opts)` + `api.listAvatarEffects()` on every engine (ZK FCA native; shared core on nx/legacy via `fb-chat-api/zkEngine.js`). Effects: love, anger, laugh, cry (aliases incl. `avatar_love` and 1000–1003 names resolve here, not in generic sends). The bot profile picture is fetched via `getUserInfo`; a missing picture **or Facebook's default silhouette** (generated `graph.facebook.com/<id>/picture` URLs are fetched and checked, never trusted; the flat two-tone silhouette is detected in the bytes) rejects with `ZK_AVATAR_NO_PIC` and a clear English message — a silhouette is never sent. Compositing renders 12 canvas frames (circular avatar, per-effect animated decorations, style-colored text bubble; long text grows the canvas to 400×820 and truncates with the full text riding as the body), encodes frames with sharp and wraps them in an original RIFF VP8X/ANIM/ANMF muxer. Native send: LS avatar task on nx (`api.lsTask`), ZK FCA MQTT avatar payload (`sender.sendAvatarAttachment`, send_type 9 / source 65556) on zk; fetch-back verified (`zkVerifyAvatarSent` requires a renderable attachment in thread history). Fallbacks: the same WebP as a normal attachment, then the verified text effect (love→LOVE, anger→FIRE, laugh/cry→CELEBRATION). Auth/checkpoint/rate-limit failures never fall back. `[ZK Avatar]` log lines cover pic source, composite size, upload kind, wire and verify verdicts; picture URLs are never logged. ZK sender uploads now sniff Buffer magic bytes so a bare WebP buffer uploads as an image, not a generic file.
+- **FCA ZK core (`fb-chat-api/fca-zk/avatarEffect.js`, new):** `api.sendAvatarEffect(effect, threadID, opts)` + `api.listAvatarEffects()` on every engine (FCA ZK native; shared core on nx/legacy via `fb-chat-api/zkEngine.js`). Effects: love, anger, laugh, cry (aliases incl. `avatar_love` and 1000–1003 names resolve here, not in generic sends). The bot profile picture is fetched via `getUserInfo`; a missing picture **or Facebook's default silhouette** (generated `graph.facebook.com/<id>/picture` URLs are fetched and checked, never trusted; the flat two-tone silhouette is detected in the bytes) rejects with `ZK_AVATAR_NO_PIC` and a clear English message — a silhouette is never sent. Compositing renders 12 canvas frames (circular avatar, per-effect animated decorations, style-colored text bubble; long text grows the canvas to 400×820 and truncates with the full text riding as the body), encodes frames with sharp and wraps them in an original RIFF VP8X/ANIM/ANMF muxer. Native send: LS avatar task on nx (`api.lsTask`), FCA ZK MQTT avatar payload (`sender.sendAvatarAttachment`, send_type 9 / source 65556) on zk; fetch-back verified (`zkVerifyAvatarSent` requires a renderable attachment in thread history). Fallbacks: the same WebP as a normal attachment, then the verified text effect (love→LOVE, anger→FIRE, laugh/cry→CELEBRATION). Auth/checkpoint/rate-limit failures never fall back. `[ZK Avatar]` log lines cover pic source, composite size, upload kind, wire and verify verdicts; picture URLs are never logged. ZK sender uploads now sniff Buffer magic bytes so a bare WebP buffer uploads as an image, not a generic file.
 - **`_avt` command (`scripts/cmds/avt.js`, new, alias `avatarfx`, author ZK Zihad):** `_avt` lists the four effects in the ZK tree-box style and a number reply sends the chosen one; `_avt <effect> [text]` (or `_avt <number> [text]`) sends directly. No profile picture answers "Bot account has no profile picture. Set a profile photo on the bot account, then try again." Generic `avatar_*` names in `sendMessage` still send plain (v2.9.7 behavior preserved; `_effect` is not re-added).
 - **Live-test requirement:** the bot account ("Zihad Bot") must have a real profile photo set by ZK Zihad before `_avt` can succeed; with a photo set, test `_avt`, `_avt love`, `_avt laugh hello` and judge by the `[ZK Avatar] native verify=` log lines. Native send_type 9 rendering is live-unverified until that test — the verified fallbacks guarantee a visible result either way.
 - **Tests:** 24 new in `tests/zk-avatar-v2936.test.js` (catalog/aliases, LS payload + task shape, muxer structure + decodability, long-text truncation, silhouette detection incl. B&W-gradient negative, no-pic and silhouette rejections with nothing sent, native verified chain, verify-false → attachment → text-effect fallback order, session-dead no-fallback, ZK MQTT avatar payload, WebP Buffer sniffing, nx adapter surface + avatar verifier, `_avt` list/reply/invalid/expired/direct/no-pic flows).
@@ -314,7 +314,7 @@
 
 - **Why:** ZK Zihad rejected the cover+preview fallback ("Hoye nah picture dey kno… native a fca thaka lage system") — the native sticker needs a real catalog id, and the v2.9.32 FB probe returned `tracks=0` live. This round researched Facebook's real music-search wire deeply before touching code.
 - **Research verdict (public sources only):** Facebook's music catalog search is **mobile-app-only** (Messenger music stickers, profile music and story music all live in the apps; facebook.com/messenger.com have no music picker), and **no Messenger music-search doc_id is published anywhere clean** — mautrix-meta's GraphQL package (Comet/MW/IGD docs), fca-nx docs, and Comet query-name searches (`CometMusicSearch`, `MessengerMusicSearch`, …) all come up empty. Meta's GraphQL is persisted-query only and doc_ids rotate roughly monthly, so even a found id would rot; a capture (the v2.9.33 path, or a doc_id dropped into `ZK_MUSIC_SEARCH_DOC_ID`) remains the only durable FB-side route. The malicious neokex-lineage FCAs (neokex-fca, tahakhan-fca — flagged cookie-exfiltration malware) were excluded from research entirely.
-- **Instagram catalog search (new, `fb-chat-api/zk-fca/music.js`):** the one documented catalog-search wire in Meta's stack is Instagram's private music API — `music/search/`, `music/audio_global_search/`, `music/search_v2/` on i.instagram.com (instagrapi's `search_music`, instagram-private-api's `MusicRepository`, WIMN's measured chain). Tracks carry `audio_asset_id`, `audio_cluster_id`, `is_eligible_for_vinyl_sticker`, cover, duration and a preview URL — the same Alacorn catalog fields a received Messenger music sticker carries, so an IG `audio_asset_id` is the best public candidate for the native LS sticker send (the send chain already tries the audio-asset id, fetch-back verified). Auth is an IG session (`Authorization: Bearer IGT:2:` + base64 `{ds_user_id, sessionid}` + IG Android UA); a Facebook cookie cannot mint one, so the strategy runs only when the operator sets `ZK_IG_SESSIONID` (ds_user_id is derived from the sessionid; `ZK_IG_DS_USER_ID` / `ZK_IG_APP_ID` / `ZK_IG_USER_AGENT` override). Search order is now: configured FB doc/capture → Instagram catalog → FB text probe → iTunes. IG failures (including `login_required`) fall through and never mask the FB session.
+- **Instagram catalog search (new, `fb-chat-api/fca-zk/music.js`):** the one documented catalog-search wire in Meta's stack is Instagram's private music API — `music/search/`, `music/audio_global_search/`, `music/search_v2/` on i.instagram.com (instagrapi's `search_music`, instagram-private-api's `MusicRepository`, WIMN's measured chain). Tracks carry `audio_asset_id`, `audio_cluster_id`, `is_eligible_for_vinyl_sticker`, cover, duration and a preview URL — the same Alacorn catalog fields a received Messenger music sticker carries, so an IG `audio_asset_id` is the best public candidate for the native LS sticker send (the send chain already tries the audio-asset id, fetch-back verified). Auth is an IG session (`Authorization: Bearer IGT:2:` + base64 `{ds_user_id, sessionid}` + IG Android UA); a Facebook cookie cannot mint one, so the strategy runs only when the operator sets `ZK_IG_SESSIONID` (ds_user_id is derived from the sessionid; `ZK_IG_DS_USER_ID` / `ZK_IG_APP_ID` / `ZK_IG_USER_AGENT` override). Search order is now: configured FB doc/capture → Instagram catalog → FB text probe → iTunes. IG failures (including `login_required`) fall through and never mask the FB session.
 - **FB probe discovery round 2:** three more bounded strategies (`search` with `search_type: MUSIC`, `viewer.audio_search`, `typeahead_search` with `type: MUSIC`) join the probe inside a 12s budget. Zero-track answers now log a sanitized response shape (`shape=data.music_search:null` — key paths only, never values) and failures log 200 chars of GraphQL error text, so one live run either finds tracks or shows Facebook's own "Did you mean" field suggestion.
 - **Honest limits:** whether an IG `audio_asset_id` renders as the native vinyl sticker in Messenger is **unverified live** — it is plausible (shared Meta catalog) but only a live `!music` test with `ZK_IG_SESSIONID` set can confirm it (`[ZK Music] ig-search … tracks=` then `native … verify=` log lines). Without an IG session configured, behavior is unchanged from v2.9.34 plus the discovery logging. The v2.9.33 capture path stays the zero-config route to native stickers.
 - **Tests:** 14 new in `tests/zk-music-v2935.test.js` (IG config/ds_user_id derivation, IGT:2 auth payload, catalog extraction with dedupe + id-less skip, `music/search` wire params + auth header, empty→`audio_global_search` POST chain, `login_required` chain stop, unconfigured→no request, IG-hit-before-FB-probe, IG-failure→FB fallthrough, IG track native LS send with the audio-asset id, discovery strategies + MUSIC variables, shape sanitization, zero-track shape log, "Did you mean" FAIL log); strategy-list expectations updated in `tests/zk-music-v2932.test.js`.
@@ -332,7 +332,7 @@
 - **Why:** the v2.9.32 FB catalog-search probe returned `tracks=0` live and the user confirmed the native sticker still does not happen ("Hoye nah native moto"). Native music ids cannot be searched (no public doc_id), but every native music sticker anyone sends in a chat the bot can see already carries the ids a re-share needs (`media_content_fbid` / `audio_asset_id` / attachment fbid — the mautrix-meta `MessageContentMusicSticker` shape). So the bot now learns them from traffic instead of search.
 - **Capture (`scripts/cmds/assets/zkMusicCatalog.js`, new):** the music command's `onAnyEvent` inspects every incoming message's attachments (no whitelist/role gate on that path, bot's own messages skipped, per-message dedupe). A detected music sticker is stored in `database/zk-music-catalog.json` keyed by normalized title+artist: split ids, attachment fbid, title/artist, cover/preview URLs, duration, seen count and threads. Repeat sightings merge and fill missing ids. The verbose full-structure `[ZK MusicCap]` log is gated behind `ZK_MUSIC_CAPTURE=1` (like the old bump capture) and redacts any cookie/session-shaped keys; one compact "cataloged" line always prints so catalog growth is visible. Music-ish attachments without a re-shareable id are logged (capture on) but not stored.
 - **Catalog-first `_music`:** search checks the catalog before any network call. Direct send with a strong fuzzy match (score ≥85, edit-distance tolerant — "saiyara" matches "Saiyaara") skips the network entirely; list mode (`-c`) leads with catalog hits and fills from FB/iTunes, deduped; a network failure falls back to catalog hits instead of erroring. List source label shows "ZK Music Catalog".
-- **Native re-share:** catalog tracks send MEDIA-first — LS send_type 3 with `attachment_fbids=[attachment fbid]` (falling back to the media-content id), then the sticker shapes (send_type 2, media id then audio id), each fetch-back verified (v2.9.30); a confirmed-invisible attempt falls to the next shape and finally the visible cover+preview fallback, so `_music` still never ends silent. Engine tracks now carry `attachmentFbid` (`fb-chat-api/zk-fca/music.js`); non-catalog attempt order is unchanged.
+- **Native re-share:** catalog tracks send MEDIA-first — LS send_type 3 with `attachment_fbids=[attachment fbid]` (falling back to the media-content id), then the sticker shapes (send_type 2, media id then audio id), each fetch-back verified (v2.9.30); a confirmed-invisible attempt falls to the next shape and finally the visible cover+preview fallback, so `_music` still never ends silent. Engine tracks now carry `attachmentFbid` (`fb-chat-api/fca-zk/music.js`); non-catalog attempt order is unchanged.
 - **Honest limits:** the catalog starts empty — a song becomes native-sendable only after someone sends its native sticker in a chat the bot is in (the user test: send the sticker from the Messenger app once, then `_music <song>`). On Render's ephemeral disk the catalog file resets on redeploy (it survives restarts within one instance life; VPS/Docker-volume hosts keep it). Native rendering of a re-share is confirmed only by the live user test + `[ZK Music] native-media verify=` log lines.
 - **Tests:** 16 new in `tests/zk-music-capture-v2933.test.js` (extraction from mautrix/XMA shapes, photo ignored, id-less music flagged, catalog persist/merge/fuzzy incl. near-spelling, capture dedupe + own-message skip + gated redacted structure log, command `onAnyEvent` capture, catalog MEDIA-first wire with attachment fbid, non-catalog order unchanged, catalog-first direct/list/failure search paths).
 
@@ -355,7 +355,7 @@
 ## v2.9.30 — _music silent-failure fix: verify-after-send + split fallback (2026-12-19)
 
 - **Why:** live `_music saiyara` (09:45 +06) showed only the ✅ reaction — upload 2/2 ok, MQTT send acked in 6.2s, and nothing visible in chat. The send took the engine fallback path (iTunes track, no Facebook music id): cover + 30s preview went out as **two mixed attachments in one MQTT send**, which acked but never rendered. An ack is not visibility, and no stage logged anything, so the failure was silent and undiagnosable.
-- **Fetch-back verification everywhere:** new `verifySent` hook in the ZK music core (`fb-chat-api/zk-fca/music.js`), wired in `fb-chat-api/zkEngine.js` to `getThreadHistory` (also exposed as `api.zkVerifySent`): after every send stage the bot fetches the thread back and confirms its message exists with a renderable attachment (2 attempts, 1.5s apart). Native LS sticker/media tasks and the sender-sticker path only end the chain on a verified message; a confirmed-invisible ack (`ZK_NOT_VISIBLE`) falls through to the next shape and finally the visible fallback. When history is unavailable the native LS ack (real messageID from the task ack) is still trusted at engine level, but the command layer re-verifies and runs its visible path for any unconfirmed engine-fallback result.
+- **Fetch-back verification everywhere:** new `verifySent` hook in the ZK music core (`fb-chat-api/fca-zk/music.js`), wired in `fb-chat-api/zkEngine.js` to `getThreadHistory` (also exposed as `api.zkVerifySent`): after every send stage the bot fetches the thread back and confirms its message exists with a renderable attachment (2 attempts, 1.5s apart). Native LS sticker/media tasks and the sender-sticker path only end the chain on a verified message; a confirmed-invisible ack (`ZK_NOT_VISIBLE`) falls through to the next shape and finally the visible fallback. When history is unavailable the native LS ack (real messageID from the task ack) is still trusted at engine level, but the command layer re-verifies and runs its visible path for any unconfirmed engine-fallback result.
 - **Split fallback sends:** cover+caption and preview audio now go as separate single-attachment messages (engine and command level) — the proven shape (photo sends and audio sends each work alone; the mixed pair did not). If attachments are confirmed invisible, a plain caption text goes out as the guaranteed-visible floor; total failure still ends in the English error box, never a bare ✅.
 - **Stage logging:** `[ZK Music]` lines for search results/source, chosen track (fbMusicId yes/no), native ack + verify verdicts, fallback downloads/sends, and final via — the next failure will be diagnosable from logs alone.
 - **Watchdog:** visible-reply watchdog 15s → 40s so verify+fallback stages cannot be cut off mid-flight (the ⏳ reaction covers the wait).
@@ -375,10 +375,10 @@
 - **Why:** the bot account was suspended overnight (2026-12-19 morning) after two days of checkpoint churn. The triggers code can influence are login frequency, fingerprint mismatch and burst behaviour; datacenter-IP reputation and account trust are outside code control and remain residual risks.
 - **Warm-session persistence (`account.session.json`):** refreshed appState is now also written (atomic, mode 0600, gitignored) to `account.session.json` next to `account.txt`, and a valid session file newer than `account.txt` wins on boot — restarts reuse the warm session instead of cold-logging-in from the exported cookie. A dead/invalid session file falls back to the previous backup/account rules; operator token/credential/Netscape formats still always win. A runtime persister (30m ±20% jitter, healthy-listen only, change-only via one-way fingerprint) captures Set-Cookie rotations (xs/fr) on every engine, so the warm session is what a restart reuses. Cookie values are never logged.
 - **Login minimization:** recovery cap tightened **4 → 2 full logins per rolling hour**; the cap is seeded from the persisted login history so restart loops cannot reset the budget. Every full login (boot/relogin/credential) is recorded in the session file and boot logs `[ZK LoginGuard] logins last 24h: N, last hour: M (cap 2/hour)`. Credential fallback remains auth-refusal-only, one attempt per cycle, with its existing checkpoint/wrong-password pauses. Checkpoint → 12h quiet mode and truthful /uptime classes unchanged (verified).
-- **One fingerprint:** new `bot/login/zkFingerprint.js` owns the single desktop Chrome 131 UA + en-US headers. The old Android config UA (nx path) vs desktop UA (ZK FCA) mismatch is gone: engine option mappers force the canonical UA on both engines, config.json carries it, cookie pre-check/credential/mbasic-www/token paths use it, and ZK FCA HTTP adds `Accept-Language: en-US`. Mobile-surface probes (mbasic/m.facebook dtsg extraction) keep a mobile UA — a desktop UA on a mobile host is itself an impossible shape. No UA rotation anywhere.
+- **One fingerprint:** new `bot/login/zkFingerprint.js` owns the single desktop Chrome 131 UA + en-US headers. The old Android config UA (nx path) vs desktop UA (FCA ZK) mismatch is gone: engine option mappers force the canonical UA on both engines, config.json carries it, cookie pre-check/credential/mbasic-www/token paths use it, and FCA ZK HTTP adds `Accept-Language: en-US`. Mobile-surface probes (mbasic/m.facebook dtsg extraction) keep a mobile UA — a desktop UA on a mobile host is itself an impossible shape. No UA rotation anywhere.
 - **Send pacing:** new `bot/login/zkSendPacing.js` at the engine send choke point — ≥800ms between send starts per thread, ~20 sends/minute globally (token bucket, burst 5), FIFO queueing. A lone reply still sends immediately, so fast commands stay fast; only bursts are shaped. Slow commands fire the typing indicator before the send (best-effort). Config: `antiSuspend.sendPacing {enabled, perThreadMs, perMinute, burst}`.
 - **MQTT reconnect:** re-listen ladder (30s→2m→5m→15m cap, escalate after 5) now carries ±20% jitter; single-connection serialization in the engine adapter and single pending re-listen timer verified — no tight reconnect loop.
-- **Tests:** 14 new in `tests/zk-antisuspend-v2928.test.js` (session preference/fallback, history persistence + 24h pruning, 2/hour cap + restart seeding, pacing gap/bucket/disabled, UA consistency across fingerprint/ZK FCA/engine/config, gitignore coverage). Full suite pass (see below).
+- **Tests:** 14 new in `tests/zk-antisuspend-v2928.test.js` (session preference/fallback, history persistence + 24h pruning, 2/hour cap + restart seeding, pacing gap/bucket/disabled, UA consistency across fingerprint/FCA ZK/engine/config, gitignore coverage). Full suite pass (see below).
 - **Honest residual risks:** Facebook can still checkpoint or suspend the account. A datacenter IP (Render Singapore) is scored harder than a residential one, a young/low-trust bot account has little margin, and deploys still cost one login handshake each. This round removes the self-inflicted triggers (login churn, UA mismatch, send bursts); it cannot remove the IP/account-trust ones. Deploy discipline (bundle fixes, ≤1–2 deploys/day) remains part of the defence.
 
 ## v2.9.27 — Fast-video round 3: SG zero-candidate fix (2026-12-18)
@@ -394,7 +394,7 @@
 
 ## v2.9.26 — Bump removed (user request) (2026-12-18)
 
-- The `_bump` command is removed at ZK Zihad's request (native bump never rendered live — the best-evidence LS wire was acked but stored no bump marker, `nativeVerified=false`). Deleted: `scripts/cmds/bump.js`, `fb-chat-api/src/zkBump.js` (LS bump wire builder + `ZK_BUMP_CAPTURE` wire-capture logging), and the three bump test files. Engine cleanup: `api.bumpMessage` adapter and the incoming-bump capture hook removed from `zkEngine.js`; ZK FCA `bumpMessage` + `msg.bump` payload carriers removed from `zk-fca/send.js`/`index.js`; `bump` dropped from the fast-command list in `zkAntiSuspend.js`; README command/file rows removed. Help totals are dynamic (93 commands now load). The `ZK_BUMP_CAPTURE` Render env var is now inert and can be deleted.
+- The `_bump` command is removed at ZK Zihad's request (native bump never rendered live — the best-evidence LS wire was acked but stored no bump marker, `nativeVerified=false`). Deleted: `scripts/cmds/bump.js`, `fb-chat-api/src/zkBump.js` (LS bump wire builder + `ZK_BUMP_CAPTURE` wire-capture logging), and the three bump test files. Engine cleanup: `api.bumpMessage` adapter and the incoming-bump capture hook removed from `zkEngine.js`; FCA ZK `bumpMessage` + `msg.bump` payload carriers removed from `fca-zk/send.js`/`index.js`; `bump` dropped from the fast-command list in `zkAntiSuspend.js`; README command/file rows removed. Help totals are dynamic (93 commands now load). The `ZK_BUMP_CAPTURE` Render env var is now inert and can be deleted.
 
 ## v2.9.24 — Compact two-column help list (2026-12-18)
 
@@ -655,7 +655,7 @@
   ack-only proof (`via: "ls-bump"`). Verification failure
   never fails the bump; ack failure still rejects so the
   command's quote re-send fallback runs.
-- **ZK FCA mirror:** `bumpMessage` now puts the same bump
+- **FCA ZK mirror:** `bumpMessage` now puts the same bump
   reference fields on its MQTT payload (`via: "zk-bump"`);
   plain sends carry no bump fields. `_bump` passes the
   original sender + timestamp through. **Native "X bumped
@@ -663,7 +663,7 @@
   ZK Zihad's Messenger test can confirm it.
 - Tests: new `tests/zk-bump-v2912.test.js` (payload shape,
   dataclass, marker detection, ack/fetch-back/failure
-  paths, ZK FCA MQTT fields); `tests/zk-bump.test.js`
+  paths, FCA ZK MQTT fields); `tests/zk-bump.test.js`
   updated for the opts argument.
 
 ## v2.9.11 — Landscape preview collages (2026-12-18)
@@ -794,7 +794,7 @@
   New `api.bumpMessage` on both engines: nx sends a
   Lightspeed label-46 task carrying bump reference fields +
   reply_metadata (messageID-ack required; no public native
-  bump wire capture exists in mautrix/fca-nx), ZK FCA uses
+  bump wire capture exists in mautrix/fca-nx), FCA ZK uses
   its quote re-send path; the command falls back to
   re-sending the original content as a quote (text/media/
   sticker) when the wire bump fails. Alias `b`, 5s cooldown.
@@ -849,7 +849,7 @@
   failure. Ack routing uses `send_message_mqtt`, so success
   carries the real messageID. An ack timeout skips further
   native attempts (no duplicates) and lands the fallback.
-  ZK FCA sends the sticker through its proven HTTP
+  FCA ZK sends the sticker through its proven HTTP
   `sticker_id` path (OldMessage).
 - **Facebook music search on nx:** the adapter now runs the
   shared music core with an `httpPost` GraphQL shim (4s cap,
@@ -947,7 +947,7 @@ All ZK Bot version notes, newest first. (Consolidated from per-version files in 
 - **Fallbacks preserved:** LS failure → v2.9.5 attachment
   send → verified text effect. Log line:
   `effect=avatar_laugh wire=ls-avatar send_type=9`.
-- **ZK FCA cross-check:** its MQTT avatar payload already
+- **FCA ZK cross-check:** its MQTT avatar payload already
   carried numeric send_type/source; `attachment_fbids` are
   now string ids and `sync_group: 1` added, matching the
   LS label-46 field types.
@@ -962,7 +962,7 @@ All ZK Bot version notes, newest first. (Consolidated from per-version files in 
   transparent animated 400×400 WebP attachment composited
   on-device (sender avatar + animated decorations + text
   bubble, empty body; community-captured `send_type 9` /
-  `source 65556`). ZK FCA now composites that WebP itself in
+  `source 65556`). FCA ZK now composites that WebP itself in
   the FCA layer (`fb-chat-api/src/zkAvatarEffect.js`): canvas
   renders the bot avatar with per-style animation (love hearts,
   anger embers/cracks, laugh faces, cry drops) and the message
@@ -971,7 +971,7 @@ All ZK Bot version notes, newest first. (Consolidated from per-version files in 
   animated WebP. Long text grows the canvas (up to 400×820);
   if the bubble still truncates, the full text stays as the
   message body so nothing is lost.
-- **Routing:** ZK FCA sends avatar effects with
+- **Routing:** FCA ZK sends avatar effects with
   `send_type 9` + `source 65556` + `attachment_fbids` on MQTT
   (image attachment + empty body on HTTP). fca-nx's payload
   builder cannot set send_type 9 (fixed LS fields), so the nx
@@ -984,7 +984,7 @@ All ZK Bot version notes, newest first. (Consolidated from per-version files in 
   fallback `wireId`.
 - **Text effects corrected to the captured power-up enum:**
   celebration=3, fire=4 (our catalog had them swapped), and
-  ZK FCA payloads now carry `power_up_style` +
+  FCA ZK payloads now carry `power_up_style` +
   `metadata_dataclass.power_up.power_up_style` alongside
   `text_effect_id`. Magic/sparkles (5) has no captured
   power-up entry, so it is an unverified candidate degrading
@@ -1142,7 +1142,7 @@ All ZK Bot version notes, newest first. (Consolidated from per-version files in 
   - iTunes search aborts after 8s; command-level search cap 10s,
     send cap 25s (also enforced in the zkEngine music adapter).
   - A failed cover/preview attachment send retries caption-only
-    (ZK FCA fallback and nx adapter), and a failed sticker send
+    (FCA ZK fallback and nx adapter), and a failed sticker send
     falls back to a plain caption reply in the command.
   - Every `_music` path ends in a reply: sticker, list, no-result
     box, error box, or one last plain fallback message.
@@ -1156,7 +1156,7 @@ All ZK Bot version notes, newest first. (Consolidated from per-version files in 
   `docs/CHANGELOG.md` (newest first, content preserved).
 - Moved docs into `docs/`: AUDIT_v2.2.md, RAILWAY_DEPLOY.md, VPS_DEPLOY.md,
   upstream CHANGELOG.md (now UPSTREAM_CHANGELOG.md), DOCS.md, STEP_INSTALL.md.
-  README_ZK.md, DEPLOY.md and fb-chat-api/ZK_FCA.md links updated.
+  README_ZK.md, DEPLOY.md and fb-chat-api/FCA_ZK.md links updated.
 - Deleted files that do not serve the bot: docs/original-help.js.txt
   (superseded backup), docs/github-unzip.yml (superseded manual path),
   .github/FUNDING.yml (upstream funding links), generated *.dev.* mirrors
@@ -1178,7 +1178,7 @@ attempts a Facebook login by itself.
 
 1. **Gentle re-listen backoff** (`bot/login/zkRecovery.js`,
    `bot/login/login.js`). The stop_listen path re-listened at a
-   fixed 30s cadence forever — during the ZK FCA test, listener
+   fixed 30s cadence forever — during the FCA ZK test, listener
    generations 1-40+ each fired a fresh getSeqID + MQTT connect
    every 30s against a flagged account. Re-listens now back off
    30s → 2m → 5m → 15m (cap), reset on any healthy event, and
@@ -1220,7 +1220,7 @@ attempts a Facebook login by itself.
 
 5. **Command sweep** (ZK-original commands):
    - Removed the last visible "ZK Bot • by ZK Zihad" footer
-     text: music caption (`fb-chat-api/zk-fca/music.js`),
+     text: music caption (`fb-chat-api/fca-zk/music.js`),
      music cover card watermark (`scripts/cmds/assets/zkFca.js`),
      avatar card watermark (`scripts/cmds/avatar.js`). Config
      `author` fields are unchanged.
@@ -1249,7 +1249,7 @@ attempts a Facebook login by itself.
 
 ## Found but not fixed (with reasons)
 
-- **ZK FCA live MQTT still unverified.** v2.8.7's subprotocol
+- **FCA ZK live MQTT still unverified.** v2.8.7's subprotocol
   fix is in place but cannot be live-tested until the account
   appeal clears; the bot stays on nx meanwhile. One careful
   zk test after the appeal, per the resume plan.
@@ -1308,7 +1308,7 @@ was lost.
   engine-aware (`api.zkEngine`):
   - On **nx**, avatar effects send as plain text + effect; the
     native `AVATAR_*` effect animates (no avatar image attached).
-  - On **zk**, the ZK FCA send layer attaches the bot avatar
+  - On **zk**, the FCA ZK send layer attaches the bot avatar
     itself, so this layer no longer attaches it either.
   - On **legacy/unknown** engines the previous avatar-image
     behavior is unchanged.
@@ -1355,13 +1355,13 @@ avatar effect now animates on nx.
 
 ---
 
-# ZK Bot v2.8.7 — ZK FCA MQTT WebSocket subprotocol fix
+# ZK Bot v2.8.7 — FCA ZK MQTT WebSocket subprotocol fix
 
 **Author:** ZK Zihad
 
 ## What was wrong
 
-With the v2.8.4 login fix and the v2.8.6 MQTT connect-path fix in place, ZK FCA
+With the v2.8.4 login fix and the v2.8.6 MQTT connect-path fix in place, FCA ZK
 login and getSeqID succeeded on Render, but every MQTT attempt failed at the
 WebSocket handshake:
 
@@ -1374,7 +1374,7 @@ Facebook's edge-chat WebSocket endpoint does not negotiate a
 subprotocol `"mqtt"`, and the `ws` client aborts the handshake when the server
 selects none of the offered protocols. The MQTT 3.1.1 CONNECT was never sent.
 
-## The fix (`fb-chat-api/zk-fca/mqtt.js`)
+## The fix (`fb-chat-api/fca-zk/mqtt.js`)
 
 - The custom stream builder now constructs the WebSocket with an **empty
   protocol list** (`new WS(endpoint, [], wsOptions)`), so `ws` omits the
@@ -1395,7 +1395,7 @@ selects none of the offered protocols. The MQTT 3.1.1 CONNECT was never sent.
 
 ## Tests
 
-- `tests/zk-fca-mqtt-connect.test.js`: 8/8 pass, including a new regression
+- `tests/fca-zk-mqtt-connect.test.js`: 8/8 pass, including a new regression
   test where the local server selects **no** subprotocol (`handleProtocols:
   () => false`, the live edge-chat behavior) — the client handshakes, sends a
   3.1.1 CONNECT, handles CONNACK and a `/t_ms` publish, and reaches healthy.
@@ -1405,7 +1405,7 @@ selects none of the offered protocols. The MQTT 3.1.1 CONNECT was never sent.
 
 ## Honest limits
 
-- Live ZK FCA MQTT is **unverified** until the bot account's appeal clears and
+- Live FCA ZK MQTT is **unverified** until the bot account's appeal clears and
   one careful zk-engine test runs on the host. The bot stays suspended
   meanwhile; no login attempts are made by this change itself.
 - If edge-chat still refuses the connection after this fix, the WS diagnostics
@@ -1415,11 +1415,11 @@ selects none of the offered protocols. The MQTT 3.1.1 CONNECT was never sent.
 
 ---
 
-# ZK Bot v2.8.6 — ZK FCA MQTT connect-path fix
+# ZK Bot v2.8.6 — FCA ZK MQTT connect-path fix
 
 ## Live failure
 
-On Render Singapore with the same cookie/account, ZK FCA login +
+On Render Singapore with the same cookie/account, FCA ZK login +
 getSeqID succeeded (v2.8.4) but the MQTT WebSocket to
 edge-chat.facebook.com closed immediately every generation:
 `mqtt step=connect-params ... userAgent=custom` →
@@ -1446,7 +1446,7 @@ service/cookie (region CLN).
 5. **perMessageDeflate left on** (ws default) and no
    browser-shaped WS headers beyond Origin/Referer.
 
-## Fix (`fb-chat-api/zk-fca/mqtt.js`)
+## Fix (`fb-chat-api/fca-zk/mqtt.js`)
 
 - MQTT **3.1.1** (`protocolId: "MQTT"`, `protocolVersion: 4`)
   → WS subprotocol `mqtt`.
@@ -1473,7 +1473,7 @@ service/cookie (region CLN).
 
 ## Tests
 
-- New `tests/zk-fca-mqtt-connect.test.js` (7 tests): UA
+- New `tests/fca-zk-mqtt-connect.test.js` (7 tests): UA
   fallback, endpoint sid/cid overwrite, 3.1.1 options shape,
   and real local-ws-server integration — upgrade subprotocol /
   UA / full cookie keys, CONNECT packet fields (3.1.1,
@@ -1486,7 +1486,7 @@ service/cookie (region CLN).
 
 ## Honest limits
 
-- Live ZK FCA MQTT is **unverified** until one careful zk test
+- Live FCA ZK MQTT is **unverified** until one careful zk test
   on the host; the bot stays on the nx engine meanwhile.
 - If edge-chat still closes the connection, the new ws
   diagnostics (close code / upgrade status / subprotocol) will
@@ -1581,17 +1581,17 @@ design and asked for every command design to match it:
 
 ---
 
-# ZK Bot v2.8.4 — ZK FCA login-path fix + alias cleanup
+# ZK Bot v2.8.4 — FCA ZK login-path fix + alias cleanup
 
 By ZK Zihad.
 
 ## Why
 
-On Render Singapore with the same fresh cookie, ZK FCA's login
+On Render Singapore with the same fresh cookie, FCA ZK's login
 failed (`dtsg surface=home ... class=checkpoint dtsgFound=no
 markers=loggedIn+checkpoint title="Facebook"`) while the fca-nx
 engine logged in within seconds and received messages. Same
-account, same cookie, same region — the blocker was ZK FCA's
+account, same cookie, same region — the blocker was FCA ZK's
 login request path, not Facebook's trust in the account.
 
 ## Diagnosis (ranked)
@@ -1622,7 +1622,7 @@ login request path, not Facebook's trust in the account.
   checkpoint form/title, account locked/suspended/disabled
   notices). The bare-substring `checkpoint` flag remains for
   diagnostics only.
-- `fb-chat-api/zk-fca/login.js`:
+- `fb-chat-api/fca-zk/login.js`:
   - `classifyHomepage` — strong checkpoint evidence (incl.
     `/checkpoint/` final URL) decides checkpoint; an extracted
     fb_dtsg or strong logged-in payload decides ok; weak
@@ -1639,7 +1639,7 @@ login request path, not Facebook's trust in the account.
     hunt; it is thrown only if no surface yields a token. A real
     checkpoint still classifies checkpoint.
   - /ajax/dtsg/ uses the XHR header profile.
-- `fb-chat-api/zk-fca/http.js`: header profiles — `navigation`
+- `fb-chat-api/fca-zk/http.js`: header profiles — `navigation`
   (Accept: text/html..., Accept-Language, Upgrade-Insecure-
   Requests, sec-fetch-dest/mode/site/user navigate set, no
   Content-Type/Origin on GET) and `xhr` (Accept: */*, cors
@@ -1655,31 +1655,31 @@ login request path, not Facebook's trust in the account.
 
 ## Tests
 
-- New `tests/zk-fca-login-path.test.js` (13 tests): checkpoint
+- New `tests/fca-zk-login-path.test.js` (13 tests): checkpoint
   false-positive regression, real checkpoint still classified,
   /checkpoint/ URL wins over token presence, surface order,
   full cookie keys sent, navigation header shape, one-surface
   checkpoint not hiding next-surface tokens, http profiles.
-- Updated 3 expectations in `tests/zk-fca-dtsg.test.js` /
-  `tests/zk-fca.test.js` for the intentional behavior changes
+- Updated 3 expectations in `tests/fca-zk-dtsg.test.js` /
+  `tests/fca-zk.test.js` for the intentional behavior changes
   (weak markers → unknown, mobile UA, /me first).
 - Full suite: 292/292 pass. `node --check` clean on all changed
   files.
 
 ## Honest limits
 
-- Live ZK FCA login with the new path is **unverified** until one
+- Live FCA ZK login with the new path is **unverified** until one
   careful test on the host (the bot is live on nx; switching
   engines is itself a login attempt — do it once, deliberately).
 - If Facebook serves a genuine account checkpoint, classification
   still reports checkpoint and quiet mode still governs retries;
-  this release fixes ZK FCA misreading healthy pages, it cannot
+  this release fixes FCA ZK misreading healthy pages, it cannot
   clear a real Facebook checkpoint.
 
 
 ---
 
-# ZK Bot v2.8.3 — ZK FCA session-token refresh
+# ZK Bot v2.8.3 — FCA ZK session-token refresh
 
 By ZK Zihad. Original code throughout; the only borrowed thing is
 the general idea (also used by other FCA arrangements) that
@@ -1688,7 +1688,7 @@ session alive longer.
 
 ## Why
 
-ZK FCA sessions previously sat untouched after login: fb_dtsg and
+FCA ZK sessions previously sat untouched after login: fb_dtsg and
 cookies were only refreshed at login time or by the login-time
 `autoRefreshFbstate` write. When Facebook eventually expires an
 idle session, the bot has to re-login — and login churn from a
@@ -1698,7 +1698,7 @@ warm so re-logins are needed far less often.
 
 ## What changed
 
-- New `fb-chat-api/zk-fca/tokenRefresh.js` (original ZK code):
+- New `fb-chat-api/fca-zk/tokenRefresh.js` (original ZK code):
   - Timer (default every 30 minutes) re-fetches fb_dtsg through
     the existing multi-surface extraction path
     (`login.refreshFbDtsg`), which also refreshes lsd/spin/MQTT
@@ -1714,11 +1714,11 @@ warm so re-logins are needed far less often.
   - Single-flight (one refresh at a time), ±20% jitter, timers
     `unref`ed and always cleared on stop — no leaked timers.
   - Failures are classified (network/auth/checkpoint) and logged
-    sanitized (`[ZK FCA] token-refresh ...`, no values).
+    sanitized (`[FCA ZK] token-refresh ...`, no values).
     Auth/checkpoint failures stop the timer and hand over to the
     existing recovery path; network failures simply wait for the
     next cycle. The refresher never retries a dead session.
-- `fb-chat-api/zk-fca/index.js` wires the lifecycle: refresh
+- `fb-chat-api/fca-zk/index.js` wires the lifecycle: refresh
   starts on the MQTT `ready` signal, stops on `stop_listen`,
   `account_inactive`, `stopListening`/`stopListeningAsync`/
   `stopListenMqtt` and `logout`. On a session-dead refresh
@@ -1757,11 +1757,11 @@ lifecycle wiring.
 
 ---
 
-# ZK Bot v2.8.1 — ZK FCA request-layer wire fix
+# ZK Bot v2.8.1 — FCA ZK request-layer wire fix
 
 ## Root cause
 
-ZK FCA's GETs to `https://www.facebook.com/` (and `/messages/`, `/me`,
+FCA ZK's GETs to `https://www.facebook.com/` (and `/messages/`, `/me`,
 `m.facebook.com`) returned HTTP 400 "Error" with the same appstate
 fca-nx logged in with minutes earlier. The session was fine; the
 requests were malformed.
@@ -1785,24 +1785,24 @@ Local echo-server comparison against the proven legacy transport
 
 ## Fixes
 
-- `fb-chat-api/zk-fca/http.js` — new Node http/https transport
+- `fb-chat-api/fca-zk/http.js` — new Node http/https transport
   (original code) reproducing the legacy wire shape: legacy header
   set on every request, `Accept-Encoding: gzip, deflate` with zlib
   decompression, manual redirect loop with per-hop Set-Cookie
   capture, multipart serialisation with boundary, socket timeouts.
   `deps.fetchImpl` remains an explicit test seam only; live traffic
   never uses undici fetch.
-- `fb-chat-api/zk-fca/session.js` — `headerFor` ordering now matches
+- `fb-chat-api/fca-zk/session.js` — `headerFor` ordering now matches
   tough-cookie (longest path first, then insertion/creation order),
   so the Cookie header byte-equals the legacy jar's for the same
   appstate.
 - HTTP 400 forensics: on a 400 the client logs
-  `[ZK FCA] http 400 host=… path=… method=… cookieKeys=… headerNames=…`
+  `[FCA ZK] http 400 host=… path=… method=… cookieKeys=… headerNames=…`
   — key/header **names only**, never values.
 
 ## Tests
 
-- New `tests/zk-fca-http-wire.test.js` (7 tests): Cookie header
+- New `tests/fca-zk-http-wire.test.js` (7 tests): Cookie header
   byte-equality vs the legacy jar, www/m domain matching, wire
   header shape (no `sec-fetch-mode`, legacy set present, `xs`
   verbatim), gzip + redirect cookie capture, 400 diagnostics
@@ -1811,7 +1811,7 @@ Local echo-server comparison against the proven legacy transport
 
 ## Unverified (needs the live deploy)
 
-That Facebook now accepts ZK FCA's homepage GET (expect
+That Facebook now accepts FCA ZK's homepage GET (expect
 `dtsg surface=home status=200 … dtsgFound=yes`, then
 `getSeqID step=batch ok=yes` → MQTT healthy). If a 400 persists,
 the new diagnostic line shows exactly which cookie keys and header
@@ -1824,7 +1824,7 @@ names went out.
 
 ## What changed
 
-### Effects: 5 → 14 (ZK FCA + adapter + commands)
+### Effects: 5 → 14 (FCA ZK + adapter + commands)
 
 The effect catalog now lives in one place
 (`fb-chat-api/src/zkTextEffects.js`, `EFFECT_CATALOG`) and is
@@ -1851,12 +1851,12 @@ Honesty notes:
 
 - Ids 1–5 are the long-standing numeric `text_effect` ids.
   Seasonal candidate ids (6–10) are **best-effort and
-  unverified**: ZK FCA tries the candidate first and, on a
+  unverified**: FCA ZK tries the candidate first and, on a
   non-session failure, retries once with the verified
   fallback id; the adapter's plain-send fallback still sits
   behind that, so a wrong candidate can never lose a message.
 - Avatar effects are not plain text effects in Messenger —
-  the client animates the sender avatar. ZK FCA emulates
+  the client animates the sender avatar. FCA ZK emulates
   them by attaching the bot avatar image and applying the
   closest verified text effect. On fca-nx the native
   `AVATAR_*` names pass through; seasonal names degrade to
@@ -1886,9 +1886,9 @@ Honesty notes:
   (5-minute list TTL). Reaction feedback + zkBox errors.
   `_sing` is unchanged.
 
-### Music engine surface (ZK FCA)
+### Music engine surface (FCA ZK)
 
-`fb-chat-api/zk-fca/music.js` adds `api.searchMusic` and
+`fb-chat-api/fca-zk/music.js` adds `api.searchMusic` and
 `api.sendMusicSticker` (also exposed through the zkEngine
 adapter on nx/legacy with the same fallback behavior):
 
@@ -1935,7 +1935,7 @@ the music list → reply-to-choose flow.
 
 ---
 
-# ZK Bot v2.7.3 — ZK FCA fb_dtsg round 2
+# ZK Bot v2.7.3 — FCA ZK fb_dtsg round 2
 
 ## Live failure this fixes
 
@@ -1961,7 +1961,7 @@ Root causes:
 
 ## Fixes
 
-### fb_dtsg extraction (`fb-chat-api/zk-fca/login.js`)
+### fb_dtsg extraction (`fb-chat-api/fca-zk/login.js`)
 
 - Named patterns (`extractFbDtsgWithPattern`): anchored
   `["DTSGInitData",[],{"token":...}]` /
@@ -2007,7 +2007,7 @@ Root causes:
 
 ## Tests
 
-- New `tests/zk-fca-dtsg.test.js`: **13/13 pass** — pattern
+- New `tests/fca-zk-dtsg.test.js`: **13/13 pass** — pattern
   names, no-shallow-ok classification, login auth/unknown
   failure modes, /me and /ajax/dtsg/ success paths, desktop-UA
   assertion, jazoest sum, common-form completeness, `for(;;);`
@@ -2031,23 +2031,23 @@ instead of a bare `class=network`.
 
 ---
 
-# ZK Bot v2.7.2 — ZK FCA MQTT Listener Fix
+# ZK Bot v2.7.2 — FCA ZK MQTT Listener Fix
 
 **Date:** 2026-12-18
 **Author:** ZK Zihad
 
 ## What was broken
 
-With `ZK_FCA_ENGINE=zk` on Render the ZK FCA login succeeded, but
+With `ZK_FCA_ENGINE=zk` on Render the FCA ZK login succeeded, but
 the session probe was inconclusive and every listen generation
 stopped ~1 s later as `class=network` — no healthy listener, no
 messages. The same cookie/session worked on fca-nx, so the
-session itself was valid; ZK FCA's messaging probe and MQTT
+session itself was valid; FCA ZK's messaging probe and MQTT
 connect parameters were at fault.
 
 ## Root causes found
 
-1. **getSeqID used the wrong GraphQL surface.** ZK FCA POSTed
+1. **getSeqID used the wrong GraphQL surface.** FCA ZK POSTed
    `doc_id` + `variables` (Relay style) to `/api/graphql/`. The
    Lightspeed seq doc `3336396659757871` is served by
    `/api/graphqlbatch/` with a `queries` batch param
@@ -2078,7 +2078,7 @@ connect parameters were at fault.
   unknown/network batch failures (auth/checkpoint/rate-limit
   verdicts are authoritative). Empty `lsd=` is no longer sent.
 - **Diagnostics:** every probe/connect step logs a sanitized
-  `[ZK FCA]` line — step, HTTP status, FB error code, class,
+  `[FCA ZK]` line — step, HTTP status, FB error code, class,
   `dtsgFound`, response-shape flags, connack return code,
   endpoint host/path/region (sid/cid presence only). Errors
   carry `zkDiag` forensics; no cookie/token values are logged.
@@ -2100,7 +2100,7 @@ connect parameters were at fault.
 
 ## Tests
 
-- New `tests/zk-fca-mqtt-fix.test.js` (13 tests): batch form
+- New `tests/fca-zk-mqtt-fix.test.js` (13 tests): batch form
   fields, concatenated-batch parsing, 1357004→auth /
   1357001→checkpoint with no fallback, unknown→graphql fallback,
   SEQ_NOT_FOUND diagnostics, username/endpoint/sync-payload
@@ -2263,12 +2263,12 @@ Ei design shudhu ZK custom command gulor jonno. Upstream NTKhang command gulor d
 
 ---
 
-# ZK Bot v2.5.0 — ZK FCA (nijer original engine)
+# ZK Bot v2.5.0 — FCA ZK (nijer original engine)
 
 ## Ki hoiche
 
-ZK Bot ekhon **nijer FCA engine** peye geche: **ZK FCA**, ZK Zihad er
-original implementation (`fb-chat-api/zk-fca/`). Eta fca-nx ba legacy
+ZK Bot ekhon **nijer FCA engine** peye geche: **FCA ZK**, ZK Zihad er
+original implementation (`fb-chat-api/fca-zk/`). Eta fca-nx ba legacy
 fb-chat-api theke copy kora na — protocol fact (appstate login,
 `fb_dtsg` extraction, GraphQL getSeqID, MQTT sync) theke scratch
 theke lekha.
@@ -2278,7 +2278,7 @@ Engine selection `ZK_FCA_ENGINE` diye:
 | Value | Engine |
 |---|---|
 | `nx` (**default**) | fca-nx 7.7.0 (live-proven) |
-| `zk` | ZK FCA — original engine (opt-in) |
+| `zk` | FCA ZK — original engine (opt-in) |
 | `legacy` | bundled ZK fb-chat-api |
 
 **Default ekhono nx.** ZK engine mock test e pass koreche, kintu real
@@ -2289,7 +2289,7 @@ Auth/checkpoint login fail hole onno engine e fall-through hobe na —
 extra login attempt checkpoint aro kharap kore; recovery
 `zkRecovery` handle kore (v2.4.0 gentle policy).
 
-## ZK FCA te ki ki ache
+## FCA ZK te ki ki ache
 
 - **Login/session:** appstate cookie jar (domain/path/secure/expiry),
   homepage + messages page theke multi-pattern `fb_dtsg` extraction
@@ -2338,7 +2338,7 @@ mentions/reply), `listenMqtt`, `sendTypingIndicator`,
 
 - Bot use kore na emon legacy method (`getFriendsList`, `getUserID`,
   `getThreadHistory`, `searchForThread`, poll, block/unfriend ityadi)
-  ZK FCA v1 e explicit classified stub — crash na kore clear error
+  FCA ZK v1 e explicit classified stub — crash na kore clear error
   dey. Dorkar hole pore implement hobe.
 - `markAsDelivered`, `changeAvatar`, `changeAdminStatus`,
   `createNewGroup` best-effort endpoint use kore; live verify baki.
@@ -2352,7 +2352,7 @@ mentions/reply), `listenMqtt`, `sendTypingIndicator`,
 
 ## Tests
 
-- Notun `tests/zk-fca.test.js`: 19 test — session/cookie jar, login
+- Notun `tests/fca-zk.test.js`: 19 test — session/cookie jar, login
   (success/checkpoint/auth/messages-fallback), getSeqID (success/
   1357004/dtsg-retry), MQTT delta parsing, adapter probe handover,
   stop serialization, MQTT ack + magic=5, HTTP fallback form fields,
@@ -2373,13 +2373,13 @@ test. Pass korle default zk hobe; fail hole env `nx` te ferot
 
 ## Changed paths
 
-- New: `fb-chat-api/zk-fca/{index,session,http,login,graphql,info,events,mqtt,send,actions}.js`,
-  `tests/zk-fca.test.js`, `CHANGELOG_v2.5.0.md`
+- New: `fb-chat-api/fca-zk/{index,session,http,login,graphql,info,events,mqtt,send,actions}.js`,
+  `tests/fca-zk.test.js`, `CHANGELOG_v2.5.0.md`
 - Modified: `fb-chat-api/zkEngine.js` (zk engine + fallback chain +
   numeric effects), `package.json`/`package-lock.json` (2.5.0),
   `fb-chat-api/package.json` (2.5.0), `.env.example`, `render.yaml`
   (comment; value `nx` unchanged), `README_ZK.md`,
-  `fb-chat-api/ZK_FCA.md`
+  `fb-chat-api/FCA_ZK.md`
 - `config.json` / `account.txt` untouched.
 
 

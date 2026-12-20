@@ -629,10 +629,10 @@ function login(loginData, options, callback) {
 	return returnPromise;
 }
 
-// ZK Bot v2.3.5: engine selection. Default is the fca-nx adapter
-// (fb-chat-api/zkEngine.js); ZK_FCA_ENGINE=legacy restores this
-// bundled engine. The legacy login stays exported for the adapter's
-// fallback path and for tests.
+// ZK Bot v2.9.87: engine selection. Default is FCA ZK via
+// the adapter (fb-chat-api/zkEngine.js); ZK_FCA_ENGINE=legacy
+// restores this bundled engine. The legacy login stays
+// exported for the adapter's fallback path and for tests.
 const { createEngineLogin } = require("./zkEngine");
 const engineLogin = createEngineLogin(login);
 module.exports = engineLogin;

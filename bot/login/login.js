@@ -1599,7 +1599,7 @@ async function startBot(loginWithEmail) {
 						// recovery; single pending timer. v2.8.9: the
 						// delay backs off gently (30s -> 2m -> 5m ->
 						// 15m cap, reset on healthy) instead of a fixed
-						// 30s churn — live ZK FCA test generations
+						// 30s churn — live FCA ZK test generations
 						// 1-40+ each fired a fresh getSeqID + MQTT
 						// connect every 30s against a flagged account.
 						// After MAX_RELISTEN_ATTEMPTS consecutive stops

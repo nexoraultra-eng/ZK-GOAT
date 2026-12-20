@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK v2.9.37 — ZK FCA native completeness.
+ * ZK v2.9.37 — FCA ZK native completeness.
  *
  * Pins the Lightspeed transport and every native surface it
  * unlocks on the zk engine:
@@ -17,19 +17,19 @@
  *   - end-to-end zk login: music native sticker via LS with
  *     history verification, adapter threadID routing
  *
- * Run: node --test tests/zk-fca-native-v2937.test.js
+ * Run: node --test tests/fca-zk-native-v2937.test.js
  */
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("events");
 
-const zk = require("../fb-chat-api/zk-fca");
-const { createSession } = require("../fb-chat-api/zk-fca/session");
-const { createMqttListener, extractLsAck, SUBSCRIBE_TOPICS } = require("../fb-chat-api/zk-fca/mqtt");
-const { createSender } = require("../fb-chat-api/zk-fca/send");
-const { createActions } = require("../fb-chat-api/zk-fca/actions");
-const { formatThreadHistory, THREAD_HISTORY_DOC_ID } = require("../fb-chat-api/zk-fca/info");
+const zk = require("../fb-chat-api/fca-zk");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
+const { createMqttListener, extractLsAck, SUBSCRIBE_TOPICS } = require("../fb-chat-api/fca-zk/mqtt");
+const { createSender } = require("../fb-chat-api/fca-zk/send");
+const { createActions } = require("../fb-chat-api/fca-zk/actions");
+const { formatThreadHistory, THREAD_HISTORY_DOC_ID } = require("../fb-chat-api/fca-zk/info");
 const zkEngine = require("../fb-chat-api/zkEngine");
 
 const APP_STATE = [

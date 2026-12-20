@@ -185,7 +185,7 @@ Media download test (end-to-end, mock message consuming attachment streams): **v
 ## FCA hardening (Workstream D)
 
 Scope: `fb-chat-api/**` (send/listen/typing paths), `scripts/cmds/assets/zkFca.js`,
-`scripts/events/zkSession.js`, `fb-chat-api/ZK_FCA.md`. No changes to
+`scripts/events/zkSession.js`, `fb-chat-api/FCA_ZK.md`. No changes to
 `zkEnv.js`, `Goat.js`, `utils.js`, `bot/login/login.js`, Dockerfile,
 `package.json`, or deploy docs. LICENSE/Copyright.txt and NTKhang credit
 preserved. Public `api.*` surface unchanged (same names, signatures,

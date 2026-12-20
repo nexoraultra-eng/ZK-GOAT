@@ -9,7 +9,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const musicEngine = require("../fb-chat-api/zk-fca/music");
+const musicEngine = require("../fb-chat-api/fca-zk/music");
 const zkEngine = require("../fb-chat-api/zkEngine");
 const musicCmd = require("../scripts/cmds/music.js");
 
@@ -330,7 +330,7 @@ function fakeFetchOk(bodyText, contentType) {
   });
 }
 
-test("nx adapter: FB music search via httpPost shim yields facebook tracks", async () => {
+test("FCA ZK adapter: FB music search via httpPost shim yields facebook tracks", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   api.httpPost = async (url, form) => {
@@ -350,13 +350,13 @@ test("nx adapter: FB music search via httpPost shim yields facebook tracks", asy
       }
     });
   };
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("x", "image/jpeg") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("x", "image/jpeg") }, "zk");
   const result = await api.searchMusic("asset", { limit: 3 });
   assert.equal(result.source, "facebook");
   assert.equal(result.tracks[0].fbMusicId, "555001");
 });
 
-test("nx adapter: sendMusicSticker uses lsTask native sticker task", async () => {
+test("FCA ZK adapter: sendMusicSticker uses lsTask native sticker task", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   const lsCalls = [];
@@ -364,7 +364,7 @@ test("nx adapter: sendMusicSticker uses lsTask native sticker task", async () =>
     lsCalls.push(opts);
     return { type: "send_message_mqtt", threadID: "t1", messageID: "mid.99" };
   };
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("x", "image/jpeg") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("x", "image/jpeg") }, "zk");
   const result = await api.sendMusicSticker(FB_TRACK, "t1", { replyToMessage: "e1" });
   assert.equal(result.via, "music-sticker-ls");
   assert.equal(result.messageID, "mid.99");
@@ -372,21 +372,20 @@ test("nx adapter: sendMusicSticker uses lsTask native sticker task", async () =>
   assert.equal(captured.length, 0, "no fallback send after native success");
 });
 
-test("nx adapter: lsTask failure falls back to one audio stream with one-line caption", async () => {
+test("FCA ZK adapter: lsTask failure falls back to one audio URL with one-line caption", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   api.lsTask = async () => {
     throw { error: "Lightspeed task ack timed out." };
   };
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "nx");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "zk");
   const result = await api.sendMusicSticker(FB_TRACK, "t1", { replyToMessage: "e1" });
   assert.equal(result.via, "fallback");
-  // v2.9.41: audio-only fallback — a single preview
-  // stream, no cover send.
+  // v2.9.41: audio-only fallback — a single preview, no
+  // cover send. v2.9.87: the preview URL passes through to
+  // FCA ZK's sender (no adapter temp stream).
   assert.equal(captured.length, 1);
-  const att = captured[0].attachment;
-  assert.ok(att && typeof att.pipe === "function", "fallback attachment is a single stream");
-  await drainStream(att);
+  assert.equal(captured[0].attachment, FB_TRACK.previewUrl);
   assert.equal(String(captured[0].body), "🎵 Tumi Robe Nirobe - Rabindra Sangeet");
 });
 

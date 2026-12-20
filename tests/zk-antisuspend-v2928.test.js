@@ -298,23 +298,23 @@ test("pacer: disabled pacing never delays", async () => {
 
 // ---------- one consistent fingerprint ----------
 
-test("one canonical desktop UA across fingerprint, ZK FCA, engine and config", () => {
+test("one canonical desktop UA across fingerprint, FCA ZK, engine and config", () => {
 	const zkFingerprint = require(path.join(FORK, "bot/login/zkFingerprint.js"));
-	const zkFcaSession = require(path.join(FORK, "fb-chat-api/zk-fca/session.js"));
-	const zkFcaLogin = require(path.join(FORK, "fb-chat-api/zk-fca/login.js"));
+	const zkFcaSession = require(path.join(FORK, "fb-chat-api/fca-zk/session.js"));
+	const zkFcaLogin = require(path.join(FORK, "fb-chat-api/fca-zk/login.js"));
 	const zkEngine = require(path.join(FORK, "fb-chat-api/zkEngine.js"));
 	const config = JSON.parse(fs.readFileSync(path.join(FORK, "config.json"), "utf8"));
 
 	const ua = zkFingerprint.ZK_USER_AGENT;
 	assert.match(ua, /Windows NT 10\.0.*Chrome\/131\.0\.0\.0/, "desktop Chrome UA");
-	assert.equal(zkFcaSession.DEFAULT_USER_AGENT, ua, "ZK FCA session default matches");
-	assert.equal(zkFcaLogin.DESKTOP_UA, ua, "ZK FCA login desktop UA matches");
+	assert.equal(zkFcaSession.DEFAULT_USER_AGENT, ua, "FCA ZK session default matches");
+	assert.equal(zkFcaLogin.DESKTOP_UA, ua, "FCA ZK login desktop UA matches");
 	assert.equal(zkEngine.ZK_CANONICAL_UA, ua, "engine canonical UA matches");
 	assert.equal(config.facebookAccount.userAgent, ua, "config UA matches (no Android string)");
 
-	assert.equal(zkEngine.mapNxOptions({ userAgent: "Android/evil" }).userAgent, ua, "nx options force canonical UA");
+	// v2.9.87: mapNxOptions removed with the nx engine.
 	assert.equal(zkEngine.mapZkOptions({ userAgent: "Android/evil" }).userAgent, ua, "zk options force canonical UA");
-	assert.equal(zkEngine.mapNxOptions({}).userAgent, ua, "nx options default to canonical UA");
+	assert.equal(zkEngine.mapZkOptions({}).userAgent, ua, "zk options default to canonical UA");
 
 	const headers = zkFingerprint.zkFingerprintHeaders();
 	assert.equal(headers["User-Agent"], ua);

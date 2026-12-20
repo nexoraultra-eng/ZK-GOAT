@@ -1,10 +1,12 @@
 "use strict";
 
 /**
- * ZK Bot v2.3.5 — fca-nx engine adapter mock tests.
+ * ZK Bot — FCA ZK engine adapter mock tests.
  *
- * No real Facebook connection and no real fca-nx load: a fake
- * fca-nx login/api is injected through createEngineLogin deps.
+ * v2.9.87 spec change: the nx engine was removed; FCA ZK is
+ * the only adapted engine. No real Facebook connection and
+ * no real FCA ZK load: a fake FCA ZK login/api is injected
+ * through createEngineLogin deps (loadZkLogin).
  * Covers: engine selection + legacy fallback, login success/failure
  * classification, appstate normalisation, listen event mapping
  * (ready/account_inactive/stop_listen/watchdog), session
@@ -36,7 +38,7 @@ function fakeLog() {
 	};
 }
 
-function makeFakeNxApi(overrides = {}) {
+function makeFakeApi(overrides = {}) {
 	const api = {
 		_sent: [],
 		_listenCallback: null,
@@ -72,22 +74,22 @@ function makeFakeNxApi(overrides = {}) {
 	return api;
 }
 
-function makeEngine({ nxApi, nxError, env = {}, legacyImpl, ...deps } = {}) {
+function makeEngine({ fakeApi, zkError, env = {}, legacyImpl, ...deps } = {}) {
 	const log = fakeLog();
-	const calls = { legacy: 0, nx: 0, nxCredentials: null, nxOptions: null };
+	const calls = { legacy: 0, zk: 0, zkCredentials: null, zkOptions: null };
 	const legacyLogin = legacyImpl || ((creds, opts, cb) => {
 		calls.legacy++;
 		cb(null, { legacy: true });
 	});
-	const loadNxLogin = () => (creds, opts, cb) => {
-		calls.nx++;
-		calls.nxCredentials = creds;
-		calls.nxOptions = opts;
-		if (nxError) return cb(nxError);
-		cb(null, nxApi);
+	const loadZkLogin = () => (creds, opts, cb) => {
+		calls.zk++;
+		calls.zkCredentials = creds;
+		calls.zkOptions = opts;
+		if (zkError) return cb(zkError);
+		cb(null, fakeApi);
 	};
 	const engineLogin = zkEngine.createEngineLogin(legacyLogin, {
-		loadNxLogin,
+		loadZkLogin,
 		env,
 		log,
 		verifyTimeoutMs: deps.verifyTimeoutMs || 500,
@@ -104,13 +106,32 @@ const APPSTATE = [
 
 /* ---------------- engine selection ---------------- */
 
-test("engine selection: default nx, legacy aliases, invalid → legacy", () => {
-	assert.equal(zkEngine.normalizeEngineName(undefined), "nx");
-	assert.equal(zkEngine.normalizeEngineName(""), "nx");
-	assert.equal(zkEngine.normalizeEngineName("nx"), "nx");
-	assert.equal(zkEngine.normalizeEngineName("fca-nx"), "nx");
+test("engine selection: default zk, nx removed → zk, legacy aliases", () => {
+	// v2.9.87 spec change: nx removed; default, nx-flavoured
+	// and unknown values all resolve to zk.
+	assert.equal(zkEngine.normalizeEngineName(undefined), "zk");
+	assert.equal(zkEngine.normalizeEngineName(""), "zk");
+	assert.equal(zkEngine.normalizeEngineName("zk"), "zk");
+	assert.equal(zkEngine.normalizeEngineName("nx"), "zk");
+	assert.equal(zkEngine.normalizeEngineName("fca-nx"), "zk");
+	assert.equal(zkEngine.normalizeEngineName("bogus"), "zk");
 	assert.equal(zkEngine.normalizeEngineName("legacy"), "legacy");
-	assert.equal(zkEngine.normalizeEngineName("bogus"), "legacy");
+	assert.equal(zkEngine.isRemovedEngineName("nx"), true);
+	assert.equal(zkEngine.isRemovedEngineName("zk"), false);
+	assert.equal(zkEngine.isRemovedEngineName(""), false);
+	assert.equal(zkEngine.isRemovedEngineName("legacy"), false);
+});
+
+test("ZK_FCA_ENGINE=nx logs removal and logs in via FCA ZK", async () => {
+	const fakeApi = makeFakeApi();
+	const { engineLogin, calls, log } = makeEngine({ fakeApi, env: { ZK_FCA_ENGINE: "nx" } });
+	const api = await new Promise((resolve, reject) => {
+		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
+	});
+	assert.equal(calls.zk, 1);
+	assert.equal(api.zkEngine, "zk");
+	assert.ok(log.lines.some((l) => l.includes("[FCA ZK] nx engine removed — using zk")), "removal log line");
+	assert.ok(log.lines.some((l) => l.includes("FCA engine: FCA ZK")), "engine display name is FCA ZK");
 });
 
 test("legacy engine delegates untouched", async () => {
@@ -120,15 +141,15 @@ test("legacy engine delegates untouched", async () => {
 	});
 	assert.equal(api.legacy, true);
 	assert.equal(calls.legacy, 1);
-	assert.equal(calls.nx, 0);
+	assert.equal(calls.zk, 0);
 });
 
-test("fca-nx load failure falls back to legacy with sanitised log", async () => {
+test("FCA ZK load failure falls back to legacy with sanitised log", async () => {
 	const log = fakeLog();
 	let legacyCalls = 0;
 	const engineLogin = zkEngine.createEngineLogin(
 		(creds, opts, cb) => { legacyCalls++; cb(null, { legacy: true }); },
-		{ loadNxLogin: () => { throw new Error("Cannot find module 'fca-nx'"); }, env: {}, log }
+		{ loadZkLogin: () => { throw new Error("Cannot find module './fca-zk'"); }, env: {}, log }
 	);
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
@@ -141,30 +162,30 @@ test("fca-nx load failure falls back to legacy with sanitised log", async () => 
 
 /* ---------------- login ---------------- */
 
-test("nx login success: appstate normalised, options mapped, api adapted", async () => {
-	const nxApi = makeFakeNxApi();
+test("FCA ZK login success: appstate normalised, options mapped, api adapted", async () => {
+	const fakeApi = makeFakeApi();
 	const { engineLogin, calls, log } = makeEngine({
-		nxApi,
+		fakeApi,
 		env: {},
 	});
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, { listenEvents: true, autoReconnect: true, logLevel: "error", userAgent: "UA/1" }, (err, a) => (err ? reject(err) : resolve(a)));
 	});
-	assert.equal(calls.nx, 1);
-	assert.deepEqual(calls.nxCredentials.appState.map((c) => c.key), ["c_user", "xs"]);
-	assert.equal(calls.nxOptions.listenEvents, true);
-	assert.equal(calls.nxOptions.autoReconnect, false, "zkRecovery owns reconnect");
-	assert.equal(calls.nxOptions.emitReady, true);
-	assert.equal(calls.nxOptions.userAgent, require(path.join(FORK, "bot/login/zkFingerprint.js")).ZK_USER_AGENT, "v2.9.28: canonical desktop UA forced, config UA replaced");
-	assert.ok(!("logLevel" in calls.nxOptions), "fca-nx rejects unknown options");
-	assert.equal(api.zkEngine, "nx");
+	assert.equal(calls.zk, 1);
+	assert.deepEqual(calls.zkCredentials.appState.map((c) => c.key), ["c_user", "xs"]);
+	assert.equal(calls.zkOptions.listenEvents, true);
+	assert.equal(calls.zkOptions.autoReconnect, false, "zkRecovery owns reconnect");
+	assert.equal(calls.zkOptions.emitReady, true);
+	assert.equal(calls.zkOptions.userAgent, require(path.join(FORK, "bot/login/zkFingerprint.js")).ZK_USER_AGENT, "v2.9.28: canonical desktop UA forced, config UA replaced");
+	assert.equal(calls.zkOptions.logLevel, "error", "FCA ZK options pass logLevel through");
+	assert.equal(api.zkEngine, "zk");
 	assert.equal(api.getCurrentUserID(), "100000000000001");
 	assert.equal(typeof api.httpPostFormData, "function", "legacy alias present");
 	assert.equal(typeof api.zkVerifyMessagingSession, "function");
 	assert.ok(!log.lines.join(" ").includes("fake-xs"));
 });
 
-test("nx login failure classification: checkpoint / auth / network", async () => {
+test("FCA ZK login failure classification: checkpoint / auth / network", async () => {
 	const cases = [
 		{ err: Object.assign(new Error("Facebook requires manual account review"), { error: "verification_required" }), cls: "checkpoint", dead: true },
 		{ err: new Error("Not logged in"), cls: "auth", dead: true },
@@ -172,7 +193,7 @@ test("nx login failure classification: checkpoint / auth / network", async () =>
 		{ err: Object.assign(new Error("A login attempt for this account is already in progress."), { error: "login_in_progress" }), cls: "network", dead: false }
 	];
 	for (const { err, cls, dead } of cases) {
-		const { engineLogin } = makeEngine({ nxError: err, env: {} });
+		const { engineLogin } = makeEngine({ zkError: err, env: {} });
 		const failure = await new Promise((resolve) => {
 			engineLogin({ appState: APPSTATE }, {}, (e) => resolve(e));
 		});
@@ -183,8 +204,8 @@ test("nx login failure classification: checkpoint / auth / network", async () =>
 });
 
 test("getAppState normalised to legacy shape with dedupe", async () => {
-	const nxApi = makeFakeNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeFakeApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -197,16 +218,16 @@ test("getAppState normalised to legacy shape with dedupe", async () => {
 /* ---------------- listen mapping + verification ---------------- */
 
 test("listen mapping: ready → healthy, message passes through", async () => {
-	const nxApi = makeFakeNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeFakeApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
 	const events = [];
 	api.listenMqtt((err, event) => events.push({ err, event }));
 	await tick(5);
-	nxApi._listenCallback({ type: "ready", error: null });
-	nxApi._listenCallback(null, { type: "message", threadID: "123", senderID: "456", body: "_ping", messageID: "m1" });
+	fakeApi._listenCallback({ type: "ready", error: null });
+	fakeApi._listenCallback(null, { type: "message", threadID: "123", senderID: "456", body: "_ping", messageID: "m1" });
 	assert.equal(events[0].err, null);
 	assert.equal(events[0].event.type, "zk_listen_healthy");
 	assert.equal(events[1].event.body, "_ping");
@@ -216,8 +237,8 @@ test("listen mapping: ready → healthy, message passes through", async () => {
 });
 
 test("account_inactive maps to session-dead and drives zkRecovery", async () => {
-	const nxApi = makeFakeNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeFakeApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -233,8 +254,8 @@ test("account_inactive maps to session-dead and drives zkRecovery", async () => 
 		if (err && err.zkSessionDead) recovery.reportSessionDead(err.zkErrorClass);
 	});
 	await tick(5);
-	nxApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 1 }, null);
-	nxApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 2 }, null);
+	fakeApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 1 }, null);
+	fakeApi._listenCallback({ type: "account_inactive", reason: "verification_required", error: "manual review", timestamp: 2 }, null);
 	assert.equal(received.length, 1, "session-dead delivered once per episode");
 	assert.equal(received[0].err.zkSessionDead, true);
 	assert.equal(received[0].err.zkErrorClass, "checkpoint");
@@ -244,8 +265,8 @@ test("account_inactive maps to session-dead and drives zkRecovery", async () => 
 });
 
 test("stop_listen passes through; watchdog fires when never healthy", async () => {
-	const nxApi = makeFakeNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {}, listenWatchdogMs: 40 });
+	const fakeApi = makeFakeApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {}, listenWatchdogMs: 40 });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -260,37 +281,37 @@ test("stop_listen passes through; watchdog fires when never healthy", async () =
 test("zkVerifyMessagingSession resolves on healthy, rejects auth, times out network", async () => {
 	// healthy
 	{
-		const nxApi = makeFakeNxApi();
-		const { engineLogin } = makeEngine({ nxApi, env: {} });
+		const fakeApi = makeFakeApi();
+		const { engineLogin } = makeEngine({ fakeApi, env: {} });
 		const api = await new Promise((resolve, reject) => {
 			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 		});
 		const verifyPromise = api.zkVerifyMessagingSession();
 		await tick(5);
-		nxApi._listenCallback({ type: "ready", error: null });
+		fakeApi._listenCallback({ type: "ready", error: null });
 		const result = await verifyPromise;
 		assert.equal(result.verifiedVia, "mqtt");
-		assert.equal(nxApi._stopped, false, "v2.3.6: probe listener kept alive for handover, not stopped");
+		assert.equal(fakeApi._stopped, false, "v2.3.6: probe listener kept alive for handover, not stopped");
 		assert.equal(api.zkGetEngineState().probeHeld, true);
 		await api.stopListeningAsync();
-		assert.equal(nxApi._stopped, true, "explicit stop still ends the raw listener");
+		assert.equal(fakeApi._stopped, true, "explicit stop still ends the raw listener");
 	}
 	// auth refusal gates startup
 	{
-		const nxApi = makeFakeNxApi();
-		const { engineLogin } = makeEngine({ nxApi, env: {} });
+		const fakeApi = makeFakeApi();
+		const { engineLogin } = makeEngine({ fakeApi, env: {} });
 		const api = await new Promise((resolve, reject) => {
 			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 		});
 		const verifyPromise = api.zkVerifyMessagingSession();
 		await tick(5);
-		nxApi._listenCallback({ type: "account_inactive", reason: "not_logged_in", error: "Not logged in" }, null);
+		fakeApi._listenCallback({ type: "account_inactive", reason: "not_logged_in", error: "Not logged in" }, null);
 		await assert.rejects(verifyPromise, (err) => err.zkErrorClass === "auth" && err.zkSessionDead === true);
 	}
 	// timeout is inconclusive network, not session-dead
 	{
-		const nxApi = makeFakeNxApi();
-		const { engineLogin } = makeEngine({ nxApi, env: {}, verifyTimeoutMs: 40 });
+		const fakeApi = makeFakeApi();
+		const { engineLogin } = makeEngine({ fakeApi, env: {}, verifyTimeoutMs: 40 });
 		const api = await new Promise((resolve, reject) => {
 			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 		});
@@ -301,25 +322,25 @@ test("zkVerifyMessagingSession resolves on healthy, rejects auth, times out netw
 	}
 	// v2.8.9: a network-class probe error with a CONNECTED MQTT
 	// socket verifies instead of rejecting — the probe must
-	// never kill a healthy nx session.
+	// never kill a healthy FCA ZK session.
 	{
-		const nxApi = makeFakeNxApi({ isMqttConnected: () => true });
-		const { engineLogin } = makeEngine({ nxApi, env: {} });
+		const fakeApi = makeFakeApi({ isMqttConnected: () => true });
+		const { engineLogin } = makeEngine({ fakeApi, env: {} });
 		const api = await new Promise((resolve, reject) => {
 			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 		});
 		const verifyPromise = api.zkVerifyMessagingSession();
 		await tick(5);
-		nxApi._listenCallback({ error: "Connection refused: Server unavailable", zkErrorClass: "network" }, null);
+		fakeApi._listenCallback({ error: "Connection refused: Server unavailable", zkErrorClass: "network" }, null);
 		const result = await verifyPromise;
 		assert.equal(result.verifiedVia, "mqtt-connected");
-		assert.equal(nxApi._stopped, false, "connected listener is kept, not stopped");
+		assert.equal(fakeApi._stopped, false, "connected listener is kept, not stopped");
 		await api.stopListeningAsync();
 	}
 	// v2.8.9: probe timeout with a connected socket also verifies.
 	{
-		const nxApi = makeFakeNxApi({ isMqttConnected: () => true });
-		const { engineLogin } = makeEngine({ nxApi, env: {}, verifyTimeoutMs: 40 });
+		const fakeApi = makeFakeApi({ isMqttConnected: () => true });
+		const { engineLogin } = makeEngine({ fakeApi, env: {}, verifyTimeoutMs: 40 });
 		const api = await new Promise((resolve, reject) => {
 			engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 		});
@@ -331,9 +352,9 @@ test("zkVerifyMessagingSession resolves on healthy, rejects auth, times out netw
 
 /* ---------------- sendMessage ---------------- */
 
-test("sendMessage effect mapping: legacy names/ids → fca-nx effects, magic plain", async () => {
-	const nxApi = makeFakeNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+test("sendMessage effect mapping: names/ids → FCA ZK numeric effect ids", async () => {
+	const fakeApi = makeFakeApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -344,35 +365,38 @@ test("sendMessage effect mapping: legacy names/ids → fca-nx effects, magic pla
 	await api.sendMessage({ body: "hi", textEffect: 4 }, "123");
 	await api.sendMessage({ body: "hi", effect: "magic" }, "123");
 	await api.sendMessage("plain string", "123");
-	const effects = nxApi._sent.map((s) => s.msg.effect || null);
-	assert.deepEqual(effects, ["CELEBRATION", "GIFT_WRAP", "FIRE", null, null]);
-	assert.ok(!("text_effect_id" in nxApi._sent[0].msg), "legacy effect keys stripped for fca-nx");
-	assert.equal(nxApi._sent[4].msg.body, "plain string");
+	// v2.9.87: FCA ZK sends numeric effect ids natively,
+	// including magic/sparkles (5) — no plain-send degrade.
+	const effects = fakeApi._sent.map((s) => s.msg.text_effect_id || null);
+	assert.deepEqual(effects, ["3", "2", "4", "5", null]);
+	assert.deepEqual(fakeApi._sent[0].msg.text_effect_ids, ["3"]);
+	assert.ok(!("effect" in fakeApi._sent[0].msg), "effect name key stripped; numeric id is the wire shape");
+	assert.equal(fakeApi._sent[4].msg.body, "plain string");
 });
 
 test("sendMessage effect failure falls back to plain; auth failure does not", async () => {
 	let attempts = 0;
-	const nxApi = makeFakeNxApi({
+	const fakeApi = makeFakeApi({
 		sendMessage: async (msg, threadID) => {
 			attempts++;
-			nxApi._sent.push({ msg, threadID });
-			if (msg.effect) throw new Error("effect not supported here");
+			fakeApi._sent.push({ msg, threadID });
+			if (msg.text_effect_id) throw new Error("effect not supported here");
 			return { threadID: String(threadID), messageID: "mid.plain" };
 		}
 	});
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
 	const result = await api.sendMessage({ body: "hi", effect: "love" }, "123");
 	assert.equal(result.messageID, "mid.plain");
 	assert.equal(attempts, 2);
-	assert.equal(nxApi._sent[1].msg.effect, undefined);
+	assert.equal(fakeApi._sent[1].msg.text_effect_id, undefined);
 
-	const authApi = makeFakeNxApi({
+	const authApi = makeFakeApi({
 		sendMessage: async () => { throw new Error("Not logged in"); }
 	});
-	const { engineLogin: engine2 } = makeEngine({ nxApi: authApi, env: {} });
+	const { engineLogin: engine2 } = makeEngine({ fakeApi: authApi, env: {} });
 	const api2 = await new Promise((resolve, reject) => {
 		engine2({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -381,20 +405,20 @@ test("sendMessage effect failure falls back to plain; auth failure does not", as
 });
 
 test("sendMessage sticker+body fallback and attachment size pre-check", async () => {
-	const nxApi = makeFakeNxApi({
+	const fakeApi = makeFakeApi({
 		sendMessage: async (msg, threadID) => {
-			nxApi._sent.push({ msg, threadID });
+			fakeApi._sent.push({ msg, threadID });
 			if (msg.sticker) throw new Error("sticker rejected");
 			return { threadID: String(threadID), messageID: "mid.body" };
 		}
 	});
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
 	const result = await api.sendMessage({ body: "🎵", sticker: "369239263222822" }, "123");
 	assert.equal(result.messageID, "mid.body");
-	assert.equal(nxApi._sent[1].msg.sticker, undefined);
+	assert.equal(fakeApi._sent[1].msg.sticker, undefined);
 
 	await assert.rejects(
 		() => api.sendMessage({ attachment: { path: "song.mp3", size: 40 * 1024 * 1024 } }, "123"),
@@ -403,8 +427,8 @@ test("sendMessage sticker+body fallback and attachment size pre-check", async ()
 });
 
 test("typing indicator restores legacy end(cb) contract", async () => {
-	const nxApi = makeFakeNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeFakeApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -413,20 +437,20 @@ test("typing indicator restores legacy end(cb) contract", async () => {
 		endFn = api.sendTypingIndicator("123", () => setImmediate(() => resolve(endFn)));
 	});
 	assert.equal(typeof end, "function");
-	assert.equal(nxApi._typing.isTyping, true);
+	assert.equal(fakeApi._typing.isTyping, true);
 	await new Promise((resolve) => end(resolve));
-	assert.equal(nxApi._typing.isTyping, false);
+	assert.equal(fakeApi._typing.isTyping, false);
 });
 
 /* ---------------- v2.3.6 listener lifecycle ---------------- */
 
-// Fake fca-nx that reproduces the live poison: stopListening sets
+// Fake engine api that reproduces the live poison: stopListening sets
 // ctx._ending=true and only clears it when the async end completes;
 // a listen started while _ending is true skips getSeqID and never
 // becomes healthy (autoReconnect off in the adapter).
-function makeEndingNxApi({ stopDelayMs = 60 } = {}) {
+function makeEndingApi({ stopDelayMs = 60 } = {}) {
 	const ctx = { ending: false, listenStarts: 0, skipped: 0, stops: 0, connected: false };
-	const api = makeFakeNxApi({
+	const api = makeFakeApi({
 		isMqttConnected: () => ctx.connected,
 		listenMqtt: (callback) => {
 			ctx.listenStarts++;
@@ -463,29 +487,29 @@ function makeEndingNxApi({ stopDelayMs = 60 } = {}) {
 }
 
 test("v2.3.6 probe handover: verify keeps listener, main listen adopts it", async () => {
-	const nxApi = makeEndingNxApi();
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeEndingApi();
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
 	const result = await api.zkVerifyMessagingSession();
 	assert.equal(result.verifiedVia, "mqtt");
-	assert.equal(nxApi._ctx.listenStarts, 1);
-	assert.equal(nxApi._ctx.stops, 0, "probe success must not stop the raw listener");
+	assert.equal(fakeApi._ctx.listenStarts, 1);
+	assert.equal(fakeApi._ctx.stops, 0, "probe success must not stop the raw listener");
 	// Event arriving during handover is buffered, not lost.
-	nxApi._listenCallback(null, { type: "message", threadID: "1", senderID: "2", body: "_ping", messageID: "m9" });
+	fakeApi._listenCallback(null, { type: "message", threadID: "1", senderID: "2", body: "_ping", messageID: "m9" });
 	const events = [];
 	api.listenMqtt((err, event) => events.push({ err, event }));
 	await tick(10);
-	assert.equal(nxApi._ctx.listenStarts, 1, "adoption reuses the probe listener (no second raw listen)");
+	assert.equal(fakeApi._ctx.listenStarts, 1, "adoption reuses the probe listener (no second raw listen)");
 	assert.equal(events[0].event.type, "zk_listen_healthy");
 	assert.equal(events[1].event.body, "_ping", "buffered event replayed on adoption");
 	await api.stopListeningAsync();
 });
 
-test("v2.3.6 stop→listen serialization: slow fca-nx end cannot poison next listen", async () => {
-	const nxApi = makeEndingNxApi({ stopDelayMs: 80 });
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+test("v2.3.6 stop→listen serialization: slow raw end cannot poison next listen", async () => {
+	const fakeApi = makeEndingApi({ stopDelayMs: 80 });
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -501,14 +525,14 @@ test("v2.3.6 stop→listen serialization: slow fca-nx end cannot poison next lis
 	const second = [];
 	api.listenMqtt((err, event) => second.push({ err, event }));
 	await tick(40);
-	assert.equal(nxApi._ctx.skipped, 0, "getSeqID never skipped: listen waited for stop completion");
+	assert.equal(fakeApi._ctx.skipped, 0, "getSeqID never skipped: listen waited for stop completion");
 	assert.equal(second[0].event.type, "zk_listen_healthy", "second listener becomes healthy");
 	await api.stopListeningAsync();
 });
 
 test("v2.3.6 double-listen guard: previous generation fully ended first", async () => {
-	const nxApi = makeEndingNxApi({ stopDelayMs: 50 });
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeEndingApi({ stopDelayMs: 50 });
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -517,7 +541,7 @@ test("v2.3.6 double-listen guard: previous generation fully ended first", async 
 	api.listenMqtt((err, event) => first.push({ err, event }));
 	api.listenMqtt((err, event) => second.push({ err, event }));
 	await tick(160);
-	assert.equal(nxApi._ctx.skipped, 0);
+	assert.equal(fakeApi._ctx.skipped, 0);
 	assert.equal(second[0].event.type, "zk_listen_healthy", "latest generation is the live one");
 	assert.ok(!first.some((e) => e.event && e.event.type === "zk_listen_healthy") || first.length <= 1);
 	assert.equal(api.zkGetEngineState().healthy, true);
@@ -525,15 +549,15 @@ test("v2.3.6 double-listen guard: previous generation fully ended first", async 
 });
 
 test("v2.3.6 watchdog: connected MQTT counts as healthy, no stop_listen", async () => {
-	const nxApi = makeEndingNxApi();
-	nxApi._ctx.connected = true; // socket up, /t_ms ready never arrives
-	nxApi.listenMqtt = (callback) => {
-		nxApi._listenCallback = callback;
+	const fakeApi = makeEndingApi();
+	fakeApi._ctx.connected = true; // socket up, /t_ms ready never arrives
+	fakeApi.listenMqtt = (callback) => {
+		fakeApi._listenCallback = callback;
 		const emitter = new EventEmitter();
 		emitter.stopListening = (cb) => { if (cb) cb(); };
 		return emitter;
 	};
-	const { engineLogin } = makeEngine({ nxApi, env: {}, listenWatchdogMs: 40 });
+	const { engineLogin } = makeEngine({ fakeApi, env: {}, listenWatchdogMs: 40 });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
@@ -547,18 +571,18 @@ test("v2.3.6 watchdog: connected MQTT counts as healthy, no stop_listen", async 
 });
 
 test("v2.3.6 session-dead enqueues raw stop for recovery", async () => {
-	const nxApi = makeEndingNxApi({ stopDelayMs: 10 });
-	const { engineLogin } = makeEngine({ nxApi, env: {} });
+	const fakeApi = makeEndingApi({ stopDelayMs: 10 });
+	const { engineLogin } = makeEngine({ fakeApi, env: {} });
 	const api = await new Promise((resolve, reject) => {
 		engineLogin({ appState: APPSTATE }, {}, (err, a) => (err ? reject(err) : resolve(a)));
 	});
 	const received = [];
 	api.listenMqtt((err, event) => received.push({ err, event }));
 	await tick(30);
-	nxApi._listenCallback({ type: "account_inactive", reason: "not_logged_in", error: "Not logged in" }, null);
+	fakeApi._listenCallback({ type: "account_inactive", reason: "not_logged_in", error: "Not logged in" }, null);
 	await tick(40);
 	assert.equal(received.filter((r) => r.err && r.err.zkSessionDead).length, 1);
-	assert.equal(nxApi._ctx.stops, 1, "dead listener raw-stopped via queue");
+	assert.equal(fakeApi._ctx.stops, 1, "dead listener raw-stopped via queue");
 	assert.equal(api.zkGetEngineState().rawListening, false);
 });
 
@@ -569,7 +593,24 @@ test("mapListenSignal unit mapping", () => {
 	assert.equal(zkEngine.mapListenSignal({ type: "stop_listen", error: "socket closed" }, null).kind, "stop");
 	assert.equal(zkEngine.mapListenSignal({ type: "stop_listen", error: "Not logged in" }, null).kind, "session-dead");
 	assert.equal(zkEngine.mapListenSignal(null, { type: "message", body: "x" }).kind, "event");
-	assert.equal(zkEngine.resolveNxEffect({ effect: "sparkles" }), null);
-	assert.equal(zkEngine.resolveNxEffect({ effect: "LOVE" }), "LOVE");
-	assert.equal(zkEngine.resolveNxEffect({ text_effect_ids: ["2"] }), "GIFT_WRAP");
+	assert.equal(zkEngine.resolveZkEffectId({ effect: "sparkles" }), "5");
+	assert.equal(zkEngine.resolveZkEffectId({ effect: "LOVE" }), "1");
+	assert.equal(zkEngine.resolveZkEffectId({ text_effect_ids: ["2"] }), "2");
+});
+
+test("v2.9.87: nx engine removed — no nx package, no nx adapter surface", () => {
+	const fs = require("node:fs");
+	const pkg = JSON.parse(fs.readFileSync(path.join(FORK, "package.json"), "utf8"));
+	assert.equal(pkg.version, "2.9.87");
+	assert.ok(!("fca-nx" in (pkg.dependencies || {})), "fca-nx dependency removed");
+	const engineSrc = fs.readFileSync(path.join(FORK, "fb-chat-api/zkEngine.js"), "utf8");
+	assert.ok(!/require\(["']fca-nx["']\)/.test(engineSrc), "no fca-nx require in the adapter");
+	assert.ok(engineSrc.includes('require("./fca-zk")'), "adapter loads FCA ZK from fca-zk/");
+	assert.equal(zkEngine.mapNxOptions, undefined);
+	assert.equal(zkEngine.resolveNxEffect, undefined);
+	assert.equal(zkEngine.NX_WIRE_IDS, undefined);
+	assert.ok(fs.existsSync(path.join(FORK, "fb-chat-api/fca-zk/index.js")), "FCA ZK folder present");
+	const indexSrc = fs.readFileSync(path.join(FORK, "fb-chat-api/fca-zk/index.js"), "utf8");
+	assert.ok(indexSrc.includes("FCA ZK — original Messenger engine by ZK Zihad"), "FCA ZK branding in header");
+	assert.ok(engineSrc.includes("[FCA ZK] nx engine removed"), "FCA ZK log prefix in adapter");
 });

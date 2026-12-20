@@ -1,12 +1,12 @@
 "use strict";
 
 /**
- * ZK FCA HTTP wire-format tests (v2.8.1).
+ * FCA ZK HTTP wire-format tests (v2.8.1).
  *
  * Live root cause: undici fetch forcibly sends
  * `sec-fetch-mode: cors` (and forbids Host), and Facebook's edge
  * answers that shape with HTTP 400 "Error" — even with a session
- * fca-nx logs in with. The legacy `request`-based transport sends
+ * the former nx engine logs in with. The legacy `request`-based transport sends
  * no sec-fetch-mode. These tests pin the Node-transport wire shape
  * to the proven legacy one.
  */
@@ -16,8 +16,8 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const zlib = require("node:zlib");
 
-const { createSession } = require("../fb-chat-api/zk-fca/session");
-const { createHttpClient } = require("../fb-chat-api/zk-fca/http");
+const { createSession } = require("../fb-chat-api/fca-zk/session");
+const { createHttpClient } = require("../fb-chat-api/fca-zk/http");
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 

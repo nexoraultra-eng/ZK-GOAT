@@ -29,11 +29,11 @@ const storeCmd = require(path.join(FORK, "scripts/cmds/store.js"));
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zk-raw-"));
   fs.mkdirSync(path.join(root, "scripts/cmds/assets"), { recursive: true });
-  fs.mkdirSync(path.join(root, "fb-chat-api/zk-fca"), { recursive: true });
+  fs.mkdirSync(path.join(root, "fb-chat-api/fca-zk"), { recursive: true });
   fs.mkdirSync(path.join(root, "database"), { recursive: true });
   fs.writeFileSync(path.join(root, "scripts/cmds/demo.js"), "// demo command\nmodule.exports = {};\n");
   fs.writeFileSync(path.join(root, "scripts/cmds/assets/helper.js"), "// helper\n");
-  fs.writeFileSync(path.join(root, "fb-chat-api/zk-fca/engine.js"), "// engine\n");
+  fs.writeFileSync(path.join(root, "fb-chat-api/fca-zk/engine.js"), "// engine\n");
   fs.writeFileSync(path.join(root, "config.json"), "{\"adminBot\":[\"1\"]}");
   fs.writeFileSync(path.join(root, "account.txt"), "[]");
   return {
@@ -91,14 +91,14 @@ function fakeMessage() {
   };
 }
 
-test("resolveFile finds commands, assets and zk-fca files by name and path", () => {
+test("resolveFile finds commands, assets and fca-zk files by name and path", () => {
   const fx = fixture();
   assert.equal(core.resolveFile("demo", fx).name, "demo.js");
   assert.equal(core.resolveFile("demo.js", fx).relPath, "scripts/cmds/demo.js");
   assert.equal(core.resolveFile("_demo", fx).name, "demo.js");
   assert.equal(core.resolveFile("helper", fx).relPath, "scripts/cmds/assets/helper.js");
-  assert.equal(core.resolveFile("engine", fx).relPath, "fb-chat-api/zk-fca/engine.js");
-  assert.equal(core.resolveFile("fb-chat-api/zk-fca/engine.js", fx).name, "engine.js");
+  assert.equal(core.resolveFile("engine", fx).relPath, "fb-chat-api/fca-zk/engine.js");
+  assert.equal(core.resolveFile("fb-chat-api/fca-zk/engine.js", fx).name, "engine.js");
   assert.equal(core.resolveFile("nope", fx), null);
   assert.equal(core.resolveFile("", fx), null);
 });
