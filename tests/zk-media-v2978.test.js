@@ -69,7 +69,7 @@ function captureLogs(fn) {
 }
 
 test("constants: v2.9.78", () => {
-  assert.equal(require("../package.json").version, "2.9.89"); // v2.9.89 spec change: version bump (fca-zk workspace ^2.5.0 listing)
+  assert.equal(require("../package.json").version, "2.9.90"); // v2.9.90 spec change: version bump (anti-checkpoint hardening)
   assert.equal(zkMedia.LEGACY_PER_RESOLVER_MS, 8000);
   assert.equal(zkMedia.SING_LADDER_PAUSE_MS, 5000);
   assert.equal(zkMedia.SING_CACHE_MAX_FILES, 40);

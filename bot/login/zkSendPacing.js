@@ -11,9 +11,11 @@
  * bursts without slowing normal use:
  *
  *   - per thread: sends are serialized with at least
- *     perThreadMinMs (default 800ms) between send starts;
+ *     perThreadMinMs (default 1200ms since v2.9.90) between
+ *     send starts;
  *   - globally: a token bucket allows perMinute sends
- *     (default 20) with a small burst capacity (default 5),
+ *     (default 12 since v2.9.90) with a small burst capacity
+ *     (default 5),
  *     refilling continuously — excess sends queue instead of
  *     firing;
  *   - a lone send (the normal case: one command, one reply)
@@ -30,9 +32,12 @@
  * Clock and timers are injectable for tests.
  */
 
-const DEFAULT_PER_THREAD_MS = 800;
-const DEFAULT_PER_MINUTE = 20;
+const DEFAULT_PER_THREAD_MS = 1200;
+const DEFAULT_PER_MINUTE = 12;
 const DEFAULT_BURST = 5;
+// v2.9.90: typing indicators are Facebook-visible signals too —
+// at most one typing-on per thread per 5s.
+const TYPING_MIN_GAP_MS = 5000;
 
 function pacingConfig(config) {
 	const anti = config && typeof config === "object" && config.antiSuspend && typeof config.antiSuspend === "object"
@@ -141,10 +146,43 @@ function createSendPacer(options = {}) {
 	return { acquire, getState };
 }
 
+/**
+ * v2.9.90 typing-indicator throttle: tryAcquire(threadID)
+ * returns true (and records the send) when at least minGapMs
+ * passed since the last typing-on for that thread; false when
+ * the typing signal should be skipped. Typing-off is never
+ * throttled (callers only gate typing-on). Never throws.
+ */
+function createTypingThrottler(options = {}) {
+	const minGapMs = Number.isFinite(options.minGapMs) && options.minGapMs >= 0
+		? options.minGapMs
+		: TYPING_MIN_GAP_MS;
+	const now = typeof options.now === "function" ? options.now : Date.now;
+	const lastTypingAt = new Map(); // threadID -> last typing-on ms
+
+	function tryAcquire(threadID) {
+		const key = String(threadID || "");
+		if (!key) return false;
+		const t = now();
+		const last = lastTypingAt.get(key) || 0;
+		if (t - last < minGapMs) return false;
+		lastTypingAt.set(key, t);
+		return true;
+	}
+
+	function getState() {
+		return { minGapMs, threadsTracked: lastTypingAt.size };
+	}
+
+	return { tryAcquire, getState };
+}
+
 module.exports = {
 	createSendPacer,
+	createTypingThrottler,
 	pacingConfig,
 	DEFAULT_PER_THREAD_MS,
 	DEFAULT_PER_MINUTE,
-	DEFAULT_BURST
+	DEFAULT_BURST,
+	TYPING_MIN_GAP_MS
 };

@@ -8,7 +8,11 @@
  * network problem and hammer Facebook (checkpoint risk).
  *
  * Policy:
- *   - exponential backoff: 2s, 4s, 8s, 16s, 32s, 64s, 120s, 120s (±30% jitter)
+ *   - exponential backoff: 5s, 10s, 20s, 40s, 60s, 60s (±30% jitter)
+ *     (v2.9.90: 5s base, 60s cap)
+ *   - reconnect-storm spacing: >= 3 schedules inside 60s (the
+ *     ws-close "Bye" loop shape) push the next attempt to at
+ *     least 60s out, whatever the ladder says
  *   - at most ONE pending reconnect timer, ever (schedule() is a no-op
  *     while a timer is already pending)
  *   - after `maxAttempts` consecutive failures — or immediately on an
@@ -25,9 +29,12 @@
  */
 
 const DEFAULTS = Object.freeze({
-  baseDelayMs: 2000,
+  baseDelayMs: 5000,
   factor: 2,
-  maxDelayMs: 120000, // 2 minutes
+  maxDelayMs: 60000, // 60s cap (v2.9.90)
+  stormWindowMs: 60000,
+  stormMinDelayMs: 60000,
+  stormThreshold: 3,
   jitterRatio: 0.3,
   maxAttempts: 8,
   deadDelayMs: 30 * 60 * 1000 // 30 minutes between session-dead probes
@@ -38,6 +45,7 @@ function createReconnectController(options = {}) {
   const setTimeoutFn = options.setTimeoutFn || setTimeout;
   const clearTimeoutFn = options.clearTimeoutFn || clearTimeout;
   const random = options.random || Math.random;
+  const now = typeof options.now === "function" ? options.now : Date.now;
   const onSchedule = typeof options.onSchedule === "function" ? options.onSchedule : null;
   const onDead = typeof options.onDead === "function" ? options.onDead : null;
 
@@ -48,6 +56,7 @@ function createReconnectController(options = {}) {
   let stopped = false; // stopListening() was called
   let lastDelayMs = null;
   let lastErrorClass = null;
+  const scheduleTimestamps = []; // recent schedule() times, for storm spacing
 
   function computeDelay(attempt) {
     const raw = Math.min(opts.maxDelayMs, opts.baseDelayMs * Math.pow(opts.factor, Math.max(0, attempt)));
@@ -87,7 +96,16 @@ function createReconnectController(options = {}) {
       enterDead(errorClass);
     }
 
-    const delayMs = dead ? opts.deadDelayMs : computeDelay(attempts - 1);
+    let delayMs = dead ? opts.deadDelayMs : computeDelay(attempts - 1);
+    // v2.9.90 storm spacing: rapid-fire schedules mean the
+    // gateway is closing every generation — space the next
+    // attempt at least stormMinDelayMs out.
+    const t = now();
+    while (scheduleTimestamps.length && t - scheduleTimestamps[0] >= opts.stormWindowMs)
+      scheduleTimestamps.shift();
+    scheduleTimestamps.push(t);
+    if (!dead && scheduleTimestamps.length >= opts.stormThreshold)
+      delayMs = Math.max(delayMs, opts.stormMinDelayMs);
     lastDelayMs = delayMs;
 
     timer = setTimeoutFn(() => {
@@ -123,6 +141,7 @@ function createReconnectController(options = {}) {
   /** Successful connect: clear failure history and leave dead mode. */
   function reset() {
     cancel();
+    scheduleTimestamps.length = 0;
     attempts = 0;
     dead = false;
     deadNotified = false;
@@ -150,7 +169,12 @@ function createReconnectController(options = {}) {
       lastDelayMs,
       lastErrorClass,
       maxAttempts: opts.maxAttempts,
-      deadDelayMs: opts.deadDelayMs
+      deadDelayMs: opts.deadDelayMs,
+      baseDelayMs: opts.baseDelayMs,
+      maxDelayMs: opts.maxDelayMs,
+      stormWindowMs: opts.stormWindowMs,
+      stormMinDelayMs: opts.stormMinDelayMs,
+      stormThreshold: opts.stormThreshold
     };
   }
 

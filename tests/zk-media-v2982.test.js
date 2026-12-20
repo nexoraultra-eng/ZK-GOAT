@@ -37,7 +37,7 @@ const http403 = () => {
 const netTimeout = () => new Error("Download timeout");
 
 test("constants: v2.9.82", () => {
-  assert.equal(require("../package.json").version, "2.9.89"); // v2.9.89 spec change: version bump (fca-zk workspace ^2.5.0 listing)
+  assert.equal(require("../package.json").version, "2.9.90"); // v2.9.90 spec change: version bump (anti-checkpoint hardening)
 });
 
 test("isDownloadTimeoutError: timeout class only, never HTTP refusals", () => {

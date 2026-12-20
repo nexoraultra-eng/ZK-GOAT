@@ -150,6 +150,9 @@ test("verification failure gates startup and schedules re-login (login.js wiring
 	const timers = [];
 	const recovery = createSessionRecovery({
 		relogin: async () => { relogins++; },
+		// v2.9.90: isolate the auth ladder from the 1-per-2h
+		// login budget (budget behaviour has its own tests).
+		maxAttemptsPerHour: 100,
 		setTimeoutFn: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
 		clearTimeoutFn: (t) => { t.cleared = true; }
 	});
@@ -198,6 +201,9 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	const timers = [];
 	const recovery = createSessionRecovery({
 		relogin: async () => { relogins++; },
+		// v2.9.90: isolate the auth ladder from the 1-per-2h
+		// login budget (budget behaviour has its own tests).
+		maxAttemptsPerHour: 100,
 		setTimeoutFn: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
 		clearTimeoutFn: (t) => { t.cleared = true; }
 	});
@@ -216,10 +222,11 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	assert.deepEqual([r.delayMs, r.attempt], [900000, 2]);
 	await fireLast();
 	// v2.8.2: a checkpoint no longer rides the auth ladder — it
-	// enters quiet mode (default 12h). Auth counting continues
-	// underneath, so the next auth refusal is ladder step 4.
+	// enters quiet mode (default 24h since v2.9.90). Auth
+	// counting continues underneath, so the next auth refusal
+	// is ladder step 4.
 	r = recovery.reportSessionDead("checkpoint");
-	assert.deepEqual([r.delayMs, r.attempt], [12 * 3600000, 3], "checkpoint -> quiet mode, not 30m");
+	assert.deepEqual([r.delayMs, r.attempt], [24 * 3600000, 3], "checkpoint -> quiet mode, not 30m");
 	await fireLast();
 	r = recovery.reportSessionDead("auth");
 	assert.deepEqual([r.delayMs, r.attempt], [3600000, 4]);
@@ -231,11 +238,12 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	assert.equal(recovery.getState().attempt, 0);
 	assert.equal(timers[timers.length - 1].cleared, true, "pending timer cancelled on healthy");
 	r = recovery.reportSessionDead("auth");
-	// Backoff counter reset (attempt 1), but the hourly cap
-	// (v2.9.28: 2/hour) still defers: logins already executed
-	// within the rolling hour, so the next runs ~60m out.
+	// Backoff counter reset (attempt 1); the budget override in
+	// this test (100/window) does not defer, so the ladder
+	// restarts at 5m. Default-budget deferral is covered by
+	// the v2.9.90 hardening tests.
 	assert.equal(r.attempt, 1, "backoff counter reset after healthy listen");
-	assert.ok(r.delayMs > 300000 && r.delayMs <= 3600000, `hourly cap defers post-recovery retry (${r.delayMs}ms)`);
+	assert.equal(r.delayMs, 300000, "ladder restarts at 5m after healthy listen");
 });
 
 test("recovery reschedules when relogin itself throws", async () => {
@@ -243,6 +251,7 @@ test("recovery reschedules when relogin itself throws", async () => {
 	const timers = [];
 	const recovery = createSessionRecovery({
 		relogin: async () => { calls++; throw new Error("boom"); },
+		maxAttemptsPerHour: 100, // v2.9.90: ladder isolation (see above)
 		setTimeoutFn: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
 		clearTimeoutFn: (t) => { t.cleared = true; }
 	});

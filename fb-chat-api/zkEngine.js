@@ -333,6 +333,31 @@ function adaptApi(api, deps = {}, engine = "zk") {
 	}
 	api.__zkSendPacer = getSendPacer;
 
+	// v2.9.90 typing throttle: at most one typing-on signal per
+	// thread per 5s — typing is a Facebook-visible signal, and
+	// burst typing reads as automation. deps.typingThrottler
+	// injects one for tests. Typing-off is never throttled.
+	let typingThrottler = deps.typingThrottler || null;
+	function getTypingThrottler() {
+		if (typingThrottler) return typingThrottler;
+		if (!zkSendPacing || typeof zkSendPacing.createTypingThrottler !== "function") return null;
+		try {
+			typingThrottler = zkSendPacing.createTypingThrottler({});
+		} catch (_) {
+			typingThrottler = null;
+		}
+		return typingThrottler;
+	}
+	function typingAllowed(threadID) {
+		try {
+			const throttler = getTypingThrottler();
+			return !throttler || throttler.tryAcquire(threadID);
+		} catch (_) {
+			return true; // throttling must never break typing callers
+		}
+	}
+	api.__zkTypingThrottler = getTypingThrottler;
+
 	const state = {
 		activeCallback: null,
 		activeEmitter: null,
@@ -388,6 +413,12 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			try { if (typeof callback === "function") callback(err || null); } catch (_) { /* typing must not crash commands */ }
 		};
 		if (!rawTyping || !threadID) {
+			done(null);
+			return function end(cb) { if (typeof cb === "function") cb(null); };
+		}
+		// v2.9.90: typing-on throttled to one per thread per 5s;
+		// a throttled call resolves as success without signalling.
+		if (!typingAllowed(threadID)) {
 			done(null);
 			return function end(cb) { if (typeof cb === "function") cb(null); };
 		}
@@ -509,8 +540,8 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		}
 		const attemptOut = () => out;
 		// v2.9.28 anti-suspension send pacing: shape bursts
-		// (≥800ms between sends per thread, ~20 sends/minute
-		// globally, queueing) while a lone reply still goes
+		// (≥1200ms between sends per thread, ≤12 sends/minute
+		// globally since v2.9.90, queueing) while a lone reply still goes
 		// immediately. For slow commands, show the typing
 		// indicator first so the wait reads as a human
 		// composing, not a bot bursting. Typing is best-effort
@@ -519,7 +550,7 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			const commandName = zkAntiSuspend && typeof zkAntiSuspend.currentCommand === "function"
 				? zkAntiSuspend.currentCommand()
 				: null;
-			if (commandName && zkAntiSuspend.isSlowCommand(commandName) && rawTyping && threadID) {
+			if (commandName && zkAntiSuspend.isSlowCommand(commandName) && rawTyping && threadID && typingAllowed(threadID)) {
 				const p = rawTyping.call(api, threadID, true, { duration: 3000, autoStop: false }, () => {});
 				if (p && typeof p.catch === "function") p.catch(() => {});
 			}

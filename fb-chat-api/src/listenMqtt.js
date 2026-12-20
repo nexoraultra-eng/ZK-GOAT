@@ -13,7 +13,7 @@ const { createReconnectController } = require("./zkReconnect");
 // FCA ZK hardening (see FCA_ZK.md):
 //  - mqtt.js built-in reconnect is DISABLED (reconnectPeriod: 0); all
 //    reconnects go through one zkReconnect controller stored on ctx:
-//    exponential backoff 2s->120s with ±30% jitter, single timer,
+//    exponential backoff 5s->60s with ±30% jitter + storm spacing, single timer,
 //    8 consecutive failures (or any auth/checkpoint error) escalates
 //    to session-dead mode with 30-minute probes and one notification
 //  - a generation counter makes events from stale clients no-ops, so

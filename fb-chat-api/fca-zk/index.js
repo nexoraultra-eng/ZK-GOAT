@@ -181,10 +181,11 @@ function buildApi(session, deps = {}) {
 		sendAvatarNative: (args) => sender.sendAvatarAttachment(args)
 	});
 
-	// ZK v2.8.3: session-token refresh. While the listener is
-	// healthy, periodically re-fetch fb_dtsg and persist the
-	// appstate when the cookie set changed, so an established
-	// session stays alive instead of expiring into a re-login.
+	// ZK v2.8.3: session-token refresh. v2.9.90: failure-driven
+	// only — no periodic fb_dtsg re-fetch while the session is
+	// healthy. An auth-class GraphQL failure earns one refresh
+	// (min-gap spaced); the appstate persists when the cookie
+	// set changed, so a stale token heals without a re-login.
 	// Lifecycle: start on the MQTT "ready" signal, stop on
 	// stop_listen / account_inactive / explicit stopListening.
 	// auth/checkpoint refresh failures hand over to the existing
@@ -228,10 +229,28 @@ function buildApi(session, deps = {}) {
 			}
 		}),
 		log: deps.log,
-		setTimeoutFn: tokenRefreshOverrides.setTimeoutFn,
-		clearTimeoutFn: tokenRefreshOverrides.clearTimeoutFn,
-		randomFn: tokenRefreshOverrides.randomFn
+		minGapMs: tokenRefreshOverrides.minGapMs,
+		now: tokenRefreshOverrides.now
 	});
+
+	// v2.9.90: route auth-class GraphQL failures to the
+	// failure-driven refresher. info/sender/music hold this
+	// same graphql object, so wrapping its methods here covers
+	// every caller; the original error always rethrows.
+	for (const method of ["postGraphql", "postBatch", "getSeqIDWithRaw", "getSeqID"]) {
+		const original = graphql[method];
+		if (typeof original !== "function") continue;
+		graphql[method] = async (...args) => {
+			try {
+				return await original(...args);
+			} catch (err) {
+				try {
+					tokenRefresher.notifyAuthFailure(err).catch(() => {});
+				} catch (_) { /* refresh routing must never mask the real error */ }
+				throw err;
+			}
+		};
+	}
 
 	// Observe raw MQTT lifecycle signals for the refresher. The
 	// listener delivers control signals as the first callback

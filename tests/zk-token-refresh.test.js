@@ -3,12 +3,13 @@
 /**
  * ZK Bot v2.8.3 — FCA ZK session-token refresh tests (by ZK Zihad).
  *
- * While FCA ZK is logged in and listening healthily, a gentle
- * timer re-fetches fb_dtsg and persists the appstate through the
- * session store only when the cookie set changed. Refresh is
- * skipped in checkpoint-quiet mode or while the listener is
- * unhealthy; auth/checkpoint failures stop the timer and hand
- * over to recovery. All code under test is original ZK code.
+ * v2.9.90: failure-driven refresh — no periodic timer. An
+ * auth-class API failure earns one fb_dtsg re-fetch (min-gap
+ * spaced), persisting the appstate through the session store
+ * only when the cookie set changed. Refresh is skipped in
+ * checkpoint-quiet mode or while the listener is unhealthy;
+ * auth/checkpoint failures stop the refresher and hand over
+ * to recovery. All code under test is original ZK code.
  *
  * Run: node --test tests/zk-token-refresh.test.js
  */
@@ -113,38 +114,75 @@ test("fingerprint matches zkCheckpointQuiet construction and hides values", () =
 	assert.equal(appStateFingerprint([]), null);
 });
 
-test("timer start/stop: start arms one timer, firing refreshes and re-arms, stop leaks nothing", async () => {
+test("failure-driven: start arms without any timer; healthy silence touches nothing", async () => {
+	// v2.9.90 spec change: the periodic timer is gone.
 	const { refresher, timers, calls } = makeRefresher();
 	assert.equal(refresher.getState().running, false);
 	assert.equal(refresher.start(), true);
 	assert.equal(refresher.getState().running, true);
-	assert.equal(timers.pendingCount(), 1);
-	// randomFn 0.5 -> zero jitter offset -> exact interval
-	assert.deepEqual(timers.delays(), [30 * 60 * 1000]);
-
-	await timers.fireNext();
-	assert.equal(calls.refresh, 1);
-	assert.equal(refresher.getState().refreshCount, 1);
-	assert.equal(timers.pendingCount(), 1); // re-armed
+	assert.equal(refresher.getState().mode, "failure-driven");
+	assert.equal(refresher.getState().timerArmed, false);
+	assert.equal(timers.pendingCount(), 0, "start schedules no timer");
+	assert.equal(calls.refresh, 0, "no refresh while healthy");
 
 	assert.equal(refresher.stop(), true);
 	assert.equal(refresher.getState().running, false);
-	assert.equal(timers.pendingCount(), 0); // no leaked timer
 	assert.equal(refresher.stop(), false); // idempotent
 });
 
-test("jitter stays within ±20% of the interval", () => {
-	const low = makeRefresher({ randomFn: () => 0 });
-	low.refresher.start();
-	assert.equal(low.timers.delays()[0], Math.round(30 * 60 * 1000 * 0.8));
-	low.refresher.stop();
+test("auth failure earns one refresh; min-gap spaces the next; other classes ignored", async () => {
+	let nowMs = 1700000000000;
+	const calls = { refresh: 0, dead: [] };
+	const refresher = createTokenRefresher({
+		intervalMs: 30 * 60 * 1000,
+		refreshDtsg: async () => { calls.refresh += 1; return true; },
+		getAppState: () => COOKIE_A,
+		isListenerHealthy: () => true,
+		isQuietActive: () => false,
+		persistAppState: () => ({ accountWritten: true, backupWritten: true }),
+		onSessionDead: (err) => calls.dead.push(err),
+		log: () => {},
+		now: () => nowMs
+	});
+	const authErr = new Error("Session not accepted");
+	authErr.zkErrorClass = "auth";
+	const netErr = new Error("HTTP 503");
+	netErr.zkErrorClass = "network";
 
-	const high = makeRefresher({ randomFn: () => 0.999999 });
-	high.refresher.start();
-	const delay = high.timers.delays()[0];
-	assert.ok(delay <= Math.round(30 * 60 * 1000 * 1.2));
-	assert.ok(delay > 30 * 60 * 1000);
-	high.refresher.stop();
+	// Not armed yet: auth failures do nothing.
+	assert.deepEqual(await refresher.notifyAuthFailure(authErr), { ok: false, skipped: "not-armed" });
+
+	refresher.start();
+	assert.deepEqual(await refresher.notifyAuthFailure(netErr), { ok: false, skipped: "not-auth", class: "network" });
+	assert.equal(calls.refresh, 0, "network failures never refresh");
+
+	const first = await refresher.notifyAuthFailure(authErr);
+	assert.equal(first.ok, true);
+	assert.equal(calls.refresh, 1);
+
+	const second = await refresher.notifyAuthFailure(authErr);
+	assert.deepEqual(second, { ok: false, skipped: "min-gap", class: "auth" });
+	assert.equal(calls.refresh, 1, "min-gap blocks a refresh burst");
+
+	nowMs += 10 * 60 * 1000; // AUTH_REFRESH_MIN_GAP_MS
+	const third = await refresher.notifyAuthFailure(authErr);
+	assert.equal(third.ok, true);
+	assert.equal(calls.refresh, 2);
+	assert.equal(calls.dead.length, 0);
+	refresher.stop();
+});
+
+test("checkpoint failure via notify: no refresh, handover fires, refresher stops", async () => {
+	const { refresher, calls } = makeRefresher();
+	refresher.start();
+	const cpErr = new Error("Facebook checkpoint / identity verification required");
+	cpErr.zkErrorClass = "checkpoint";
+	const result = await refresher.notifyAuthFailure(cpErr);
+	assert.deepEqual(result, { ok: false, skipped: "checkpoint", class: "checkpoint" });
+	assert.equal(calls.refresh, 0, "checkpoint never earns a refresh");
+	assert.equal(calls.dead.length, 1);
+	assert.equal(calls.dead[0].zkErrorClass, "checkpoint");
+	assert.equal(refresher.getState().running, false);
 });
 
 test("disabled interval: start is a no-op and refreshNow skips", async () => {
@@ -164,20 +202,24 @@ test("disabled interval: start is a no-op and refreshNow skips", async () => {
 });
 
 test("quiet mode: refresh is skipped without touching Facebook", async () => {
-	const { refresher, timers, calls } = makeRefresher({ isQuietActive: () => true });
+	const { refresher, calls } = makeRefresher({ isQuietActive: () => true });
 	refresher.start();
-	await timers.fireNext();
+	const authErr = new Error("Session not accepted");
+	authErr.zkErrorClass = "auth";
+	await refresher.notifyAuthFailure(authErr);
 	assert.equal(calls.refresh, 0);
 	assert.equal(calls.persist.length, 0);
 	assert.deepEqual(refresher.getState().lastResult, { ok: false, skipped: "quiet" });
-	assert.equal(timers.pendingCount(), 1); // still armed for later
+	assert.equal(refresher.getState().running, true); // still armed for later
 	refresher.stop();
 });
 
 test("unhealthy listener: refresh is skipped", async () => {
-	const { refresher, timers, calls } = makeRefresher({ isListenerHealthy: () => false });
+	const { refresher, calls } = makeRefresher({ isListenerHealthy: () => false });
 	refresher.start();
-	await timers.fireNext();
+	const authErr = new Error("Session not accepted");
+	authErr.zkErrorClass = "auth";
+	await refresher.notifyAuthFailure(authErr);
 	assert.equal(calls.refresh, 0);
 	assert.deepEqual(refresher.getState().lastResult, { ok: false, skipped: "unhealthy" });
 	refresher.stop();
@@ -238,7 +280,7 @@ test("single-flight: concurrent refreshNow calls share one Facebook fetch", asyn
 	refresher.stop();
 });
 
-test("auth failure: timer stops and recovery handover fires once", async () => {
+test("auth failure during refresh: refresher stops and recovery handover fires once", async () => {
 	const authErr = new Error("Session not accepted (logged out or cookie expired)");
 	authErr.zkErrorClass = "auth";
 	const { refresher, timers, calls } = makeRefresher({
@@ -261,14 +303,14 @@ test("checkpoint failure: handover carries checkpoint class", async () => {
 		refreshDtsg: async () => { throw cpErr; }
 	});
 	refresher.start();
-	await timers.fireNext();
+	await refresher.refreshNow();
 	assert.equal(calls.dead.length, 1);
 	assert.equal(calls.dead[0].zkErrorClass, "checkpoint");
 	assert.equal(refresher.getState().running, false);
 	assert.equal(timers.pendingCount(), 0);
 });
 
-test("network failure: no handover, timer re-arms for the next cycle", async () => {
+test("network failure: no handover, refresher stays armed", async () => {
 	const netErr = new Error("Facebook page unavailable (HTTP 503)");
 	netErr.zkErrorClass = "network";
 	const { refresher, timers, calls } = makeRefresher({
@@ -279,7 +321,7 @@ test("network failure: no handover, timer re-arms for the next cycle", async () 
 	assert.deepEqual(result, { ok: false, class: "network" });
 	assert.equal(calls.dead.length, 0);
 	assert.equal(refresher.getState().running, true);
-	assert.equal(timers.pendingCount(), 1);
+	assert.equal(timers.pendingCount(), 0, "no timer exists to re-arm");
 	refresher.stop();
 });
 
@@ -327,7 +369,7 @@ test("index wiring: buildApi exposes zkTokenRefresh and stopListening stops it",
 	assert.equal(api.zkTokenRefresh.getState().running, false);
 	api.zkTokenRefresh.start();
 	assert.equal(api.zkTokenRefresh.getState().running, true);
-	assert.equal(timers.pendingCount(), 1);
+	assert.equal(timers.pendingCount(), 0, "v2.9.90: arming schedules no timer");
 	await api.stopListeningAsync();
 	assert.equal(api.zkTokenRefresh.getState().running, false);
 	assert.equal(timers.pendingCount(), 0);
@@ -340,4 +382,6 @@ test("index wiring: lifecycle signals start/stop the refresher", () => {
 	assert.match(src, /err\.type === "account_inactive"[\s\S]{0,120}tokenRefresher\.stop\("account_inactive"\)/);
 	assert.match(src, /err\.type === "stop_listen"[\s\S]{0,120}tokenRefresher\.stop\("stop_listen"\)/);
 	assert.match(src, /type: "account_inactive",\s*\n\s*reason: deadErr\.zkErrorClass === "checkpoint" \? "login_blocked" : "not_logged_in"/);
+	// v2.9.90: auth-class GraphQL failures route to the refresher.
+	assert.match(src, /tokenRefresher\.notifyAuthFailure\(err\)/);
 });

@@ -11,11 +11,21 @@
  * keep a token-refresh loop for the same reason; this is ZK Bot's
  * own implementation of that general idea.
  *
- * Behaviour, while FCA ZK is logged in and listening:
- *   - a gentle timer (default every 30 minutes,
- *     config.antiSuspend.tokenRefreshMs overrides, 0 disables)
- *     re-fetches fb_dtsg through the existing multi-surface
- *     extraction path (login.refreshFbDtsg);
+ * Behaviour (v2.9.90: failure-driven, no periodic timer):
+ *   - NO periodic re-fetch. A healthy session is left alone —
+ *     every token-surface fetch is Facebook-visible traffic,
+ *     and poking a healthy session on a 30-minute metronome
+ *     is surface the bot does not need (2026-12-20 checkpoint
+ *     hardening).
+ *   - when a GraphQL/API call fails with an AUTH-class error
+ *     (the stale-token shape), notifyAuthFailure() runs ONE
+ *     fb_dtsg re-fetch through the existing multi-surface
+ *     extraction path (login.refreshFbDtsg), at most once per
+ *     min-gap window (default 10 minutes;
+ *     config.antiSuspend.tokenRefreshMs still resolves the
+ *     gap ceiling and 0 still disables the refresher);
+ *   - a checkpoint-class failure never triggers a refresh:
+ *     it stops the refresher and hands over to recovery;
  *   - the refreshed appstate is persisted through the existing
  *     session-store mechanism (account.txt +
  *     database/zk-session-backups/latest.json) ONLY when the
@@ -23,9 +33,9 @@
  *   - refresh is skipped while checkpoint-quiet mode is active
  *     or while the MQTT listener is unhealthy — a flagged or
  *     half-dead session must not be poked;
- *   - single-flight (one refresh at a time), ±20% jitter so the
- *     cadence is not metronomic, and failures are classified
- *     (network/auth/checkpoint) with sanitized logs;
+ *   - single-flight (one refresh at a time) with a min-gap
+ *     between failure-driven attempts, and failures are
+ *     classified (network/auth/checkpoint) with sanitized logs;
  *   - auth/checkpoint failures stop the timer and hand over to
  *     the existing recovery path via onSessionDead — this module
  *     never retries a dead session on its own.
@@ -50,9 +60,12 @@ try {
 	zkErrors = null;
 }
 
-const DEFAULT_TOKEN_REFRESH_MS = 30 * 60 * 1000; // 30 minutes
+const DEFAULT_TOKEN_REFRESH_MS = 30 * 60 * 1000; // config resolution default (gap ceiling)
 const MIN_TOKEN_REFRESH_MS = 60 * 1000; // sanity floor for positive overrides
-const JITTER_FRACTION = 0.2; // ±20%
+// v2.9.90: failure-driven refresh attempts are spaced at
+// least this far apart (a stale token needs one refresh, not
+// a burst of them).
+const AUTH_REFRESH_MIN_GAP_MS = 10 * 60 * 1000;
 // Cookie keys persisted to account.txt/backup — mirrors
 // filterKeysAppState in bot/login/login.js so both writers keep
 // the same session shape.
@@ -181,7 +194,10 @@ function defaultPersistAppState(appState) {
  *                           throws classified auth/checkpoint/network)
  *   getAppState()        -> current appstate array
  * Optional deps:
- *   intervalMs           resolved interval (0 disables)
+ *   intervalMs           resolved config value (0 disables;
+	 *                        caps the failure-driven min-gap)
+	 *   minGapMs             min spacing of auth-failure refreshes
+	 *   now                  injectable clock
  *   config               used to resolve intervalMs when not given
  *   isListenerHealthy()  -> boolean (default: true)
  *   isQuietActive()      -> boolean (default: persisted quiet state)
@@ -194,9 +210,13 @@ function createTokenRefresher(deps = {}) {
 	const intervalMs = deps.intervalMs != null
 		? resolveTokenRefreshMs({ antiSuspend: { tokenRefreshMs: deps.intervalMs } })
 		: resolveTokenRefreshMs(deps.config);
-	const setTimeoutFn = typeof deps.setTimeoutFn === "function" ? deps.setTimeoutFn : setTimeout;
-	const clearTimeoutFn = typeof deps.clearTimeoutFn === "function" ? deps.clearTimeoutFn : clearTimeout;
-	const randomFn = typeof deps.randomFn === "function" ? deps.randomFn : Math.random;
+	// v2.9.90: min gap between failure-driven refresh attempts.
+	// The legacy interval config caps the gap (a small explicit
+	// interval means a small gap); 0 disables entirely.
+	const minGapMs = Number.isFinite(deps.minGapMs) && deps.minGapMs >= 0
+		? deps.minGapMs
+		: (intervalMs === 0 ? 0 : Math.min(intervalMs, AUTH_REFRESH_MIN_GAP_MS));
+	const nowFn = typeof deps.now === "function" ? deps.now : Date.now;
 	const refreshDtsg = typeof deps.refreshDtsg === "function" ? deps.refreshDtsg : async () => false;
 	const getAppState = typeof deps.getAppState === "function" ? deps.getAppState : () => [];
 	const isListenerHealthy = typeof deps.isListenerHealthy === "function" ? deps.isListenerHealthy : () => true;
@@ -208,38 +228,17 @@ function createTokenRefresher(deps = {}) {
 
 	const state = {
 		running: false,
-		timer: null,
 		inFlight: false,
 		lastRefreshAt: null,
+		lastAttemptAt: null,
 		lastResult: null,
 		refreshCount: 0,
 		persistCount: 0
 	};
 
-	function jitteredDelay() {
-		const spread = intervalMs * JITTER_FRACTION;
-		const offset = (randomFn() * 2 - 1) * spread;
-		return Math.max(1000, Math.round(intervalMs + offset));
-	}
-
-	function scheduleNext() {
-		if (!state.running || intervalMs === 0) return;
-		clearTimer();
-		const delay = jitteredDelay();
-		state.timer = setTimeoutFn(() => {
-			state.timer = null;
-			refreshNow("timer").catch(() => {});
-		}, delay);
-		if (state.timer && typeof state.timer.unref === "function") state.timer.unref();
-	}
-
-	function clearTimer() {
-		if (state.timer != null) {
-			clearTimeoutFn(state.timer);
-			state.timer = null;
-		}
-	}
-
+	// v2.9.90: start() only ARMS the failure-driven refresher —
+	// it schedules no timer and touches Facebook zero times
+	// while the session is healthy.
 	function start() {
 		if (intervalMs === 0) {
 			diag("token-refresh disabled (config.antiSuspend.tokenRefreshMs=0)");
@@ -247,17 +246,47 @@ function createTokenRefresher(deps = {}) {
 		}
 		if (state.running) return true;
 		state.running = true;
-		diag(`token-refresh started intervalMs=${intervalMs}`);
-		scheduleNext();
+		diag(`token-refresh armed mode=failure-driven minGapMs=${minGapMs}`);
 		return true;
 	}
 
 	function stop(reason) {
 		const wasRunning = state.running;
 		state.running = false;
-		clearTimer();
 		if (wasRunning) diag(`token-refresh stopped${reason ? ` reason=${reason}` : ""}`);
 		return wasRunning;
+	}
+
+	/**
+	 * v2.9.90 entry point: an API/GraphQL call failed. Only an
+	 * AUTH-class failure (stale-token shape) earns one refresh
+	 * attempt, spaced by minGapMs. Checkpoint hands over to
+	 * recovery without a refresh; other classes are ignored.
+	 * Resolves with the refresh result or a skip reason.
+	 */
+	async function notifyAuthFailure(err) {
+		if (intervalMs === 0) return { ok: false, skipped: "disabled" };
+		if (!state.running) return { ok: false, skipped: "not-armed" };
+		const classified = classify(err);
+		if (classified.class === "checkpoint") {
+			diag("token-refresh auth-failure class=checkpoint — no refresh, handing over to recovery");
+			stop("session-dead:checkpoint");
+			if (onSessionDead) {
+				const dead = new Error(classified.message);
+				dead.zkErrorClass = "checkpoint";
+				dead.zkSessionDead = true;
+				try { onSessionDead(dead); } catch (_) { /* handover must never throw */ }
+			}
+			return { ok: false, skipped: "checkpoint", class: "checkpoint" };
+		}
+		if (classified.class !== "auth")
+			return { ok: false, skipped: "not-auth", class: classified.class };
+		const t = nowFn();
+		if (state.lastAttemptAt != null && t - state.lastAttemptAt < minGapMs) {
+			diag(`token-refresh auth-failure skipped reason=min-gap nextInMs=${state.lastAttemptAt + minGapMs - t}`);
+			return { ok: false, skipped: "min-gap", class: "auth" };
+		}
+		return refreshNow("auth-failure");
 	}
 
 	/**
@@ -266,7 +295,7 @@ function createTokenRefresher(deps = {}) {
 	 */
 	async function refreshNow(reason = "manual") {
 		if (intervalMs === 0) return { ok: false, skipped: "disabled" };
-		if (!state.running && reason === "timer") return { ok: false, skipped: "stopped" };
+		if (!state.running && reason === "auth-failure") return { ok: false, skipped: "not-armed" };
 		if (state.inFlight) return { ok: false, skipped: "in-flight" };
 
 		let quiet = false;
@@ -278,7 +307,6 @@ function createTokenRefresher(deps = {}) {
 		if (quiet) {
 			diag("token-refresh skipped reason=checkpoint-quiet");
 			state.lastResult = { ok: false, skipped: "quiet" };
-			scheduleNext();
 			return state.lastResult;
 		}
 
@@ -291,11 +319,11 @@ function createTokenRefresher(deps = {}) {
 		if (!healthy) {
 			diag("token-refresh skipped reason=listener-unhealthy");
 			state.lastResult = { ok: false, skipped: "unhealthy" };
-			scheduleNext();
 			return state.lastResult;
 		}
 
 		state.inFlight = true;
+		state.lastAttemptAt = nowFn();
 		const beforeFingerprint = appStateFingerprint(getAppState());
 		try {
 			const found = await refreshDtsg();
@@ -342,7 +370,6 @@ function createTokenRefresher(deps = {}) {
 			return state.lastResult;
 		} finally {
 			state.inFlight = false;
-			if (state.running) scheduleNext();
 		}
 	}
 
@@ -350,17 +377,20 @@ function createTokenRefresher(deps = {}) {
 		return {
 			running: state.running,
 			enabled: intervalMs !== 0,
+			mode: "failure-driven",
 			intervalMs,
+			minGapMs,
 			inFlight: state.inFlight,
-			timerArmed: state.timer != null,
+			timerArmed: false, // v2.9.90: no periodic timer exists
 			lastRefreshAt: state.lastRefreshAt,
+			lastAttemptAt: state.lastAttemptAt,
 			lastResult: state.lastResult,
 			refreshCount: state.refreshCount,
 			persistCount: state.persistCount
 		};
 	}
 
-	return { start, stop, refreshNow, getState };
+	return { start, stop, refreshNow, notifyAuthFailure, getState };
 }
 
 module.exports = {
@@ -369,5 +399,6 @@ module.exports = {
 	appStateFingerprint,
 	DEFAULT_TOKEN_REFRESH_MS,
 	MIN_TOKEN_REFRESH_MS,
+	AUTH_REFRESH_MIN_GAP_MS,
 	PERSIST_KEYS
 };

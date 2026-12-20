@@ -30,6 +30,15 @@ const THREAD_INFO_DOC_ID = "1849319283407383";
 // doc can be swapped without a code change.
 const THREAD_HISTORY_DOC_ID = "1498317363570230";
 const PHOTO_PAGE_URL = "https://www.facebook.com/photo/?fbid=";
+// v2.9.90 anti-checkpoint hardening: shrink the GraphQL
+// surface. User/thread info is cached 30 minutes per id and
+// the thread list refreshes at most every 10 minutes per
+// (limit, tags, before) key — repeated info reads during a
+// busy minute no longer re-hit Facebook each time. Only real
+// results are cached (placeholders/minimal fallbacks from
+// transient failures stay uncached so the next call retries).
+const INFO_CACHE_TTL_MS = 30 * 60 * 1000;
+const THREAD_LIST_REFRESH_MS = 10 * 60 * 1000;
 
 function classify(err) {
 	if (zkErrors && typeof zkErrors.classifyError === "function") {
@@ -634,6 +643,33 @@ function normalizeTags(tags) {
 function createInfo(session, http, graphql, deps = {}) {
 	const client = http || (session && session.http) || createHttpClient(session, deps);
 	const gql = graphql || createGraphql(session, client, deps);
+	// v2.9.90 caches (clock + TTLs injectable for tests).
+	const cacheNow = typeof deps.now === "function" ? deps.now : Date.now;
+	const infoCacheTtlMs = Number.isFinite(deps.infoCacheTtlMs) && deps.infoCacheTtlMs >= 0
+		? deps.infoCacheTtlMs
+		: INFO_CACHE_TTL_MS;
+	const threadListRefreshMs = Number.isFinite(deps.threadListRefreshMs) && deps.threadListRefreshMs >= 0
+		? deps.threadListRefreshMs
+		: THREAD_LIST_REFRESH_MS;
+	const userCache = new Map(); // id -> { at, user }
+	const threadCache = new Map(); // id -> { at, thread }
+	const threadListCache = new Map(); // key -> { at, threads }
+	function cloneCached(value) {
+		try {
+			return JSON.parse(JSON.stringify(value));
+		} catch (_) {
+			return value;
+		}
+	}
+	function freshEntry(map, key, ttlMs) {
+		const entry = map.get(key);
+		if (!entry) return null;
+		if (cacheNow() - entry.at >= ttlMs) {
+			map.delete(key);
+			return null;
+		}
+		return entry;
+	}
 
 	async function fetchUserInfoPrimary(ids) {
 		const fields = buildCommonForm(session, {});
@@ -694,14 +730,24 @@ function createInfo(session, http, graphql, deps = {}) {
 				.filter((id) => id != null && String(id) !== "")
 				.map(String);
 			if (!idList.length) throw classifiedError("getUserInfo requires at least one id", "validation");
+			// v2.9.90: serve fresh per-id cache entries without a
+			// Facebook round-trip; fetch only the rest.
+			const out = {};
+			const toFetch = [];
+			for (const id of idList) {
+				const cached = freshEntry(userCache, id, infoCacheTtlMs);
+				if (cached) out[id] = cloneCached(cached.user);
+				else toFetch.push(id);
+			}
+			if (!toFetch.length) return out;
 			let byId = new Map();
 			try {
-				byId = await fetchUserInfoPrimary(idList);
+				byId = await fetchUserInfoPrimary(toFetch);
 			} catch (err) {
 				if (isSessionDead(err)) throw err;
 				byId = new Map(); // fall through to GraphQL, then placeholders
 			}
-			const missing = idList.filter((id) => !byId.has(id));
+			const missing = toFetch.filter((id) => !byId.has(id));
 			if (missing.length) {
 				try {
 					const gqlById = await fetchUserInfoGraphql(missing);
@@ -711,9 +757,14 @@ function createInfo(session, http, graphql, deps = {}) {
 					// placeholders below keep the bot alive on transient failures
 				}
 			}
-			const out = {};
-			for (const id of idList) {
-				out[id] = byId.has(id) ? normalizeUser(byId.get(id), id) : placeholderUser(id);
+			for (const id of toFetch) {
+				if (byId.has(id)) {
+					const user = normalizeUser(byId.get(id), id);
+					userCache.set(id, { at: cacheNow(), user: cloneCached(user) });
+					out[id] = user;
+				} else {
+					out[id] = placeholderUser(id); // transient: never cached
+				}
 			}
 			return out;
 		})();
@@ -733,6 +784,12 @@ function createInfo(session, http, graphql, deps = {}) {
 			const cappedLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
 			const normalizedTags = normalizeTags(tags);
 			const before = timestamp ? timestamp : null;
+			// v2.9.90: at most one Facebook refresh per key per
+			// THREAD_LIST_REFRESH_MS — bursts of list reads ride
+			// the cached copy instead of re-querying.
+			const cacheKey = `${cappedLimit}|${normalizedTags.join(",")}|${before == null ? "" : before}`;
+			const cached = freshEntry(threadListCache, cacheKey, threadListRefreshMs);
+			if (cached) return cloneCached(cached.threads);
 			const { raw } = await gql.getSeqIDWithRaw({
 				limit: cappedLimit,
 				tags: normalizedTags,
@@ -741,6 +798,7 @@ function createInfo(session, http, graphql, deps = {}) {
 			const nodes = collectThreadNodes(raw);
 			const threads = nodes.map((node) => normalizeThread(node, session, normalizedTags));
 			threads.sort((a, b) => b.timestamp - a.timestamp);
+			threadListCache.set(cacheKey, { at: cacheNow(), threads: cloneCached(threads) });
 			return threads;
 		})();
 		return withCallback(promise, callback);
@@ -752,6 +810,9 @@ function createInfo(session, http, graphql, deps = {}) {
 				throw classifiedError("getThreadInfo requires a threadID", "validation");
 			}
 			const id = String(threadID);
+			// v2.9.90: 30-minute per-thread cache for real results.
+			const cachedThread = freshEntry(threadCache, id, infoCacheTtlMs);
+			if (cachedThread) return cloneCached(cachedThread.thread);
 			try {
 				const parsed = await gql.postGraphql({
 					docId: THREAD_INFO_DOC_ID,
@@ -766,13 +827,18 @@ function createInfo(session, http, graphql, deps = {}) {
 				});
 				const nodes = collectThreadNodes(parsed);
 				const match = nodes.find((n) => threadIdOf(n) === id);
-				if (match) return normalizeThread(match, session, null);
+				if (match) {
+					const normalized = normalizeThread(match, session, null);
+					threadCache.set(id, { at: cacheNow(), thread: cloneCached(normalized) });
+					return normalized;
+				}
 				// accept an id-less thread node (some payloads omit
 				// thread_key) but never a different thread's data
 				const idless = nodes.find((n) => !threadIdOf(n));
 				if (idless) {
 					const normalized = normalizeThread(idless, session, null);
 					normalized.threadID = id;
+					threadCache.set(id, { at: cacheNow(), thread: cloneCached(normalized) });
 					return normalized;
 				}
 			} catch (err) {
@@ -782,7 +848,10 @@ function createInfo(session, http, graphql, deps = {}) {
 			try {
 				const list = await getThreadList(100, null, ["INBOX", "PENDING", "OTHER"]);
 				const found = list.find((t) => t.threadID === id);
-				if (found) return found;
+				if (found) {
+					threadCache.set(id, { at: cacheNow(), thread: cloneCached(found) });
+					return found;
+				}
 			} catch (err) {
 				if (isSessionDead(err)) throw err;
 			}
@@ -935,6 +1004,8 @@ module.exports = {
 	formatHistoryMessage,
 	formatHistoryAttachment,
 	USER_INFO_URL,
+	INFO_CACHE_TTL_MS,
+	THREAD_LIST_REFRESH_MS,
 	THREAD_INFO_DOC_ID,
 	THREAD_HISTORY_DOC_ID
 };

@@ -260,7 +260,7 @@ test("account_inactive maps to session-dead and drives zkRecovery", async () => 
 	assert.equal(received[0].err.zkSessionDead, true);
 	assert.equal(received[0].err.zkErrorClass, "checkpoint");
 	assert.equal(timers.length, 1);
-	assert.equal(timers[0].ms, 12 * 3600000, "checkpoint recovery enters quiet mode (v2.8.2), not the 5m ladder");
+	assert.equal(timers[0].ms, 24 * 3600000, "checkpoint recovery enters quiet mode (v2.8.2, 24h since v2.9.90), not the 5m ladder");
 	assert.equal(zkErrors.getSessionState().state, "dead");
 });
 
@@ -601,7 +601,7 @@ test("mapListenSignal unit mapping", () => {
 test("v2.9.87: nx engine removed — no nx package, no nx adapter surface", () => {
 	const fs = require("node:fs");
 	const pkg = JSON.parse(fs.readFileSync(path.join(FORK, "package.json"), "utf8"));
-	assert.equal(pkg.version, "2.9.89");
+	assert.equal(pkg.version, "2.9.90");
 	assert.ok(!("fca-nx" in (pkg.dependencies || {})), "fca-nx dependency removed");
 	const engineSrc = fs.readFileSync(path.join(FORK, "fb-chat-api/zkEngine.js"), "utf8");
 	assert.ok(!/require\(["']fca-nx["']\)/.test(engineSrc), "no fca-nx require in the adapter");

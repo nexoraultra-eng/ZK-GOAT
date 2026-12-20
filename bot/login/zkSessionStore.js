@@ -179,7 +179,13 @@ function parseSessionFile(text) {
 				if (!entry || typeof entry !== "object") return null;
 				const at = Number(entry.at);
 				if (!Number.isFinite(at) || at <= 0) return null;
-				return { at, kind: typeof entry.kind === "string" ? entry.kind : "login" };
+				// v2.9.90: keep the one-way cookie fingerprint (hash
+				// only) so the login budget can tell a fresh cookie
+				// from the same cookie retried.
+				const fingerprint = typeof entry.fingerprint === "string" && /^[0-9a-f]{16,128}$/i.test(entry.fingerprint)
+					? entry.fingerprint
+					: null;
+				return { at, kind: typeof entry.kind === "string" ? entry.kind : "login", ...(fingerprint ? { fingerprint } : {}) };
 			})
 			.filter(Boolean)
 			.sort((a, b) => a.at - b.at)
@@ -344,10 +350,10 @@ function mergeLoginHistory(a, b, nowMs) {
 	const merged = [];
 	for (const entry of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
 		if (!entry || !Number.isFinite(entry.at)) continue;
-		const key = `${entry.at}|${entry.kind || "login"}`;
+		const key = `${entry.at}|${entry.kind || "login"}|${entry.fingerprint || ""}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
-		merged.push({ at: entry.at, kind: entry.kind || "login" });
+		merged.push({ at: entry.at, kind: entry.kind || "login", ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}) });
 	}
 	return loginsInWindow(merged.sort((x, y) => x.at - y.at), LOGIN_HISTORY_WINDOW_MS, nowMs)
 		.slice(-LOGIN_HISTORY_MAX_ENTRIES);
@@ -370,10 +376,15 @@ function recordLoginAttempt(options = {}) {
 	const sessionFile = options.sessionFile || DEFAULT_SESSION_FILE;
 	const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
 	const kind = typeof options.kind === "string" && options.kind ? options.kind : "login";
+	// v2.9.90: one-way cookie fingerprint for the login budget
+	// (hash only — values are never stored or logged).
+	const fingerprint = typeof options.fingerprint === "string" && /^[0-9a-f]{16,128}$/i.test(options.fingerprint)
+		? options.fingerprint
+		: null;
 
 	const existing = readSessionFile(sessionFile, fsImpl);
 	const base = existing ? existing.loginHistory : pendingLoginHistory;
-	const loginHistory = loginsInWindow([...base, { at: nowMs, kind }], LOGIN_HISTORY_WINDOW_MS, nowMs)
+	const loginHistory = loginsInWindow([...base, { at: nowMs, kind, ...(fingerprint ? { fingerprint } : {}) }], LOGIN_HISTORY_WINDOW_MS, nowMs)
 		.slice(-LOGIN_HISTORY_MAX_ENTRIES);
 	pendingLoginHistory = loginHistory;
 
@@ -388,7 +399,9 @@ function recordLoginAttempt(options = {}) {
 		recorded,
 		loginHistory,
 		last24h: loginHistory.length,
-		lastHour: loginsInWindow(loginHistory, 60 * 60 * 1000, nowMs).length
+		lastHour: loginsInWindow(loginHistory, 60 * 60 * 1000, nowMs).length,
+		// v2.9.90: attempts inside the 2h login-budget window.
+		lastBudgetWindow: loginsInWindow(loginHistory, 2 * 60 * 60 * 1000, nowMs).length
 	};
 }
 

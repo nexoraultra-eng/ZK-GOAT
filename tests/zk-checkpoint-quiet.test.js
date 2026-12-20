@@ -7,7 +7,7 @@
  * then a morning of repeated test logins brought the checkpoint
  * back — and the old waiting mode kept retrying every
  * 10/30/60 minutes. Quiet mode stops all login attempts for
- * 12h (configurable) on a checkpoint, persists across restarts
+ * 24h (configurable) on a checkpoint, persists across restarts
  * for the same cookie, and ends immediately on a fresh cookie.
  *
  * Run: node --test tests/zk-checkpoint-quiet.test.js
@@ -34,12 +34,14 @@ const COOKIE_B = [
 	{ key: "datr", value: "d1" }
 ];
 
-test("quiet period defaults to 12h and clamps env values", () => {
-	assert.equal(quiet.quietMsFromEnv({}), 12 * 3600000);
+test("quiet period defaults to 24h and clamps env values", () => {
+	// v2.9.90 spec change: default quiet period 12h -> 24h.
+	assert.equal(quiet.DEFAULT_QUIET_HOURS, 24);
+	assert.equal(quiet.quietMsFromEnv({}), 24 * 3600000);
 	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "24" }), 24 * 3600000);
-	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "0" }), 12 * 3600000);
+	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "0" }), 24 * 3600000);
 	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "999" }), 72 * 3600000);
-	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "abc" }), 12 * 3600000);
+	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "abc" }), 24 * 3600000);
 });
 
 test("fingerprint is stable, order-independent, and hides values", () => {

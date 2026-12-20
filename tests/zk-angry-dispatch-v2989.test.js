@@ -34,8 +34,8 @@ const BOT = "61597621354473";
 const GROUP = "4752447851652499";
 const NEWBIE = "61590000000001";
 
-test("constants: v2.9.89", () => {
-	assert.equal(require("../package.json").version, "2.9.89");
+test("constants: v2.9.90", () => {
+	assert.equal(require("../package.json").version, "2.9.90");
 });
 
 // ---------------- delivery policy ----------------

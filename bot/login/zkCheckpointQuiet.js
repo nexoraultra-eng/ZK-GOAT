@@ -14,7 +14,9 @@
  *
  * Quiet mode: when Facebook answers with a checkpoint, the bot
  * stops ALL login attempts for a long quiet period (default
- * 12 hours, ZK_CHECKPOINT_QUIET_HOURS, clamped 1-72):
+ * 24 hours since v2.9.90 — a checkpointed account needs a
+ * full day of silence, not half of one;
+ * ZK_CHECKPOINT_QUIET_HOURS, clamped 1-72):
  *
  *   - the quiet deadline + a one-way fingerprint of the cookie
  *     that was checkpointed are persisted to
@@ -39,7 +41,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-const DEFAULT_QUIET_HOURS = 12;
+const DEFAULT_QUIET_HOURS = 24;
 const MIN_QUIET_HOURS = 1;
 const MAX_QUIET_HOURS = 72;
 const DEFAULT_QUIET_FILE = path.join(__dirname, "..", "..", "database", "zk-session-backups", "checkpoint-quiet.json");

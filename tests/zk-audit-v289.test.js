@@ -30,18 +30,20 @@ const { createGuard } = require(path.join(FORK, "scripts/events/zkSession.js")).
 // ---------- 1. Re-listen backoff ----------
 
 test("re-listen ladder is 30s -> 2m -> 5m -> 15m cap", () => {
-	assert.deepEqual([...RELISTEN_DELAYS_MS], [30000, 120000, 300000, 900000]);
+	// v2.9.90 spec change: exponential 5s -> 60s cap ladder.
+	assert.deepEqual([...RELISTEN_DELAYS_MS], [5000, 10000, 20000, 40000, 60000]);
 	// v2.9.28: ±20% jitter on the ladder; () => 0.5 = exact base.
 	const exact = () => 0.5;
-	assert.equal(nextRelistenDelayMs(0, exact), 30000);
-	assert.equal(nextRelistenDelayMs(1, exact), 120000);
-	assert.equal(nextRelistenDelayMs(2, exact), 300000);
-	assert.equal(nextRelistenDelayMs(3, exact), 900000);
-	assert.equal(nextRelistenDelayMs(40, exact), 900000, "cap holds for large counts");
-	assert.equal(nextRelistenDelayMs(-1, exact), 30000);
-	assert.equal(nextRelistenDelayMs(NaN, exact), 30000);
-	assert.equal(nextRelistenDelayMs(0, () => 0), 24000, "jitter floor -20%");
-	assert.equal(nextRelistenDelayMs(0, () => 1), 36000, "jitter ceiling +20%");
+	assert.equal(nextRelistenDelayMs(0, exact), 5000);
+	assert.equal(nextRelistenDelayMs(1, exact), 10000);
+	assert.equal(nextRelistenDelayMs(2, exact), 20000);
+	assert.equal(nextRelistenDelayMs(3, exact), 40000);
+	assert.equal(nextRelistenDelayMs(4, exact), 60000);
+	assert.equal(nextRelistenDelayMs(40, exact), 60000, "60s cap holds for large counts");
+	assert.equal(nextRelistenDelayMs(-1, exact), 5000);
+	assert.equal(nextRelistenDelayMs(NaN, exact), 5000);
+	assert.equal(nextRelistenDelayMs(0, () => 0), 4000, "jitter floor -20%");
+	assert.equal(nextRelistenDelayMs(0, () => 1), 6000, "jitter ceiling +20%");
 });
 
 test("re-listen escalates to re-login recovery only after the cap", () => {
@@ -52,7 +54,7 @@ test("re-listen escalates to re-login recovery only after the cap", () => {
 
 test("login.js wires the backoff ladder and resets it on events", () => {
 	const src = fs.readFileSync(path.join(FORK, "bot/login/login.js"), "utf8");
-	assert.ok(src.includes("nextRelistenDelayMs(relistenAttempts - 1)"), "stop_listen uses the ladder");
+	assert.ok(src.includes("nextRelistenDelayMs(relistenAttempts - 1, undefined, Date.now(), relistenStopTimestamps)"), "stop_listen uses the ladder + storm spacing");
 	assert.ok(src.includes("shouldEscalateRelisten(relistenAttempts)"), "escalation wired");
 	assert.ok(src.includes("relistenAttempts = 0;"), "ladder resets on healthy events");
 	assert.ok(!src.includes("restarting listening in 30s"), "fixed 30s churn message gone");

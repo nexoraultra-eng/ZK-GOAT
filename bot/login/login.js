@@ -54,6 +54,7 @@ const zkSessionStore = require("./zkSessionStore.js");
 const zkFingerprint = require("./zkFingerprint.js");
 const { effectiveMqttRestartMs } = require("./zkAntiSuspend.js");
 const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
+const zkLoginBudget = require("./zkLoginBudget.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
@@ -70,7 +71,8 @@ const IS_INTERACTIVE = Boolean(process.stdin.isTTY);
 // rejected session is not hammered; reset on successful login.
 // v2.4.0: gentler steps — login churn is a checkpoint trigger.
 // v2.8.2: a checkpoint failure leaves the ladder entirely and
-// enters quiet mode (default 12h, ZK_CHECKPOINT_QUIET_HOURS):
+// enters quiet mode (default 24h since v2.9.90,
+// ZK_CHECKPOINT_QUIET_HOURS):
 // no login attempts at all until it ends, a fresh cookie is
 // supplied, or the operator redeploys after clearing it. Live
 // 2026-12-18: the same Render IP logged in fine at 06:54; the
@@ -84,6 +86,13 @@ let statusServer = null;
 // attempted, so quiet mode can recognise the checkpointed
 // cookie across restarts. Values are never stored or logged.
 let currentAppStateFingerprint = null;
+// v2.9.90: how the current appState was chosen (warm session
+// vs account.txt) + its live-probe verdict, for the login
+// budget gate. Set by getAppStateToLogin on every call.
+let lastLoginChoice = { source: "account", probeStatus: "unknown" };
+// v2.9.90: boot jitter applies once per process (first
+// non-interactive startBot), never to recovery re-logins.
+let bootJitterDone = false;
 
 function enterCheckpointQuiet() {
 	if (!currentAppStateFingerprint)
@@ -618,6 +627,7 @@ async function getAppStateToLogin(loginWithEmail) {
 			backupPreCheck = await checkLiveCookie(sourceChoice.appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
 		} catch (_) { /* pre-check must never block login */ }
 		log.info("LOGIN FACEBOOK", `Cookie pre-check: ${backupPreCheck.status} — ${backupPreCheck.detail}. Attempting real Facebook login anyway.`);
+		lastLoginChoice = { source: sourceChoice.source, probeStatus: backupPreCheck.status };
 		return sourceChoice.appState;
 	}
 	if (!existsSync(dirAccount))
@@ -726,6 +736,7 @@ async function getAppStateToLogin(loginWithEmail) {
 				preCheck = await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
 			} catch (_) { /* pre-check must never block login */ }
 			log.info("LOGIN FACEBOOK", `Cookie pre-check: ${preCheck.status} — ${preCheck.detail}. Attempting real Facebook login anyway.`);
+			lastLoginChoice = { source: "account", probeStatus: preCheck.status };
 			if (preCheck.status === "checkpoint")
 				log.warn("LOGIN FACEBOOK", "Pre-check saw a Facebook checkpoint. If login fails: open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 		}
@@ -910,7 +921,7 @@ async function ensureDashboardOrStatusServer(apiForDashboard) {
 // stopped and the full login flow re-runs with the current (refreshed)
 // fbstate from account.txt. v2.4.0 gentle policy: auth/checkpoint
 // backoff 5m -> 15m -> 30m -> 60m, network 1m -> 3m -> 10m, at most
-// 2 re-logins per rolling hour (v2.9.28, tightened from 4) — login
+// 1 re-login per rolling 2 hours (v2.9.90 budget) — login
 // churn itself trips Facebook checkpoints. A healthy MQTT listen
 // resets the backoff. One controller for the whole process so
 // backoff state survives startBot() re-entry.
@@ -960,8 +971,8 @@ function stopSessionPersister() {
 }
 function getSessionRecovery() {
 	if (!sessionRecovery) {
-		// v2.9.28: seed the hourly cap from persisted login
-		// history so restarts cannot reset the login budget.
+		// v2.9.28: seed the login budget from persisted login
+		// history so restarts cannot reset it (v2.9.90: 1 per 2h).
 		let initialAttemptTimestamps = [];
 		try {
 			initialAttemptTimestamps = zkSessionStore.getLoginHistory().map(entry => entry.at);
@@ -1029,6 +1040,33 @@ async function tryCredentialFallback(errorClass) {
 		log.warn("LOGIN FACEBOOK", "Checkpoint: skipping credential-login fallback — quiet mode instead of more login attempts. (ZK Bot)");
 		return false;
 	}
+	// v2.9.90: credential fallback runs ONLY when the cookie
+	// path classified the session dead (auth) — never for
+	// network/unknown noise — and never inside checkpoint
+	// quiet mode.
+	if (errorClass !== "auth") {
+		log.warn("LOGIN FACEBOOK", `Credential fallback skipped — cookie path class is ${errorClass || "unknown"}, not a dead-session (auth) verdict. (ZK Bot)`);
+		return false;
+	}
+	const quietDecision = zkCheckpointQuiet.evaluateQuietState(
+		zkCheckpointQuiet.readQuietState(),
+		currentAppStateFingerprint
+	);
+	if (quietDecision.action === "quiet") {
+		log.warn("LOGIN FACEBOOK", "Checkpoint quiet mode active — skipping credential-login fallback. (ZK Bot)");
+		return false;
+	}
+	// v2.9.90: credential logins are full logins — at most one
+	// per 2h budget window (a success yields a fresh cookie
+	// fingerprint, which then passes the cookie budget).
+	const credentialBudget = zkLoginBudget.evaluateLoginBudget(
+		zkSessionStore.getLoginHistory(),
+		{ fingerprint: currentAppStateFingerprint, kinds: ["credential"] }
+	);
+	if (!credentialBudget.allowed) {
+		log.warn("LOGIN FACEBOOK", `Credential login budget exhausted (1 per 2h) — next credential attempt in ${Math.round(credentialBudget.waitMs / 60000)} minutes. (ZK Bot)`);
+		return false;
+	}
 	if (!hasCredentials(facebookAccount))
 		return false;
 	const result = await getCredentialFallback().maybeFallback(errorClass);
@@ -1038,6 +1076,7 @@ async function tryCredentialFallback(errorClass) {
 		return false;
 	persistFbstate(result.appState);
 	log.info("LOGIN FACEBOOK", "Credential login succeeded — fresh fbstate saved to account.txt + session backup; restarting login with the new session. (ZK Bot)");
+	pendingLoginKind = "credential";
 	await startBot();
 	return true;
 }
@@ -1112,6 +1151,18 @@ async function startBot(loginWithEmail) {
 
 	log.info("LOGIN FACEBOOK", getText('login', 'currentlyLogged'));
 
+	// v2.9.90 boot jitter: the first login attempt of a hosting
+	// process waits a random 5-20s so a deploy burst does not
+	// present as an instant login at container start. Recovery
+	// re-logins are already spaced by the budget/backoff and
+	// skip this.
+	if (!IS_INTERACTIVE && !bootJitterDone) {
+		bootJitterDone = true;
+		const jitterMs = zkLoginBudget.bootJitterMs();
+		log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Boot jitter: first login attempt in ${Math.round(jitterMs / 1000)}s. (ZK Bot)`);
+		await sleep(jitterMs);
+	}
+
 	let appState;
 	try {
 		appState = await getAppStateToLogin(loginWithEmail);
@@ -1183,18 +1234,55 @@ async function startBot(loginWithEmail) {
 		}
 	}
 	// ——————————————————— LOGIN ———————————————————— //
+	// v2.9.90 login budget gate: at most ONE full login per
+	// rolling 2 hours (persisted history), so restart loops and
+	// deploy churn inside one instance life cannot hammer
+	// Facebook. A fresh cookie (fingerprint changed) and a warm
+	// session whose probe reports valid both bypass — those are
+	// continuations/recovery actions, not cold churn. A
+	// deferred login schedules its retry at the budget expiry
+	// with the dashboard/status server up.
+	if (!IS_INTERACTIVE) {
+		const warmSessionValid = (lastLoginChoice.source === "session" || lastLoginChoice.source === "backup")
+			&& lastLoginChoice.probeStatus === "valid";
+		const budget = zkLoginBudget.evaluateLoginBudget(
+			zkSessionStore.getLoginHistory(),
+			{ fingerprint: currentAppStateFingerprint, warmSessionValid }
+		);
+		if (!budget.allowed) {
+			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 2h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);
+			global.responseUptimeCurrent = responseUptimeError;
+			zkSessionStatus.setRecovery({ sessionState: "re-login", errorClass: "auth", nextRetryAtMs: Date.now() + budget.waitMs });
+			await ensureDashboardOrStatusServer(null);
+			if (!loginRetryTimer) {
+				loginRetryTimer = setTimeout(() => {
+					loginRetryTimer = null;
+					getCredentialFallback().resetCycle();
+					zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
+					startBot();
+				}, budget.waitMs);
+				if (typeof loginRetryTimer.unref === "function")
+					loginRetryTimer.unref();
+			}
+			return;
+		}
+		if (budget.reason === "fresh-cookie")
+			log.info("LOGIN FACEBOOK", "[ZK LoginGuard] Fresh cookie detected — login budget bypassed for this intentional attempt. (ZK Bot)");
+		else if (budget.reason === "warm-session")
+			log.info("LOGIN FACEBOOK", "[ZK LoginGuard] Warm session probe valid — continuing the living session (login budget bypassed). (ZK Bot)");
+	}
 	// v2.9.28 login-frequency guard: record this full login in
 	// the persisted history (account.session.json) and log the
-	// 24h count, so login churn is visible and the recovery
-	// hourly cap (2/hour) survives restarts. Session reuse is
-	// the norm — a boot that reuses the warm session still
-	// performs one login handshake, counted here.
+	// counts, so login churn is visible and the v2.9.90 budget
+	// (1 per 2h) survives restarts. Session reuse is the norm —
+	// a boot that reuses the warm session still performs one
+	// login handshake, counted here.
 	(function recordLoginAttemptForBoot() {
 		try {
 			const kind = pendingLoginKind || (loginWithEmail ? "credential" : "boot");
 			pendingLoginKind = null;
-			const rec = zkSessionStore.recordLoginAttempt({ kind });
-			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last hour: ${rec.lastHour} (cap 2/hour). Session reuse keeps this number low. (ZK Bot)`);
+			const rec = zkSessionStore.recordLoginAttempt({ kind, fingerprint: currentAppStateFingerprint });
+			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last 2h: ${rec.lastBudgetWindow} (budget 1 per 2h). Session reuse keeps this number low. (ZK Bot)`);
 		} catch (_) { /* counting must never block login */ }
 	})();
 	(function loginBot(appState) {
@@ -1227,6 +1315,22 @@ async function startBot(loginWithEmail) {
 							setTimeout(refreshCookie, facebookAccount.intervalGetNewCookie * 60 * 1000);
 							return;
 						}
+						// v2.9.90: the periodic refresh is a full login —
+						// it obeys the same credential budget (1 per 2h)
+						// and checkpoint quiet mode as the fallback path.
+						const refreshQuiet = zkCheckpointQuiet.evaluateQuietState(
+							zkCheckpointQuiet.readQuietState(),
+							currentAppStateFingerprint
+						);
+						const refreshBudget = zkLoginBudget.evaluateLoginBudget(
+							zkSessionStore.getLoginHistory(),
+							{ fingerprint: currentAppStateFingerprint, kinds: ["credential"] }
+						);
+						if (refreshQuiet.action === "quiet" || !refreshBudget.allowed) {
+							log.warn("REFRESH COOKIE", "Login budget / checkpoint quiet mode active — skipping scheduled cookie refresh; will retry next interval. (ZK Bot)");
+							setTimeout(refreshCookie, facebookAccount.intervalGetNewCookie * 60 * 1000);
+							return;
+						}
 						try {
 							log.info("REFRESH COOKIE", getText('login', 'refreshCookie'));
 							const appState = await getAppStateFromEmail(undefined, facebookAccount);
@@ -1234,6 +1338,7 @@ async function startBot(loginWithEmail) {
 								pushI_user(appState, facebookAccount.i_user);
 							persistFbstate(appState);
 							log.info("REFRESH COOKIE", getText('login', 'refreshCookieSuccess'));
+							pendingLoginKind = "credential";
 							return startBot(appState);
 						}
 						catch (err) {
@@ -1536,9 +1641,11 @@ async function startBot(loginWithEmail) {
 			const { restartListenMqtt } = global.GoatBot.config;
 			let intervalCheckLiveCookieAndRelogin = false;
 			// v2.8.9: consecutive stop_listen count driving the
-			// gentle re-listen backoff (30s -> 2m -> 5m -> 15m);
-			// reset whenever an event proves the listener healthy.
+			// gentle re-listen backoff (v2.9.90: 5s -> 60s cap +
+			// storm spacing); reset whenever an event proves the
+			// listener healthy.
 			let relistenAttempts = 0;
+			let relistenStopTimestamps = [];
 			// —————————————————— CALLBACK LISTEN —————————————————— //
 			async function callBackListen(error, event) {
 				if (error) {
@@ -1597,8 +1704,9 @@ async function startBot(loginWithEmail) {
 						// while the cookie itself checked live — a plain
 						// re-listen (not a full re-login) is the right
 						// recovery; single pending timer. v2.8.9: the
-						// delay backs off gently (30s -> 2m -> 5m ->
-						// 15m cap, reset on healthy) instead of a fixed
+						// delay backs off gently (v2.9.90: 5s -> 60s
+						// cap, >=60s spacing in a reconnect storm,
+						// reset on healthy) instead of a fixed
 						// 30s churn — live FCA ZK test generations
 						// 1-40+ each fired a fresh getSeqID + MQTT
 						// connect every 30s against a flagged account.
@@ -1606,6 +1714,7 @@ async function startBot(loginWithEmail) {
 						// with no healthy listen, escalate to the
 						// re-login recovery (its own gentle ladder).
 						relistenAttempts += 1;
+						relistenStopTimestamps.push(Date.now());
 						global.responseUptimeCurrent = responseUptimeError;
 						if (shouldEscalateRelisten(relistenAttempts)) {
 							log.warn("LISTEN_MQTT", `Listener stopped ${relistenAttempts} times without a healthy listen — escalating to re-login recovery instead of more re-listens. (ZK Bot)`);
@@ -1613,11 +1722,11 @@ async function startBot(loginWithEmail) {
 							setSessionDeadStatus("network");
 							return;
 						}
-						const relistenDelayMs = nextRelistenDelayMs(relistenAttempts - 1);
+						const relistenDelayMs = nextRelistenDelayMs(relistenAttempts - 1, undefined, Date.now(), relistenStopTimestamps);
 						zkSessionStatus.setRecovery({ sessionState: "re-listen", errorClass: "network", nextRetryAtMs: Date.now() + relistenDelayMs });
 						if (!intervalCheckLiveCookieAndRelogin) {
 							intervalCheckLiveCookieAndRelogin = true;
-							log.warn("LISTEN_MQTT", `Listener stopped (server unavailable) — restarting listening in ${Math.round(relistenDelayMs / 1000)}s (re-listen ${relistenAttempts}/${MAX_RELISTEN_ATTEMPTS}, backoff 30s/2m/5m/15m). (ZK Bot)`);
+							log.warn("LISTEN_MQTT", `Listener stopped (server unavailable) — restarting listening in ${Math.round(relistenDelayMs / 1000)}s (re-listen ${relistenAttempts}/${MAX_RELISTEN_ATTEMPTS}, backoff 5s->60s cap + storm spacing). (ZK Bot)`);
 							setTimeout(async () => {
 								intervalCheckLiveCookieAndRelogin = false;
 								try {
@@ -1645,6 +1754,7 @@ async function startBot(loginWithEmail) {
 				// v2.8.9: any delivered event proves the listener
 				// healthy — reset the re-listen backoff ladder.
 				relistenAttempts = 0;
+				relistenStopTimestamps = [];
 				// ZK Bot v2.3.1: FCA healthy-listen signal (MQTT connected
 				// after a successful getSeqId probe) — close any recovery
 				// episode and reset the re-login backoff.

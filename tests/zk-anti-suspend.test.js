@@ -7,7 +7,7 @@
  * mid-run (login_blocked, checkpoint on the credential path)
  * after several deploys/logins in one evening from a datacenter
  * IP. These tests pin the gentler policy: slower auth backoff,
- * a 2-logins/hour cap (v2.9.28), a 6h credential pause on checkpoint,
+ * a login budget (v2.9.90: 1 per 2h), a 6h credential pause on checkpoint,
  * atomic session persistence with backup preference, honest
  * /uptime session states, and human-like reply jitter.
  * No real Facebook connection; no real credentials.
@@ -56,53 +56,51 @@ function fakeTimers() {
 	};
 }
 
-// ---------- recovery: class ladders + hourly cap ----------
+// ---------- recovery: class ladders + login budget ----------
 
-test("network failures keep the faster 1m/3m/10m ladder", async () => {
+test("network failures keep the faster 1m/3m/10m ladder under the login budget", async () => {
 	assert.deepEqual([...NETWORK_RECOVERY_DELAYS_MS], [60000, 180000, 600000]);
 	const ft = fakeTimers();
-	const recovery = createSessionRecovery({ relogin: async () => {}, ...ft });
+	const t = 1700000000000;
+	const recovery = createSessionRecovery({ relogin: async () => {}, now: () => t, ...ft });
 
 	let r = recovery.reportSessionDead("network");
 	assert.deepEqual([r.delayMs, r.attempt], [60000, 1]);
 	await ft.timers[0].fn();
+	// v2.9.90: one login executed — the 1-per-2h budget defers
+	// the next attempt to the 2h boundary, above the 3m ladder.
 	r = recovery.reportSessionDead("network");
-	assert.deepEqual([r.delayMs, r.attempt], [180000, 2]);
+	assert.deepEqual([r.delayMs, r.attempt], [7200000, 2], "budget defers 2nd network login");
 	await ft.timers[1].fn();
-	// v2.9.28: the 2/hour login cap now binds first — two
-	// logins already executed this hour, so the 10m ladder
-	// step is deferred until the oldest attempt ages out.
 	r = recovery.reportSessionDead("network");
 	assert.equal(r.attempt, 3);
-	assert.ok(r.delayMs > 600000 && r.delayMs <= 3600000, `hourly cap defers 3rd network login (${r.delayMs}ms)`);
-	await ft.timers[2].fn();
-	r = recovery.reportSessionDead("network");
-	assert.equal(r.attempt, 4);
-	assert.ok(r.delayMs > 600000 && r.delayMs <= 3600000, `hourly cap still defers (${r.delayMs}ms)`);
+	assert.equal(r.delayMs, 7200000, "budget still defers 3rd network login");
 });
 
 test("auth and network backoff counters are independent", async () => {
 	const ft = fakeTimers();
-	const recovery = createSessionRecovery({ relogin: async () => {}, ...ft });
+	const t = 1700000000000;
+	const recovery = createSessionRecovery({ relogin: async () => {}, now: () => t, ...ft });
 
 	let r = recovery.reportSessionDead("auth");
 	assert.deepEqual([r.delayMs, r.attempt], [300000, 1]);
 	await ft.timers[0].fn();
 	r = recovery.reportSessionDead("network");
-	assert.deepEqual([r.delayMs, r.attempt], [60000, 1], "network starts at its own first step");
+	// Network counter starts at its own first step (attempt 1),
+	// but the v2.9.90 budget (1 login per 2h, shared across
+	// classes) defers execution past the 1m ladder step.
+	assert.deepEqual([r.delayMs, r.attempt], [7200000, 1], "network counter independent, budget shared");
 	await ft.timers[1].fn();
 	r = recovery.reportSessionDead("auth");
-	// Auth ladder resumes at its second step (attempt 2), but
-	// the v2.9.28 2/hour cap defers execution: one auth + one
-	// network login already ran this hour.
 	assert.equal(r.attempt, 2, "auth counter resumes at its second step");
-	assert.ok(r.delayMs > 900000 && r.delayMs <= 3600000, `hourly cap defers (${r.delayMs}ms)`);
+	assert.equal(r.delayMs, 7200000, "budget defers");
 	const state = recovery.getState();
 	assert.equal(state.authAttempt, 2);
 	assert.equal(state.networkAttempt, 1);
 });
 
-test("at most 2 re-logins per rolling hour; the 3rd is deferred", async () => {
+test("at most 1 re-login per rolling 2 hours; the 2nd is deferred", async () => {
+	// v2.9.90 spec change: budget tightened from 2/hour to 1 per 2h.
 	const ft = fakeTimers();
 	const logs = [];
 	let t = 1000000;
@@ -113,28 +111,28 @@ test("at most 2 re-logins per rolling hour; the 3rd is deferred", async () => {
 		...ft
 	});
 
-	// Two network attempts executed at t (v2.9.28 cap).
-	for (let i = 0; i < 2; i++) {
-		recovery.reportSessionDead("network");
-		await ft.timers[ft.timers.length - 1].fn();
-	}
-	assert.equal(recovery.getState().attemptsInWindow, 2);
-
-	// 3rd: ladder says 10m, but the cap pushes execution to t+60m.
-	const r = recovery.reportSessionDead("network");
-	assert.equal(r.delayMs, 3600000, "deferred until the oldest attempt leaves the window");
-	assert.equal(r.nextRetryAt, t + 3600000);
-	assert.ok(logs.some(l => l.includes("Login-attempt cap reached (2/hour)")));
-	assert.equal(recovery.getState().nextRetryAt, t + 3600000);
-
-	// After the window slides past, the ladder delay applies again.
-	t += 3600001;
+	// One network attempt executed at t (the budget's one login).
+	recovery.reportSessionDead("network");
 	await ft.timers[ft.timers.length - 1].fn();
+	assert.equal(recovery.getState().attemptsInWindow, 1);
+
+	// 2nd: ladder says 3m, but the budget pushes execution to t+2h.
+	const r = recovery.reportSessionDead("network");
+	assert.equal(r.delayMs, 7200000, "deferred until the executed login leaves the 2h window");
+	assert.equal(r.nextRetryAt, t + 7200000);
+	assert.ok(logs.some(l => l.includes("Login budget reached (1 per 2h)")));
+	assert.equal(recovery.getState().nextRetryAt, t + 7200000);
+
+	// The deferred login executes at the boundary; once it too
+	// ages out of the window, the ladder delay applies again.
+	t += 7200001;
+	await ft.timers[ft.timers.length - 1].fn();
+	t += 7200001;
 	const r2 = recovery.reportSessionDead("network");
-	assert.equal(r2.delayMs, 600000);
+	assert.equal(r2.delayMs, 600000, "ladder applies once the budget window is clear");
 });
 
-test("healthy listen resets counters but keeps the hourly attempt window", async () => {
+test("healthy listen resets counters but keeps the budget attempt window", async () => {
 	const ft = fakeTimers();
 	let t = 5000000;
 	const recovery = createSessionRecovery({ relogin: async () => {}, now: () => t, ...ft });
