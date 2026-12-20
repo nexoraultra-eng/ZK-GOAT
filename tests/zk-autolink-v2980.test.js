@@ -21,6 +21,18 @@
 // site step races apiDownload in parallel (his two
 // APIs already raced inside apiDownload) with
 // yt-dlp kept as the last fallback.
+//
+// v2.9.84 spec change (ZK Zihad, 2026-12-20 18:21
+// +06): "jei gula http gula link thake oita download
+// Hobe" — pictures/videos sent WITHOUT a link were
+// downloading, because v2.9.82 read attachment
+// url/facebookUrl from direct media attachments too.
+// Fix: attachment links count only for share-type
+// attachments, link matching is by parsed hostname
+// allowlist (never substring over the whole URL, so
+// fbcdn/CDN links and facebook.com.evil.com never
+// match), and media-only messages log
+// "[autolink] skip media-attachment".
 
 process.env.YTDLP_PATH = "/nonexistent/yt-dlp";
 
@@ -77,7 +89,7 @@ function cleanup() {
 }
 
 test("loads: ZK Zihad's autolink config verbatim, v2.9.81", () => {
-  assert.equal(require("../package.json").version, "2.9.83"); // v2.9.83 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.84"); // v2.9.84 spec change: version bump
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
   assert.equal(autolink.config.version, "2.0");
@@ -98,6 +110,11 @@ test("source is his original: SHOW_ERRORS=true, box caption, no gate/_test touch
   assert.match(SOURCE, /\[autolink\] link found/);
   assert.match(SOURCE, /\[autolink\] skip/);
   assert.match(SOURCE, /function raceSteps/);
+  // v2.9.84 spec change: http-link-only triggering.
+  assert.match(SOURCE, /function isSiteLink/);
+  assert.match(SOURCE, /function isShareAttachment/);
+  assert.match(SOURCE, /\[autolink\] skip media-attachment/);
+  assert.doesNotMatch(SOURCE, /SITES\.test\(/);
 });
 
 test("on/off toggle via threadsData", async () => {
@@ -356,4 +373,156 @@ test("bot's own message is ignored", async () => {
   assert.equal(ctx.reactions.length, 0);
   assert.equal(ctx.replies.length, 0);
   assert.equal(axiosCalls, 0);
+});
+
+test("v2.9.84: photo attachment only — no download, skip media-attachment", async () => {
+  failNet();
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("", {
+      attachments: [{
+        type: "photo",
+        url: "https://scontent.xx.fbcdn.net/v/t39.30808-6/photo.jpg"
+      }]
+    }),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.equal(ctx.reactions.length, 0, "no ⏳ react for a plain photo");
+  assert.equal(ctx.replies.length, 0);
+  assert.equal(axiosCalls, 0, "no download attempted");
+  assert.ok(lines.some((l) => l === "[autolink] skip media-attachment"), lines.join("\n"));
+});
+
+test("v2.9.84: direct video attachment (fbcdn url) — no download", async () => {
+  failNet();
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("", {
+      attachments: [{
+        type: "video",
+        url: "https://video-iad3-1.xx.fbcdn.net/o1/v/t2/f2/m412/abc.mp4"
+      }]
+    }),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.equal(ctx.reactions.length, 0);
+  assert.equal(ctx.replies.length, 0);
+  assert.equal(axiosCalls, 0, "direct media attachment never downloads");
+  assert.ok(lines.some((l) => l === "[autolink] skip media-attachment"), lines.join("\n"));
+});
+
+test("v2.9.84: share attachment with facebook reel URL still downloads", async () => {
+  axiosCalls = 0;
+  const buf = Buffer.concat([Buffer.from("....hdlr12345678soun...."), Buffer.alloc(2048, 7)]);
+  axiosImpl = async (url) => {
+    if (/alldown|alldl/.test(url)) {
+      return { data: { title: "Reel Title", play: "https://cdn.example.com/reel.mp4" } };
+    }
+    if (/cdn\.example\.com/.test(url)) {
+      return { data: Readable.from([buf]), headers: { "content-length": String(buf.length) } };
+    }
+    if (/facebook\.com/.test(url)) {
+      return { data: "<html><head><title>fb</title></head><body>no video here</body></html>" };
+    }
+    throw new Error("unexpected url " + url);
+  };
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("", {
+      attachments: [{
+        type: "share",
+        facebookUrl: "https://www.facebook.com/reel/1677453014071521",
+        url: "https://www.facebook.com/reel/1677453014071521"
+      }]
+    }),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.deepEqual(ctx.reactions, ["⏳", "✅"], "share attachment still triggers");
+  assert.equal(ctx.replies.length, 1);
+  assert.match(ctx.replies[0].body, /├ 🎬 Reel Title/);
+  assert.ok(lines.some((l) => l === "[autolink] link found www.facebook.com"), lines.join("\n"));
+  await new Promise((resolve, reject) => {
+    ctx.replies[0].attachment.on("data", () => {});
+    ctx.replies[0].attachment.on("end", resolve);
+    ctx.replies[0].attachment.on("error", reject);
+  });
+  cleanup();
+});
+
+test("v2.9.84: share attachment with lookalike host — no download", async () => {
+  failNet();
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("", {
+      attachments: [{
+        type: "share",
+        facebookUrl: "https://facebook.com.evil.com/reel/123",
+        url: "https://evil.com/?next=facebook.com/reel/123"
+      }]
+    }),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.equal(ctx.reactions.length, 0);
+  assert.equal(ctx.replies.length, 0);
+  assert.equal(axiosCalls, 0, "hostname match only — substring lookalikes rejected");
+  assert.ok(lines.some((l) => l === "[autolink] skip no-supported-link"), lines.join("\n"));
+});
+
+test("v2.9.84: body text tiktok link downloads", async () => {
+  axiosCalls = 0;
+  const buf = Buffer.concat([Buffer.from("....hdlr12345678soun...."), Buffer.alloc(2048, 7)]);
+  axiosImpl = async (url) => {
+    if (/tikwm\.com/.test(url)) {
+      return { data: { data: { title: "TikTok Dance", play: "https://cdn.example.com/tt.mp4" } } };
+    }
+    if (/alldown|alldl/.test(url)) {
+      return { data: { title: "TikTok Dance", play: "https://cdn.example.com/tt.mp4" } };
+    }
+    if (/cdn\.example\.com/.test(url)) {
+      return { data: Readable.from([buf]), headers: { "content-length": String(buf.length) } };
+    }
+    throw new Error("unexpected url " + url);
+  };
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("dekho https://www.tiktok.com/@user/video/123456"),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.deepEqual(ctx.reactions, ["⏳", "✅"]);
+  assert.equal(ctx.replies.length, 1);
+  assert.match(ctx.replies[0].body, /├ 🌐 TikTok/);
+  assert.ok(lines.some((l) => l === "[autolink] link found www.tiktok.com"), lines.join("\n"));
+  await new Promise((resolve, reject) => {
+    ctx.replies[0].attachment.on("data", () => {});
+    ctx.replies[0].attachment.on("end", resolve);
+    ctx.replies[0].attachment.on("error", reject);
+  });
+  cleanup();
+});
+
+test("v2.9.84: body text with CDN url only — no download", async () => {
+  failNet();
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent(
+      "https://video-iad3-1.xx.fbcdn.net/o1/v/t2/abc.mp4 https://scontent.cdninstagram.com/v/x.mp4"
+    ),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.equal(ctx.reactions.length, 0);
+  assert.equal(ctx.replies.length, 0);
+  assert.equal(axiosCalls, 0, "CDN hosts are not site hosts");
+  assert.ok(lines.some((l) => l === "[autolink] skip no-supported-link"), lines.join("\n"));
 });

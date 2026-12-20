@@ -34,25 +34,68 @@ const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 // ==========================================
 
+// v2.9.84: লিংক মিলানো হয় শুধু hostname দিয়ে —
+// পুরো URL-এ substring খোঁজা হয় না। আগে SITES regex
+// পুরো string-এ মিলত, তাই fbcdn/CDN লিংক বা
+// "facebook.com.evil.com"-এর মতো লিংকও ধরা পড়ত।
+// হোস্ট তালিকা তার SITES-এরই (উপরে), শুধু মিলানোর
+// পদ্ধতি বদলেছে: hostname ঠিক হোস্ট বা তার subdomain
+// হলেই চলবে।
+const SITE_HOSTS = [
+  "youtube.com", "youtu.be", "facebook.com", "fb.watch", "fb.com",
+  "tiktok.com", "instagram.com", "twitter.com", "x.com", "threads.net",
+  "pinterest.com", "pin.it", "reddit.com", "vimeo.com", "dailymotion.com",
+  "twitch.tv", "soundcloud.com", "likee.video", "capcut.com",
+  "snapchat.com", "linkedin.com", "bilibili.com", "9gag.com",
+  "streamable.com"
+];
+
+function isSiteLink(u) {
+  try {
+    const url = new URL(u);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const host = url.hostname.toLowerCase();
+    return SITE_HOSTS.some(h => host === h || host.endsWith("." + h));
+  } catch (_) { return false; }
+}
+
 function extractLinks(text) {
   const all = String(text || "").match(/https?:\/\/[^\s]+/gi) || [];
   const clean = all.map(u => u.replace(/[)\]}>,.!?]+$/, ""));
-  return [...new Set(clean)].filter(u => SITES.test(u));
+  return [...new Set(clean)].filter(isSiteLink);
 }
 
-// v2.9.82: শেয়ার/ভিডিও অ্যাটাচমেন্ট থেকে লিংক বের করা —
+// v2.9.82: শেয়ার অ্যাটাচমেন্ট থেকে লিংক বের করা —
 // Messenger-এ শেয়ার করা ভিডিওর মেসেজে বডিতে লিংক থাকে না,
 // লিংক থাকে অ্যাটাচমেন্টের facebookUrl/url-এ। আগে বডি খালি
 // হলেই onChat চুপচাপ ফিরে যেত, তাই শেয়ার করা ভিডিওতে
 // কিছুই হতো না।
+//
+// v2.9.84: শুধু শেয়ার-টাইপ অ্যাটাচমেন্টের লিংক ধরা হয়।
+// সরাসরি পাঠানো ছবি/ভিডিও/অডিও/স্টিকার/ফাইলের (media
+// attachment) CDN লিংক আর ডাউনলোড হবে না — ZK Zihad-এর
+// নিয়ম: http লিংক থাকলেই ডাউনলোড হবে।
+const MEDIA_ATTACHMENT_TYPES = new Set([
+  "photo", "video", "audio", "sticker", "file",
+  "animated_image", "gif", "image"
+]);
+
+function isShareAttachment(a) {
+  if (!a || typeof a !== "object") return false;
+  const type = String(a.type || "").toLowerCase();
+  if (MEDIA_ATTACHMENT_TYPES.has(type)) return false;
+  if (type === "share") return true;
+  return Boolean(a.facebookUrl || (a.share && a.share.uri));
+}
+
 function extractAttachmentLinks(event) {
   const out = [];
   const atts = Array.isArray(event && event.attachments) ? event.attachments : [];
   for (const a of atts) {
-    if (!a || typeof a !== "object") continue;
-    const cands = [a.facebookUrl, a.url, a.share && a.share.uri, a.link];
+    if (!isShareAttachment(a)) continue;
+    const cands = [a.facebookUrl, a.share && a.share.uri, a.url, a.link];
     for (const c of cands) {
-      if (typeof c === "string" && /^https?:\/\//i.test(c) && SITES.test(c)) { out.push(c); break; }
+      if (typeof c === "string" && isSiteLink(c)) { out.push(c); break; }
     }
   }
   return [...new Set(out)];
@@ -603,8 +646,13 @@ module.exports = {
       const links = bodyLinks.length ? bodyLinks : extractAttachmentLinks(event);
       if (!links.length) {
         const hasHttp = /https?:\/\//i.test(event.body || "");
-        const hasAtt = Array.isArray(event.attachments) && event.attachments.length > 0;
-        if (hasHttp || hasAtt) console.log("[autolink] skip no-supported-link");
+        const atts = Array.isArray(event.attachments) ? event.attachments : [];
+        // v2.9.84: শুধু media attachment (ছবি/ভিডিও
+        // সরাসরি পাঠানো) হলে আলাদা লগ — লিংক ছাড়া
+        // ডাউনলোড হবে না।
+        const onlyMediaAtt = atts.length > 0 && atts.every(a => !isShareAttachment(a));
+        if (onlyMediaAtt && !hasHttp) console.log("[autolink] skip media-attachment");
+        else if (hasHttp || atts.length) console.log("[autolink] skip no-supported-link");
         return;
       }
       for (const link of links) {
