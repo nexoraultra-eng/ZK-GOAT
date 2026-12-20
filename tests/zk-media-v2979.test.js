@@ -40,7 +40,7 @@ const http403 = () => {
 };
 
 test("constants: v2.9.79", () => {
-  assert.equal(require("../package.json").version, "2.9.88"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
+  assert.equal(require("../package.json").version, "2.9.89"); // v2.9.89 spec change: version bump (fca-zk workspace ^2.5.0 listing)
   assert.equal(zkMedia.PIPED_RESOLVE_TIMEOUT_MS, 6000);
   assert.equal(zkMedia.RESOLVER_STAGGER_MS, 1000);
   assert.equal(zkMedia.COBALT_403_ROUND2_TIMEOUT_MS, 10000);

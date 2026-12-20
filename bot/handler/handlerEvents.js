@@ -674,9 +674,9 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// admin-only inside the helper, so it is safe under
 			// the whitelist too (admins pass the gate anyway).
 			// Reaction events carry the REACTOR in event.userID
-			// (event.senderID is the reacted message's author on
-			// the nx engine), so the role for everything in this
-			// flow is computed from userID — never senderID.
+			// (event.senderID is the reacted message's author),
+			// so the role for everything in this flow is
+			// computed from userID — never senderID.
 			const reactorID = event.userID || senderID;
 			let reactorRole = getRole(threadData, reactorID);
 			if (reactorRole < 1 && threadsData && typeof threadsData.refreshInfo === "function") {

@@ -1521,8 +1521,9 @@ function attachLegacyAvatar(api, deps = {}) {
 function createEngineLogin(legacyLogin, deps = {}) {
 	const env = deps.env || process.env;
 	const log = deps.log || require("npmlog");
-	// v2.9.88: FCA ZK is the local "fca-zk" package
-	// (file:./fb-chat-api/fca-zk in root package.json).
+	// v2.9.88: FCA ZK is the local "fca-zk" package;
+	// v2.9.89: npm workspace (root package.json lists
+	// "fca-zk": "^2.5.0", workspaces: fb-chat-api/fca-zk).
 	// Require it by package name; fall back to the relative
 	// path if an install ever skipped the link.
 	const loadZkLogin = typeof deps.loadZkLogin === "function"

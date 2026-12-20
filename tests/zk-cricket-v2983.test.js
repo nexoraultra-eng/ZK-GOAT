@@ -122,7 +122,7 @@ function makeCtx() {
 }
 
 test("v2.9.83: package version + cricket config untouched (his)", () => {
-  assert.equal(require("../package.json").version, "2.9.88"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
+  assert.equal(require("../package.json").version, "2.9.89"); // v2.9.89 spec change: version bump (fca-zk workspace ^2.5.0 listing)
   assert.equal(cricket.config.name, "cricket");
   assert.deepEqual(cricket.config.aliases, ["cric", "score"]);
   assert.equal(cricket.config.author, "Zihad");

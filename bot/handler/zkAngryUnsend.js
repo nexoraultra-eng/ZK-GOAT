@@ -8,18 +8,22 @@
  * that message. Non-admin angry reactions do nothing, and
  * messages from anyone else are never touched.
  *
- * Reaction events do NOT all carry the same fields:
- *   - the former nx engine (nx engine): senderID = the reacted message's
- *     AUTHOR, userID = the reactor (deltaMessageReaction
- *     senderId/userId). So senderID === botID proves the
- *     message is the bot's — no fetch needed.
- *   - FCA ZK: senderID = userID = the reactor; no author
- *     info, so ownership falls back to (1) a sent-message
- *     registry (handlerEvents wraps message.reply/send) and
- *     (2) api.getMessage(threadID, messageID) sender/author
- *     compared with the bot's own ID (FCA ZK has no
- *     getMessage, so the registry is its path).
+ * Reaction events carry the legacy contract on both
+ * engines: senderID = the reacted message's AUTHOR,
+ * userID = the reactor (deltaMessageReaction
+ * senderId/userId; FCA ZK normalized to this in v2.9.88).
+ * So senderID === botID (with userID !== senderID) proves
+ * the message is the bot's — no fetch needed. Ownership
+ * fallbacks: (1) a sent-message registry (handlerEvents
+ * wraps message.reply/send) and (2) api.getMessage
+ * (threadID, messageID) sender/author compared with the
+ * bot's own ID.
  * If ownership cannot be proven, nothing is unsent.
+ *
+ * Dispatch note (v2.9.89): FCA ZK's MQTT self-filter must
+ * key reactions on the REACTOR (userID), not the author
+ * (senderID) — keying on senderID dropped every reaction
+ * to the bot's own messages before this handler ran.
  *
  * Unsend wire: the former nx engine unsendMessage(messageID, threadID)
  * needs the threadID (LS task label 33 thread_key); the
@@ -144,9 +148,10 @@ async function proveBotOwnMessage(api, event, botID) {
   const messageID = String((event && event.messageID) || "");
   if (!messageID) return { own: false, via: "none" };
   const bot = botID == null ? "" : String(botID);
-  // the former nx engine reaction shape: senderID = message author,
-  // userID = reactor. Author proof only counts when the two
-  // differ (FCA ZK sets both to the reactor).
+  // Reaction shape: senderID = message author, userID =
+  // reactor. Author proof only counts when the two differ
+  // (a reactor reacting to their own message carries
+  // senderID === userID, which proves nothing about the bot).
   if (bot && event.senderID != null && event.userID != null
     && String(event.senderID) === bot
     && String(event.userID) !== String(event.senderID))
@@ -211,6 +216,14 @@ function angryLog(log, line) {
 async function handleAngryUnsend({ event, role, api, message, botID, log } = {}) {
   const reactorID = String((event && (event.userID || event.senderID)) || "");
   const messageID = String((event && event.messageID) || "");
+  // ZK v2.9.89: entry log BEFORE any early return, so a live
+  // miss is visible in one line. The 2026-12-20 20:29 +06
+  // failure (reaction parsed + logged by FCA ZK, zero
+  // [ZK Angry] lines) was invisible from the handler side
+  // because the old code only logged after isAngry passed —
+  // and the event in fact never arrived (mqtt self-filter).
+  angryLog(log,
+    `[ZK Angry] seen emoji=${(event && (event.reaction || (event.reactionID != null ? event.reactionID : ""))) || "none"} user=${reactorID || "?"} sender=${(event && event.senderID) || "?"} thread=${(event && event.threadID) || "?"}`);
   const diag = (own, via, action) => angryLog(log,
     `[ZK Angry] userID=${reactorID || "?"} role=${Number(role) || 0} own=${own} via=${via} action=${action} messageID=${messageID || "?"} threadID=${(event && event.threadID) || "?"}`);
   try {

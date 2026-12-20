@@ -17,9 +17,11 @@
  *   callback(null, event)                                GoatBot events
  *
  * Self filtering lives here: message / message_reply /
- * message_reaction / message_unsend from the bot account are dropped
- * unless options.selfListen; log events from the bot are dropped
- * unless options.selfListenEvent. Ack detection for outbound sends
+ * message_reaction / message_unsend CAUSED by the bot account are
+ * dropped unless options.selfListen; log events from the bot are
+ * dropped unless options.selfListenEvent. For reactions the actor
+ * is the reactor (userID), not the reacted message's author
+ * (senderID) — see eventActorID. Ack detection for outbound sends
  * runs on the raw payload BEFORE filtering, so a filtered self-echo
  * still resolves a pending send.
  *
@@ -97,6 +99,55 @@ function mqttUserAgent(session) {
 
 function str(value) {
   return value == null ? "" : String(value);
+}
+
+/**
+ * Who CAUSED this event (the self-filter's actor).
+ *
+ * ZK v2.9.89: reaction events carry TWO ids — userID is the
+ * REACTOR and senderID is the reacted message's AUTHOR
+ * (events.js reactionEvent, v2.9.88). Keying the self-filter
+ * on senderID therefore read every reaction to one of the
+ * bot's own messages as a self event and dropped it when
+ * selfListen=false — admin 😡-unsend could never fire, even
+ * though the parsed event and its fields were correct (live
+ * 2026-12-20 20:29 +06: "[FCA ZK] reaction emoji=😡
+ * sender=<bot> user=<admin>" logged, then silence). The
+ * actor of a reaction is the reactor; for every other type
+ * senderID/author already names the actor.
+ */
+function eventActorID(event) {
+  if (!event || typeof event !== "object") return "";
+  if (event.type === "message_reaction")
+    return str(event.userID || event.senderID || event.author);
+  return str(event.senderID || event.author || event.userID);
+}
+
+/**
+ * Delivery policy for one parsed event: option gates
+ * (typing/presence/log listening) plus the self filter —
+ * events the bot account itself caused are dropped unless
+ * selfListen / selfListenEvent allows them. Pure so the
+ * angry-react dispatch path is unit-testable.
+ */
+function shouldDeliverEvent(event, me, opts = {}) {
+  if (!event || typeof event !== "object") return false;
+  if (event.type === "typ" && opts.listenTyping === false) return false;
+  if (event.type === "presence" && opts.updatePresence === false) return false;
+  if (event.type === "event" && opts.listenEvents === false) return false;
+  const self = str(me);
+  if (!self) return true;
+  if (eventActorID(event) !== self) return true;
+  if (
+    event.type === "message" ||
+    event.type === "message_reply" ||
+    event.type === "message_reaction" ||
+    event.type === "message_unsend"
+  ) {
+    return Boolean(opts.selfListen);
+  }
+  if (event.type === "event") return Boolean(opts.selfListenEvent);
+  return true;
 }
 
 function randomDigits(count) {
@@ -866,24 +917,7 @@ function createMqttListener(session, graphql, deps = {}) {
   }
 
   function shouldDeliver(event) {
-    const opts = options();
-    if (event.type === "typ" && opts.listenTyping === false) return false;
-    if (event.type === "presence" && opts.updatePresence === false) return false;
-    if (event.type === "event" && opts.listenEvents === false) return false;
-    const me = currentUserID();
-    if (!me) return true;
-    const actor = str(event.senderID || event.author || event.userID);
-    if (actor !== me) return true;
-    if (
-      event.type === "message" ||
-      event.type === "message_reply" ||
-      event.type === "message_reaction" ||
-      event.type === "message_unsend"
-    ) {
-      return Boolean(opts.selfListen);
-    }
-    if (event.type === "event") return Boolean(opts.selfListenEvent);
-    return true;
+    return shouldDeliverEvent(event, currentUserID(), options());
   }
 
   // ---------- ack tracking ----------
@@ -1562,5 +1596,7 @@ module.exports = {
   cookieKeysOf,
   classifyMqttError,
   extractLsAck,
-  walkLsMessageIds
+  walkLsMessageIds,
+  eventActorID,
+  shouldDeliverEvent
 };

@@ -35,8 +35,8 @@ const BOT = "61597621354473";
 const GROUP = "4752447851652499";
 const NEWBIE = "61590000000001";
 
-test("constants: v2.9.88", () => {
-	assert.equal(require("../package.json").version, "2.9.88");
+test("constants: v2.9.89", () => {
+	assert.equal(require("../package.json").version, "2.9.89");
 });
 
 // ---------------- reaction fixtures ----------------
@@ -407,7 +407,10 @@ test("getMessage finds the message in thread history by id", async () => {
 
 test("fca-zk is a named local package in root package.json (by ZK Zihad)", () => {
 	const rootPkg = require("../package.json");
-	assert.equal(rootPkg.dependencies["fca-zk"], "file:./fb-chat-api/fca-zk");
+	// v2.9.89 spec change: fca-zk is an npm workspace, so the
+	// dependency reads "^2.5.0" (like fca-nx "^7.7.0" did).
+	assert.equal(rootPkg.dependencies["fca-zk"], "^2.5.0");
+	assert.deepEqual(rootPkg.workspaces, ["fb-chat-api/fca-zk"]);
 	assert.equal(rootPkg.dependencies["fca-nx"], undefined);
 	const fcaPkg = require("../fb-chat-api/fca-zk/package.json");
 	assert.equal(fcaPkg.name, "fca-zk");

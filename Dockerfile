@@ -25,9 +25,11 @@ WORKDIR /app
 
 # Install dependencies first (better layer caching).
 # --omit=dev: eslint/pm2/etc. are not needed at runtime inside Docker.
-# fca-zk is a local file: dependency (ZK Zihad's FCA ZK engine) —
-# its package.json must exist before npm install or the file:
-# link fails; the engine sources arrive with COPY . . below.
+# fca-zk is an npm workspace package (ZK Zihad's FCA ZK engine,
+# "fca-zk": "^2.5.0") — its package.json must exist before
+# npm install or workspace resolution fails; the engine
+# sources arrive with COPY . . below (the node_modules/fca-zk
+# workspace symlink then resolves to them).
 COPY package*.json ./
 COPY fb-chat-api/fca-zk/package.json ./fb-chat-api/fca-zk/
 RUN npm install --omit=dev --no-audit --no-fund
