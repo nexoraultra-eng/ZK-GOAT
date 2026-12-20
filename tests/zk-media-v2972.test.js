@@ -30,14 +30,14 @@ const tmpDest = (ext = "mp4") =>
   path.join(os.tmpdir(), `zk-v2972-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`);
 
 test("constants: v2.9.72 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.74"); // v2.9.74 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.75"); // v2.9.75 spec change: version bump
   assert.equal(zkMedia.FAST_PROBE_PHASE_CAP_MS, 4000);
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_DELAY_MS, 2000);
   // v2.9.73 spec change: round 3 ride-out makes the
   // worst-case total 5000+2000+5000+8000+5000=25000.
-  assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 25000);
+  assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 26000); // v2.9.75 spec change: wall cap incl settle grace
 });
 
 function fastDeps(candidates, over = {}) {

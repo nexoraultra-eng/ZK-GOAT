@@ -333,10 +333,13 @@ function streamFor(files) {
 
 /**
  * Send list body + preview files as one message when
- * possible. If the combined send fails, send the preview
- * alone and then the body (both message IDs are returned
- * so the caller can register the reply session on each).
- * Files are cleaned up after all attempts.
+ * possible. If the combined send fails, send the BODY
+ * first and the preview immediately after (v2.9.75:
+ * Ohio screenshot showed only the collage — titles
+ * must never trail or vanish behind the picture; both
+ * message IDs are returned so the caller can register
+ * the reply session on each). Files are cleaned up
+ * after all attempts.
  */
 async function sendBodyWithPreview(message, body, files, deps = {}) {
   const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
@@ -352,23 +355,30 @@ async function sendBodyWithPreview(message, body, files, deps = {}) {
       if (sent?.messageID) messageIDs.push(sent.messageID);
       return { sent, messageIDs, mode: "combined" };
     } catch (_) {
+      // Split fallback: titles FIRST, collage right
+      // after — order guaranteed, no extra text.
+      let sent = null;
+      let bodyErr = null;
+      try {
+        sent = await message.reply(body);
+        if (sent?.messageID) messageIDs.push(sent.messageID);
+      } catch (err) {
+        bodyErr = err;
+      }
       let attSent = null;
       try {
         attSent = await message.reply({ attachment: streamFor(list) });
         if (attSent?.messageID) messageIDs.push(attSent.messageID);
       } catch (_) {}
-      try {
-        const sent = await message.reply(body);
-        if (sent?.messageID) messageIDs.push(sent.messageID);
+      if (sent?.messageID) {
         return { sent, messageIDs, mode: attSent ? "split" : "text-fallback" };
-      } catch (err) {
-        // Preview landed but the list text did not: keep the
-        // session alive on the preview message (its number
-        // badges still identify every result) instead of
-        // throwing into a duplicate legacy send.
-        if (attSent?.messageID) return { sent: attSent, messageIDs, mode: "split-body-failed" };
-        throw err;
       }
+      // Body failed but preview landed: keep the session
+      // alive on the preview message (its number badges
+      // still identify every result) instead of throwing
+      // into a duplicate legacy send.
+      if (attSent?.messageID) return { sent: attSent, messageIDs, mode: "split-body-failed" };
+      throw bodyErr || new Error("List send failed");
     }
   } finally {
     if (list.length) await cleanupFiles(list, deps.cleanupDelayMs ?? 2000);

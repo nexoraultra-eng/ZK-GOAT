@@ -253,8 +253,10 @@ test("sendBodyWithPreview: combined send, then split fallback on failure", async
   const split = await zkCollage.sendBodyWithPreview(splitMessage, "list body", preview2.files, { cleanupDelayMs: 0 });
   assert.equal(split.mode, "split");
   assert.equal(splitMessage.replies.length, 2);
-  assert.ok(splitMessage.replies[0].attachment && !splitMessage.replies[0].body, "collage first");
-  assert.equal(splitMessage.replies[1], "list body", "then the list text");
+  // v2.9.75 spec change: titles FIRST, collage right
+  // after (Ohio screenshot showed only the collage).
+  assert.equal(splitMessage.replies[0], "list body", "titles first");
+  assert.ok(splitMessage.replies[1].attachment && !splitMessage.replies[1].body, "then the collage");
   assert.deepEqual(split.messageIDs, ["r1", "r2"]);
 
   const textOnly = await zkCollage.sendBodyWithPreview(fakeMessage(), "plain", [], { cleanupDelayMs: 0 });
@@ -408,13 +410,14 @@ test("pinterest: combined send failure splits into collage + list, both reply-ab
     { event: EVENT, args: ["cat"], message, commandName: "pinterest" },
     { fetchImpl, cleanupDelayMs: 0, onReplyRegistry: registry }
   );
-  assert.equal(message.replies.length, 2, "collage message + list message");
-  assert.ok(message.replies[0].attachment, "first message is the collage");
-  assert.match(replyText(message, 1), /1\. Cat 1/);
+  assert.equal(message.replies.length, 2, "list message + collage message");
+  // v2.9.75 spec change: titles first, collage after.
+  assert.match(replyText(message, 0), /1\. Cat 1/);
+  assert.ok(message.replies[1].attachment, "second message is the collage");
   assert.equal(registry.size, 2, "both message IDs registered");
 
   // Replying to the collage message itself also works.
-  const collageSession = registry.get("r1");
+  const collageSession = registry.get("r2"); // v2.9.75: collage is the second split message
   assert.ok(collageSession, "collage message registered");
   const unsent = [];
   const imgMessage = fakeMessage();

@@ -695,8 +695,13 @@ async function sendSearchList(ctx, session, deps = {}) {
     preview = { files: [] };
   }
 
-  ttLog(deps, `list preview=${preview.kind || (preview.files.length ? "thumbs" : "none")} results=${pageVideos.length}`);
-  const { sent, messageIDs } = await sendBodyWithPreview(message, body, preview.files, deps);
+  // v2.9.75: titles + collage arrive together (one
+  // combined message; split fallback sends titles
+  // first). Log how many rows carry a real title /
+  // @username vs the generic label, plus the send mode.
+  const titledRows = pageVideos.filter((v) => displayTitle(v) !== "TikTok video").length;
+  const { sent, messageIDs, mode } = await sendBodyWithPreview(message, body, preview.files, deps);
+  ttLog(deps, `list titles=${titledRows}/${pageVideos.length} preview=${preview.kind || (preview.files.length ? "thumbs" : "none")} mode=${mode || "?"}`);
   const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
   if (!sent?.messageID || !registry || typeof registry.set !== "function") {
     throw new Error("reply registry unavailable");

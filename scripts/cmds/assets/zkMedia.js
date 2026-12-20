@@ -1083,7 +1083,15 @@ const SEARCH_ROUND2_DELAY_MS = 2000;
 // Worst-case total = 5000+2000+5000+8000+5000.
 const SEARCH_ROUND3_SOURCE_CAP_MS = 5000;
 const SEARCH_ROUND3_DELAY_MS = 8000;
-const SEARCH_TOTAL_CAP_MS = 25000;
+// v2.9.75 (Ohio live 13:45: searchMs=39482 round=3
+// against the 25000 arithmetic): the total is now a
+// WALL cap, not arithmetic — delays and round caps
+// shrink to the remaining total budget and every round
+// hard-settles at cap+500 even if a source walk never
+// settles. 26000 = 25000 of rounds/pauses + settle
+// grace.
+const SEARCH_TOTAL_CAP_MS = 26000;
+const SEARCH_SETTLE_GRACE_MS = 500;
 
 // Race one source's instances: tryOne(base) resolves with results
 // or throws. Resolves with the first success; rejects with the
@@ -1254,9 +1262,13 @@ function parseInnertubeSearchItems(data, limit = 6) {
     // the real nodes — fall through to the raw walk.
   }
   // Raw youtubei JSON: walk for videoRenderer nodes (the
-  // scrape parser's shape).
+  // scrape parser's shape). v2.9.75: node budget — the
+  // walk is synchronous, and an unbounded walk over a
+  // huge payload blocks the event loop past every
+  // deadline timer on the small host.
+  let walkBudget = 20000;
   const walk = (node) => {
-    if (!node || results.length >= limit) return;
+    if (!node || results.length >= limit || walkBudget-- <= 0) return;
     if (Array.isArray(node)) return node.forEach(walk);
     if (typeof node !== "object") return;
     try {
@@ -1386,8 +1398,9 @@ async function searchYouTubeScrape(keyword, limit = 6, deps = {}) {
   const results = [];
   const seen = new Set();
 
+  let walkBudget = 20000; // v2.9.75: sync-walk bound (see innertube parser)
   function walk(node) {
-    if (!node || results.length >= limit) return;
+    if (!node || results.length >= limit || walkBudget-- <= 0) return;
     if (Array.isArray(node)) return node.forEach(walk);
     if (typeof node !== "object") return;
 
@@ -1505,12 +1518,29 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
   const groupOrder = ["piped", "invidious", "youtube"];
   const groupLabel = { piped: "Piped server", invidious: "Invidious server", youtube: "YouTube direct" };
 
+  // v2.9.75: one total wall deadline for the whole
+  // search (all rounds + pauses). Test seams that shrink
+  // the round caps keep their arithmetic: the total is
+  // the smaller of the 26s cap and caps+delays+grace
+  // when caps are overridden, unless explicitly set.
+  const roundCapOf = (round) => round === 3
+    ? (deps.searchRound3CapMs ?? deps.searchCapMs ?? SEARCH_ROUND3_SOURCE_CAP_MS)
+    : round === 2
+      ? (deps.searchRound2CapMs ?? deps.searchCapMs ?? SEARCH_ROUND2_SOURCE_CAP_MS)
+      : (deps.searchCapMs ?? SEARCH_SOURCE_CAP_MS);
+  const searchTotalCapMs = deps.searchTotalCapMs ?? Math.min(
+    SEARCH_TOTAL_CAP_MS,
+    roundCapOf(1) + (deps.searchRound2DelayMs ?? SEARCH_ROUND2_DELAY_MS) +
+    roundCapOf(2) + (deps.searchRound3DelayMs ?? SEARCH_ROUND3_DELAY_MS) +
+    roundCapOf(3) + SEARCH_SETTLE_GRACE_MS
+  );
+  const searchDeadlineAt = searchStartedAt + searchTotalCapMs;
+  const searchRemainingMs = () => searchDeadlineAt - Date.now();
+
   const runRound = (round) => new Promise((resolve, reject) => {
-    const capMs = round === 3
-      ? (deps.searchRound3CapMs ?? deps.searchCapMs ?? SEARCH_ROUND3_SOURCE_CAP_MS)
-      : round === 2
-        ? (deps.searchRound2CapMs ?? deps.searchCapMs ?? SEARCH_ROUND2_SOURCE_CAP_MS)
-        : (deps.searchCapMs ?? SEARCH_SOURCE_CAP_MS);
+    // Round cap shrinks to the total budget left — a
+    // late round never re-arms a fresh 5s past 26s.
+    const capMs = Math.max(1, Math.min(roundCapOf(round), searchRemainingMs()));
     const roundDeadlineAt = Date.now() + capMs;
     // v2.9.73: ONE deadline per round, enforced by abort
     // — not just by inner clocks. Ohio 12:37: round-2
@@ -1532,7 +1562,7 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
       if (deps.signal.aborted) onParentAbort();
       else deps.signal.addEventListener("abort", onParentAbort, { once: true });
     }
-    const settleRound = () => {
+    let settleRound = () => {
       clearTimeout(roundAbortTimer);
       if (deps.signal) deps.signal.removeEventListener("abort", onParentAbort);
     };
@@ -1553,6 +1583,27 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
     const groupFailures = new Map(); // group -> { label, reason } (first in source order)
     let settled = 0;
     let done = false;
+    // v2.9.75: round hard settle — the round rejects at
+    // cap+500 wall clock no matter what source walks are
+    // still pending (non-abortable DNS/instance walks
+    // leaked searchMs to 39482 live). Late source settles
+    // hit the `done` guard and are ignored. The failure
+    // shape stays all-network-timeout so the ride-out
+    // rounds still trigger.
+    const roundSettleTimer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { roundController.abort(timeoutError("Search round")); } catch (_) {}
+      for (const group of groupOrder) {
+        if (!groupFailures.has(group)) {
+          groupFailures.set(group, { label: groupLabel[group], reason: "network timeout" });
+        }
+      }
+      try { console.log(`[ZK Media] search round=${round} hard-settle capMs=${capMs} searchMs=${Date.now() - searchStartedAt}`); } catch (_) {}
+      roundReject(aggregateSourceError(groupOrder.filter((g) => groupFailures.has(g)).map((g) => groupFailures.get(g)), "All search sources failed"));
+    }, capMs + SEARCH_SETTLE_GRACE_MS);
+    const clearSettle = settleRound;
+    settleRound = () => { clearTimeout(roundSettleTimer); clearSettle(); };
     const noteFailure = (source, err) => {
       if (!groupFailures.has(source.group)) {
         groupFailures.set(source.group, { label: groupLabel[source.group], reason: shortReason(err) });
@@ -1603,7 +1654,11 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
     if (deps.disableSearchRound2 || deps.signal?.aborted || !allNetworkTimeoutFailures(failures)) {
       throw round1Err;
     }
-    const retryDelayMs = deps.searchRound2DelayMs ?? SEARCH_ROUND2_DELAY_MS;
+    // v2.9.75: the pause draws from the total wall cap.
+    const retryDelayMs = Math.max(0, Math.min(
+      deps.searchRound2DelayMs ?? SEARCH_ROUND2_DELAY_MS,
+      searchRemainingMs() - 250
+    ));
     try { console.log(`[ZK Media] search round=1 all-network-timeout — flushing DNS cache, round 2 after ${retryDelayMs}ms`); } catch (_) {}
     try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
     await sleepMs(retryDelayMs, deps.signal);
@@ -1620,7 +1675,10 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
       if (deps.disableSearchRound3 || deps.signal?.aborted || !allNetworkTimeoutFailures(failures2)) {
         throw round2Err;
       }
-      const rideOutDelayMs = deps.searchRound3DelayMs ?? SEARCH_ROUND3_DELAY_MS;
+      const rideOutDelayMs = Math.max(0, Math.min(
+        deps.searchRound3DelayMs ?? SEARCH_ROUND3_DELAY_MS,
+        searchRemainingMs() - 250
+      ));
       try { console.log(`[ZK Media] search round=2 all-network-timeout — flushing DNS cache, round 3 after ${rideOutDelayMs}ms`); } catch (_) {}
       try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
       await sleepMs(rideOutDelayMs, deps.signal);
@@ -3049,7 +3107,15 @@ function runYtDlpOnce(args, { timeoutMs, signal, deps = {} }) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawnImpl(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+      // v2.9.75: own process group (POSIX) so the kill
+      // clock SIGKILLs yt-dlp AND its EJS node subprocess
+      // — a lingering solver saturates the small host and
+      // starves every other deadline timer (Ohio resolve
+      // rounds logged 22-33s against 6-12s budgets).
+      child = spawnImpl(bin, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32"
+      });
     } catch (err) {
       return reject(err?.code === "ENOENT" ? new Error("yt-dlp not available") : err);
     }
@@ -3064,7 +3130,15 @@ function runYtDlpOnce(args, { timeoutMs, signal, deps = {} }) {
       fn(value);
     };
     const kill = () => {
-      try { child.kill("SIGKILL"); } catch (_) {}
+      // Settle immediately (finish() below); SIGKILL the
+      // whole group so no solver subprocess outlives the
+      // cap. Fake spawns in tests may lack pid — guard.
+      try {
+        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch (_) {
+        try { child.kill("SIGKILL"); } catch (_) {}
+      }
     };
     const onAbort = () => {
       kill();
@@ -5136,7 +5210,10 @@ async function resolveFastCandidates(videoId, deps = {}) {
       const timeoutMs = resolver.id === "ytdlp"
         ? Math.min(ytdlpTimeoutMs, perResolverMs, remainingBudget(resolveStartedAt, budgetMs))
         : perResolverMs;
-      withAbortTimeout((signal) => resolver.run({ ...deps, signal, resolverDeadlineAt: startedAt + timeoutMs }), timeoutMs, `${resolver.id} resolve`, budgetController.signal)
+      // v2.9.75: hard cap race (see sing round) — the
+      // resolver FAIL line lands at timeoutMs+250 even
+      // when the resolver ignores its abort signal.
+      withHardCap(withAbortTimeout((signal) => resolver.run({ ...deps, signal, resolverDeadlineAt: startedAt + timeoutMs }), timeoutMs, `${resolver.id} resolve`, budgetController.signal), timeoutMs + 250, `${resolver.id} resolve`)
         .then((candidates) => {
           results[i] = { ok: true, candidates };
           if (finished) return;
@@ -7323,12 +7400,17 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       // step (POST, verify, retry, instance walk) draw
       // from it.
       const resolverDeadlineAt = Math.min(resolverStartedAt + perResolverMs, roundDeadlineAt);
-      withAbortTimeout(
+      // v2.9.75: hard cap race around the abort timeout —
+      // a resolver awaiting a non-abortable promise (yt-dlp
+      // child, DNS, instance refresh) settles as FAIL at
+      // perResolverMs+250 instead of logging ms=33290
+      // against an 8000 cap (Ohio 13:45).
+      withHardCap(withAbortTimeout(
         (signal) => resolver.run(videoId, { ...deps, signal, resolverDeadlineAt }),
         Math.max(1, resolverDeadlineAt - resolverStartedAt),
         `${resolver.id} resolve`,
         controller.signal
-      ).then(
+      ), Math.max(1, resolverDeadlineAt - resolverStartedAt) + 250, `${resolver.id} resolve`).then(
         (value) => processSettled({ i, ok: true, value, startedAt: resolverStartedAt }),
         (err) => processSettled({ i, ok: false, err, startedAt: resolverStartedAt })
       );
@@ -7673,7 +7755,13 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
   const retryDelayMs = deps.mediaRetryDelayMs ?? MEDIA_RETRY_DELAY_MS;
   const deadlineForAttempt = (attempt) => {
     const budgetMs = attempt === 0 ? baseTotalBudgetMs : retryTotalBudgetMs;
-    return fetchStartedAt + Math.max(1000, budgetMs - (isAudio ? (searchMs || 0) : 0));
+    // v2.9.75: a blackhole search (up to the 26s wall
+    // cap) must not eat the whole resolve window — live
+    // searchMs=39482 left a 1s fast-path cap and the
+    // song failed before resolving. Search time past
+    // 15s no longer subtracts from the fetch budget.
+    const searchChargeMs = isAudio ? Math.min(searchMs || 0, 15000) : 0;
+    return fetchStartedAt + Math.max(1000, budgetMs - searchChargeMs);
   };
 
   return withReactionFeedback({ message, api, event }, async () => {

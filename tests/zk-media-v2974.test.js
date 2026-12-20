@@ -31,7 +31,7 @@ function meta(over = {}) {
 }
 
 test("constants: v2.9.74 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.74");
+  assert.equal(require("../package.json").version, "2.9.75");
   assert.equal(gate.MEDIA_QUEUE_WAIT_MS, 60000);
   assert.equal(gate.BUSY_TEXT, "Wait, previous request is running.");
   assert.equal(zkMedia.SING_TARGET_BITRATE_KBPS, 64);
@@ -282,7 +282,8 @@ test("tiktok list: preview collage attached with list; text-only fallback on ima
   assert.equal(sentForms.length, 1);
   assert.ok(sentForms[0].attachment, "preview picture attached with the list");
   assert.ok(String(sentForms[0].body).includes("Sasuke Uchiha Edit"));
-  assert.ok(logs.some((l) => l.includes("list preview=collage")), logs.join("\n"));
+  // v2.9.75 spec change: log is "list titles=n/m preview=… mode=…"
+  assert.ok(logs.some((l) => l.includes("preview=collage")), logs.join("\n"));
   assert.equal(registry.size, 1);
 
   // Image failure everywhere -> text-only list still sends.
@@ -295,7 +296,7 @@ test("tiktok list: preview collage attached with list; text-only fallback on ima
   });
   assert.equal(sentForms.length, 1);
   assert.equal(typeof sentForms[0], "string", "text-only fallback");
-  assert.ok(logs.some((l) => l.includes("list preview=none")), logs.join("\n"));
+  assert.ok(logs.some((l) => l.includes("preview=none")), logs.join("\n"));
 });
 
 // ---------- TikTok send verify + retry ----------

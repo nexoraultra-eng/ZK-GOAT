@@ -33,11 +33,11 @@ function captureLogs(fn) {
 }
 
 test("constants: v2.9.73 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.74"); // v2.9.74 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.75"); // v2.9.75 spec change: version bump
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_DELAY_MS, 8000);
-  assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 25000);
+  assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 26000); // v2.9.75 spec change: wall cap incl settle grace
   assert.equal(zkMedia.SING_BLACKHOLE_RETRY_DELAY_MS, 8000);
   assert.equal(zkWeb.SYSTEM_DNS_CAP_MS, 2000);
   assert.equal(tiktok._test.TIKWM_RETRY_PAUSE_MS, 3000);
