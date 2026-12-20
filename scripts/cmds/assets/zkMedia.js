@@ -363,16 +363,22 @@ const UA =
 
 function browserHeaders(url) {
   let referer = "https://www.youtube.com/";
+  let origin = null;
   try {
     const host = new URL(url).hostname;
     if (/davidcyril/i.test(host)) referer = `${API_BASE}/`;
     else if (!/googlevideo|youtube|ytimg/i.test(host)) referer = new URL(url).origin + "/";
+    // v2.9.79: direct googlevideo requests carry the
+    // YouTube Origin alongside UA + Referer — a bare
+    // datacenter request is what googlevideo 403s.
+    if (/googlevideo|youtube|ytimg/i.test(host)) origin = "https://www.youtube.com";
   } catch (_) {}
   return {
     "User-Agent": UA,
     Accept: "*/*",
     "Accept-Language": "en-US,en;q=0.9",
-    Referer: referer
+    Referer: referer,
+    ...(origin ? { Origin: origin } : {})
   };
 }
 
@@ -731,6 +737,101 @@ async function singCachePut(videoId, srcPath, meta = {}, deps = {}) {
 
 function clearSingCache() {
   singCache.clear();
+}
+
+// v2.9.79 video cache: a downloaded video is kept by
+// videoId+height in the tmp dir (LRU, max 20 files /
+// 300MB). A repeat request for the same video sends
+// from cache — no resolver round, no Ohio 403
+// exposure. Instance-life only, like the song cache.
+const VIDEO_CACHE_MAX_FILES = 20;
+const VIDEO_CACHE_MAX_BYTES = 300 * 1024 * 1024;
+const videoCache = new Map();
+
+function videoCacheDirOf(deps = {}) {
+  return deps.videoCacheDir || path.join(TMP_DIR, "zk-video-cache");
+}
+
+function videoCacheKeyOf(videoId, height) {
+  return `${videoId}:${Number(height) || 0}`;
+}
+
+function videoCacheFileOf(videoId, height, deps = {}) {
+  const safeId = String(videoId || "").replace(/[^\w-]/g, "");
+  if (!safeId) return null;
+  return path.join(videoCacheDirOf(deps), `${safeId}_${Number(height) || 0}.mp4`);
+}
+
+async function videoCacheGet(videoId, deps = {}) {
+  if (deps.disableVideoCache) return null;
+  const matches = [];
+  for (const [key, entry] of videoCache) {
+    if (entry.videoId !== videoId) continue;
+    const stat = await fs.stat(entry.path).catch(() => null);
+    if (!stat || stat.size === 0) {
+      videoCache.delete(key);
+      continue;
+    }
+    entry.bytes = stat.size;
+    matches.push([key, entry]);
+  }
+  if (!matches.length) return null;
+  // Prefer a <=480p copy (fast Messenger send), then an
+  // unknown-height copy, then anything else; smallest
+  // height first inside each band.
+  const band = (e) => (e.height > 0 && e.height <= 480 ? 0 : e.height === 0 ? 1 : 2);
+  matches.sort((a, b) => band(a[1]) - band(b[1]) || (a[1].height || 9999) - (b[1].height || 9999));
+  const [key, entry] = matches[0];
+  // LRU touch: re-insert as most-recently-used.
+  videoCache.delete(key);
+  videoCache.set(key, entry);
+  return entry;
+}
+
+async function videoCachePut(videoId, height, srcPath, meta = {}, deps = {}) {
+  if (deps.disableVideoCache || !videoId || !srcPath) return null;
+  const dest = videoCacheFileOf(videoId, height, deps);
+  if (!dest) return null;
+  try {
+    await fs.ensureDir(videoCacheDirOf(deps));
+    if (path.resolve(srcPath) !== path.resolve(dest)) {
+      await fs.copy(srcPath, dest, { overwrite: true });
+    }
+    const stat = await fs.stat(dest).catch(() => null);
+    if (!stat || stat.size === 0) return null;
+    const key = videoCacheKeyOf(videoId, height);
+    videoCache.delete(key);
+    videoCache.set(key, {
+      videoId,
+      height: Number(height) || 0,
+      path: dest,
+      bytes: stat.size,
+      title: meta.title || null,
+      format: meta.format || null,
+      at: Date.now()
+    });
+    const maxFiles = deps.videoCacheMaxFiles ?? VIDEO_CACHE_MAX_FILES;
+    const maxBytes = deps.videoCacheMaxBytes ?? VIDEO_CACHE_MAX_BYTES;
+    let totalBytes = [...videoCache.values()].reduce((sum, e) => sum + (e.bytes || 0), 0);
+    while (videoCache.size > maxFiles || totalBytes > maxBytes) {
+      const oldestKey = videoCache.keys().next().value;
+      if (oldestKey === undefined || oldestKey === key) break;
+      const oldest = videoCache.get(oldestKey);
+      videoCache.delete(oldestKey);
+      totalBytes -= oldest?.bytes || 0;
+      if (oldest?.path) await fs.remove(oldest.path).catch(() => {});
+    }
+    try {
+      console.log(`[ZK FastVideo] cache store videoId=${videoId} height=${Number(height) || 0} files=${videoCache.size} bytes=${totalBytes}`);
+    } catch (_) {}
+    return videoCache.get(key) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function clearVideoCache() {
+  videoCache.clear();
 }
 
 function aggregateSourceError(failures, prefix) {
@@ -4316,6 +4417,17 @@ const FAST_PROBE_CONCURRENCY = 3;
 // deadline names stay as aliases of the single resolve budget.
 const RESOLVE_BUDGET_MS = 6000;
 const PER_RESOLVER_TIMEOUT_MS = 3000;
+// v2.9.79 (Ohio live 2026-12-20 16:06: piped aborted
+// at 1889ms by an invidious-first grace settle, then
+// every direct googlevideo attempt 403'd while the
+// piped proxy is the only proven Ohio video route):
+// piped starts first with a 6000ms round-1 cap, the
+// other resolvers stagger +1000ms, and the round
+// never settles before piped settles or hits its cap.
+const PIPED_RESOLVE_TIMEOUT_MS = 6000;
+const RESOLVER_STAGGER_MS = 1000;
+// All-403 round 2: cobalt (cjs.nz first) gets 10000ms.
+const COBALT_403_ROUND2_TIMEOUT_MS = 10000;
 const YTDLP_RESOLVE_TIMEOUT_MS = 5000;
 const YTDLP_RESOLVE_DELAY_MS = 1000;
 // v2.9.49 two-round resolve: round 1 keeps the v2.9.48 fast
@@ -5238,6 +5350,19 @@ async function resolveFastCandidates(videoId, deps = {}) {
   const perResolverMs = round === 2
     ? (deps.round2PerResolverTimeoutMs ?? ROUND2_PER_RESOLVER_TIMEOUT_MS)
     : (deps.perResolverTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS);
+  // v2.9.79: piped leads round 1 with a 6000ms cap
+  // (scaled down by small test budgets); the other
+  // resolvers stagger behind it. The all-403 round 2
+  // gives cobalt 10000ms.
+  const pipedCapMs = round === 1
+    ? Math.min(deps.pipedResolveTimeoutMs ?? PIPED_RESOLVE_TIMEOUT_MS, budgetMs, perResolverMs * 2)
+    : perResolverMs;
+  const cobaltCapMs = deps.all403Round2
+    ? (deps.cobalt403TimeoutMs ?? COBALT_403_ROUND2_TIMEOUT_MS)
+    : perResolverMs;
+  const staggerMs = round === 1
+    ? (deps.resolverStaggerMs ?? Math.min(RESOLVER_STAGGER_MS, perResolverMs, Math.floor(budgetMs / 3)))
+    : 0;
   const ytdlpTimeoutMs = round === 2
     ? (deps.round2YtDlpResolveTimeoutMs ?? ROUND2_YTDLP_RESOLVE_TIMEOUT_MS)
     : (deps.ytDlpResolveTimeoutMs ?? YTDLP_RESOLVE_TIMEOUT_MS);
@@ -5263,7 +5388,9 @@ async function resolveFastCandidates(videoId, deps = {}) {
         // tighter per-instance cap lets the race move on.
         const instanceTimeoutMs = source === "piped" && round === 2
           ? (rdeps.round2PipedTimeoutMs ?? 4000)
-          : (rdeps.resolveTimeoutMs ?? perResolverMs);
+          : source === "piped" && round === 1
+            ? pipedCapMs
+            : (rdeps.resolveTimeoutMs ?? perResolverMs);
         const data = await getJson(pathFor(base), {
           timeoutMs: instanceTimeoutMs,
           // v2.9.71: instance retries share the resolver
@@ -5306,16 +5433,16 @@ async function resolveFastCandidates(videoId, deps = {}) {
         let lastErr;
         for (const base of instances) {
           if (collected.length >= wantCandidates) break;
-          const remaining = remainingBudget(startedAt, perResolverMs);
+          const remaining = remainingBudget(startedAt, cobaltCapMs);
           if (remaining <= 0) break;
           const quality = qualities[Math.min(collected.length, qualities.length - 1)];
           try {
             const { url, title } = await cobaltResolveTunnel(base, videoId, quality, {
               ...rdeps,
-              cobaltResolveTimeoutMs: Math.min(rdeps.cobaltResolveTimeoutMs ?? perResolverMs, remaining),
+              cobaltResolveTimeoutMs: Math.min(rdeps.cobaltResolveTimeoutMs ?? cobaltCapMs, remaining),
               // v2.9.71: every instance + verify shares the
               // resolver's one deadline.
-              resolverDeadlineAt: startedAt + perResolverMs
+              resolverDeadlineAt: startedAt + cobaltCapMs
             });
             recordInstanceResult("cobalt", base, true, Date.now() - startedAt, rdeps);
             collected.push(fastCandidate({
@@ -5457,6 +5584,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
   ];
 
   const ytdlpIdx = resolvers.findIndex((r) => r.id === "ytdlp");
+  const pipedIdx = resolvers.findIndex((r) => r.id === "piped");
   const budgetController = new AbortController();
   const budgetLink = linkAbort(budgetController, deps.signal);
   // v2.9.69: hard round settle. Results/launched live
@@ -5474,14 +5602,35 @@ async function resolveFastCandidates(videoId, deps = {}) {
     let ytdlpTimer = null;
     let finishAt = null;
     const okCount = () => results.reduce((n, r) => n + (r?.ok ? r.candidates.length : 0), 0);
-    const budgetTimer = setTimeout(() => finish(), budgetMs);
-    function finish() {
+    // v2.9.79: round-1 resolvers other than piped launch
+    // after a stagger; stagger-pending resolvers count
+    // as deadline-aborted when the round settles.
+    const launchPending = new Set();
+    const budgetTimer = setTimeout(() => finish(true), budgetMs);
+    function finish(force = false) {
       if (finished) return;
+      // v2.9.79: round 1 never settles before piped
+      // settles or hits its 6000ms cap — the Ohio
+      // 16:06 round grace-settled at 2198ms and aborted
+      // piped at 1889ms, then every direct attempt
+      // 403'd. Postpone and re-check at the cap.
+      if (!force && round === 1 && launched.has(pipedIdx) && !results[pipedIdx]) {
+        const pipedRemainingMs = resolveStartedAt + pipedCapMs - Date.now();
+        if (pipedRemainingMs > 0) {
+          if (graceTimer) clearTimeout(graceTimer);
+          graceTimer = setTimeout(finish, pipedRemainingMs);
+          if (graceTimer.unref) graceTimer.unref();
+          return;
+        }
+      }
       finished = true;
       clearTimeout(budgetTimer);
       if (graceTimer) clearTimeout(graceTimer);
       if (ytdlpTimer) clearTimeout(ytdlpTimer);
-      const abortedIdx = [...launched].filter((j) => !results[j]);
+      const abortedIdx = [
+        ...[...launched].filter((j) => !results[j]),
+        ...launchPending
+      ];
       const abortedResolvers = abortedIdx.length;
       // v2.9.61: name the resolvers the deadline cut off, so
       // a slow round is diagnosable from one log line.
@@ -5502,12 +5651,17 @@ async function resolveFastCandidates(videoId, deps = {}) {
     }
     function launch(i) {
       if (finished || launched.has(i)) return;
+      launchPending.delete(i);
       launched.add(i);
       const resolver = resolvers[i];
       const startedAt = Date.now();
       const timeoutMs = resolver.id === "ytdlp"
         ? Math.min(ytdlpTimeoutMs, perResolverMs, remainingBudget(resolveStartedAt, budgetMs))
-        : perResolverMs;
+        : resolver.id === "piped" && round === 1
+          ? pipedCapMs
+          : resolver.id === "cobalt"
+            ? cobaltCapMs
+            : perResolverMs;
       // v2.9.75: hard cap race (see sing round) — the
       // resolver FAIL line lands at timeoutMs+250 even
       // when the resolver ignores its abort signal.
@@ -5528,6 +5682,10 @@ async function resolveFastCandidates(videoId, deps = {}) {
           if (finished) return;
           const allLaunchedSettled = [...launched].every((j) => results[j]);
           if (!allLaunchedSettled) return;
+          // v2.9.79: stagger-pending resolvers have not
+          // launched yet — a fast piped failure must not
+          // settle the round before they get their turn.
+          if (okCount() === 0 && launchPending.size > 0) return;
           if (okCount() === 0 && !launched.has(ytdlpIdx)) {
             launch(ytdlpIdx);
             return;
@@ -5538,7 +5696,16 @@ async function resolveFastCandidates(videoId, deps = {}) {
     resolvers.forEach((resolver, i) => {
       // Round 2 launches yt-dlp with everyone else: round 1
       // already proved the fast sources are down.
-      if (resolver.id !== "ytdlp" || round === 2) launch(i);
+      if (resolver.id === "ytdlp" && round !== 2) return;
+      // v2.9.79: piped starts first; the rest stagger
+      // +1000ms behind it in round 1.
+      if (round === 1 && resolver.id !== "piped" && staggerMs > 0) {
+        launchPending.add(i);
+        const staggerTimer = setTimeout(() => launch(i), staggerMs);
+        if (staggerTimer.unref) staggerTimer.unref();
+        return;
+      }
+      launch(i);
     });
     ytdlpTimer = setTimeout(() => {
       if (okCount() === 0) launch(ytdlpIdx);
@@ -5743,7 +5910,12 @@ async function downloadFastCandidate(candidate, videoId, dest, deps = {}, ctx = 
     // the same attempt, exactly like the HTTP 400 shape
     // — the direct googlevideo URL is a different
     // surface and often serves where the proxy refuses.
-    const direct = (status === 400 || status === 403) && candidate.urlKind === "proxy" && !ctx._directRetried
+    // v2.9.79: in a proxy-only round (piped yielded
+    // proxy candidates, or the all-403 round 2) the
+    // direct surface is never attempted — Ohio direct
+    // googlevideo 403s; the next proxy candidate is
+    // the retry.
+    const direct = (status === 400 || status === 403) && candidate.urlKind === "proxy" && !ctx._directRetried && !ctx.noDirectRetry
       ? fastDirectVariant(candidate)
       : null;
     if (!direct) throw err;
@@ -5889,13 +6061,13 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // signal or the loop is CPU-starved, the round settles
   // at budget + 500ms grace instead of stretching (live
   // sing round 2 hit 34.1s against a 12s budget).
-  const resolveRound = (round) => {
+  const resolveRound = (round, extraDeps = {}) => {
     const budgetMs = round === 2
       ? (deps.round2ResolveBudgetMs ?? ROUND2_RESOLVE_BUDGET_MS)
       : (deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS);
     return withHardCap(
       withTimeout(
-        resolveFastCandidates(videoId, { ...deps, log, resolveRound: round }),
+        resolveFastCandidates(videoId, { ...deps, ...extraDeps, log, resolveRound: round }),
         budgetMs + 500,
         `Fast resolve round ${round}`,
         deps.signal
@@ -5912,10 +6084,21 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     }));
   };
   const round1 = await resolveRound(1);
+  let all403Round2 = false;
   try {
     return await attemptFastCandidates(round1, 1);
   } catch (err) {
-    if (!err.fastZeroCandidates || deps.disableRound2) throw err;
+    if (deps.disableRound2) throw err;
+    // v2.9.79: round 1 attempts all 403 (Ohio direct
+    // googlevideo + stale proxy URLs) earns the same
+    // fresh round 2 as zero candidates — piped
+    // re-resolves fresh URLs/itags, cobalt gets
+    // 10000ms, attempts stay proxy-only.
+    if (err.fastAll403) all403Round2 = true;
+    else if (!err.fastZeroCandidates) throw err;
+  }
+  if (all403Round2) {
+    log(`[ZK FastVideo] round 1 all-403 — fresh piped re-resolve + cobalt round 2 (proxy only)`);
   }
   // v2.9.69: round 1 failed with every resolver on a
   // network timeout (host-side DNS/connect stall) —
@@ -5929,7 +6112,9 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // Round 2 (v2.9.49): round 1 resolved zero candidates —
   // refresh the discovered instance lists, then resolve
   // wider (more instances, client rotations, 15s budget).
-  log(`[ZK FastVideo] round 1 zero candidates — refreshing instance lists for round 2`);
+  log(all403Round2
+    ? `[ZK FastVideo] round 1 all-403 — refreshing instance lists for round 2`
+    : `[ZK FastVideo] round 1 zero candidates — refreshing instance lists for round 2`);
   // v2.9.67: background refresh under a hard 2s rejecting
   // race — round 2 starts on the cached lists instead of
   // waiting on a list fetch (live refreshMs=21204).
@@ -5941,11 +6126,11 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   ).then(() => {
     log(`[ZK FastVideo] instance refresh round=2 refreshMs=${Date.now() - refreshStartedAt}`);
   }).catch(() => {});
-  const round2 = await resolveRound(2);
+  const round2 = await resolveRound(2, all403Round2 ? { all403Round2: true } : {});
   round2.failures = [...(round1.failures || []), ...(round2.failures || [])];
-  return attemptFastCandidates(round2, 2);
+  return attemptFastCandidates(round2, 2, { proxyOnly: all403Round2 });
 
-  async function attemptFastCandidates(resolveResult, round) {
+  async function attemptFastCandidates(resolveResult, round, attemptOpts = {}) {
   const resolveMs = resolveResult.resolveMs ?? (Date.now() - startedAt);
   // v2.9.62: the 45s user-facing video deadline caps the
   // fast budget too — round 2's 60s fast budget can no
@@ -5973,6 +6158,19 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     if (candidates.length >= (deps.fastMaxCandidates ?? FAST_MAX_CANDIDATES)) break;
   }
   candidates = applySizeDiscipline(candidates, deps.rankOpts || {});
+  // v2.9.79: the piped proxy is the only proven Ohio
+  // video route; direct googlevideo 403s there. When
+  // piped yielded proxy candidates (or this is the
+  // all-403 round 2), direct candidates never reach
+  // an attempt — proxy/pair only.
+  const kindOfCandidate = (c) => c.urlKind || urlKindOf(c.probeUrl || c.url || c.videoUrl || "", c.source);
+  const proxyOnly = attemptOpts.proxyOnly === true ||
+    (candidates.some((c) => c.source === "piped") && candidates.some((c) => kindOfCandidate(c) === "proxy"));
+  if (proxyOnly) {
+    const beforeCount = candidates.length;
+    candidates = candidates.filter((c) => kindOfCandidate(c) === "proxy");
+    log(`[ZK FastVideo] proxy-only round=${round} droppedDirect=${beforeCount - candidates.length} kept=${candidates.length} reason=${attemptOpts.proxyOnly ? "all-403" : "piped-proxy"}`);
+  }
   log(`[ZK FastVideo] ${videoId} round=${round} resolved=${candidates.length} candidates resolveMs=${resolveMs} resolveBudgetMs=${resolveBudgetMs} abortedResolvers=${abortedResolvers}`);
   if (!candidates.length) {
     const err = new Error("No fast-video candidates resolved");
@@ -6079,7 +6277,8 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // is a different surface.
   for (let ai = 0; ai < attempts.length; ai++) {
     const c = attempts[ai];
-    if (c.urlKind === "proxy" && errorStatus(c.probe?.error) === 403) {
+    // v2.9.79: no direct swap in a proxy-only round.
+    if (!proxyOnly && c.urlKind === "proxy" && errorStatus(c.probe?.error) === 403) {
       const direct = fastDirectVariant(c);
       if (direct) {
         log(`[ZK FastVideo] probe proxy HTTP 403 source=${c.source} kind=${c.kind} height=${c.height || "?"} attempting direct`);
@@ -6092,6 +6291,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   }
 
   const attemptFailures = [...failures];
+  const attemptStatuses = [];
   let lastErr;
   for (let i = 0; i < attempts.length; i++) {
     const candidate = attempts[i];
@@ -6116,6 +6316,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       const result = await withTimeout(downloadFastCandidate(candidate, videoId, dest, deps, {
         deadlineMs: attemptDeadlineMs,
         signal: deps.signal,
+        noDirectRetry: proxyOnly,
         // Stall/collapse switching only helps when another
         // candidate is waiting; the last attempt runs to its
         // deadline.
@@ -6156,6 +6357,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       };
     } catch (err) {
       lastErr = err;
+      attemptStatuses.push(errorStatus(err));
       await fs.remove(dest).catch(() => {});
       const switching = (err.code === "ZK_COLLAPSE" || err.code === "ZK_STALL") && i < attempts.length - 1;
       log(`[ZK FastVideo] attempt ${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} failed: ${shortReason(err)}${switching ? " (switching candidate)" : ""}`);
@@ -6178,6 +6380,10 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   const err = lastErr || new Error("Fast video download failed");
   err.fastFailures = attemptFailures;
   err.fastProbes = probeTable();
+  // v2.9.79: every attempt met a 403 — round 2
+  // re-resolves fresh proxy URLs instead of giving
+  // up to the legacy chain.
+  err.fastAll403 = attemptStatuses.length > 0 && attemptStatuses.every((s) => s === 403);
   throw err;
   }
 }
@@ -6643,6 +6849,49 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     return { legacyDeadlineAt, resolverDeadlineAt: legacyDeadlineAt };
   };
 
+  // v2.9.79 video cache: a repeat request for the
+  // same video sends from cache before any resolver
+  // runs. Gated with the fast path so seam-driven
+  // tests keep their isolated behavior unless they
+  // opt in with videoCache:true.
+  const videoCacheOn = !isAudio && !deps.disableVideoCache &&
+    (deps.videoCache === true || fastVideoEnabled(deps));
+  if (videoCacheOn) {
+    const cached = await videoCacheGet(videoId, deps).catch(() => null);
+    if (cached) {
+      try {
+        await fs.ensureDir(path.dirname(dest));
+        await fs.copy(cached.path, dest, { overwrite: true });
+        const cachedStat = await fs.stat(dest).catch(() => null);
+        if (!cachedStat || cachedStat.size === 0) throw new Error("Downloaded file is empty");
+        try {
+          console.log(`[ZK FastVideo] cache hit videoId=${videoId} height=${cached.height || 0} via=cache-file`);
+        } catch (_) {}
+        return {
+          title: cached.title,
+          sendPath: dest,
+          audioAsVideo: false,
+          format: cached.format || "video/mp4",
+          instance: null,
+          source: "cache",
+          height: cached.height || 0,
+          failures: [],
+          timing: { ...timing, totalMs: Date.now() - startedAt, winner: "cache", via: "cache-file" }
+        };
+      } catch (cacheErr) {
+        videoCache.delete(videoCacheKeyOf(videoId, cached.height));
+        await fs.remove(dest).catch(() => {});
+      }
+    }
+  }
+  const cacheVideoWin = async (result) => {
+    if (!videoCacheOn || !result) return;
+    await videoCachePut(videoId, result.height || 0, result.sendPath || dest, {
+      title: result.title,
+      format: result.format
+    }, deps);
+  };
+
   // 0) VIDEO fast path (v2.9.22): probe-first, single-winner.
   // Only when every probe/attempt fails does the legacy race
   // below run (it remains the resilience last resort).
@@ -6650,6 +6899,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     try {
       const fast = await downloadFastVideo(videoId, dest, { ...deps, videoDeadlineAt: totalDeadlineAt });
       (fast.failures || []).forEach((f) => failureMap.set(f.source, f));
+      await cacheVideoWin({ ...fast, sendPath: dest });
       return {
         title: fast.title,
         sendPath: dest,
@@ -6657,6 +6907,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
         format: fast.format,
         instance: fast.instance,
         source: fast.source,
+        height: fast.height || 0,
         failures: orderedFailures(failureMap),
         timing: {
           ...timing,
@@ -6691,6 +6942,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
           );
           (best.failures || []).forEach((f) => failureMap.set(f.source, f));
           timing.bestEffortMs = Date.now() - startedAt - timing.fastMs;
+          await cacheVideoWin({ ...best, sendPath: dest });
           return {
             title: best.title,
             sendPath: dest,
@@ -6698,6 +6950,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
             format: best.format,
             instance: best.instance,
             source: best.source,
+            height: best.height || 0,
             failures: orderedFailures(failureMap),
             timing: { ...timing, totalMs: Date.now() - startedAt, winner: best.source }
           };
@@ -6725,6 +6978,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
     timing.raceMs = Date.now() - raceStartedAt;
     timing.racers = raced.raceTimings;
     raced.raceFailures.forEach((f) => failureMap.set(f.source, f));
+    await cacheVideoWin(raced);
     return {
       title: raced.title,
       sendPath: raced.sendPath,
@@ -6732,6 +6986,7 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
       format: raced.format,
       instance: raced.instance,
       source: raced.source,
+      height: raced.height || 0,
       failures: orderedFailures(failureMap),
       timing: { ...timing, totalMs: Date.now() - startedAt, winner: raced.source }
     };
@@ -6857,10 +7112,12 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
         `${source.id} fallback`,
         deps.signal
       ), sourceCapMs + 500, `${source.id} fallback`);
-      timing.fallbackMs = Date.now() - fallbackStartedAt;
+      timing.fallbackMs = Date.now() - startedAt;
+      await cacheVideoWin(result);
       return {
         ...result,
         source: source.id,
+        height: result.height || 0,
         failures: orderedFailures(failureMap),
         timing: { ...timing, totalMs: Date.now() - startedAt, winner: source.id }
       };
@@ -8491,6 +8748,80 @@ async function singAttemptLadder(fetchArgsList, deps = {}, research = null) {
   throw lastErr || new Error("Sing ladder exhausted");
 }
 
+// v2.9.79 video attempt ladder (bare/direct-link
+// flows only): attempt 1 runs the given video (fast
+// path with its all-403 round 2 → legacy); only when
+// that whole attempt fails does the ladder pause 5s
+// and run result #2. Number-pick flows keep the
+// chosen video only — the user picked it.
+const VIDEO_LADDER_PAUSE_MS = 5000;
+
+async function videoAttemptLadder(fetchArgsList, deps = {}) {
+  const outcome = deps.mediaOutcome || createMediaOutcome();
+  const odeps = { ...deps, mediaOutcome: outcome };
+  let lastErr = null;
+  for (let i = 0; i < fetchArgsList.length; i++) {
+    if (i > 0) {
+      const pauseMs = deps.videoLadderPauseMs ?? VIDEO_LADDER_PAUSE_MS;
+      try {
+        console.log(`[ZK Media] video ladder attempt=${i + 1} videoId=${fetchArgsList[i].videoId} afterMs=${pauseMs} reason=${shortReason(lastErr)}`);
+      } catch (_) {}
+      await sleepMs(pauseMs, deps.signal);
+      if (deps.signal?.aborted) throw lastErr;
+      if (await outcomeSettled(outcome, odeps)) return outcome.result;
+    }
+    try {
+      return await (deps.fetchAndSend || fetchAndSend)(fetchArgsList[i], odeps);
+    } catch (err) {
+      if (await outcomeSettled(outcome, odeps)) return outcome.result;
+      lastErr = err;
+      if (deps.signal?.aborted) throw err;
+    }
+  }
+  throw lastErr || new Error("Video ladder exhausted");
+}
+
+// Direct-link video ladder: the linked video first;
+// on total failure, one title search picks result #2
+// (first different video) and tries that once before
+// the ❌ reaction.
+async function videoDirectLinkLadder(fetchArgs, deps = {}) {
+  try {
+    return await videoAttemptLadder([fetchArgs], deps);
+  } catch (err) {
+    if (deps.disableVideoLadder || deps.signal?.aborted) throw err;
+    let title = fetchArgs.title || null;
+    if (!title) {
+      try {
+        const info = await (deps.getVideoInfo || getVideoInfo)(fetchArgs.videoId, deps);
+        title = info?.title || null;
+      } catch (_) { /* no title: no ladder */ }
+    }
+    if (!title) throw err;
+    let alt = null;
+    try {
+      const results = await (deps.searchYouTube || searchYouTube)(title, 6, deps);
+      alt = (results || []).find((r) => r?.id && r.id !== fetchArgs.videoId) || null;
+    } catch (_) { /* search failed: keep the original failure */ }
+    if (!alt) throw err;
+    const pauseMs = deps.videoLadderPauseMs ?? VIDEO_LADDER_PAUSE_MS;
+    try {
+      console.log(`[ZK Media] video ladder attempt=2 videoId=${alt.id} afterMs=${pauseMs} reason=${shortReason(err)}`);
+    } catch (_) {}
+    await sleepMs(pauseMs, deps.signal);
+    if (deps.signal?.aborted) throw err;
+    const outcome = deps.mediaOutcome || createMediaOutcome();
+    if (await outcomeSettled(outcome, deps)) return outcome.result;
+    return (deps.fetchAndSend || fetchAndSend)({
+      ...fetchArgs,
+      videoId: alt.id,
+      title: alt.title ?? fetchArgs.title,
+      channel: alt.channel ?? fetchArgs.channel,
+      durationSeconds: parseDurationToSeconds(alt.time)
+    }, { ...deps, mediaOutcome: outcome });
+  }
+}
+
 async function handleRequestInner({ type, args, message, event, commandName, api }, deps = {}) {
   const isAudio = type === "audio";
   // v2.9.47: _sing follows the _music flow — a bare query
@@ -8515,6 +8846,12 @@ async function handleRequestInner({ type, args, message, event, commandName, api
     const videoId = extractVideoId(query);
     if (!videoId) return message.reply(simpleBox(isAudio ? "Sing" : "Video", ["Invalid YouTube link. Please give a valid link."], "❌"));
     try {
+      // v2.9.79: direct-link video gets the result-#2
+      // ladder; audio keeps the plain fetch (sing has
+      // its own ladder on the bare-query flow).
+      if (!isAudio) {
+        return await videoDirectLinkLadder({ type, videoId, title: null, message, event, api }, deps);
+      }
       return await fetchAndSend({ type, videoId, title: null, message, event, api }, deps);
     } catch (err) {
       // v2.9.78: final failure = ❌ reaction only.
@@ -8959,6 +9296,20 @@ module.exports = {
   SING_LADDER_PAUSE_MS,
   SING_CACHE_MAX_FILES,
   SING_CACHE_MAX_BYTES,
+  // v2.9.79: piped-first resolve, proxy-only attempts,
+  // all-403 round 2, video cache, video ladder.
+  PIPED_RESOLVE_TIMEOUT_MS,
+  RESOLVER_STAGGER_MS,
+  COBALT_403_ROUND2_TIMEOUT_MS,
+  VIDEO_CACHE_MAX_FILES,
+  VIDEO_CACHE_MAX_BYTES,
+  VIDEO_LADDER_PAUSE_MS,
+  videoCacheGet,
+  videoCachePut,
+  clearVideoCache,
+  videoCache,
+  videoAttemptLadder,
+  videoDirectLinkLadder,
   PIPED_INSTANCES,
   INVIDIOUS_INSTANCES,
   COBALT_INSTANCES,

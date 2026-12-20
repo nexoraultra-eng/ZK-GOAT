@@ -33,7 +33,7 @@ async function captureLogs(fn) {
 }
 
 test("constants: v2.9.75 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.78"); // v2.9.78 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.79"); // v2.9.79 spec change: version bump
   assert.equal(zkMedia.SEARCH_TOTAL_CAP_MS, 26000);
 });
 

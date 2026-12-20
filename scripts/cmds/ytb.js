@@ -115,7 +115,10 @@ module.exports = {
 				}
 				else {
 					const videoId = zkMedia.extractVideoId(args[1]);
-					await handle({ type, infoVideo: { videoId, title: null }, message, downloadFile, getLang, event, api });
+					// v2.9.79: direct-link flow — on total
+					// failure the ladder tries result #2
+					// once before the ❌ reaction.
+					await handle({ type, infoVideo: { videoId, title: null }, message, downloadFile, getLang, event, api, directLink: true });
 				}
 			} catch (err) {
 				return failReactFor(type, err, message, event, api);
@@ -220,7 +223,8 @@ async function handle(ctx) {
 	return result;
 }
 
-async function handleInner({ type, infoVideo, message, getLang, event, api }) {
+async function handleInner(ctx) {
+	const { type, infoVideo, message, getLang, event, api } = ctx;
 	const { title, videoId } = infoVideo;
 
 	if (type == "video" || type == "audio") {
@@ -251,6 +255,23 @@ async function handleInner({ type, infoVideo, message, getLang, event, api }) {
 				});
 			});
 		} catch (err) {
+			// v2.9.79 video ladder (direct-link flow only;
+			// a number-pick keeps the chosen video): the
+			// linked video failed every route — search
+			// its title once and try result #2 before ❌.
+			if (isVideo && ctx.directLink && !ctx._ladderTried) {
+				const alt = await ladderAltVideo(videoId, title).catch(() => null);
+				if (alt) {
+					try {
+						console.log(`[ZK Media] video ladder attempt=2 videoId=${alt.id} reason=${String(err?.message || err).slice(0, 80)}`);
+					} catch (_) {}
+					return handleInner({
+						...ctx,
+						infoVideo: { videoId: alt.id, title: alt.title },
+						_ladderTried: true
+					});
+				}
+			}
 			return failReactFor(type, err, message, event, api);
 		} finally {
 			await fs.remove(savePath).catch(() => {});
@@ -275,6 +296,20 @@ async function handleInner({ type, infoVideo, message, getLang, event, api }) {
 
 		message.reply(attachments.length ? { body: msg, attachment: attachments } : msg);
 	}
+}
+
+// v2.9.79: result #2 for the direct-link ladder —
+// title lookup (when the link gave none), one search,
+// first different video.
+async function ladderAltVideo(videoId, knownTitle) {
+	let title = knownTitle || null;
+	if (!title) {
+		const info = await getVideoInfo(videoId);
+		title = info?.title || null;
+	}
+	if (!title) return null;
+	const found = await search(title);
+	return found.find((r) => r?.id && r.id !== videoId) || null;
 }
 
 async function search(keyWord, hooks = {}) {

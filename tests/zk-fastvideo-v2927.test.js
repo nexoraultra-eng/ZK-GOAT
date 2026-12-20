@@ -96,6 +96,11 @@ test("resolveFastCandidates: SG simulation — yt-dlp/Innertube dead, Piped/Invi
   const { candidates, failures } = await zkMedia.resolveFastCandidates("suk3mW0tDPA", {
     log: (line) => logs.push(line),
     instanceHealth: new Map(),
+    // v2.9.79 spec change: round 1 staggers non-piped
+    // resolvers +1000ms behind piped; this logging
+    // test launches everyone at once to keep its
+    // every-resolver-logged premise.
+    resolverStaggerMs: 0,
     infoTimeoutMs: 800,
     pipedInstances: ["https://piped.example"],
     invidiousInstances: ["https://inv.example"],
@@ -329,6 +334,7 @@ test("downloadWithSources: zero fast candidates -> best-effort Piped download wi
 test("downloadWithSources: zero candidates + best-effort failure skips the race and lands in the sequential fallback", async () => {
   const dest = tmpDest();
   const raceAttempts = [];
+  zkMedia.clearVideoCache(); // v2.9.79 spec change: video cache is per-videoId; isolate from earlier tests
   try {
     const result = await zkMedia.downloadWithSources(
       { videoId: "suk3mW0tDPA", type: "video", dest },
