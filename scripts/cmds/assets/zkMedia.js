@@ -850,6 +850,7 @@ function freshAgents() {
 
 async function httpGetText(url, timeoutMs = 3000, opts = {}) {
   return withFreshSocketRetry(async (fresh) => {
+    if (opts.deadlineAt) timeoutMs = Math.max(1, Math.min(timeoutMs, opts.deadlineAt - Date.now()));
     if (typeof fetch === "function") {
       const res = await mediaFetch(url, {
         headers: { "User-Agent": UA },
@@ -869,6 +870,7 @@ async function httpGetText(url, timeoutMs = 3000, opts = {}) {
 
 async function httpGetJson(url, timeoutMs = 3000, opts = {}) {
   return withFreshSocketRetry(async (fresh) => {
+    if (opts.deadlineAt) timeoutMs = Math.max(1, Math.min(timeoutMs, opts.deadlineAt - Date.now()));
     if (typeof fetch === "function") {
       const res = await mediaFetch(url, {
         headers: { "User-Agent": UA },
@@ -1043,9 +1045,14 @@ const SEARCH_TIMEOUT_MS = 3000;
 // tens of seconds, then answers (10:27 all-timeout,
 // 10:27:38 cmf OK 807ms), so the retry waits 3s on a
 // flushed DNS cache before re-asking.
-const SEARCH_SOURCE_CAP_MS = 3000;
-const SEARCH_ROUND2_SOURCE_CAP_MS = 4000;
-const SEARCH_ROUND2_DELAY_MS = 3000;
+// v2.9.72 (Ohio live: searchMs=24758): total search
+// cap 12000ms = round1 5000 + 2000 pause + round2
+// 5000, fresh-socket/instance retries inside the cap
+// via one shared searchDeadlineAt per round.
+const SEARCH_SOURCE_CAP_MS = 5000;
+const SEARCH_ROUND2_SOURCE_CAP_MS = 5000;
+const SEARCH_ROUND2_DELAY_MS = 2000;
+const SEARCH_TOTAL_CAP_MS = 12000;
 
 // Race one source's instances: tryOne(base) resolves with results
 // or throws. Resolves with the first success; rejects with the
@@ -1075,10 +1082,14 @@ function raceInstances(source, instances, tryOne, deps = {}) {
           return await tryOne(base, controller.signal);
         } catch (err) {
           const retryable = instanceIndex < 2 && !deps.disableInstanceRetry &&
-            !done && !controller.signal.aborted && isNetworkProblemError(err);
+            !done && !controller.signal.aborted && isNetworkProblemError(err) &&
+            (!deps.deadlineAt || deps.deadlineAt - Date.now() > 250);
           if (!retryable) throw err;
           await new Promise((resolve) => {
-            const timer = setTimeout(resolve, deps.instanceRetryDelayMs ?? 400);
+            const retryDelayMs = deps.deadlineAt
+              ? Math.min(deps.instanceRetryDelayMs ?? 400, Math.max(0, deps.deadlineAt - Date.now() - 250))
+              : (deps.instanceRetryDelayMs ?? 400);
+            const timer = setTimeout(resolve, retryDelayMs);
             if (typeof timer.unref === "function") timer.unref();
           });
           if (done || controller.signal.aborted) throw err;
@@ -1131,6 +1142,7 @@ async function searchViaPipedHosts(hosts, keyword, limit, deps = {}) {
   return raceInstances("piped", instances, async (base, signal) => {
     const data = await getJson(`${base}/search?q=${encodeURIComponent(keyword)}&filter=videos`, {
       timeoutMs: deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS,
+      deadlineAt: deps.searchDeadlineAt || deps.deadlineAt,
       signal: signal || deps.signal
     });
     const results = parsePipedSearchItems(data, limit);
@@ -1236,7 +1248,10 @@ function parseInnertubeSearchItems(data, limit = 6) {
 // /search response still carries plain videoRenderer
 // JSON, which the tolerant parser above walks.
 async function rawInnertubeSearch(client, keyword, deps = {}) {
-  const timeoutMs = deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS;
+  const searchDeadlineAt = deps.searchDeadlineAt || deps.deadlineAt;
+  const timeoutMs = searchDeadlineAt
+    ? Math.max(1, Math.min(deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, searchDeadlineAt - Date.now()))
+    : (deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS);
   if (client?.actions?.execute) {
     const response = await withTimeout(
       client.actions.execute("/search", {
@@ -1265,13 +1280,16 @@ async function rawInnertubeSearch(client, keyword, deps = {}) {
       query: keyword
     },
     timeoutMs,
-    deadlineAt: deps.resolverDeadlineAt,
+    deadlineAt: searchDeadlineAt || deps.resolverDeadlineAt,
     signal: deps.signal
   });
 }
 
 async function searchViaInnertube(keyword, limit, deps = {}) {
-  const timeoutMs = deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS;
+  const searchDeadlineAt = deps.searchDeadlineAt || deps.deadlineAt;
+  const timeoutMs = searchDeadlineAt
+    ? Math.max(1, Math.min(deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, searchDeadlineAt - Date.now()))
+    : (deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS);
   const client = await getInnertubeClient(deps.innertubeSearchClientType || "VISIONOS", deps);
   let searchErr = null;
   try {
@@ -1291,6 +1309,7 @@ async function searchViaInnertube(keyword, limit, deps = {}) {
   // fall back to the raw response walk instead of
   // failing the source.
   try {
+    if (searchDeadlineAt && searchDeadlineAt - Date.now() < 250) throw searchErr || timeoutError("Innertube search");
     const raw = await rawInnertubeSearch(client, keyword, deps);
     const results = parseInnertubeSearchItems(raw, limit);
     if (results.length) return results;
@@ -1304,7 +1323,7 @@ async function searchViaInvidious(keyword, limit, deps = {}) {
   return raceInstances("invidious", instances, async (base, signal) => {
     const data = await getJson(
       `${base}/api/v1/search?q=${encodeURIComponent(keyword)}&type=video&fields=type,title,videoId,lengthSeconds,author,videoThumbnails`,
-      { timeoutMs: deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, signal: signal || deps.signal }
+      { timeoutMs: deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, deadlineAt: deps.searchDeadlineAt || deps.deadlineAt, signal: signal || deps.signal }
     );
     const results = parseInvidiousSearchItems(data, limit, base);
     if (!results.length) throw new Error("No suitable format found");
@@ -1314,7 +1333,11 @@ async function searchViaInvidious(keyword, limit, deps = {}) {
 
 async function searchYouTubeScrape(keyword, limit = 6, deps = {}) {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(keyword)}`;
-  const html = await httpGetText(url, deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS);
+  const html = await httpGetText(url, deps.searchTimeoutMs ?? SEARCH_TIMEOUT_MS, {
+    deadlineAt: deps.searchDeadlineAt || deps.deadlineAt,
+    fetchImpl: deps.fetchImpl,
+    signal: deps.signal
+  });
   const marker = "ytInitialData = ";
   const start = html.indexOf(marker);
   if (start === -1) throw new Error("YouTube search failed");
@@ -1447,13 +1470,16 @@ async function searchYouTube(keyword, limit = 6, deps = {}) {
     const capMs = round === 2
       ? (deps.searchRound2CapMs ?? deps.searchCapMs ?? SEARCH_ROUND2_SOURCE_CAP_MS)
       : (deps.searchCapMs ?? SEARCH_SOURCE_CAP_MS);
+    const roundDeadlineAt = Date.now() + capMs;
     const roundDeps = {
       ...deps,
       searchRound: round,
+      searchDeadlineAt: roundDeadlineAt,
+      deadlineAt: roundDeadlineAt,
       // Inner per-attempt clocks ride the round cap so a
       // 2s answer is never cut by a stale 1.5s inner clock
       // while the outer cap allows 3s (v2.9.70).
-      searchTimeoutMs: Math.max(deps.searchTimeoutMs ?? 0, capMs),
+      searchTimeoutMs: capMs,
       cooldownSkipSeen: deps.cooldownSkipSeen || new Set()
     };
     const groupFailures = new Map(); // group -> { label, reason } (first in source order)
@@ -2043,7 +2069,7 @@ function raceOpts(type, deps = {}) {
   return {
     signal: deps.signal,
     firstByteTimeoutMs: deps.firstByteTimeoutMs ?? RACE_FIRST_BYTE_MS,
-    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio,
+    totalTimeoutMs: legacyCapMs(deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio, deps),
     stallTimeoutMs: deps.stallTimeoutMs ?? RACE_STALL_MS,
     stallMinBytes: deps.stallMinBytes ?? RACE_STALL_MIN_BYTES
   };
@@ -2053,10 +2079,28 @@ function fallbackOpts(type, deps = {}) {
   return {
     signal: deps.signal,
     firstByteTimeoutMs: deps.firstByteTimeoutMs ?? FALLBACK_FIRST_BYTE_MS,
-    totalTimeoutMs: deps.totalTimeoutMs ?? FALLBACK_TOTAL_MS[type] ?? FALLBACK_TOTAL_MS.audio,
+    totalTimeoutMs: legacyCapMs(deps.totalTimeoutMs ?? FALLBACK_TOTAL_MS[type] ?? FALLBACK_TOTAL_MS.audio, deps),
     stallTimeoutMs: deps.stallTimeoutMs ?? FALLBACK_STALL_MS,
     stallMinBytes: deps.stallMinBytes ?? FALLBACK_STALL_MIN_BYTES
   };
+}
+
+// v2.9.72 legacy shared deadline: every legacy
+// resolver/source draws from ONE legacyDeadlineAt
+// (Ohio live: resolvers logged ms~30004 against a
+// 12000 budget — inner walks re-armed fresh 15-30s
+// clocks per instance/candidate). Caps shrink to
+// min(perResolverMs, round remaining); rounds settle
+// at budget+500 via hard caps in downloadWithSources.
+function legacyRemainingMs(deps = {}) {
+  const deadlineAt = deps.legacyDeadlineAt || deps.resolverDeadlineAt;
+  return deadlineAt ? deadlineAt - Date.now() : Infinity;
+}
+function legacyCapMs(ms, deps = {}) {
+  return Math.max(1, Math.min(ms, legacyRemainingMs(deps)));
+}
+function legacyDeadlineAtOf(deps = {}) {
+  return deps.legacyDeadlineAt || deps.resolverDeadlineAt || undefined;
 }
 
 // Ordered Piped candidates. Audio: m4a/mp4a first (Messenger-friendly),
@@ -2091,7 +2135,8 @@ async function downloadViaPiped(videoId, type, dest, deps = {}) {
   for (const base of instances) {
     const startedAt = Date.now();
     try {
-      const data = await getJson(`${base}/streams/${videoId}`, { signal: deps.signal, timeoutMs: deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS });
+      if (legacyRemainingMs(deps) <= 0) break;
+      const data = await getJson(`${base}/streams/${videoId}`, { signal: deps.signal, timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deps), deadlineAt: legacyDeadlineAtOf(deps) });
       const candidates = pickPipedStreams(data, type);
       let timeoutRetries = 0;
       for (const candidate of candidates) {
@@ -2152,7 +2197,8 @@ async function racePiped(videoId, type, dest, deps = {}) {
     const startedAt = Date.now();
     try {
       const data = await getJson(`${base}/streams/${videoId}`, {
-        timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+        timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, deps),
+        deadlineAt: legacyDeadlineAtOf(deps),
         signal: deps.signal
       });
       const candidates = pickPipedStreams(data, type);
@@ -2246,7 +2292,7 @@ async function downloadViaInvidious(videoId, type, dest, deps = {}) {
     try {
       const data = await getJson(
         `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
-        { signal: deps.signal, timeoutMs: deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS }
+        { signal: deps.signal, timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? PER_RESOLVER_TIMEOUT_MS, deps), deadlineAt: legacyDeadlineAtOf(deps) }
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       for (const candidate of candidates) {
@@ -2300,7 +2346,7 @@ async function raceInvidious(videoId, type, dest, deps = {}) {
     try {
       const data = await getJson(
         `${base}/api/v1/videos/${videoId}?fields=title,adaptiveFormats,formatStreams`,
-        { timeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, signal: deps.signal }
+        { timeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, deps), deadlineAt: legacyDeadlineAtOf(deps), signal: deps.signal }
       );
       const candidates = pickInvidiousFormats(data, type, videoId, base);
       if (candidates.length) {
@@ -2359,7 +2405,8 @@ async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, d
     method: "POST",
     body: cobaltPayload(videoId, type, quality),
     headers: { "Content-Type": "application/json" },
-    timeoutMs: resolveTimeoutMs,
+    timeoutMs: legacyCapMs(resolveTimeoutMs, deps),
+    deadlineAt: legacyDeadlineAtOf(deps),
     signal: deps.signal
   });
   let url = data?.url || null;
@@ -2372,7 +2419,10 @@ async function cobaltOnce(base, videoId, type, dest, deps, { resolveTimeoutMs, d
   // must fail tunnel-empty here too, not after a full
   // download attempt).
   if (cobaltVerifyEnabled(deps)) {
-    await verifyCobaltTunnel(url, deps);
+    await verifyCobaltTunnel(url, {
+      ...deps,
+      cobaltTunnelVerifyMs: legacyCapMs(deps.cobaltTunnelVerifyMs ?? COBALT_TUNNEL_VERIFY_MS, deps)
+    });
   }
   await downloadCandidate(url, dest, maxSize, deps, downloadOpts);
   const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
@@ -3438,14 +3488,19 @@ async function downloadViaApi(videoUrl, type, opts = {}) {
       if (opts.signal?.aborted) throw timeoutError("API resolve");
       const data = await httpGetJson(
         `${API_BASE}/download/${endpoint}?url=${encodeURIComponent(videoUrl)}`,
-        opts.timeoutMs ?? 3000
+        opts.timeoutMs ?? 3000,
+        { deadlineAt: opts.deadlineAt || opts.legacyDeadlineAt, signal: opts.signal }
       );
       const downloadUrl = findDownloadUrl(data, type);
       if (!downloadUrl) throw new Error("API did not return a download link");
       return { downloadUrl, title: findTitle(data) };
     } catch (err) {
       lastErr = err;
-      if (attempt < maxAttempts) await new Promise((r) => setTimeout(r, 500 * attempt));
+      if (attempt < maxAttempts) {
+        const dl = opts.deadlineAt || opts.legacyDeadlineAt;
+        if (dl && dl - Date.now() < 250) break;
+        await new Promise((r) => setTimeout(r, dl ? Math.min(500 * attempt, Math.max(0, dl - Date.now() - 250)) : 500 * attempt));
+      }
     }
   }
   throw lastErr;
@@ -3600,7 +3655,12 @@ async function tryApiSource(videoUrl, type, dest, maxSize, deps = {}) {
   let lastErr;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const apiResult = await resolveApi(videoUrl, type);
+      if (legacyRemainingMs(deps) <= 0) throw timeoutError("Legacy deadline");
+      const apiResult = await withHardCap(
+        resolveApi(videoUrl, type, { attempts: 2, timeoutMs: legacyCapMs(3000, deps), deadlineAt: legacyDeadlineAtOf(deps), signal: deps.signal }),
+        legacyCapMs(3000, deps),
+        "API resolve"
+      );
       if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
       await downloadFile(apiResult.downloadUrl, dest, maxSize, fallbackOpts(type, deps));
       return { title: apiResult.title || null };
@@ -3785,6 +3845,15 @@ async function downloadViaYtdl(videoId, type, dest, deps = {}) {
 const FAST_PROBE_BYTES = 768 * 1024; // 768KB throughput probe
 const FAST_AUDIO_PROBE_BYTES = 256 * 1024;
 const FAST_PROBE_TIMEOUT_MS = 2000;
+// v2.9.72 (Ohio live: probeMs=53405, ~17s wall before
+// download): the whole probe phase hard-caps at 4000ms
+// wall, probes run parallel, piped-proxy candidates
+// skip probing entirely (proven route), probeMs logs
+// honest wall time. Size discipline: prefer estMB
+// <=15, never 720p when a <=480p candidate exists
+// (send time is the user's 1-minute complaint).
+const FAST_PROBE_PHASE_CAP_MS = 4000;
+const FAST_SIZE_PREFER_BYTES = 15 * 1024 * 1024;
 const FAST_PROBE_CONCURRENCY = 3;
 // v2.9.48 speed budgets: a resolver gets 3s, the whole resolve phase 6s,
 // and the first usable candidate starts downloading immediately (the rest
@@ -5075,6 +5144,30 @@ async function resolveFastCandidates(videoId, deps = {}) {
 //   send; the user asked for speed over resolution).
 // - If even the best ETA exceeds 60s, drop to 360p muxed
 //   singles when available.
+function isPipedProxyCandidate(candidate) {
+  const kind = candidate?.urlKind || urlKindOf(candidate?.probeUrl || candidate?.url || candidate?.videoUrl || "", candidate?.source);
+  return candidate?.source === "piped" && kind === "proxy";
+}
+
+// v2.9.72 size discipline, applied to ranked AND
+// unprobed/rest attempts so a 720p or >15MB candidate
+// can never re-enter ahead of a smaller <=480p one.
+function applySizeDiscipline(candidates, opts = {}) {
+  let pool = [...(candidates || [])];
+  const preferBytes = opts.sizePreferBytes ?? FAST_SIZE_PREFER_BYTES;
+  if (pool.some((c) => c.height > 0 && c.height <= 480)) {
+    pool = pool.filter((c) => !(c.height > 480));
+  }
+  if (pool.some((c) => c.estBytes > 0 && c.estBytes <= preferBytes)) {
+    pool = pool.filter((c) => !(c.estBytes > preferBytes));
+  } else if (pool.some((c) => c.estBytes > preferBytes)) {
+    // Only big candidates: smallest <=480p first.
+    const bandOf = (c) => (c.height > 0 && c.height <= 480 ? 0 : c.height > 480 ? 2 : 1);
+    pool.sort((a, b) => bandOf(a) - bandOf(b) || (a.estBytes || Infinity) - (b.estBytes || Infinity));
+  }
+  return pool;
+}
+
 function rankFastCandidates(candidates, opts = {}) {
   const MB = 1048576;
   const uploadMbps = opts.uploadMbps ?? FAST_UPLOAD_MBPS;
@@ -5085,7 +5178,11 @@ function rankFastCandidates(candidates, opts = {}) {
     .map((c) => {
       const mbps = c.probe.mbps || 0;
       const est = c.estBytes || 0;
-      const etaSec = mbps > 0 && est > 0 ? est / (mbps * MB) : 20;
+      // Probe-skipped piped-proxy: assume a healthy pipe
+      // for ETA so size (send time) decides the order.
+      const etaSec = mbps > 0 && est > 0 ? est / (mbps * MB)
+        : c.probe.skipped && est > 0 ? est / (2 * MB)
+        : 20;
       const effectiveSec =
         etaSec +
         (est > 0 ? est / (uploadMbps * MB) : 0) +
@@ -5093,11 +5190,16 @@ function rankFastCandidates(candidates, opts = {}) {
         (c.kind === "ytdlp" ? 1 : 0);
       return { ...c, etaSec, effectiveSec };
     });
-  let pool = scored.filter((c) => !(c.height > 480 && (c.probe.mbps || 0) < hdMinMbps));
+  let pool = applySizeDiscipline(scored, opts);
   if (!pool.length) return [];
   const small = pool.filter((c) => c.estBytes > 0 && c.estBytes <= sizeTarget && c.etaSec <= 30);
   if (small.length) pool = small;
-  pool.sort((a, b) => a.effectiveSec - b.effectiveSec);
+  const preferBytes = opts.sizePreferBytes ?? FAST_SIZE_PREFER_BYTES;
+  if (!pool.some((c) => c.estBytes > 0 && c.estBytes <= preferBytes) && pool.some((c) => c.estBytes > preferBytes)) {
+    pool = applySizeDiscipline(pool, opts);
+  } else {
+    pool.sort((a, b) => a.effectiveSec - b.effectiveSec);
+  }
   if (pool[0].etaSec > 60) {
     const mux360 = pool.filter((c) => c.kind === "single" && c.height > 0 && c.height <= 360);
     if (mux360.length) pool = mux360;
@@ -5399,7 +5501,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   const pool = orderFastCandidates((resolveResult.candidates || []).filter((c) => c.probeUrl));
   const seen = new Set();
   const perSourceCount = new Map();
-  const candidates = [];
+  let candidates = [];
   for (const candidate of pool) {
     if (seen.has(candidate.id)) continue;
     const count = perSourceCount.get(candidate.source) || 0;
@@ -5409,6 +5511,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     candidates.push(candidate);
     if (candidates.length >= (deps.fastMaxCandidates ?? FAST_MAX_CANDIDATES)) break;
   }
+  candidates = applySizeDiscipline(candidates, deps.rankOpts || {});
   log(`[ZK FastVideo] ${videoId} round=${round} resolved=${candidates.length} candidates resolveMs=${resolveMs} resolveBudgetMs=${resolveBudgetMs} abortedResolvers=${abortedResolvers}`);
   if (!candidates.length) {
     const err = new Error("No fast-video candidates resolved");
@@ -5422,29 +5525,48 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
 
   const probeOne = deps.probeCandidate || probeCandidate;
   const probeCapMs = deps.probeTimeoutMs ?? FAST_PROBE_TIMEOUT_MS;
+  // v2.9.72: one probe-phase deadline for the initial
+  // parallel probes AND any serial probe in the attempt
+  // loop; probeMs is honest wall time in probe segments.
+  const probePhaseCapMs = deps.fastProbePhaseCapMs ?? FAST_PROBE_PHASE_CAP_MS;
+  const probePhaseStartedAt = Date.now();
+  const probeDeadlineAt = probePhaseStartedAt + probePhaseCapMs;
   let probeMs = 0;
   const probedIds = new Set();
   const runProbe = async (candidate) => {
-    const probeStartedAt = Date.now();
+    if (isPipedProxyCandidate(candidate)) {
+      candidate.probe = { ok: true, skipped: true, mbps: 0, error: null };
+      candidate.etaSec = candidate.estBytes > 0 ? candidate.estBytes / (2 * 1048576) : null;
+      probedIds.add(candidate.id);
+      log(`[ZK FastVideo] probe skip source=piped kind=${candidate.kind} height=${candidate.height || "?"} reason=piped-proxy`);
+      return candidate;
+    }
+    const remainingMs = probeDeadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      candidate.probe = { ok: false, skipped: true, mbps: 0, error: timeoutError("Probe phase") };
+      candidate.etaSec = null;
+      probedIds.add(candidate.id);
+      log(`[ZK FastVideo] probe skip source=${candidate.source} kind=${candidate.kind} height=${candidate.height || "?"} reason=probe-phase-cap`);
+      return candidate;
+    }
     let result;
     try {
-      result = await withTimeout(
+      result = await withHardCap(withTimeout(
         probeOne(candidate, deps, {
-          probeTimeoutMs: probeCapMs,
+          probeTimeoutMs: Math.min(probeCapMs, remainingMs),
           probeBytes: deps.probeBytes ?? FAST_PROBE_BYTES,
           signal: deps.signal
         }),
-        probeCapMs + 500,
+        remainingMs,
         "Candidate probe",
         deps.signal
-      );
+      ), remainingMs, "Candidate probe");
     } catch (err) {
       // Probe failure never blocks the download attempt.
       candidate.probe = { ok: false, mbps: 0, error: err };
       candidate.etaSec = null;
       result = candidate;
     }
-    probeMs += Date.now() - probeStartedAt;
     probedIds.add(candidate.id);
     const p = result.probe || {};
     log(
@@ -5475,12 +5597,21 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // candidate's probe timeout never serialize-rejects a
   // source while its siblings sit unopened (Ohio: piped
   // pair probe timeout, then serial 403 attempts).
-  await Promise.all(candidates.slice(0, deps.fastProbeParallel ?? 3).map((c) => runProbe(c)));
+  const probeSegStartedAt = Date.now();
+  await withHardCap(
+    Promise.all(candidates.slice(0, deps.fastProbeParallel ?? 3).map((c) => runProbe(c))),
+    Math.max(1, probeDeadlineAt - Date.now()),
+    "Probe phase"
+  ).catch(() => {});
+  probeMs += Date.now() - probeSegStartedAt;
 
   const ranked = rankFastCandidates(candidates.filter((c) => probedIds.has(c.id)), deps.rankOpts || {});
   const probeBypass = !ranked.length;
   const rankedIds = new Set(ranked.map((c) => c.id));
-  const attempts = [...ranked, ...candidates.filter((c) => !rankedIds.has(c.id))].slice(0, FAST_MAX_ATTEMPTS);
+  const attempts = applySizeDiscipline(
+    [...ranked, ...candidates.filter((c) => !rankedIds.has(c.id))],
+    deps.rankOpts || {}
+  ).slice(0, FAST_MAX_ATTEMPTS);
   // v2.9.71: a candidate whose PROBE met a proxy 403
   // swaps to its direct variant before the attempt —
   // the proxy surface already refused; the direct URL
@@ -5504,7 +5635,11 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   for (let i = 0; i < attempts.length; i++) {
     const candidate = attempts[i];
     if (Date.now() - startedAt > effectiveBudgetMs) break;
-    if (!probedIds.has(candidate.id)) await runProbe(candidate);
+    if (!probedIds.has(candidate.id)) {
+      const segStartedAt = Date.now();
+      await runProbe(candidate);
+      probeMs += Date.now() - segStartedAt;
+    }
     const etaDeadlineMs = candidate.etaSec
       ? Math.max(8000, Math.min(20000, Math.round(candidate.etaSec * 1500 + 4000)))
       : (deps.fastBypassDeadlineMs ?? 20000);
@@ -5609,7 +5744,7 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
   // v2.9.62: 360p first (smaller file against SG egress).
   const band = (c) => (c.height > 0 && c.height <= 360 ? 0 : c.height === 480 ? 1 : c.height > 480 ? 3 : 2);
   const attemptCandidates = async (candidates, sourceLabel) => {
-    const ordered = [...candidates].sort((a, b) =>
+    const ordered = applySizeDiscipline(candidates).sort((a, b) =>
       band(a) - band(b) ||
       (a.kind === "single" ? 0 : 1) - (b.kind === "single" ? 0 : 1) ||
       (a.estBytes || Infinity) - (b.estBytes || Infinity));
@@ -5618,15 +5753,19 @@ async function downloadBestEffortVideo(videoId, dest, deps = {}) {
       if (deps.signal?.aborted) break;
       const attemptStartedAt = Date.now();
       try {
-        const probed = await withTimeout(
-          (deps.probeCandidate || probeCandidate)(candidate, deps, { probeTimeoutMs: deps.probeTimeoutMs ?? FAST_PROBE_TIMEOUT_MS }),
-          (deps.probeTimeoutMs ?? FAST_PROBE_TIMEOUT_MS) + 500,
-          "Candidate probe",
-          deps.signal
-        ).catch(() => {
-          candidate.probe = { ok: false, mbps: 0, error: timeoutError("Candidate probe") };
-          return candidate;
-        });
+        const probed = isPipedProxyCandidate(candidate)
+          ? (candidate.probe = { ok: true, skipped: true, mbps: 0, error: null },
+             log(`[ZK FastVideo] probe skip source=piped kind=${candidate.kind} height=${candidate.height || "?"} reason=piped-proxy`),
+             candidate)
+          : await withTimeout(
+            (deps.probeCandidate || probeCandidate)(candidate, deps, { probeTimeoutMs: deps.probeTimeoutMs ?? FAST_PROBE_TIMEOUT_MS }),
+            (deps.probeTimeoutMs ?? FAST_PROBE_TIMEOUT_MS) + 500,
+            "Candidate probe",
+            deps.signal
+          ).catch(() => {
+            candidate.probe = { ok: false, mbps: 0, error: timeoutError("Candidate probe") };
+            return candidate;
+          });
         log(`[ZK FastVideo] best-effort ${sourceLabel} attempt kind=${candidate.kind} height=${candidate.height || "?"} probe=${probed.probe?.ok ? `ok ${(probed.probe.mbps || 0).toFixed(2)}MB/s` : `FAIL ${shortReason(probed.probe?.error)}`}`);
         const result = await downloadFastCandidate(probed, videoId, dest, deps, {
           deadlineMs: deps.bestEffortDeadlineMs ?? 20000,
@@ -5921,8 +6060,8 @@ async function raceYtdl(videoId, type, dest, deps = {}) {
 async function raceApi(videoId, type, dest, deps = {}) {
   const maxSize = type === "audio" ? MAX_AUDIO_SIZE : MAX_VIDEO_SIZE;
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: 3000, signal: deps.signal }));
-  const apiResult = await withTimeout(resolveApi(videoUrl, type), 3000, "API resolve", deps.signal);
+  const resolveApi = deps.resolveApi || ((url, t) => downloadViaApi(url, t, { attempts: 1, timeoutMs: legacyCapMs(3000, deps), deadlineAt: legacyDeadlineAtOf(deps), signal: deps.signal }));
+  const apiResult = await withTimeout(resolveApi(videoUrl, type), legacyCapMs(3000, deps), "API resolve", deps.signal);
   if (!apiResult?.downloadUrl) throw new Error("API did not return a download link");
   await downloadCandidate(apiResult.downloadUrl, dest, maxSize, deps, raceOpts(type, deps));
   return { title: apiResult.title || null, format: null, instance: null };
@@ -5957,12 +6096,15 @@ async function runRacer(id, videoId, type, dest, deps, signal) {
     ...deps,
     signal,
     race: true,
-    resolveTimeoutMs: deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS,
+    resolveTimeoutMs: legacyCapMs(deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS, deps),
     firstByteTimeoutMs: deps.firstByteTimeoutMs ?? RACE_FIRST_BYTE_MS,
-    totalTimeoutMs: deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio
+    totalTimeoutMs: legacyCapMs(deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio, deps)
   };
   try {
-    const capMs = (deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS) + (deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio) + 3000;
+    const capMs = legacyCapMs(
+      (deps.resolveTimeoutMs ?? RACE_RESOLVE_TIMEOUT_MS) + (deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio) + 3000,
+      deps
+    );
     const r = await withTimeout((deps[depKey] || impl)(videoId, type, raceDest, raceDeps), capMs, "Race source", signal);
     if (signal.aborted) throw new Error("Race won by another source");
     await fs.move(raceDest, dest, { overwrite: true });
@@ -6012,12 +6154,20 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   const totalDeadlineAt = startedAt + totalBudgetMs;
   const totalRemainingMs = () => remainingBudget(startedAt, totalBudgetMs);
   let legacyStartedAt = null;
+  let legacyDeadlineAt = null;
   const legacyRemainingMs = () => {
     if (legacyStartedAt === null) {
       legacyStartedAt = Date.now();
       try { console.log(`[ZK Media] legacy ${type} budgetMs=${legacyBudgetMs} totalBudgetMs=${Number.isFinite(totalBudgetMs) ? totalBudgetMs : "none"}`); } catch (_) {}
     }
+    if (legacyDeadlineAt === null) {
+      legacyDeadlineAt = Math.min(legacyStartedAt + legacyBudgetMs, totalDeadlineAt);
+    }
     return Math.min(remainingBudget(legacyStartedAt, legacyBudgetMs), totalRemainingMs());
+  };
+  const legacyDeps = () => {
+    legacyRemainingMs();
+    return { legacyDeadlineAt, resolverDeadlineAt: legacyDeadlineAt };
   };
 
   // 0) VIDEO fast path (v2.9.22): probe-first, single-winner.
@@ -6092,12 +6242,13 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
   // 1) Race the top three resilient sources.
   const raceStartedAt = Date.now();
   try {
-    const raced = await withAbortTimeout(
-      (signal) => raceThirdParty(videoId, type, dest, { ...deps, signal }),
-      legacyRemainingMs(),
+    const raceBudgetMs = legacyRemainingMs();
+    const raced = await withHardCap(withAbortTimeout(
+      (signal) => raceThirdParty(videoId, type, dest, { ...deps, ...legacyDeps(), signal }),
+      raceBudgetMs,
       "Legacy race",
       deps.signal
-    );
+    ), raceBudgetMs + 500, "Legacy race");
     timing.raceMs = Date.now() - raceStartedAt;
     timing.racers = raced.raceTimings;
     raced.raceFailures.forEach((f) => failureMap.set(f.source, f));
@@ -6189,7 +6340,11 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
         // first, then walk them sequentially, API last.
         const mp4Dest = dest.replace(/\.[^.]+$/, ".mp4");
         try {
-          const raced = await raceThirdParty(videoId, "video", mp4Dest, sourceDeps);
+          const raced = await withHardCap(
+            raceThirdParty(videoId, "video", mp4Dest, sourceDeps),
+            Math.max(1, legacyRemainingMs(sourceDeps)),
+            "Video backup race"
+          );
           return { title: raced.title, sendPath: mp4Dest, audioAsVideo: true };
         } catch (_) {}
         const backupRuns = [
@@ -6203,7 +6358,8 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
         const reasons = [];
         for (const runBackup of backupRuns) {
           try {
-            const r = await runBackup();
+            if (legacyRemainingMs(sourceDeps) <= 0) throw timeoutError("Legacy deadline");
+            const r = await withHardCap(runBackup(), Math.max(1, legacyRemainingMs(sourceDeps)), "Video backup");
             return { title: r.title, sendPath: mp4Dest, audioAsVideo: true };
           } catch (err) {
             reasons.push(shortReason(err));
@@ -6221,12 +6377,13 @@ async function downloadWithSources({ videoId, type, dest, allowVideoBackup = tru
       continue;
     }
     try {
-      const result = await withAbortTimeout(
-        (signal) => source.run({ ...deps, signal }),
-        Math.min(sourceBudgetMs, remaining),
+      const sourceCapMs = Math.min(sourceBudgetMs, remaining);
+      const result = await withHardCap(withAbortTimeout(
+        (signal) => source.run({ ...deps, ...legacyDeps(), signal }),
+        sourceCapMs,
         `${source.id} fallback`,
         deps.signal
-      );
+      ), sourceCapMs + 500, `${source.id} fallback`);
       timing.fallbackMs = Date.now() - fallbackStartedAt;
       return {
         ...result,
@@ -6350,10 +6507,10 @@ function rankSingCandidates(candidates, durationSeconds = 0, source = null) {
       return { ...c, bitrateKbps, estBytes, urlKind: c.urlKind || urlKindOf(c.url, source), score: (fitsSoft ? 0 : 1000) + closeness - (mp4a ? 10 : 0) };
     })
     .filter((c) => c.estBytes === 0 || c.estBytes <= MAX_AUDIO_SIZE)
-    // v2.9.67: per-source kind preference — piped proxy
-    // first (evidence winner), invidious direct first
-    // (its local proxy is broken on darkness).
-    .sort((a, b) => kindRankOf({ ...a, source }) - kindRankOf({ ...b, source }) || a.score - b.score);
+    // v2.9.72 (Ohio live: invidious direct googlevideo
+    // timeout/403): proxy audio first for EVERY source,
+    // invidious direct last — piped proxy leads.
+    .sort((a, b) => (a.urlKind === "proxy" ? 0 : 1) - (b.urlKind === "proxy" ? 0 : 1) || a.score - b.score);
 }
 
 function pickSingCandidate(candidates, durationSeconds = 0) {
@@ -6988,14 +7145,23 @@ async function runSingResolveRound(videoId, deps, opts, round) {
     // candidate's 4s cap no longer serializes the round
     // behind it (Ohio: piped candidate rejected at cap
     // while other candidates sat unopened).
+    const isInvidiousDirect = (e) => e.resolver.id === "invidious" &&
+      e.ranked[e.idx] && e.ranked[e.idx].urlKind !== "proxy";
+    const pipedPending = () => [...pending].some((i) => resolvers[i].id === "piped");
     const pumpOpens = () => {
       while (!finished && activeOpens < maxOpens && opensUsed < maxOpens && openQueue.length) {
-        // Best evidence-ranked entry first (piped cmf →
-        // cobalt → api → … → invidious last), FIFO
-        // within a rank.
-        let pickIdx = 0;
-        for (let qi = 1; qi < openQueue.length; qi++) {
-          const rankOf = (e) => RESOLVER_PRIORITY[e.resolver.id] ?? 9;
+        // v2.9.72: piped proxy audio opens first;
+        // invidious direct googlevideo opens last and
+        // never burns an open slot while piped is still
+        // pending (Ohio timeout/403) — if piped times
+        // out, round 2 retries piped before legacy.
+        const eligible = openQueue
+          .map((e, i) => i)
+          .filter((i) => !(isInvidiousDirect(openQueue[i]) && pipedPending()));
+        if (!eligible.length) return;
+        let pickIdx = eligible[0];
+        for (const qi of eligible) {
+          const rankOf = (e) => (isInvidiousDirect(e) ? 100 : 0) + (RESOLVER_PRIORITY[e.resolver.id] ?? 9);
           if (rankOf(openQueue[qi]) < rankOf(openQueue[pickIdx])) pickIdx = qi;
         }
         const [entry] = openQueue.splice(pickIdx, 1);
@@ -7029,6 +7195,7 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       if (!settled.ok) {
         slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)} ${failSuffix(settled.err, resolverDnsHost(resolver.id, deps))}`);
         failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
+        pumpOpens();
         maybeFinish();
         return;
       }
@@ -7130,7 +7297,7 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
       await sleepMs(retryDelayMs, deps.signal);
       if (deps.signal?.aborted) throw round1Err;
     }
-    slog(`round 1 resolve failed — refreshing instance lists for round 2`);
+    slog(`round 1 resolve failed — refreshing instance lists for round 2 (piped retried before legacy)`);
     // v2.9.67: refresh runs in the BACKGROUND under a hard
     // 2s rejecting race — round 2 starts immediately on
     // the cached lists (live refreshMs=21204 against a 2s
@@ -7798,6 +7965,11 @@ module.exports = {
   invidiousLocalProxyEnabled,
   invidiousProxyBrokenHosts,
   SEARCH_SOURCE_CAP_MS,
+  SEARCH_TOTAL_CAP_MS,
+  FAST_PROBE_PHASE_CAP_MS,
+  FAST_SIZE_PREFER_BYTES,
+  applySizeDiscipline,
+  isPipedProxyCandidate,
   SEARCH_ROUND2_SOURCE_CAP_MS,
   SEARCH_ROUND2_DELAY_MS,
   ALL_TIMEOUT_DOWNLOAD_PAUSE_MS,

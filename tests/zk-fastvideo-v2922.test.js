@@ -60,7 +60,9 @@ test("rankFastCandidates: 720p is gated out below 3MB/s, allowed at/above it", (
   const fast720 = probedCandidate({ id: "c", height: 720, mbps: 6, estBytes: 27 * MB });
   const slow480 = probedCandidate({ id: "d", height: 480, mbps: 1, estBytes: 17 * MB });
   const ranked2 = zkMedia.rankFastCandidates([slow480, fast720]);
-  assert.equal(ranked2[0].id, "c", "720p at 6MB/s (eta 4.5s) beats a slow 480p");
+  // v2.9.72 spec change: never 720p when a <=480p
+  // candidate exists (send time dominates).
+  assert.equal(ranked2[0].id, "d", "480p wins over 720p at any probe speed");
 });
 
 test("rankFastCandidates: ≤12MB pool wins when it lands within 30s (speed over resolution)", () => {

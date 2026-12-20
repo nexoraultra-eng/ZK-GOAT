@@ -46,9 +46,9 @@ function tmpDest(ext = "bin") {
 test("constants: search cap 3s/4s rounds, 256KB first chunks to 2MB, cobalt last", () => {
   // v2.9.70: round-aware search caps (3000 round 1,
   // 4000 round 2) replace the single 2.5s cap.
-  assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 3000);
-  assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 4000);
-  assert.equal(zkMedia.SEARCH_ROUND2_DELAY_MS, 3000);
+  assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000); // v2.9.72 spec change: 5000+2000+5000=12000 total
+  assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 5000);
+  assert.equal(zkMedia.SEARCH_ROUND2_DELAY_MS, 2000);
   assert.equal(zkMedia.FIRST_CHUNK_BYTES, 256 * 1024);
   assert.equal(zkMedia.FIRST_CHUNK_REGION_BYTES, 2 * MB);
   assert.equal(zkMedia.RESOLVER_PRIORITY.piped, 0);
@@ -186,12 +186,12 @@ test("orderFastCandidates: piped proxy -> invidious direct -> cobalt proxy last"
   );
 });
 
-test("rankSingCandidates: invidious direct beats invidious proxy; piped proxy still first", () => {
+test("rankSingCandidates: proxy beats direct for every source (v2.9.72); piped proxy first", () => {
   const inv = zkMedia.rankSingCandidates([
     { url: "https://inv.example/latest_version?id=x&itag=140&local=true", bitrate: 128000, format: "audio/mp4", urlKind: "proxy" },
     { url: "https://rr.googlevideo.com/videoplayback?itag=140", bitrate: 96000, format: "audio/mp4" }
   ], 240, "invidious");
-  assert.equal(inv[0].urlKind, "direct", "invidious direct first (proxy broken on darkness)");
+  assert.equal(inv[0].urlKind, "proxy", "v2.9.72 spec change: invidious direct googlevideo last (Ohio timeout/403)");
 
   const pip = zkMedia.rankSingCandidates([
     { url: "https://rr.googlevideo.com/videoplayback?x=1", bitrate: 128000, format: "audio/mp4" },

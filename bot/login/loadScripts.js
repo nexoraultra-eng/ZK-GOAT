@@ -60,8 +60,16 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 		}
 
 		const fullPathModules = path.normalize(process.cwd() + `/scripts/${folderModules}`);
+		// v2.9.72: store-installed files colliding with a
+		// built-in name/alias never load at boot.
+		let zkBootIgnore = new Set();
+		try {
+			zkBootIgnore = require("../../scripts/cmds/assets/zkGoatStore.js")
+				.bootIgnoreFiles(folderModules == "cmds" ? "command" : "event", { rootDir: process.cwd() });
+		} catch (_) { /* guard must never break boot */ }
 		const Files = readdirSync(fullPathModules)
 			.filter(file =>
+				!zkBootIgnore.has(file.toLowerCase()) &&
 				file.endsWith(".js") &&
 				!file.endsWith("eg.js") && // ignore example file
 				(process.env.NODE_ENV == "development" ? true : !file.match(/(dev)\.js$/g)) && // ignore dev file in production mode

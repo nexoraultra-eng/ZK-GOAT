@@ -70,8 +70,9 @@ function registerReply(sent, event, data) {
 }
 
 // Reaction paging: a react on a list message with a next
-// page sends the next page (see onReactionRun). Registered
-// beside the reply session so both flows share one state.
+// page EDITS that same message to the next page (see
+// onReactionRun). Registered beside the reply session so
+// both flows share one state.
 function registerReaction(sent, event, data) {
   const onReaction = global.GoatBot && global.GoatBot.onReaction;
   const id = sent && sent.messageID;
@@ -644,13 +645,17 @@ async function onReplyRun(ctx, deps = {}) {
   return message.reply(simpleBox(TITLE, ["Reply a number for details, \"in <id>\" to install, or next for more."], "❌"));
 }
 
-// React on a list message -> next page. Only the user who
-// ran the search pages it (unknown requester = anyone may).
-// The new page is a fresh message; the reply/reaction
-// session moves to it and the old message's registrations
-// are dropped, so stale reacts/replies do nothing. Repeat
-// reacts within 2s (or while a page fetch is in flight)
-// are ignored, and the last page never pages.
+// React on a list message -> EDIT that same message to
+// the next page (user: "react dile jeita chilo oita edit
+// kore next page jabe"). Only the user who ran the
+// search pages it (unknown requester = anyone may).
+// The reaction handler stays armed on the same
+// messageID with page state updated in place, so the
+// next react edits to the following page. Only when
+// editMessage is unavailable/fails: send the new page
+// as a fresh message, unsend the old one, log fallback.
+// Repeat reacts within 2s (or while a page fetch is in
+// flight) are ignored, and the last page never pages.
 async function onReactionRun(ctx, deps = {}) {
   const { event, Reaction } = ctx;
   if (!event || !Reaction || Reaction.type !== "search") return;
@@ -674,6 +679,7 @@ async function onReactionRun(ctx, deps = {}) {
   state.inFlight = true;
   state.lastAt = now;
   reactPagingState.set(messageID, state);
+  const log = deps.log || ((line) => console.log(line));
   try {
     // Page as the requester so the session stays keyed to
     // them (event.senderID may be the bot on nx).
@@ -681,16 +687,72 @@ async function onReactionRun(ctx, deps = {}) {
     const reactCtx = { ...ctx, event: reactEvent };
     const result = await fetchPage(reactCtx, Reaction, page + 1, deps);
     if (!result || result.page <= page) return;
-    const sent = await sendResultList(reactCtx, result, {
+    const meta = {
       query: Reaction.query || "",
       filters: Reaction.filters || {},
       kind: Reaction.kind || "command",
       mode: Reaction.mode || "search",
       title: Reaction.title || ""
-    }, deps);
+    };
+    const body = formatSearch(result, meta.title);
+    const offset = (result.page - 1) * result.pageSize;
+    const data = {
+      type: "search",
+      mode: meta.mode,
+      query: meta.query,
+      filters: meta.filters,
+      kind: meta.kind,
+      title: meta.title,
+      page: result.page,
+      totalPages: result.pages,
+      offset,
+      results: result.results,
+      all: result.all || result.results
+    };
+    setSession(reactEvent, data, deps);
+    const api = ctx.api || deps.api;
+    const editMessage = deps.editMessage || (api && typeof api.editMessage === "function"
+      ? (text, id) => api.editMessage(text, id)
+      : null);
+    if (messageID && editMessage) {
+      try {
+        await editMessage(body, messageID);
+        log(`[ZK GoatStore] react page=${result.page} edit=ok`);
+        // Stay armed on the SAME messageID: reply +
+        // reaction registrations update in place.
+        const onReply = global.GoatBot && global.GoatBot.onReply;
+        const onReaction = global.GoatBot && global.GoatBot.onReaction;
+        const entry = {
+          commandName: "goatstore",
+          messageID,
+          author: Reaction.author || reactEvent.senderID,
+          threadID: Reaction.threadID || event.threadID,
+          ...data,
+          at: Date.now()
+        };
+        if (onReply) onReply.set(messageID, entry);
+        if (onReaction) {
+          if (result.page < result.pages) onReaction.set(messageID, entry);
+          else onReaction.delete(messageID);
+        }
+        // Keep the live Reaction object in sync for
+        // handlers that hold the reference.
+        Object.assign(Reaction, data, { at: entry.at });
+        return { messageID, edited: true, page: result.page };
+      } catch (err) {
+        log(`[ZK GoatStore] react page=${result.page} edit=fail reason=${String((err && err.message) || err).slice(0, 80)} fallback=send-unsend`);
+      }
+    } else {
+      log(`[ZK GoatStore] react page=${result.page} edit=fail reason=editMessage-unavailable fallback=send-unsend`);
+    }
+    // Last resort: fresh message + unsend the old list.
+    const sent = await sendResultList(reactCtx, result, meta, deps);
     if (messageID && global.GoatBot) {
       if (global.GoatBot.onReply) global.GoatBot.onReply.delete(messageID);
       if (global.GoatBot.onReaction) global.GoatBot.onReaction.delete(messageID);
+    }
+    if (messageID && api && typeof api.unsendMessage === "function") {
+      try { await api.unsendMessage(messageID, Reaction.threadID || event.threadID); } catch (_) {}
     }
     return sent;
   } finally {

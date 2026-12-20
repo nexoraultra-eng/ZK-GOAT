@@ -51,7 +51,7 @@ function tmpDest(ext = "bin") {
 }
 
 test("constants: v2.9.71 priority + cooldowns", () => {
-  assert.equal(require("../package.json").version, "2.9.71");
+  assert.equal(require("../package.json").version, "2.9.72");
   assert.equal(zkMedia.COBALT_403_COOLDOWN_MS, 10 * 60 * 1000);
   assert.equal(zkMedia.INSTANCE_DNS_FAIL_COOLDOWN_MS, 30 * 60 * 1000);
   // Ohio order: piped -> cobalt -> api -> innertube ->
@@ -344,8 +344,10 @@ test("fast video: proxy 403 re-orders remaining attempts to direct/lower first",
       }
     });
     assert.equal(result.source, "piped");
-    assert.deepEqual(tried, ["https://cdn.example/proxy720a", "https://cdn.example/direct480"],
-      "after the 720p proxy 403, the direct 480 attempt ran before the second 720p proxy");
+    // v2.9.72 spec change: size discipline drops both
+    // 720p proxies before any attempt when a <=480p
+    // candidate exists — only direct480 is attempted.
+    assert.deepEqual(tried, ["https://cdn.example/direct480"]);
   } finally {
     fs.rmSync(dest, { force: true });
   }

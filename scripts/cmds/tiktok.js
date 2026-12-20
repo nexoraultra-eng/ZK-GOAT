@@ -343,7 +343,9 @@ async function searchViaChallengeGet(keyword, deps = {}) {
   const best = pickBestChallenge([...byId.values()], keyword);
   if (!best) return { videos: [], challengeId: null, cursor: null, hasMore: false, feed: false, challengeGet: true };
   await sleepMs(1100, deps);
+  const postsStartedAt = Date.now();
   const page = await challengePostsGet(best.id, "0", deps);
+  ttLog(deps, `search path=challenge-posts ms=${Date.now() - postsStartedAt} results=${page.videos.length}`);
   return { ...page, challengeId: String(best.id), feed: false, challengeGet: true };
 }
 
@@ -351,6 +353,15 @@ async function searchViaChallengeGet(keyword, deps = {}) {
 // rate-limited, so repeat searches should not re-spend it).
 const TIKTOK_CACHE_TTL_MS = 10 * 60 * 1000;
 const tiktokSearchCache = new Map();
+
+// v2.9.72: per-path search + download logging so a
+// live failure shows which path died and why.
+function ttLog(deps, line) {
+  try { (deps.log || ((l) => console.log(l)))(`[ZK TikTok] ${line}`); } catch (_) {}
+}
+function ttReason(err) {
+  return String((err && (err.code || err.message)) || err || "error").slice(0, 80);
+}
 
 async function searchSession(keyword, deps = {}) {
   const now = deps.now || Date.now;
@@ -367,19 +378,22 @@ async function searchSession(keyword, deps = {}) {
   let lastErr = null;
   let emptySession = null;
   const paths = [
-    () => searchViaFeed(keyword, deps),
-    () => searchViaChallengeGet(keyword, deps),
-    () => searchViaChallenge(keyword, deps)
+    { id: "feed", run: () => searchViaFeed(keyword, deps) },
+    { id: "challenge", run: () => searchViaChallengeGet(keyword, deps) },
+    { id: "posts", run: () => searchViaChallenge(keyword, deps) }
   ];
-  for (const runPath of paths) {
+  for (const path of paths) {
+    const pathStartedAt = Date.now();
     try {
-      const session = await runPath();
+      const session = await path.run();
+      ttLog(deps, `search path=${path.id} ms=${Date.now() - pathStartedAt} results=${session.videos.length}`);
       if (session.videos.length) {
         if (cacheOn) tiktokSearchCache.set(key, { session, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
         return session;
       }
       if (!emptySession) emptySession = session;
     } catch (err) {
+      ttLog(deps, `search path=${path.id} ms=${Date.now() - pathStartedAt} FAIL reason=${ttReason(err)}`);
       lastErr = err;
     }
   }
@@ -515,14 +529,19 @@ async function sendSearchList(ctx, session, deps = {}) {
 
 async function runDownload(url, ctx, deps) {
   const { message } = ctx;
+  const downloadStartedAt = Date.now();
   let info;
   let chosen;
+  let source = "lovetik";
   try {
     ({ info, chosen } = await lovetikDownload(url, deps));
-  } catch (_) {
+  } catch (err) {
+    ttLog(deps, `download source=lovetik ms=${Date.now() - downloadStartedAt} FAIL reason=${ttReason(err)}`);
+    source = "tikwm";
     info = await fetchVideoInfo(url, deps);
     chosen = pickDownload(info);
   }
+  ttLog(deps, `download winner source=${source} ms=${Date.now() - downloadStartedAt}`);
   if (!chosen) throw new Error("Download link not found");
 
   const caption = formatVideoCaption(info, chosen);
@@ -715,6 +734,7 @@ module.exports = {
     formatSearchResults,
     sendSearchList,
     run,
+    runDownload,
     handleReply,
     PAGE_SIZE,
     SESSION_TTL_MS

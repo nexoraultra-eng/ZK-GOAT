@@ -973,8 +973,86 @@ function extractConfig(code) {
     author: pick(/\bauthor\s*:\s*["']([^"']+)["']/),
     version: pick(/\bversion\s*:\s*["']([^"']+)["']/),
     category: pick(/\bcategory\s*:\s*["']([^"']+)["']/),
-    aliases: []
+    aliases: (() => {
+      const m = text.match(/aliases\s*:\s*\[([^\]]*)\]/);
+      return m ? [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1].toLowerCase()) : [];
+    })()
   };
+}
+
+// v2.9.72 install guard (Ohio live: store tiktok.js
+// shadowed the built-in in memory, its API 502'd):
+// built-in identity = filename + config.name +
+// config.aliases of every NON-registry file in
+// scripts/cmds (events likewise). Install refuses on
+// any collision — entry name/aliases pre-download,
+// scanned config name/aliases post-scan — even when
+// the registry already holds the key.
+const builtinNamesCache = new Map();
+function builtinNames(kind, deps = {}) {
+  const dir = kindDir(kind, deps);
+  if (!deps.noBuiltinCache && builtinNamesCache.has(dir)) return builtinNamesCache.get(dir);
+  const registry = loadInstalled(deps);
+  const registryFiles = new Set(
+    Object.values(registry.installed || {})
+      .filter((r) => (r.kind === "event" ? "event" : "command") === kind)
+      .map((r) => `${String(r.name || "").toLowerCase()}.js`)
+  );
+  const names = new Set();
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith(".js")); } catch { return names; }
+  for (const file of files) {
+    if (registryFiles.has(file.toLowerCase())) continue;
+    names.add(file.replace(/\.js$/i, "").toLowerCase());
+    try {
+      const config = extractConfig(fs.readFileSync(path.join(dir, file), "utf8"));
+      if (config?.name) names.add(String(config.name).trim().toLowerCase());
+      for (const alias of parseAliases(config?.aliases)) names.add(alias);
+    } catch { /* filename identity still protects it */ }
+  }
+  if (!deps.noBuiltinCache) builtinNamesCache.set(dir, names);
+  return names;
+}
+
+function builtinCollision(kind, candidates, deps = {}) {
+  const builtins = builtinNames(kind, deps);
+  for (const candidate of candidates || []) {
+    const name = String(candidate || "").trim().toLowerCase();
+    if (name && builtins.has(name)) return name;
+  }
+  return null;
+}
+
+function refuseBuiltin(name) {
+  const err = new Error(`"${name}" is already built into ZK Bot — store install refused.`);
+  err.code = "ZK_STORE_BUILTIN";
+  console.log(`[ZK GoatStore] install refused name=${name} reason=builtin-collision`);
+  return err;
+}
+
+// Boot: registry entries whose file config name/alias
+// collides with a built-in are ignored (never loaded),
+// so a shadow installed before the guard cannot win
+// by sorting earlier than the built-in file.
+function bootIgnoreFiles(kind, deps = {}) {
+  const dir = kindDir(kind, deps);
+  const registry = loadInstalled(deps);
+  const builtins = builtinNames(kind, deps);
+  const ignore = new Set();
+  for (const record of Object.values(registry.installed || {})) {
+    if ((record.kind === "event" ? "event" : "command") !== kind) continue;
+    const file = `${String(record.name || "").toLowerCase()}.js`;
+    let candidates = [record.name];
+    try {
+      const config = extractConfig(fs.readFileSync(path.join(dir, file), "utf8"));
+      if (config) candidates = [config.name, ...parseAliases(config.aliases)];
+    } catch { /* missing file: nothing to load */ continue; }
+    if (candidates.some((c) => c && builtins.has(String(c).trim().toLowerCase()))) {
+      ignore.add(file);
+      console.log(`[ZK GoatStore] boot ignore file=${file} reason=builtin-collision`);
+    }
+  }
+  return ignore;
 }
 
 function allowedPackages(deps = {}) {
@@ -1189,6 +1267,8 @@ async function installEntry(entry, deps = {}) {
 
   const dir = kindDir(kind, deps);
   const registry = loadInstalled(deps);
+  const entryCollision = builtinCollision(kind, [entry.name, ...(entry.aliases || [])], deps);
+  if (entryCollision) throw refuseBuiltin(entryCollision);
   const guessKey = registryKey(entry.name, kind);
   const targetGuess = path.join(dir, `${entry.name}.js`);
   if (fs.existsSync(targetGuess) && !registry.installed[guessKey]) {
@@ -1213,6 +1293,8 @@ async function installEntry(entry, deps = {}) {
   }
 
   const name = scan.config.name;
+  const configCollision = builtinCollision(kind, [name, ...(scan.config.aliases || [])], deps);
+  if (configCollision) throw refuseBuiltin(configCollision);
   const key = registryKey(name, kind);
   const target = path.join(dir, `${name}.js`);
   if (fs.existsSync(target) && !registry.installed[key]) {
@@ -1386,6 +1468,9 @@ module.exports = {
   scanCode,
   downloadCode,
   installEntry,
+  builtinNames,
+  builtinCollision,
+  bootIgnoreFiles,
   removeInstalled,
   loadInstalled,
   publishCommand,

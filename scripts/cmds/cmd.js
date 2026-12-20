@@ -367,9 +367,25 @@ function loadScripts(folder, fileName, log, configCommands, api, threadModel, us
 		const oldCommand = require(pathCommand);
 		const oldCommandName = oldCommand?.config?.name;
 		// —————————————— CHECK COMMAND EXIST ——————————————— //
-		if (!oldCommandName) {
-			if (GoatBot[setMap].get(oldCommandName)?.location != pathCommand)
-				throw new Error(`${commandType} name "${oldCommandName}" is already exist in command "${removeHomeDir(GoatBot[setMap].get(oldCommandName)?.location || "")}"`);
+		// v2.9.72: hot-load must never shadow a built-in —
+		// the old check was inverted (!oldCommandName), so
+		// a store file carrying a built-in's config.name
+		// overwrote it in memory. Same-file reload stays
+		// allowed; a different location with the same
+		// normalized name/alias is refused.
+		if (oldCommandName) {
+			const existing = GoatBot[setMap].get(String(oldCommandName).toLowerCase()) || GoatBot[setMap].get(oldCommandName);
+			if (existing && existing.location && path.normalize(existing.location) != path.normalize(pathCommand))
+				throw new Error(`${commandType} name "${oldCommandName}" is already exist in command "${removeHomeDir(existing.location || "")}"`);
+			const rawAliases = oldCommand.config.aliases;
+			for (const alias of (Array.isArray(rawAliases) ? rawAliases : rawAliases ? [rawAliases] : [])) {
+				const owner = GoatBot.aliases.get(alias) || GoatBot.aliases.get(String(alias).toLowerCase());
+				if (owner && String(owner).toLowerCase() != String(oldCommandName).toLowerCase()) {
+					const ownerCmd = GoatBot[setMap].get(String(owner).toLowerCase()) || GoatBot[setMap].get(owner);
+					if (!ownerCmd || !ownerCmd.location || path.normalize(ownerCmd.location) != path.normalize(pathCommand))
+						throw new Error(`alias "${alias}" is already exist in ${commandType} "${owner}"`);
+				}
+			}
 		}
 		// ————————————————— CHECK ALIASES ————————————————— //
 		if (oldCommand.config.aliases) {

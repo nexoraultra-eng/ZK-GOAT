@@ -238,7 +238,7 @@ test("install: built-in file refused; load failure rolls back the file", async (
   const { fetchImpl } = mockFetch({ "https://paste.example/hellostore": { body: GOOD_CODE } });
   await assert.rejects(
     () => core.installEntry(entry("hellostore"), { ...deps, fetchImpl }),
-    (err) => err.code === "ZK_STORE_EXISTS"
+    (err) => err.code === "ZK_STORE_BUILTIN" // v2.9.72 spec change: built-in guard code
   );
 
   const deps2 = fixture([entry("hellostore")]);
