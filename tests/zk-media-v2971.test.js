@@ -51,7 +51,7 @@ function tmpDest(ext = "bin") {
 }
 
 test("constants: v2.9.71 priority + cooldowns", () => {
-  assert.equal(require("../package.json").version, "2.9.87"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
+  assert.equal(require("../package.json").version, "2.9.88"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
   assert.equal(zkMedia.COBALT_403_COOLDOWN_MS, 10 * 60 * 1000);
   assert.equal(zkMedia.INSTANCE_DNS_FAIL_COOLDOWN_MS, 30 * 60 * 1000);
   // Ohio order: piped -> cobalt -> api -> innertube ->

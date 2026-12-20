@@ -1,6 +1,6 @@
 {
   "name": "zk-goatbot",
-  "version": "2.9.87",
+  "version": "2.9.88",
   "description": "ZK Bot v2 — Messenger chatbot fork of Goat-Bot-V2 by NTKhang, customized by ZK Zihad: song/video download with music cover stickers, Messenger send effects (FCA ZK), session guard anti-suspend, refreshed APIs and ready hosting configs.",
   "main": "index.js",
   "engines": {
@@ -23,6 +23,7 @@
     "express-fileupload": "^1.4.0",
     "express-rate-limit": "^6.5.2",
     "express-session": "^1.17.3",
+    "fca-zk": "file:./fb-chat-api/fca-zk",
     "form-data": "^4.0.0",
     "fs-extra": "^11.1.0",
     "googleapis": "^100.0.0",

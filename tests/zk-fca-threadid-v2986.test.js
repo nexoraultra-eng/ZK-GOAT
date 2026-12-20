@@ -29,7 +29,7 @@ const BOT = "61597621354473";
 const GROUP = "4752447851652499";
 
 test("constants: v2.9.86", () => {
-	assert.equal(require("../package.json").version, "2.9.87"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
+	assert.equal(require("../package.json").version, "2.9.88"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
 });
 
 // ---------------- LS / delta fixtures ----------------

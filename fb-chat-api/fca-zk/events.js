@@ -228,6 +228,8 @@ function baseFields(delta) {
   return {
     threadID,
     senderID,
+    messageID: extractMessageID(delta),
+    adminText: firstString(meta.adminText, delta.adminTextMessage),
     timestamp: toMsTimestamp(
       delta.timestamp != null
         ? delta.timestamp
@@ -588,11 +590,23 @@ function reactionEvent(delta, base) {
           : delta.reactionId != null
             ? delta.reactionId
             : delta.reaction_id;
-  const userID = firstString(base.senderID, delta.userId, delta.userID);
+  // ZK v2.9.88: Mercury reaction deltas carry TWO ids —
+  // userId is the REACTOR and senderId is the reacted
+  // message's AUTHOR (senderId 0 = reactor is the author).
+  // The old code collapsed both to base.senderID, which
+  // extractSenderID fills from senderId (the author), so
+  // userID named the author: the handler computed the
+  // reactor's role from the bot itself and admin 😡-unsend
+  // could never trigger. Keep the legacy contract:
+  // userID = reactor, senderID = author.
+  const reactorID = firstString(delta.userId, delta.userID, delta.actorFbId, delta.reactorId);
+  const authorRaw = firstString(delta.senderId, delta.senderID, delta.authorId, delta.messageSenderId);
+  const authorID = authorRaw && authorRaw !== "0" ? authorRaw : reactorID;
+  const userID = reactorID || authorID || base.senderID;
   const event = {
     type: "message_reaction",
     userID,
-    senderID: userID,
+    senderID: authorID || userID,
     reaction: mapReaction(rawReaction),
     messageID: extractMessageID(delta),
     threadID: base.threadID,
@@ -683,13 +697,18 @@ function presenceEventFromDelta(delta, base) {
 }
 
 function logEvent(base, logMessageType, logMessageData) {
+  // ZK v2.9.88: carry messageID + logMessageBody like the
+  // legacy formatDeltaEvent contract (log consumers and
+  // dedupe key off them).
   return {
     type: "event",
     threadID: base.threadID,
+    messageID: base.messageID || "",
     author: base.senderID,
     senderID: base.senderID,
     logMessageType,
     logMessageData: logMessageData || {},
+    logMessageBody: base.adminText || "",
     timestamp: base.timestamp,
     isGroup: base.isGroup,
     participantIDs: base.participantIDs
@@ -697,12 +716,22 @@ function logEvent(base, logMessageType, logMessageData) {
 }
 
 function addedParticipantsOf(delta) {
+  // ZK v2.9.88: delta.participants is the FULL thread list
+  // on ParticipantsAdded deltas — using it as the added
+  // list would welcome the whole group. Only added-*
+  // spellings (plus the AdminTextMessage untypedData
+  // payload) count as newly added members.
+  const untyped = (delta.untypedData && typeof delta.untypedData === "object")
+    ? delta.untypedData
+    : {};
   const sources = [
     delta.addedParticipants,
     delta.participantsAdded,
     delta.addedParticipantIds,
     delta.added_participants,
-    delta.participants
+    untyped.addedParticipants,
+    untyped.added_participants,
+    untyped.participantsAdded
   ];
   for (const src of sources) {
     if (Array.isArray(src) && src.length) {
@@ -720,8 +749,15 @@ function addedParticipantsOf(delta) {
       if (mapped.length) return mapped;
     }
   }
-  const single = firstString(delta.participantId, delta.addedParticipantId, delta.userId);
-  if (single) return [{ userFbId: single, fullName: firstString(delta.fullName, delta.name) }];
+  const single = firstString(
+    delta.participantId,
+    delta.addedParticipantId,
+    untyped.participantId,
+    untyped.participant_id,
+    untyped.addedParticipantId,
+    delta.userId
+  );
+  if (single) return [{ userFbId: single, fullName: firstString(delta.fullName, delta.name, untyped.fullName, untyped.name) }];
   return [];
 }
 
@@ -786,8 +822,23 @@ function sanitizeValue(value, depth) {
 
 function adminTextEvent(delta, base) {
   const meta = delta.messageMetadata || {};
+  // ZK v2.9.88: the real AdminTextMessage delta carries the
+  // kind in delta.type (change_thread_theme /
+  // change_thread_nickname / change_thread_icon /
+  // change_thread_admins / ...) and the payload in
+  // delta.untypedData ({theme_id} / {participant_id,
+  // nickname} / {ADMIN_EVENT, TARGET_ID} / {thread_icon}).
+  // The old code read neither, so every admin-text log event
+  // shipped empty fields and autoUpdateInfoThread wrote
+  // blanks. Classify by delta.type first, prose second, and
+  // read payload fields from untypedData (delta-level
+  // spellings kept as fallbacks).
+  const untyped = (delta.untypedData && typeof delta.untypedData === "object")
+    ? delta.untypedData
+    : {};
   const adminTextType = String(
-    delta.adminTextType ||
+    delta.type ||
+      delta.adminTextType ||
       delta.admin_text_type ||
       (delta.adminText && delta.adminText.type) ||
       meta.adminTextType ||
@@ -801,44 +852,61 @@ function adminTextEvent(delta, base) {
     delta.adminTextMessage
   );
   const hay = `${adminTextType} ${String(text).toLowerCase()}`;
+  const pick = (...values) => firstString(...values);
 
   // Nickname first: "nickname" contains "name".
   if (hay.includes("nickname")) {
     return logEvent(base, "log:user-nickname", {
-      participant_id: firstString(
+      participant_id: pick(
+        untyped.participant_id,
+        untyped.participantId,
         delta.participantId,
         delta.participant_id,
         delta.targetId,
         delta.userId
       ),
-      nickname: firstString(delta.nickname, delta.newNickname)
+      nickname: pick(untyped.nickname, delta.nickname, delta.newNickname)
     });
   }
   if (hay.includes("color") || hay.includes("theme")) {
     return logEvent(base, "log:thread-color", {
-      theme_id: firstString(delta.themeId, delta.theme_id, delta.color, delta.threadColor)
+      theme_id: pick(
+        untyped.theme_id,
+        untyped.themeId,
+        delta.themeId,
+        delta.theme_id,
+        delta.color,
+        delta.threadColor
+      )
     });
   }
-  if (hay.includes("icon") || hay.includes("emoji")) {
+  if (hay.includes("icon") || hay.includes("emoji") || hay.includes("quick_reaction")) {
     return logEvent(base, "log:thread-icon", {
-      thread_icon: firstString(delta.threadIcon, delta.thread_icon, delta.emoji, delta.icon)
+      thread_icon: pick(
+        untyped.thread_icon,
+        untyped.threadIcon,
+        delta.threadIcon,
+        delta.thread_icon,
+        delta.emoji,
+        delta.icon
+      )
     });
   }
   if (hay.includes("admin")) {
     return logEvent(base, "log:thread-admins", {
-      ADMIN_EVENT:
-        hay.includes("remove") || hay.includes("demote") ? "remove_admin" : "add_admin",
-      TARGET_ID: adminTargetOf(delta)
+      ADMIN_EVENT: pick(untyped.ADMIN_EVENT, untyped.admin_event) ||
+        (hay.includes("remove") || hay.includes("demote") ? "remove_admin" : "add_admin"),
+      TARGET_ID: pick(untyped.TARGET_ID, untyped.target_id, adminTargetOf(delta))
     });
   }
   if (hay.includes("image") || hay.includes("photo") || hay.includes("picture")) {
     return logEvent(base, "log:thread-image", {
-      url: firstString(delta.url, delta.imageUrl, delta.threadImageUrl, delta.photoUrl)
+      url: pick(untyped.url, delta.url, delta.imageUrl, delta.threadImageUrl, delta.photoUrl)
     });
   }
   if (hay.includes("name") || hay.includes("title")) {
     return logEvent(base, "log:thread-name", {
-      name: firstString(delta.name, delta.threadName, delta.newName, delta.title, text)
+      name: pick(untyped.name, delta.name, delta.threadName, delta.newName, delta.title, text)
     });
   }
   if (hay.includes("joined") || hay.includes("added")) {
@@ -849,7 +917,16 @@ function adminTextEvent(delta, base) {
       leftParticipantFbId: leftParticipantOf(delta, base)
     });
   }
-  const data = sanitizeValue(delta, 0) || {};
+  if (hay.includes("poll")) {
+    return logEvent(base, "log:thread-poll", sanitizeValue(untyped, 0) || {});
+  }
+  if (hay.includes("approval_mode")) {
+    return logEvent(base, "log:thread-approval-mode", sanitizeValue(untyped, 0) || {});
+  }
+  if (hay.includes("call")) {
+    return logEvent(base, "log:thread-call", sanitizeValue(untyped, 0) || {});
+  }
+  const data = sanitizeValue(untyped, 0) || {};
   if (adminTextType) data.adminTextType = adminTextType;
   if (text) data.text = zkErrors ? zkErrors.redactSecrets(text) : text;
   return logEvent(base, "log:admin-text", data);
@@ -918,17 +995,22 @@ function parseDelta(delta, session) {
       nickname: firstString(delta.nickname, delta.newNickname)
     });
   }
-  if (has("approval", "joinrequest", "join_request")) {
-    const data = {};
-    const added = addedParticipantsOf(delta);
-    if (added.length) data.addedParticipants = added;
-    const sanitized = sanitizeValue(delta, 0) || {};
-    return logEvent(base, "log:approval-queue", { ...sanitized, ...data });
+  if (has("approvalqueue", "approval", "joinrequest", "join_request")) {
+    // Legacy ApprovalQueue shape: { approvalQueue: { action,
+    // recipientFbId, requestSource, ...messageMetadata } }.
+    return logEvent(base, "log:approval-queue", {
+      approvalQueue: {
+        action: firstString(delta.action),
+        recipientFbId: firstString(delta.recipientFbId, delta.recipient_fbid),
+        requestSource: firstString(delta.requestSource, delta.request_source)
+      }
+    });
   }
   // Unsubscribe before subscribe: "unsubscribe" contains "subscribe".
   if (
     has(
       "unsubscribe",
+      "participantleftgroupthread",
       "participantremoved",
       "removedparticipant",
       "participantleft",
@@ -942,7 +1024,13 @@ function parseDelta(delta, session) {
       leftParticipantFbId: leftParticipantOf(delta, base)
     });
   }
-  if (has("subscribe", "participantadded", "addedparticipant", "addparticipant", "userjoined", "joined")) {
+  // ZK v2.9.88: the real join class is
+  // "ParticipantsAddedToGroupThread" — lowercased it holds
+  // "participantsadded", which none of the old substrings
+  // matched ("participantadded" needs the s-less spelling),
+  // so member-add deltas normalized to null and welcome
+  // never fired.
+  if (has("subscribe", "participantsadded", "participantadded", "addedparticipant", "addparticipant", "addedtogroup", "userjoined", "joined")) {
     return logEvent(base, "log:subscribe", { addedParticipants: addedParticipantsOf(delta) });
   }
   if (has("threadadmin", "admin")) {

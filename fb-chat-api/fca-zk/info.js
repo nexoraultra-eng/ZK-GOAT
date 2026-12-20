@@ -881,11 +881,42 @@ function createInfo(session, http, graphql, deps = {}) {
 		return withCallback(promise, cb);
 	}
 
+	function getMessage(threadID, messageID, callback) {
+		// ZK v2.9.88: single-message lookup over thread
+		// history (the angry-unsend ownership fallback needs
+		// the reacted message's senderID for bot messages
+		// sent before a restart, when the sent registry is
+		// empty). Searches the newest 50; resolves null when
+		// the message is not in that window (callers treat
+		// null as "unproven", never as proof).
+		let cb = callback;
+		let tid = threadID;
+		let mid = messageID;
+		if (typeof messageID === "function") {
+			cb = messageID;
+			mid = threadID;
+			tid = null;
+		}
+		const promise = (async () => {
+			if (mid == null || String(mid) === "") {
+				throw classifiedError("getMessage requires a messageID", "validation");
+			}
+			if (tid == null || String(tid) === "") {
+				throw classifiedError("getMessage requires a threadID", "validation");
+			}
+			const history = await getThreadHistory(String(tid), 50, null);
+			if (!Array.isArray(history)) return null;
+			return history.find((m) => m && String(m.messageID) === String(mid)) || null;
+		})();
+		return withCallback(promise, cb);
+	}
+
 	return {
 		getUserInfo,
 		getThreadList,
 		getThreadInfo,
 		getThreadHistory,
+		getMessage,
 		getEmojiUrl,
 		resolvePhotoUrl
 	};

@@ -416,6 +416,39 @@ function createActions(session, http, graphql, sendHelpers) {
     }, cb);
   }
 
+  function editMessage(text, messageID, callback) {
+    // ZK v2.9.88: LS label-742 edit task (queue
+    // "edit_message", payload {message_id, text}) — the wire
+    // behind GoatStore/TikTok react-to-next-page in-place
+    // edits. There is no Mercury form for edits, so when LS
+    // is down this rejects and callers fall back to
+    // send-unsend.
+    return run(async () => {
+      const mid = assertId(messageID, "messageID");
+      const body = text == null ? "" : String(text);
+      if (!lsReady()) {
+        const err = new Error("editMessage requires the Lightspeed connection");
+        err.zkErrorClass = "network";
+        err.code = "LS_NOT_CONNECTED";
+        throw err;
+      }
+      await sendHelpers.publishLsTask({
+        taskType: "edit_message",
+        versionId: "6903494529735864",
+        tasks: [{
+          label: "742",
+          payload: JSON.stringify({
+            message_id: mid,
+            text: body
+          }),
+          queue_name: "edit_message",
+          failure_count: null
+        }]
+      });
+      return { messageID: mid };
+    }, callback);
+  }
+
   // ---------- read state ----------
 
   function markAsRead(threadID, read, callback) {
@@ -678,6 +711,7 @@ function createActions(session, http, graphql, sendHelpers) {
   return {
     setMessageReaction,
     unsendMessage,
+    editMessage,
     markAsRead,
     markAsDelivered,
     markAsSeen,

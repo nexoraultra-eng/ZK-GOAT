@@ -31,7 +31,7 @@ function meta(over = {}) {
 }
 
 test("constants: v2.9.74 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.87"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
+  assert.equal(require("../package.json").version, "2.9.88"); // v2.9.87 spec change: version bump (nx engine removed, FCA ZK only)
   assert.equal(gate.MEDIA_QUEUE_WAIT_MS, 60000);
   assert.equal(gate.BUSY_TEXT, "Wait, previous request is running.");
   assert.equal(zkMedia.SING_TARGET_BITRATE_KBPS, 64);

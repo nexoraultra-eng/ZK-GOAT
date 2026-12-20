@@ -1277,6 +1277,20 @@ function createMqttListener(session, graphql, deps = {}) {
         );
       }
       state.eventLogCount += 1;
+      // ZK v2.9.88: reactions and log events are low-volume
+      // and were silently misrouted before — always log the
+      // exact values the handlers compare (reaction emoji +
+      // reactor/author ids; logMessageType) so a live miss
+      // is visible in one line.
+      if (event.type === "message_reaction") {
+        diag(
+          `reaction emoji=${event.reaction || "none"} reactionID=${event.reactionID != null ? event.reactionID : "none"} sender=${str(event.senderID) || "none"} user=${str(event.userID) || "none"} thread=${thread || "EMPTY"} messageID=${str(event.messageID) || "none"}`
+        );
+      } else if (event.type === "event") {
+        diag(
+          `log type=${event.logMessageType || "none"} author=${str(event.author || event.senderID) || "none"} thread=${thread || "EMPTY"}`
+        );
+      }
       if (shouldDeliver(event)) deliverEvent(gen, event);
     }
   }
