@@ -13,13 +13,6 @@ Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](h
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Commands](https://img.shields.io/badge/Commands-97-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
-```text
-╔══════════════════════════════════════╗
-║     🐐  ZK GOAT BOT  •  FCA ZK      ║
-║        Fast • Simple • Original      ║
-╚══════════════════════════════════════╝
-```
-
 </div>
 
 ---
