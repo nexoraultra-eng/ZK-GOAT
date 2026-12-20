@@ -3,44 +3,57 @@
 **Owner:** ZK Zihad
 **Base:** [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang — original author er credit ar LICENSE file obosshoi rekho. Customization command plugin + FCA ZK layer diye kora.
 
+**Current version:** v2.9.95 · **Engine:** FCA ZK 2.5.0 (ZK Zihad er nijer engine, ekmatro engine) · **Prefix:** `_` (group onujayi change kora jay)
+
+> ⚠️ **Status (2026-12-21):** ager bot account Facebook permanently disable koreche (appeal rejected). Bot ekhon offline — notun bot account diye fresh cookie + ek deploy-e abar live hobe. Niche ja lekha ache ta current code (v2.9.95) onujayi sotti feature list; ja live-proven na, ta alada kore bola ache.
+
 ---
 
-## ✨ v2 te notun ja ja ache
+## ✨ Feature (current, v2.9.95)
 
-### 🎵 Music Cover Sticker + Send Effects
-- `/sing <song>` — gaan er sathe **music cover sticker card** (album cover + title + artist shoho design kora image) + MP3, magic ✨ effect shoho
-- `/video <video>` — MP4 download, confetti 🎉 effect shoho
-- `/effect <effect> <message>` — iPhone-style Messenger send effect (14 ta): text `love` ❤️, `gift_wrap` 🎁, `fire` 🔥, `celebration` 🎉, `magic` ✨; seasonal `halloween` 🎃, `nom_nom_dash` 🍬, `new_years` 🎆, `valentines_day` 💝, `anti_valentines` 💔; avatar `avatar_love` 😍, `avatar_anger` 😡, `avatar_laugh` 😂, `avatar_cry` 😢 (message na dileo chole). `/effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback
-- `/music <song>` — music sticker pathay (best match); `/music -c <n> <song>` — cover thumbnail shoho list, reply diye number dile oi gan jay
-- `/sticker music` / `/sticker heart` — Messenger sticker pathao
-- `/sticker cover <song name>` — jekono gaan er music cover sticker card banao
+### 🎵 Media command
+- `_sing <song>` — full song audio pathay (alias `sg`). `_sing -c 10 <song>` dile names-only list ashe, number reply dile oi gan jay. Ek request-e ek gan; duplicate request-e ⏳ react, gan cache thake tai repeat request fast hoy
+- `_music <song>` — 30 second audio preview pathay (alias `ms`). Native music sticker ekhono live-proven na — niche native note dekho
+- `_video <video>` / `_ytb <video>` — YouTube video/audio download; list theke number reply dile media direct jay, kono progress message na
+- `_tiktok <word>` — real title + preview picture shoho list (hashtag/link nai); number reply dile video jay (title-only caption); react ba `next` dile eki message edit hoye next page ashe. `_tiktok <link>` dile oi video download hoy
+- `_autolink` — chat-e **http/https link** thaklei auto download hoy (YouTube, Facebook, TikTok, Instagram shoho onek site). Link chara direct picture/video dile kichu hobe na. `_autolink on/off/check` diye thread onujayi control
+- Media fail hole kono error lekha ashe na — shudhu ❌ reaction ashe (⏳ = kaj cholche, ✅ = hoyeche). Autolink file ta ZK Zihad er nijer file, tar nijer error reply shoho
 
-### 🛡️ Session Guard (Anti-Suspend / Anti-Logout)
-- `/guard` — Facebook session live ache kina check (bot admin only); next login try + password-login pause thakle tao dekhay
-- `/guard backup` — cookie session er safe backup server e rakho
-- `/guard tips` — ID suspend/logout theke bachar tips
-- **Auto guard:** proti 30 min e session check + backup; problem hole admin ke alert
-- Human-like typing delay + reply jitter (200-800ms), daily auto-restart, MQTT auto-reconnect, cookie auto-refresh — shob on kora ache
-- **v2.4.0 gentle recovery:** session problem hole bot aste aste retry kore (5m/15m/30m/60m, ghontay max 4 login) — bar bar login try kore checkpoint aro bariye dey na. Checkpoint pele password login 6 ghonta bondho rakhe, cookie diye aste aste try kore
-- **Session persistence:** fresh cookie session `account.txt` + `database/zk-session-backups/latest.json` duijaygay safe (atomic) save hoy; restart hole notun login na kore freshest session tai reuse kore (persistent disk host e — VPS/local/Docker volume; Render free disk restart e reset hoy)
-- **MQTT scheduled restart** ekhon proti 6 ghonta (age 1 ghonta chilo — Facebook probe kom). `/uptime` ekhon `online`/`checkpoint`/`recovery`/`can't login` + next retry time dekhay, UptimeRobot diye bujhte parba bot ki obosthay ache
+### 📰 Info / fun command
+- `_cricket` — live cricket score list, number reply dile scorecard; `next`/`result`/`test` o ache (alias `cric`, `score`)
+- `_news` — Bangla news (BD RSS + Google News category), number reply dile full khobor (alias `khobor`, `songbad`)
+- `_namaz [city]` — namaz er somoy + next prayer
+- `_quran [surah:ayah]` — Arabic + Bangla onubad shoho ayah
+- `_lyrics <song>`, `_songinfo <song>` — lyrics ar gaan er info
+- `_pinterest <word>` — image search list, number reply dile oi ta; `-v` dile video
+- `_fact`, `_joke`, `_quote`, `_define <word>`, `_currency 100 USD BDT`, `_calc <expression>`, `_qr <text>`, `_wallpaper`, `_meme`, `_weather`, `_gpt` — fun/utility command
 
-### 🔄 Shob API link notun kore refresh kora
-Dead API gula replace kore free/no-key API bosano hoise:
+### 🛠️ Bot system
+- `_help` — ZK BOT header (prefix + total command) shoho category onujayi box list; `_help <command>` dile oi command er details (Author/Version shoho shob field)
+- `_uptime` — bot koto khon cholche + session status (alias `up`). Shudhu `-` ba prefix dileo bot alive reply dey
+- `_goatstore` — ZK Zihad er nijer public command store (4511 command/event): search/list/details; list-e react dile eki message edit hoye next page jay. Install/remove/publish shudhu bot admin, safety scan shoho; built-in command shadow kora jay na
+- `_raw` — code/text paste link banay (bot admin only; alias `rw`, `rawlink`)
+- `_msgcount` — group-e kar koto message count (daily, Asia/Dhaka midnight reset)
+- `_wl on/off` — whitelist mode: on thakle shudhu admin-ra bot use korte parbe
+- `_pending` — pending message request list; number reply dile approve (admin)
+- `_prefix` — current prefix card dekhay
+- **Angry-react unsend:** bot admin bot-er jekono message-e 😡 react dile oi message unsend hoye jay
+- **Welcome/leave:** group-e member add hole welcome message jay, leave/kick hole leave message jay
 
-| Command | Notun source |
-|---|---|
-| `/weather` | Open-Meteo (API key lage na) |
-| `/emojimix` | Emoji Kitchen (Google) |
-| `/avatar` | DiceBear + signature frame |
-| `/dhbc` | Local emoji word game (API lage na, kokhono down hobe na) |
-| `/moon` | Local moon phase calculation |
-| `/hubble` | NASA Science live image |
-| `/gpt` | Free AI chat + image (key charai chole; `OPENAI_API_KEY` dile OpenAI use hobe) |
-| `/sing` `/video` | 3-layer fallback: API → ytdl-core → video API |
+### 🎨 Native effect niye sotti kotha
+Native text effects / avatar effects / music stickers: FCA ZK contains the native code paths; live proof pending (commands return only after live native rendering is proven). Tai ekhon `_effect` command nai, avatar effect command nai, ar `_music` native sticker na diye 30s audio preview dey. Notun account-e live test-e native rendering prove holei egula command hisebe firbe — age na.
 
-### 🚀 Hosting ready (4 target)
-**Railway, Render, Replit, VPS** — shob config ready. Shob jaygay secret (cookie/UID) environment variable diye boshe, repo te file edit korte hoy na. Details: **DEPLOY.md** (Railway phone guide: **docs/RAILWAY_DEPLOY.md**, VPS guide: **docs/VPS_DEPLOY.md**)
+### 🛡️ Session guard (anti-checkpoint hardening, v2.9.90)
+- `/guard` — Facebook session live ache kina check (bot admin only)
+- **Login budget:** 2 ghontay max 1 full login; warm session valid thakle notun login charai reuse hoy; fresh cookie budget bypass kore
+- **Checkpoint quiet mode:** checkpoint pele 24 ghonta kono login try na (fresh cookie dile sesh hoy)
+- **Send pacing:** ek thread-e ≥1200ms gap, global ≤12 message/minute; typing indicator throttle
+- **Reconnect:** 5s→60s backoff + jitter; boot-e 5–20s random delay
+- Credential (email/password) fallback shudhu cookie auth-dead holei chole, quiet mode-e kokhonoi na
+- ⚠️ Sotti kotha: code diye suspend/checkpoint 100% bondho kora jay na — datacenter IP ar notun account-er trust code diye thik hoy na. Bar bar deploy/restart komanoi ashol lever (prottek deploy = notun login). Deploy discipline: fix bundle kore ek deploy, dine 1–2 tar beshi na
+
+### ⚙️ FCA ZK (ZK Zihad er nijer engine)
+`fb-chat-api/fca-zk/` te ZK Zihad er original Messenger engine: appstate login, GraphQL, MQTT listen/send, attachment upload, reaction/unsend, group action, editMessage. package.json-e `"fca-zk": "^2.5.0"` (workspace) hisebe listed, author ZK Zihad. Live-proven: login, MQTT connack, message receive, command reply, admin angry-react unsend. `ZK_FCA_ENGINE=legacy` dile purono bundled engine rollback hisebe ache.
 
 ---
 
@@ -77,7 +90,7 @@ Dead API gula replace kore free/no-key API bosano hoise:
 | `FB_APPSTATE` | ❌ | `FB_COOKIE` er bodle appstate JSON (jekono ekta) |
 | `ADMIN_UID` | ✅ Ha | Tomar UID (multiple hole comma diye) |
 | `ZK_FCA_ENGINE` | ❌ | Default `zk` (FCA ZK); `legacy` dile purono bundled engine |
-| `GEMINI_API_KEY` | ❌ | Free Gemini key (`/gpt` er jonno, recommended) |
+| `GEMINI_API_KEY` | ❌ | Free Gemini key (`_gpt` er jonno, recommended) |
 | `OPENAI_API_KEY` | ❌ | OpenAI key (na dile free Pollinations) |
 | `BOT_PREFIX` | ❌ | Default `_` |
 | `BOT_NAME` | ❌ | Default `ZK Bot` |
@@ -101,7 +114,7 @@ Full list + comment: `.env.example` file e ache.
 | Deploy hoise kintu dashboard khulche na | Log dekho — dashboard Facebook login flow er por on hoy. Railway hole domain generate korecho kina check koro |
 | Bot offline hoye jay | Render/Replit free plan ghumay — UptimeRobot ping dao, ba Railway/VPS e jao |
 | Canvas error | Node 20 use koro; VPS e apt package gula install koro; Replit e `npm rebuild canvas` try koro |
-| `/gpt` reply slow/fail | Free Pollinations majhe majhe down thake — `GEMINI_API_KEY` (free) boshao |
+| `_gpt` reply slow/fail | Free Pollinations majhe majhe down thake — `GEMINI_API_KEY` (free) boshao |
 | Song download fail | API majhe majhe down thake — bot auto fallback use kore, kichukhon pore try koro |
 | Cookie bodlanor por-o purono account | Env var update er por redeploy/restart hoise kina confirm koro |
 
@@ -119,60 +132,47 @@ bash scripts/test-all.sh       # shob test ekshathe + summary table
 ```
 npm diyeo chole: `npm run check:fca`, `npm run check:all`, `npm run status`, `npm test`, `npm run test:commands`, `npm run test:apis`, `npm run test:login`, `npm run test:all`, `npm run run` (run.sh), `npm run install:prod`.
 
-### ⚙️ FCA ZK
-`fb-chat-api` te ZK Zihad er effect support add kora: `api.sendMessage({ body, effect: "confetti" }, threadID)` — sticker, effect, typing delay shob helper `scripts/cmds/assets/zkFca.js` te ache.
-
-v2.9.87 theke login+listen engine shudu **FCA ZK** (ZK Zihad er nijer engine, `fb-chat-api/fca-zk/`; nx package bad dewa hoise; `ZK_FCA_ENGINE=legacy` dile purono bundled engine). Effects: love/gift/fire/confetti/magic numeric id diye FCA ZK native pathay. Details: **docs/CHANGELOG.md**
-
-**v2.5.0 — FCA ZK (nijer engine):** `fb-chat-api/fca-zk/` te ZK Zihad er original FCA engine banano hoise (appstate login, GraphQL getSeqID, MQTT listen/send, HTTP fallback, effects shoho magic, attachment upload, thread/user info, pending, reaction/unsend, group actions). v2.9.85-86 te live-proven (login, MQTT connack, message receive, command reply) hoye v2.9.87 te default + ekmatro adapted engine. Load fail hole fallback: zk → legacy. Details: **docs/CHANGELOG.md**
-
-**v2.6.0 — Simple design:** shob custom command er reply ekhon ekta simple framed box style e ashe (`scripts/cmds/assets/zkBox.js` — ZK Bot er nijer design: title, section, footer). `/help` ekhon ekbare shob command er list dey (category onujayi sajano, reply-number er jhamela nai). `/uptime` e CPU/RAM/platform/Node + commands/users/threads count dekhay. Shudhu ZK custom command gulo te ei design — upstream NTKhang command gulor reply ager motoi ache, tader author credit o NTKhang ei thakbe. Details: **docs/CHANGELOG.md**
-
-**v2.8.0 — Effect + music sticker upgrade:** effect ekhon 14 ta — text (love, gift_wrap, fire, celebration, magic), seasonal (halloween, nom_nom_dash, new_years, valentines_day, anti_valentines — candidate id, na cholle verified fallback), avatar (avatar_love/anger/laugh/cry — bot avatar image + closest effect; nx te native AVATAR_*). `_effect list` e shob dekhay, send e ⏳→✅/❌ reaction feedback, avatar effect e message na dileo chole. `_uptime` reply random avatar effect shoho jay, `prefix` reply random text effect shoho (upstream file, NTKhang credit thakbe). Notun `_music` command: `_music <song>` best match music sticker pathay, `_music -c <n> <song>` cover thumbnail shoho list dey — reply diye number dile oi gan jay. FCA ZK te `api.searchMusic` (Facebook GraphQL best-effort → iTunes fallback, rate-limit mapping shoho) ar `api.sendMusicSticker` (native payload best-effort, na hole cover + preview fallback) add hoise. Live effect animation ar native music sticker payload deploy test e verify hobe. Details: **docs/CHANGELOG.md**
-
-**v2.7.1 — Bump (forward) command:** message e reply diye `_bump` dile forward hobe — target na dile bot admin er inbox e, `_bump <threadID>` dile oi thread e, `_bump all` (sudhu bot admin) bot er sob thread e (max 20, delay soho). Text, attachment ar sticker forward hoy; attachment na gele text + note jay. Cooldown: single 30s, all 5 min. Details: **docs/CHANGELOG.md**
-
-**v2.7.0 — Notun command batch:** 14 ta notun original command (author ZK Zihad): `noprefix` (prefix chara command on/off, group admin), `tiktok` (video download/search), `anisearch` (anime info + cover), `pinterest` (pin image search), `fact`, `joke`, `quote`, `define`, `currency`, `calc` (safe parser, eval nai), `qr`, `wallpaper`, `meme`, `aniwallpaper`. Shob external API live-test kora (TikWM, Kitsu, Pinterest public JSON, Dictionary, open.er-api, QRServer, Picsum, Meme API, nekos.best); attachment size check + link fallback ache. Details: **docs/CHANGELOG.md**
-
 ---
 
 ## 📋 Command list (custom)
 
 | Command | Kaj |
 |---|---|
-| `/help` | Shob command er list ekbare (category onujayi, simple box) |
-| `/help <command>` / `/help search <word>` | Command details / search |
-| `/sing <song name/link>` | MP3 + music cover sticker card |
-| `/video <video name/link>` | MP4 download |
-| `/music <song>` / `/music -c <n> <song>` | Music sticker / cover shoho list, reply diye number dile gan jay |
-| `/sticker cover <song>` | Music cover sticker card |
-| `/guard` | Session guard (admin) |
-| `/ping` | Bot speed + uptime |
-| `/uptime` | Bot koto khon cholche + CPU/RAM/platform/Node + commands/users/threads (simple box) |
-| `/pending` | Pending message request list (admin) — list e reply diye number dile approve, `reject <number>` dile reject; direct `approve/reject <number>` o chole |
-| `/namaz [city]` | Namaz er somoy + next prayer (Aladhan) |
-| `/quran [surah:ayah]` | Random/specific ayah, Arabic + Bangla onubad |
-| `/lyrics <song> [- artist]` | Gaan er lyrics (LRCLIB) |
-| `/songinfo <song>` | Gaan er info + cover art (iTunes) |
-| `/noprefix on/off` | Prefix chara command on/off (group admin) |
-| `/tiktok <link>` / `/tiktok <word>` | TikTok: link = download; word = 10 ta video er list, number reply = download, "next" = porer page |
-| `/pinterest <word>` / `/pinterest -v <word>` | Pinterest: 10 ta result er list, number reply = oi ta, "next" = porer page; -v = video |
-| `/fact` / `/joke` / `/quote` | Random fact, joke, motivational quote |
-| `/define <word>` | English word meaning + example |
-| `/currency 100 USD BDT` | Currency converter (live rate) |
-| `/calc <expression>` | Safe math calculator |
-| `/qr <text/link>` | QR code image |
-| `/wallpaper [seed]` | Random HD wallpaper |
-| `/meme` | Random SFW meme |
-| `/aniwallpaper [category]` | SFW anime image (waifu/neko/kitsune/husbando) |
+| `_help` | Shob command er list (ZK BOT header + category box) |
+| `_help <command>` | Command details (Author/Version shoho) |
+| `_sing <song>` / `_sing -c 10 <song>` | Full song / names-only list, number reply dile gan |
+| `_music <song>` | 30s audio preview |
+| `_video <video>` / `_ytb <video>` | YouTube video/audio download |
+| `_tiktok <word/link>` | TikTok search list + download; react/next = next page |
+| `_autolink on/off/check` | http link auto-download control |
+| `_cricket` | Live cricket score |
+| `_news` | Bangla news |
+| `_raw` | Paste link (bot admin only) |
+| `_goatstore` | Public command store (search/list/install) |
+| `_uptime` | Uptime + session status |
+| `_msgcount` | Message count |
+| `_wl on/off` | Whitelist mode |
+| `_pending` | Pending request approve (admin) |
+| `_namaz [city]` | Namaz er somoy |
+| `_quran [surah:ayah]` | Quran ayah |
+| `_lyrics <song>` / `_songinfo <song>` | Lyrics / gaan er info |
+| `_pinterest <word>` | Pinterest image/video search |
+| `_guard` | Session guard (admin) |
+| `_noprefix on/off` | Prefix chara command on/off (group admin) |
+| `_fact` / `_joke` / `_quote` | Random fact, joke, quote |
+| `_define <word>` | Word meaning |
+| `_currency 100 USD BDT` | Currency converter |
+| `_calc <expression>` | Safe calculator |
+| `_qr <text>` | QR code |
+| `_wallpaper` / `_meme` / `_weather` / `_gpt` | Wallpaper, meme, weather, AI chat |
 
-Aliases: `/menu`, `/song`, `/music`, `/mp3`, `/ytv`, `/mp4`, `/fx`, `/stk`, `/info`, `/about`, `/prayer`, `/ayah`, `/lyric`, `/musicinfo`, `/upt`, `/runtime`, `/pend`, `/tt`, `/anime`, `/pin`, `/dict`, `/convert`, `/math`, `/wall`, `/waifu`
+Aliases: `sg` (sing), `ms` (music), `tt` (tiktok), `cric`/`score` (cricket), `khobor`/`songbad` (news), `rw`/`rawlink` (raw), `up` (uptime), `pin` (pinterest), `gs` (goatstore)
 
-Upstream er shob default command o ache — `/help` dilei shob dekhte paba.
+Upstream er shob default command o ache — `_help` dilei shob dekhte paba.
 
 **Ready-made settings:**
-- Bot name: `ZK Bot`
-- Prefix: `/`
+- Bot name: `ZK Bot💀`
+- Prefix: `_`
 - Timezone: `Asia/Dhaka`
 - Node: **18 ba 20** use koro (22/24 eo cholbe)
 
@@ -187,9 +187,9 @@ npm install
 
 ### 2. Bot account cookie + Admin UID boshao (env var diye)
 - Bot er jonno **alt Facebook account** use koro (main ID na — checkpoint/suspend risk)
-- Cookie nao: Cookie-Editor extension → Export → **Header String**
+- Cookie nao: Cookie-Editor extension → Export → **Header String** (ba C3C fbstate → `account.txt`)
 - Local test er jonno: `cp .env.example .env` kore `FB_COOKIE` ar `ADMIN_UID` boshao, tarpor `node --env-file=.env index.js`
-- Hosting e (Railway/Render/Replit/VPS) hosting er Variables/Secrets/.env te eki 2 ta boshao — **DEPLOY.md** te per-target step ache
+- Hosting e (Railway/Render/Replit/VPS) hosting er Variables/Secrets/.env te eki 2 ta boshao — uporer deploy section-e per-target step ache
 - ⚠️ Cookie karo sathe share koiro na, GitHub e upload koiro na. (Purono poddhotite `account.txt`/`config.json` edit koreo chole local e, tobe env poddhotii safe)
 
 ### 3. Start (local)
@@ -200,20 +200,20 @@ Dashboard: http://localhost:3001
 
 ### 4. Test
 ```
-/ping
-/help
-/sing Tumi Robe Nirobe
-/effect confetti Happy Birthday!
-/sticker cover Tumi Robe Nirobe
-/guard
+_uptime
+_help
+_sing mehabooba song
+_music mood off
+_tt sasuke
+_guard
 ```
 
 ### 5. Hosting (4 target)
-**DEPLOY.md** dekho — konta choose korba tar comparison shoho step-by-step ache:
-- **Railway** — phone diye shohoj ([docs/RAILWAY_DEPLOY.md](docs/RAILWAY_DEPLOY.md))
+Uporer **Deploy / Run files** section-e per-target step ache:
+- **Railway** — phone diye shohoj
 - **Render** — free plan ache (ghumay, ping lagbe)
 - **Replit** — GitHub import, Secrets e cookie (free te ghumay)
-- **VPS** — shobcheye stable, PM2/systemd/Docker ([docs/VPS_DEPLOY.md](docs/VPS_DEPLOY.md))
+- **VPS** — shobcheye stable, PM2/systemd/Docker
 
 ---
 
@@ -221,71 +221,57 @@ Dashboard: http://localhost:3001
 
 1. Alt account use koro, main ID diye bot chalio na
 2. Bot ek server/IP theke chalao — bar bar IP change = checkpoint. Ek cookie duijaygay ekshathe chalio na
-3. Group e spam command chalio na (bot e cooldown + typing delay + reply jitter ache)
-4. `/guard` diye majhe majhe session check koro, `/guard backup` diye backup rakho
-5. Checkpoint ashle Facebook app e bot account diye "This was me" approve koro, tarpor ekbar restart dao. Bar bar deploy/restart kore checkpoint e dhakka dio na — bot nijei aste aste retry kore (v2.4.0)
-6. Account ta trust barano: profile pic/cover, aste aste kichu friend, **2FA on**, majhe majhe normal use (react/post) — notun faka ID + datacenter IP = shobcheye beshi risk
-7. Bar bar deploy/restart koiro na — prottek restart mane notun login, Facebook er chokhe pore
+3. Group e spam command chalio na (bot e cooldown + send pacing ache)
+4. `_guard` diye majhe majhe session check koro
+5. Checkpoint ashle Facebook app e bot account diye "This was me" approve koro, tarpor fresh cookie diye **ekbar** restart dao. Bar bar deploy/restart kore checkpoint e dhakka dio na — bot 24 ghonta quiet mode-e thake, login budget 2 ghontay 1 ta
+6. Account ta trust barano: profile pic/cover, aste aste kichu friend, **2FA on**, majhe majhe normal use (react/post) — notun faka ID + datacenter IP = shobcheye beshi risk. Notun account hole prothom koyek din slow warm-up: kom command, kono deploy na
+7. Bar bar deploy/restart koiro na — prottek restart mane notun login, Facebook er chokhe pore. Fix bundle kore ek deploy dao
 
-> ⚠️ Sotyi kotha: code diye suspend/logout 100% bondho kora jay na — account er boyosh/trust ar IP reputation tai ashol. v2.4.0 bot er nijer flag-trigger gula (login churn, ghontay ghontay probe, instant reply, checkpoint e password try) bondho kore risk komay.
-
-**Optional config** (`config.json` e na thakleo default chole — code ei default ache):
-- `"antiSuspend": { "humanDelay": false }` — reply jitter bondho korte
-- `"antiSuspend": { "mqttRestartMs": 3600000 }` — MQTT scheduled restart interval nijer moto korte (default 6 ghonta)
+> ⚠️ Sotyi kotha: code diye suspend/logout 100% bondho kora jay na — account er boyosh/trust ar IP reputation tai ashol. v2.9.90 hardening bot er nijer flag-trigger gula (login churn, instant reply, checkpoint e password try) bondho kore risk komay, kintu server IP-r risk code diye zero hoy na.
 
 ## 📁 Custom file list
 
 ```
-scripts/cmds/help.js            — simple help: shob command ek list e (v2.6.0)
-scripts/cmds/assets/zkBox.js    — simple framed-box reply formatter (v2.6.0)
-scripts/cmds/sing.js            — song download (MP3 + cover sticker)
+scripts/cmds/help.js            — help: ZK BOT header + category box list
+scripts/cmds/sing.js            — full song download (cache + list mode)
+scripts/cmds/music.js           — 30s audio preview
 scripts/cmds/video.js           — video download (MP4)
-scripts/cmds/effect.js          — Messenger send effects: 14 ta text/seasonal/avatar (v2.8.0)
-scripts/cmds/music.js           — music sticker search/send, -c list + reply-choose (v2.8.0)
-scripts/cmds/sticker.js         — stickers + music cover card
+scripts/cmds/ytb.js             — YouTube search/download (upstream NTKhang)
+scripts/cmds/tiktok.js          — TikTok search/download, react page edit
+scripts/cmds/autolink.js        — http link auto-download (ZK Zihad er nijer file)
+scripts/cmds/cricket.js         — live cricket score (ZK Zihad er nijer file)
+scripts/cmds/news.js            — Bangla news (ZK Zihad er nijer file)
+scripts/cmds/raw.js             — paste link (ZK Zihad er nijer file, admin only)
+scripts/cmds/goatstore.js       — nijer public command store client
+scripts/cmds/uptime.js          — uptime + session status
+scripts/cmds/msgcount.js        — message count
+scripts/cmds/wl.js              — whitelist mode
+scripts/cmds/pending.js         — pending message requests (admin)
 scripts/cmds/guard.js           — session guard (admin)
-scripts/cmds/ping.js            — ping/uptime
-scripts/cmds/uptime.js          — uptime + system status (v2.3.8)
-scripts/cmds/pending.js         — pending message requests, admin (v2.3.8; reply-number approve v2.3.9)
-scripts/cmds/botinfo.js         — bot info
-scripts/cmds/weather.js         — Open-Meteo weather (v2)
-scripts/cmds/emojimix.js        — Emoji Kitchen mix (v2)
-scripts/cmds/avatar.js          — DiceBear avatar (v2)
-scripts/cmds/dhbc.js            — local word game (v2)
-scripts/cmds/moon.js            — local moon phase (v2)
-scripts/cmds/hubble.js          — NASA Hubble (v2)
-scripts/cmds/gpt.js             — free GPT chat/image (v2)
-scripts/cmds/noprefix.js         — prefix chara command on/off (v2.7.0)
-scripts/cmds/tiktok.js           — TikTok download/search (v2.7.0)
-scripts/cmds/anisearch.js        — anime info + cover (v2.7.0)
-scripts/cmds/pinterest.js        — Pinterest image search (v2.7.0)
-scripts/cmds/fact.js             — random fact (v2.7.0)
-scripts/cmds/joke.js             — random joke (v2.7.0)
-scripts/cmds/quote.js            — random quote (v2.7.0)
-scripts/cmds/define.js           — dictionary meaning (v2.7.0)
-scripts/cmds/currency.js         — currency converter (v2.7.0)
-scripts/cmds/calc.js             — safe calculator (v2.7.0)
-scripts/cmds/qr.js               — QR code generator (v2.7.0)
-scripts/cmds/wallpaper.js        — HD wallpaper (v2.7.0)
-scripts/cmds/meme.js             — SFW meme (v2.7.0)
-scripts/cmds/aniwallpaper.js     — SFW anime image (v2.7.0)
-scripts/cmds/assets/zkWeb.js     — web/API helper: fetch, download, attachment (v2.7.0)
+scripts/cmds/namaz.js           — namaz er somoy
+scripts/cmds/quran.js           — Quran ayah
+scripts/cmds/lyrics.js          — lyrics
+scripts/cmds/songinfo.js        — gaan er info
+scripts/cmds/pinterest.js       — Pinterest search
+scripts/cmds/noprefix.js        — prefix chara command on/off
+scripts/cmds/fact.js / joke.js / quote.js / define.js / currency.js / calc.js / qr.js / wallpaper.js / meme.js / weather.js / gpt.js — fun/utility
+scripts/cmds/avatar.js          — DiceBear avatar (native avatar effect na)
 scripts/cmds/assets/zkMedia.js  — song/video download engine
-scripts/cmds/assets/zkFca.js    — effects, stickers, cover card, session guard helpers
-scripts/events/zkSession.js     — auto session guard (30 min check)
-bot/login/zkRecovery.js         — gentle re-login recovery (5m/15m/30m/60m, max 4/hour) (v2.4.0)
-bot/login/zkCredentialFallback.js — password login fallback + checkpoint pause 6h (v2.4.0)
-bot/login/zkSessionStore.js     — atomic session save + backup preference (v2.4.0)
-bot/login/zkSessionStatus.js    — /uptime session status (online/checkpoint/recovery) (v2.4.0)
-bot/login/zkAntiSuspend.js      — reply jitter + MQTT restart floor helpers (v2.4.0)
-fb-chat-api/src/zkTextEffects.js — FCA ZK effect support
+bot/handler/zkAngryUnsend.js    — admin 😡 react = bot message unsend
+scripts/events/welcome.js       — member add welcome
+scripts/events/leave.js         — member leave message
+bot/login/zkLoginBudget.js      — login budget 1 per 2h (v2.9.90)
+bot/login/zkCheckpointQuiet.js  — checkpoint quiet mode 24h
+bot/login/zkRecovery.js         — gentle re-login recovery
+bot/login/zkSessionStore.js     — session save + backup
 fb-chat-api/fca-zk/             — FCA ZK original engine (v2.5.0): session/http/login/graphql/info/events/mqtt/send/actions/index
-fb-chat-api/zkEngine.js        — engine adapter (FCA ZK default, legacy rollback; load-failure fallback zk → legacy)
+fb-chat-api/zkEngine.js         — engine adapter (FCA ZK default, legacy rollback)
 Dockerfile / railway.json / render.yaml — Railway + Render hosting
 .replit / replit.nix — Replit hosting (Node 20 + canvas library)
 docker-compose.yml / ecosystem.config.js / deploy/zk-bot.service — VPS hosting
+run.sh / install-vps.sh / scripts/*.sh — run + test scripts (v2.9.91)
 zkEnv.js — env var theke account.txt/config.json banay (secret repo te thake na)
-DEPLOY.md / docs/RAILWAY_DEPLOY.md / docs/VPS_DEPLOY.md — deploy guide
+docs/CHANGELOG.md — version history
 ```
 
 ## 📝 Notun command banate chaile
@@ -310,4 +296,4 @@ module.exports = {
 };
 ```
 
-Bot restart dilei command kaj korbe. `/help` e auto dekhabe.
+Bot restart dilei command kaj korbe. `_help` e auto dekhabe.
