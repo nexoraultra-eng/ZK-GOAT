@@ -69,7 +69,7 @@ function captureLogs(fn) {
 }
 
 test("constants: v2.9.78", () => {
-  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
+  assert.equal(require("../package.json").version, "2.9.86"); // v2.9.86 spec change: version bump (ZK FCA event threadID fix)
   assert.equal(zkMedia.LEGACY_PER_RESOLVER_MS, 8000);
   assert.equal(zkMedia.SING_LADDER_PAUSE_MS, 5000);
   assert.equal(zkMedia.SING_CACHE_MAX_FILES, 40);

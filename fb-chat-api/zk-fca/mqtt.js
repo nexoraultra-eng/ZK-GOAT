@@ -551,7 +551,11 @@ function createMqttListener(session, graphql, deps = {}) {
     // the server never dedupes two distinct sends into one.
     pendingLsTasks: new Map(),
     lsReqNumber: 0,
-    lsTaskNumber: 0
+    lsTaskNumber: 0,
+    // ZK v2.9.86: parsed-event counter for the throttled
+    // routing log (first 5 events per boot + any event whose
+    // threadID normalized empty — the silent-drop signature).
+    eventLogCount: 0
   };
 
   function clearTmsTimer() {
@@ -1260,7 +1264,20 @@ function createMqttListener(session, graphql, deps = {}) {
       events = [];
     }
     for (const event of events) {
-      if (event && shouldDeliver(event)) deliverEvent(gen, event);
+      if (!event) continue;
+      // ZK v2.9.86: prove routing from the log — thread,
+      // sender and type for the first 5 parsed events of the
+      // boot, plus every event whose threadID came out empty
+      // (the handler drops those silently, so they must never
+      // be invisible again).
+      const thread = event.threadID != null ? String(event.threadID) : "";
+      if (state.eventLogCount < 5 || thread === "") {
+        diag(
+          `event thread=${thread || "EMPTY"} sender=${str(event.senderID || event.author || event.userID) || "none"} type=${event.type || "?"}`
+        );
+      }
+      state.eventLogCount += 1;
+      if (shouldDeliver(event)) deliverEvent(gen, event);
     }
   }
 

@@ -92,18 +92,41 @@ function deltaClass(delta) {
 
 function threadKeyOf(delta) {
   if (!delta || typeof delta !== "object") return {};
-  return (
-    delta.threadKey ||
-    delta.thread_key ||
-    (delta.messageMetadata && delta.messageMetadata.threadKey) ||
-    (delta.messageMetadata && delta.messageMetadata.thread_key) ||
-    {}
-  );
+  // ZK v2.9.86: the live wire nests the threadKey in several
+  // places — NewMessage carries it under messageMetadata,
+  // ClientPayload inner deltas under their own wrapper
+  // (deltaMessageReply.message.messageMetadata,
+  // deltaMessageReaction.threadKey, ...). Walk every known
+  // container instead of only the top two.
+  const replyMsg = delta.deltaMessageReply && delta.deltaMessageReply.message;
+  const candidates = [
+    delta.threadKey,
+    delta.thread_key,
+    delta.messageMetadata && delta.messageMetadata.threadKey,
+    delta.messageMetadata && delta.messageMetadata.thread_key,
+    replyMsg && replyMsg.messageMetadata && replyMsg.messageMetadata.threadKey,
+    delta.deltaMessageReaction && delta.deltaMessageReaction.threadKey,
+    delta.deltaRecallMessageData && delta.deltaRecallMessageData.threadKey,
+    delta.deltaRemoveMessage && delta.deltaRemoveMessage.threadKey,
+    delta.deltaMessageEdit && delta.deltaMessageEdit.threadKey,
+    delta.message && delta.message.messageMetadata && delta.message.messageMetadata.threadKey
+  ];
+  for (const c of candidates) {
+    if (c && typeof c === "object") return c;
+  }
+  return {};
 }
 
 function extractThreadID(delta) {
   const key = threadKeyOf(delta);
+  // ZK v2.9.86 root cause: the real Mercury threadKey spells
+  // the group id `threadFbId` and the 1:1 id `otherUserFbId`.
+  // This extractor only knew thread_fbid/threadFbid and
+  // other_user_id/otherUserId, so every live event normalized
+  // to threadID="" and the handler dropped it before command
+  // resolution. Real spellings first; legacy spellings kept.
   return firstString(
+    key.threadFbId,
     key.thread_fbid,
     key.threadFbid,
     delta.threadId,
@@ -111,6 +134,7 @@ function extractThreadID(delta) {
     delta.thread_id,
     delta.thread_fbid,
     delta.threadFbid,
+    key.otherUserFbId,
     key.other_user_id,
     key.otherUserId,
     delta.otherUserFbId,
@@ -186,8 +210,10 @@ function extractParticipantIDs(delta) {
 
 function computeIsGroup(delta, threadID, senderID, participantIDs) {
   const key = threadKeyOf(delta);
-  if (key.thread_fbid || key.threadFbid) return true;
-  if (key.other_user_id || key.otherUserId) return false;
+  // ZK v2.9.86: threadFbId present = group thread;
+  // otherUserFbId present = 1:1 (same rule the wire uses).
+  if (key.threadFbId || key.thread_fbid || key.threadFbid) return true;
+  if (key.otherUserFbId || key.other_user_id || key.otherUserId) return false;
   if (participantIDs.length > 2) return true;
   if (typeof delta.isGroup === "boolean") return delta.isGroup;
   if (typeof delta.is_group === "boolean") return delta.is_group;
@@ -438,13 +464,19 @@ function replyBodyOf(reply) {
 
 function normalizeMessageReply(delta) {
   const meta = delta.messageMetadata || {};
+  // ZK v2.9.86: ClientPayload replies nest the quoted message
+  // at deltaMessageReply.repliedToMessage (a full message
+  // object with its own messageMetadata) or carry only
+  // deltaMessageReply.replyToMessageId ({ id } or a string).
+  const replyWrap = delta.deltaMessageReply || {};
   const candidates = [
     delta.messageReply,
     delta.replyToMessage,
     delta.repliedToMessage,
     delta.replyMessage,
     meta.replyToMessage,
-    meta.repliedToMessage
+    meta.repliedToMessage,
+    replyWrap.repliedToMessage
   ];
   let reply = null;
   for (const c of candidates) {
@@ -453,8 +485,16 @@ function normalizeMessageReply(delta) {
       break;
     }
   }
+  const replyMetaEarly = (reply && reply.messageMetadata) || {};
+  const wrapReplyId =
+    replyWrap.replyToMessageId && typeof replyWrap.replyToMessageId === "object"
+      ? replyWrap.replyToMessageId.id
+      : replyWrap.replyToMessageId;
   const replyId = firstString(
     reply && (reply.messageId || reply.messageID || reply.message_id || reply.id),
+    replyMetaEarly.messageId,
+    replyMetaEarly.message_id,
+    wrapReplyId,
     delta.repliedToMessageId,
     delta.replyToMessageId,
     delta.reply_to_message_id,
@@ -475,6 +515,10 @@ function normalizeMessageReply(delta) {
   }
   return {
     messageID: replyId,
+    threadID: firstString(
+      reply && extractThreadID(reply),
+      extractThreadID(delta)
+    ),
     senderID: firstString(
       reply && (reply.senderId || reply.senderID || reply.sender_fbid || reply.actorFbId),
       replyMeta.actorFbId,
@@ -813,6 +857,19 @@ function adminTextEvent(delta, base) {
 
 function parseDelta(delta, session) {
   if (!delta || typeof delta !== "object" || Array.isArray(delta)) return null;
+  // ZK v2.9.86: ClientPayload inner deltas arrive wrapped
+  // (deltaMessageReply / deltaMessageReaction / ...). Route
+  // them through the wrapper parser so their nested
+  // threadKey/messageMetadata shapes normalize correctly.
+  if (
+    delta.deltaMessageReply ||
+    delta.deltaMessageReaction ||
+    delta.deltaRecallMessageData ||
+    delta.deltaRemoveMessage ||
+    delta.deltaMessageEdit
+  ) {
+    return parseClientDelta(delta);
+  }
   const cls = deltaClass(delta);
   const base = baseFields(delta);
   const has = (...subs) => subs.some((s) => cls.includes(s));
@@ -905,6 +962,129 @@ function parseDelta(delta, session) {
   return null;
 }
 
+// ---------------- ClientPayload inner deltas ----------------
+
+// ZK v2.9.86: reactions, unsends, edits and replies do not
+// arrive as classic class deltas — they ride inside a
+// ClientPayload delta whose payload is a JSON document
+// ({ deltas: [...] }) encoded as an array of char codes.
+// Each inner delta wraps its data (deltaMessageReply.message,
+// deltaMessageReaction.threadKey, ...). These parsers unwrap
+// them into the same GoatBot event shapes as classic deltas.
+
+function decodeClientPayload(payload) {
+  try {
+    if (Array.isArray(payload)) {
+      let text = "";
+      const CHUNK = 8192;
+      for (let i = 0; i < payload.length; i += CHUNK) {
+        text += String.fromCharCode.apply(null, payload.slice(i, i + CHUNK));
+      }
+      return JSON.parse(text);
+    }
+    if (typeof payload === "string") {
+      try {
+        return JSON.parse(payload);
+      } catch (_) {
+        return JSON.parse(Buffer.from(payload, "base64").toString("utf8"));
+      }
+    }
+    if (payload && typeof payload === "object") return payload;
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+function parseClientDelta(d) {
+  if (!d || typeof d !== "object") return null;
+
+  if (d.deltaMessageReply && typeof d.deltaMessageReply === "object") {
+    const wrap = d.deltaMessageReply;
+    const msg = wrap.message;
+    if (!msg || typeof msg !== "object") return null;
+    const delta = { ...msg, deltaMessageReply: wrap };
+    const base = baseFields(delta);
+    const event = messageEvent(delta, base);
+    event.type = "message_reply";
+    if (!event.messageReply) {
+      const rid =
+        wrap.replyToMessageId && typeof wrap.replyToMessageId === "object"
+          ? wrap.replyToMessageId.id
+          : wrap.replyToMessageId;
+      event.messageReply = {
+        messageID: firstString(rid),
+        threadID: base.threadID,
+        senderID: "",
+        body: "",
+        attachments: [],
+        timestamp: base.timestamp
+      };
+    }
+    return event;
+  }
+
+  if (d.deltaMessageReaction && typeof d.deltaMessageReaction === "object") {
+    const r = d.deltaMessageReaction;
+    const delta = {
+      class: "MessageReaction",
+      threadKey: r.threadKey,
+      messageId: r.messageId,
+      reaction: r.reaction,
+      senderId: r.senderId,
+      userId: r.userId,
+      timestamp: r.timestamp
+    };
+    return reactionEvent(delta, baseFields(delta));
+  }
+
+  if (d.deltaRecallMessageData || d.deltaRemoveMessage) {
+    const r = d.deltaRecallMessageData || d.deltaRemoveMessage;
+    if (!r || typeof r !== "object") return null;
+    const delta = {
+      class: "RecallMessageData",
+      threadKey: r.threadKey,
+      messageID: r.messageID || r.messageId,
+      senderID: r.senderID || r.senderId,
+      timestamp: r.timestamp,
+      deletionTimestamp: r.deletionTimestamp
+    };
+    return unsendEvent(delta, baseFields(delta));
+  }
+
+  if (d.deltaMessageEdit && typeof d.deltaMessageEdit === "object") {
+    const e = d.deltaMessageEdit;
+    const base = baseFields({
+      threadKey: e.threadKey,
+      senderId: e.senderId,
+      timestamp: e.timestamp
+    });
+    return {
+      type: "message_edit",
+      threadID: base.threadID,
+      messageID: firstString(e.messageId, e.messageID),
+      senderID: base.senderID,
+      body: typeof e.body === "string" ? e.body : "",
+      timestamp: base.timestamp,
+      isGroup: base.isGroup,
+      participantIDs: []
+    };
+  }
+
+  // Inner delta already in classic shape.
+  return parseDelta(d);
+}
+
+function parseDeltaEvents(delta, session) {
+  if (delta && deltaClass(delta) === "clientpayload") {
+    const inner = decodeClientPayload(delta.payload);
+    const list = inner && Array.isArray(inner.deltas) ? inner.deltas : [];
+    return list.map((d) => parseClientDelta(d)).filter(Boolean);
+  }
+  const event = parseDelta(delta, session);
+  return event ? [event] : [];
+}
+
 // ---------------- topic payloads ----------------
 
 function parseJsonPayload(payload) {
@@ -937,7 +1117,9 @@ function typingEvents(data) {
       item.thread_id,
       item.threadId,
       item.threadID,
+      key.threadFbId,
       key.thread_fbid,
+      key.otherUserFbId,
       key.other_user_id
     );
     const senderID = firstString(
@@ -1010,14 +1192,12 @@ function parseMqttPayload(topic, payload, session) {
   if (t === "/t_typ" || t === "/thread_typing") return typingEvents(data);
   if (t === "/orca_presence" || t === "/t_p") return presenceEvents(data);
   if (t === "/t_ms" || t === "/t_sr") {
-    return deltasOf(data)
-      .map((delta) => parseDelta(delta, session))
-      .filter(Boolean);
+    return deltasOf(data).flatMap((delta) => parseDeltaEvents(delta, session));
   }
   // Unknown topic: still surface deltas if the payload carries them.
   const deltas = deltasOf(data);
   if (deltas.length) {
-    return deltas.map((delta) => parseDelta(delta, session)).filter(Boolean);
+    return deltas.flatMap((delta) => parseDeltaEvents(delta, session));
   }
   return [];
 }
@@ -1025,6 +1205,10 @@ function parseMqttPayload(topic, payload, session) {
 module.exports = {
   parseMqttPayload,
   parseDelta,
+  parseDeltaEvents,
+  parseClientDelta,
+  decodeClientPayload,
+  extractThreadID,
   normalizeAttachment,
   normalizeMentions,
   normalizeMessageReply,

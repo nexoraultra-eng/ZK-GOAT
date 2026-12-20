@@ -89,7 +89,7 @@ function cleanup() {
 }
 
 test("loads: ZK Zihad's autolink config verbatim, v2.9.81", () => {
-  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
+  assert.equal(require("../package.json").version, "2.9.86"); // v2.9.86 spec change: version bump (ZK FCA event threadID fix)
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
   assert.equal(autolink.config.version, "2.0");

@@ -30,7 +30,7 @@ const tmpDest = (ext = "mp4") =>
   path.join(os.tmpdir(), `zk-v2972-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`);
 
 test("constants: v2.9.72 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
+  assert.equal(require("../package.json").version, "2.9.86"); // v2.9.86 spec change: version bump (ZK FCA event threadID fix)
   assert.equal(zkMedia.FAST_PROBE_PHASE_CAP_MS, 4000);
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 5000);

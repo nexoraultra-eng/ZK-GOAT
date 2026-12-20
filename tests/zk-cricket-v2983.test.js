@@ -122,7 +122,7 @@ function makeCtx() {
 }
 
 test("v2.9.83: package version + cricket config untouched (his)", () => {
-  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
+  assert.equal(require("../package.json").version, "2.9.86"); // v2.9.86 spec change: version bump (ZK FCA event threadID fix)
   assert.equal(cricket.config.name, "cricket");
   assert.deepEqual(cricket.config.aliases, ["cric", "score"]);
   assert.equal(cricket.config.author, "Zihad");
