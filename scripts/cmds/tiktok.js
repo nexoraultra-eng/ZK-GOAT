@@ -52,7 +52,16 @@ const { buildPreviewFiles, sendBodyWithPreview } = require("./assets/zkCollage.j
 const { runMediaJob } = require("./assets/zkMediaGate.js");
 const fs = require("fs-extra");
 
-const API_BASE = "https://www.tikwm.com/api";
+// v2.9.76: apex host leads — VM evidence 2026-12-20:
+// tikwm.com/api/challenge/search answers success JSON
+// while www.tikwm.com fast-refuses the Ohio IP
+// (ZK_HTTP/CF). Host order applies to challenge/search,
+// challenge/posts, feed/search and video info.
+const TIKWM_HOSTS = [
+  { id: "apex", base: "https://tikwm.com/api" },
+  { id: "www", base: "https://www.tikwm.com/api" }
+];
+const API_BASE = TIKWM_HOSTS[0].base;
 const TIKTOK_HOSTS = new Set([
   "tiktok.com",
   "www.tiktok.com",
@@ -138,17 +147,8 @@ async function lovetikDownload(url, deps = {}) {
 }
 
 async function fetchVideoInfo(url, deps = {}) {
-  const data = await fetchJson(`${API_BASE}/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
-    body: formBody({ url, hd: "1" }),
-    timeoutMs: deps.timeoutMs ?? 8000,
-    label: "TikTok API",
-    fetchImpl: deps.fetchImpl
-  });
-  if (data?.code !== 0 || !data?.data) {
-    throw new Error(data?.msg || "TikTok video info not found");
-  }
+  const data = await tikwmCall("POST", "/", { url, hd: "1" }, { ...deps, timeoutMs: deps.timeoutMs ?? 8000, label: "TikTok API" });
+  if (!data?.data) throw new Error("TikTok video info not found");
   return data.data;
 }
 
@@ -161,27 +161,72 @@ function isRateLimitMsg(msg) {
   return /free api limit|1 request\/second|rate limit/i.test(String(msg || ""));
 }
 
-async function tikwmPost(pathName, params, deps = {}) {
-  const attempt = async () => {
-    const data = await fetchJson(`${API_BASE}${pathName}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
-      body: formBody(params),
-      timeoutMs: deps.timeoutMs ?? 6000,
-      label: "TikTok search",
-      fetchImpl: deps.fetchImpl
-    });
-    return data;
-  };
-  let data = await attempt();
-  // TikWM free tier allows ~1 request/second per IP; one patient
-  // retry clears most transient limit replies.
-  if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
-    await sleepMs(1500, deps);
-    data = await attempt();
+// v2.9.76 host-aware TikWM core: apex first, then www.
+// Per host: one fresh-socket retry on a block error
+// (ZK_HTTP/ZK_CLOUDFLARE), 1.1s pacing between calls,
+// and the existing 1 req/s rate-limit retry. A non-block
+// API error (code != 0) throws immediately — switching
+// hosts cannot fix a bad request. deps._tikwmHost
+// records the winning host for the search log line.
+function isTikwmBlockError(err) {
+  return err?.code === "ZK_HTTP" || err?.code === "ZK_CLOUDFLARE";
+}
+
+async function tikwmCall(method, pathName, params, deps = {}) {
+  const hosts = deps.tikwmHosts || TIKWM_HOSTS;
+  let lastErr = null;
+  let callsMade = 0;
+  for (const host of hosts) {
+    // Sticky: once a block forced a fresh socket, later
+    // calls in this search stay off the refused pool.
+    let freshSocket = Boolean(deps.freshSocket || deps._tikwmFreshSocket);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (callsMade > 0) await sleepMs(1100, deps);
+      callsMade++;
+      try {
+        const base = {
+          headers: method === "POST"
+            ? { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" }
+            : { "User-Agent": BROWSER_UA_TT },
+          timeoutMs: deps.timeoutMs ?? 6000,
+          label: deps.label || "TikTok search",
+          fetchImpl: deps.fetchImpl,
+          ...(freshSocket ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
+        };
+        let data = await fetchJson(`${host.base}${pathName}`, method === "POST"
+          ? { ...base, method: "POST", body: formBody(params) }
+          : { ...base, params });
+        // TikWM free tier allows ~1 request/second per
+        // IP; one patient retry clears transient limits.
+        if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
+          await sleepMs(1500, deps);
+          callsMade++;
+          data = await fetchJson(`${host.base}${pathName}`, method === "POST"
+            ? { ...base, method: "POST", body: formBody(params) }
+            : { ...base, params });
+        }
+        if (data?.code !== 0) throw new Error(data?.msg || "TikTok search results not found");
+        deps._tikwmHost = host.id;
+        return data;
+      } catch (err) {
+        if (!isTikwmBlockError(err)) throw err;
+        lastErr = err;
+        if (attempt === 0) {
+          // Same host once more on a brand-new socket —
+          // the pooled Ohio socket may be the refused one.
+          freshSocket = true;
+          deps._tikwmFreshSocket = true;
+          continue;
+        }
+        break; // host exhausted -> next host
+      }
+    }
   }
-  if (data?.code !== 0) throw new Error(data?.msg || "TikTok search results not found");
-  return data;
+  throw lastErr || new Error("TikTok search results not found");
+}
+
+async function tikwmPost(pathName, params, deps = {}) {
+  return tikwmCall("POST", pathName, params, deps);
 }
 
 // v2.9.71: list/caption titles are the cleaned title
@@ -276,24 +321,7 @@ async function searchViaChallenge(keyword, deps = {}) {
 // as failure here. Same 1 req/s rate-limit retry as
 // the POST helper.
 async function tikwmGet(pathName, params, deps = {}) {
-  const attempt = () => fetchJson(`${API_BASE}${pathName}`, {
-    params,
-    headers: { "User-Agent": BROWSER_UA_TT },
-    timeoutMs: deps.timeoutMs ?? 6000,
-    label: "TikTok search",
-    fetchImpl: deps.fetchImpl,
-    // v2.9.73: the challenge-path retry rides a brand-new
-    // single-connection dispatcher — Ohio's pooled socket
-    // to tikwm can be the blocked/stalled one.
-    ...(deps.freshSocket ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
-  });
-  let data = await attempt();
-  if (data?.code !== 0 && isRateLimitMsg(data?.msg)) {
-    await sleepMs(1500, deps);
-    data = await attempt();
-  }
-  if (data?.code !== 0) throw new Error(data?.msg || "TikTok search results not found");
-  return data;
+  return tikwmCall("GET", pathName, params, deps);
 }
 
 async function feedSearchPage(keyword, cursor, deps = {}) {
@@ -383,10 +411,6 @@ async function searchViaChallengeGet(keyword, deps = {}) {
 // before the search falls through to feed/Bing.
 const TIKWM_RETRY_PAUSE_MS = 3000;
 
-function isTikwmBlockError(err) {
-  return err?.code === "ZK_HTTP" || err?.code === "ZK_CLOUDFLARE";
-}
-
 async function searchViaChallengeWithRetry(keyword, deps = {}) {
   try {
     return await searchViaChallengeGet(keyword, deps);
@@ -407,6 +431,10 @@ async function searchViaChallengeWithRetry(keyword, deps = {}) {
 // which answers from Ohio even when search does not.
 // Number replies download through the existing flow.
 const BING_MAX_IDS = 10;
+// v2.9.76: one Bing fetch builds a local pool
+// (count=35 -> ~30 blocks); pages of 10 are served
+// from the pool without another Bing call.
+const BING_POOL_MAX = 35;
 
 function parseBingTikTokIds(html, max = BING_MAX_IDS) {
   const ids = [];
@@ -492,23 +520,19 @@ function parseBingTikTokResults(html, max = BING_MAX_IDS) {
 }
 
 async function fetchVideoInfoGet(url, deps = {}) {
-  const data = await fetchJson(`${API_BASE}/`, {
-    params: { url, hd: "1" },
-    headers: { "User-Agent": BROWSER_UA_TT },
-    timeoutMs: deps.timeoutMs ?? 8000,
-    label: "TikTok API",
-    fetchImpl: deps.fetchImpl,
-    ...(deps.freshSocket ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
-  });
-  if (data?.code !== 0 || !data?.data) {
-    throw new Error(data?.msg || "TikTok video info not found");
-  }
+  const data = await tikwmCall("GET", "/", { url, hd: "1" }, { ...deps, timeoutMs: deps.timeoutMs ?? 8000, label: "TikTok API" });
+  if (!data?.data) throw new Error("TikTok video info not found");
   return data.data;
 }
 
 async function searchViaBing(keyword, deps = {}) {
+  // v2.9.76: site: query puts real TikTok results
+  // first; count=35 fetches the whole local pool in
+  // one call. parseBingTikTokResults only accepts
+  // tiktok.com murls, so YouTube/X blocks Bing mixes
+  // in are filtered out entirely.
   const html = await fetchText(
-    `https://www.bing.com/videos/search?q=${encodeURIComponent(`${keyword} tiktok`)}`,
+    `https://www.bing.com/videos/search?q=${encodeURIComponent(`site:tiktok.com/video ${keyword}`)}&count=35`,
     {
       headers: { "User-Agent": BROWSER_UA_TT },
       timeoutMs: deps.bingTimeoutMs ?? 8000,
@@ -519,7 +543,8 @@ async function searchViaBing(keyword, deps = {}) {
   // v2.9.74: titles/usernames/thumbs come from the Bing
   // blocks themselves — no per-video tikwm info calls
   // (they fail from Ohio and cost 1.1s pacing each).
-  let videos = parseBingTikTokResults(html, deps.bingMaxIds ?? BING_MAX_IDS)
+  const poolMax = deps.bingMaxIds ?? BING_POOL_MAX;
+  let videos = parseBingTikTokResults(html, poolMax)
     .map(normalizeSearchVideo);
   if (!videos.length) {
     // Bare-link fallback if Bing changes its markup:
@@ -527,7 +552,7 @@ async function searchViaBing(keyword, deps = {}) {
     // "@username" and download via lovetik on reply.
     const seen = new Set();
     for (const m of String(html || "").matchAll(/tiktok\.com\/@([A-Za-z0-9_.]+)\/video\/(\d{15,20})/gi)) {
-      if (seen.has(m[2]) || videos.length >= (deps.bingMaxIds ?? BING_MAX_IDS)) continue;
+      if (seen.has(m[2]) || videos.length >= poolMax) continue;
       seen.add(m[2]);
       videos.push(normalizeSearchVideo({
         id: m[2],
@@ -536,6 +561,8 @@ async function searchViaBing(keyword, deps = {}) {
       }));
     }
   }
+  // Local paging: the pool pages 10 at a time from
+  // restVideos; hasMore stays false (no remote cursor).
   return { videos, challengeId: null, cursor: null, hasMore: false, feed: false, bing: true };
 }
 
@@ -582,6 +609,11 @@ async function searchSession(keyword, deps = {}) {
     try {
       const session = await path.run();
       ttLog(deps, `search path=${path.id} ms=${Date.now() - pathStartedAt} results=${session.videos.length}`);
+      if (path.id === "challenge") {
+        // v2.9.76: which tikwm host answered + whether
+        // cursor paging is available for next-page.
+        ttLog(deps, `search path=challenge host=${deps._tikwmHost || "?"} results=${session.videos.length} cursor=${session.cursor != null && session.hasMore ? "yes" : "no"}`);
+      }
       if (session.videos.length) {
         if (cacheOn) tiktokSearchCache.set(key, { session, expiresAt: now() + TIKTOK_CACHE_TTL_MS });
         return session;
@@ -662,13 +694,93 @@ function formatSearchResults(keyword, videos, { page = 1, hasNext = false } = {}
   );
   const footer = [
     "👉 Reply with a number (1-10) — that video will download.",
-    ...(hasNext ? ["⏭️ Reply \"next\" for the next 10."] : [])
+    ...(hasNext ? ["⏭️ Reply \"next\" or react for the next page."] : [])
   ];
   return zkBox({
     title: `TikTok Search: ${truncate(keyword, 40)} (page ${page})`,
     icon: "🔎",
     sections: [{ lines }, { lines: footer }]
   });
+}
+
+// v2.9.76 next-page system: one paging state drives
+// BOTH reply "next" and react-to-edit. Challenge/feed
+// sessions page remotely by cursor (count=10); Bing
+// sessions page locally from the fetched pool. seenIds
+// keeps pages duplicate-free across cursor fetches.
+function listStateFromSession(session, pageVideos, restVideos) {
+  return {
+    keyword: session.keyword,
+    videos: pageVideos,
+    restVideos,
+    challengeId: session.challengeId || null,
+    cursor: session.cursor ?? null,
+    hasMore: Boolean(session.hasMore),
+    feed: Boolean(session.feed),
+    challengeGet: Boolean(session.challengeGet),
+    bing: Boolean(session.bing),
+    page: session.page || 1,
+    seenIds: (session.seenIds || pageVideos.map((v) => String(v.id))).slice()
+  };
+}
+
+function stateHasNext(state) {
+  return (state.restVideos || []).length > 0 || (state.hasMore && state.cursor != null);
+}
+
+async function advanceListState(state, deps = {}) {
+  let pool = Array.isArray(state.restVideos) ? state.restVideos.slice() : [];
+  let { cursor, hasMore } = state;
+  if (!pool.length && hasMore && cursor != null && !state.bing) {
+    const next = await fetchNextSessionPage(
+      { feed: state.feed, challengeId: state.challengeId, cursor, hasMore, challengeGet: state.challengeGet },
+      state.keyword,
+      deps
+    );
+    const seen = new Set((state.seenIds || []).map(String));
+    pool = (next.videos || []).filter((v) => !seen.has(String(v.id)));
+    cursor = next.cursor ?? null;
+    hasMore = Boolean(next.hasMore);
+  }
+  if (!pool.length) return null;
+  const pageVideos = pool.slice(0, PAGE_SIZE);
+  return {
+    ...state,
+    videos: pageVideos,
+    restVideos: pool.slice(PAGE_SIZE),
+    cursor,
+    hasMore,
+    page: (state.page || 1) + 1,
+    seenIds: [...(state.seenIds || []), ...pageVideos.map((v) => String(v.id))]
+  };
+}
+
+// Register reply + reaction paging on the list
+// message(s). Reaction stays armed only while a next
+// page exists (last page disarms).
+function registerListSession(ids, state, ctx, deps = {}) {
+  const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
+  if (!registry || typeof registry.set !== "function") return false;
+  const reactionRegistry = deps.onReactionRegistry || global.GoatBot?.onReaction;
+  for (const id of ids) {
+    const entry = {
+      commandName: ctx.commandName || "tiktok",
+      messageID: id,
+      siblingIDs: ids,
+      author: ctx.event?.senderID,
+      threadID: ctx.event?.threadID,
+      type: "tiktok-search",
+      ...state,
+      at: Date.now(),
+      expiresAt: Date.now() + SESSION_TTL_MS
+    };
+    registry.set(id, entry);
+    if (reactionRegistry && typeof reactionRegistry.set === "function") {
+      if (stateHasNext(state)) reactionRegistry.set(id, entry);
+      else if (typeof reactionRegistry.delete === "function") reactionRegistry.delete(id);
+    }
+  }
+  return true;
 }
 
 async function sendSearchList(ctx, session, deps = {}) {
@@ -702,30 +814,98 @@ async function sendSearchList(ctx, session, deps = {}) {
   const titledRows = pageVideos.filter((v) => displayTitle(v) !== "TikTok video").length;
   const { sent, messageIDs, mode } = await sendBodyWithPreview(message, body, preview.files, deps);
   ttLog(deps, `list titles=${titledRows}/${pageVideos.length} preview=${preview.kind || (preview.files.length ? "thumbs" : "none")} mode=${mode || "?"}`);
-  const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
-  if (!sent?.messageID || !registry || typeof registry.set !== "function") {
+  if (!sent?.messageID) throw new Error("reply registry unavailable");
+  const ids = messageIDs.length ? messageIDs : [sent.messageID];
+  const state = listStateFromSession(session, pageVideos, restVideos);
+  if (!registerListSession(ids, state, ctx, deps)) {
     throw new Error("reply registry unavailable");
   }
-  const ids = messageIDs.length ? messageIDs : [sent.messageID];
-  for (const id of ids) {
-    registry.set(id, {
-      commandName: commandName || "tiktok",
-      messageID: id,
-      siblingIDs: ids,
-      author: event.senderID,
-      keyword: session.keyword,
-      videos: pageVideos,
-      restVideos,
-      challengeId: session.challengeId || null,
-      cursor: session.cursor ?? null,
-      hasMore: Boolean(session.hasMore),
-      feed: Boolean(session.feed),
-      challengeGet: Boolean(session.challengeGet),
-      page: session.page || 1,
-      expiresAt: Date.now() + SESSION_TTL_MS
-    });
-  }
   return sent;
+}
+
+// v2.9.76: react on the list -> EDIT that same message
+// to the next page (goatstore pattern). Registrations
+// update in place on the same messageID so the next
+// react pages again; last page disarms. Only when
+// editMessage is unavailable/fails: send the new page
+// fresh, unsend the old list, log the fallback.
+// Repeat reacts within 2s (or while a page fetch is in
+// flight) are ignored.
+const REACT_DEBOUNCE_MS = 2000;
+const reactPagingState = new Map();
+
+async function onReactionRun(ctx, deps = {}) {
+  const { event, Reaction } = ctx;
+  if (!event || !Reaction || Reaction.type !== "tiktok-search") return;
+  const reactionText = String(event.reaction || "").trim();
+  if (!reactionText && !(Number(event.reactionID) > 0)) return;
+  const reactorID = event.userID != null ? event.userID : event.senderID;
+  if (Reaction.author && reactorID != null && String(reactorID) !== String(Reaction.author)) return;
+  const now = deps.now ? deps.now() : Date.now();
+  if (Reaction.expiresAt && now > Reaction.expiresAt) return;
+  if (!stateHasNext(Reaction)) return;
+
+  const messageID = String(Reaction.messageID || event.messageID || "");
+  const guard = reactPagingState.get(messageID) || { lastAt: 0, inFlight: false };
+  if (guard.inFlight || now - guard.lastAt < REACT_DEBOUNCE_MS) return;
+  guard.inFlight = true;
+  guard.lastAt = now;
+  reactPagingState.set(messageID, guard);
+  try {
+    const nextState = await advanceListState(Reaction, deps);
+    if (!nextState) {
+      const reactionRegistry = deps.onReactionRegistry || global.GoatBot?.onReaction;
+      if (reactionRegistry && typeof reactionRegistry.delete === "function") reactionRegistry.delete(messageID);
+      return;
+    }
+    const body = formatSearchResults(nextState.keyword, nextState.videos, {
+      page: nextState.page,
+      hasNext: stateHasNext(nextState)
+    });
+    const api = ctx.api || deps.api;
+    const editMessage = deps.editMessage || (api && typeof api.editMessage === "function"
+      ? (text, id) => api.editMessage(text, id)
+      : null);
+    if (messageID && editMessage) {
+      try {
+        await editMessage(body, messageID);
+        ttLog(deps, `page=${nextState.page} edit=ok`);
+        const ids = Array.isArray(Reaction.siblingIDs) && Reaction.siblingIDs.length
+          ? Reaction.siblingIDs
+          : [messageID];
+        registerListSession(ids, nextState, {
+          commandName: Reaction.commandName || "tiktok",
+          event: { senderID: Reaction.author || reactorID, threadID: Reaction.threadID || event.threadID }
+        }, deps);
+        Object.assign(Reaction, nextState, { at: Date.now(), expiresAt: Date.now() + SESSION_TTL_MS });
+        return { messageID, edited: true, page: nextState.page };
+      } catch (err) {
+        ttLog(deps, `page=${nextState.page} edit=fail reason=${ttReason(err)} fallback=send-unsend`);
+      }
+    } else {
+      ttLog(deps, `page=${nextState.page} edit=fail reason=editMessage-unavailable fallback=send-unsend`);
+    }
+    // Last resort: fresh page message + unsend old list.
+    const reactCtx = {
+      ...ctx,
+      event: { ...event, senderID: reactorID != null ? reactorID : Reaction.author || event.senderID }
+    };
+    const sent = await sendSearchList(reactCtx, {
+      ...nextState,
+      videos: [...nextState.videos, ...nextState.restVideos]
+    }, deps);
+    const onReply = deps.onReplyRegistry || global.GoatBot?.onReply;
+    const onReaction = deps.onReactionRegistry || global.GoatBot?.onReaction;
+    if (onReply && typeof onReply.delete === "function") onReply.delete(messageID);
+    if (onReaction && typeof onReaction.delete === "function") onReaction.delete(messageID);
+    if (messageID && api && typeof api.unsendMessage === "function") {
+      try { await api.unsendMessage(messageID, Reaction.threadID || event.threadID); } catch (_) {}
+    }
+    return sent;
+  } finally {
+    const current = reactPagingState.get(messageID);
+    if (current) current.inFlight = false;
+  }
 }
 
 // v2.9.74: send with verification. Ohio live: download
@@ -900,26 +1080,29 @@ async function handleReply(ctx, deps = {}) {
 
   if (text === "next") {
     try {
-      let videos = Array.isArray(Reply.restVideos) ? Reply.restVideos : [];
-      let session = {
+      // v2.9.76: reply "next" and react share one
+      // advance path (cursor fetch or local Bing pool).
+      const state = {
         keyword: Reply.keyword,
+        videos: Reply.videos || [],
+        restVideos: Reply.restVideos || [],
         challengeId: Reply.challengeId,
         cursor: Reply.cursor,
         hasMore: Reply.hasMore,
         feed: Reply.feed,
         challengeGet: Reply.challengeGet,
-        videos
+        bing: Reply.bing,
+        page: Reply.page || 1,
+        seenIds: Reply.seenIds || (Reply.videos || []).map((v) => String(v.id))
       };
-      if (!videos.length && session.hasMore && session.cursor != null) {
-        const next = await fetchNextSessionPage(session, Reply.keyword, deps);
-        const seen = new Set((Reply.videos || []).map((v) => String(v.id)));
-        videos = next.videos.filter((v) => !seen.has(String(v.id)));
-        session = { ...session, ...next, videos };
-      }
-      if (!videos.length) {
+      const nextState = await advanceListState(state, deps);
+      if (!nextState) {
         return message.reply(simpleBox("TikTok Search", ["No more videos — that was the last page."], "🔎"));
       }
-      return await sendSearchList(ctx, { ...session, videos, page: (Reply.page || 1) + 1 }, deps);
+      return await sendSearchList(ctx, {
+        ...nextState,
+        videos: [...nextState.videos, ...nextState.restVideos]
+      }, deps);
     } catch (err) {
       return message.reply(errorBox("TikTok Search", safeErrorMessage(err, "Could not load the next page")));
     }
@@ -961,7 +1144,7 @@ module.exports = {
       "Download a TikTok video from its link using the free TikWM API (HD/no-watermark preferred, direct-link fallback for oversized files), or search TikTok videos by keyword.",
     category: "download",
     guide: {
-      en: "{pn} <tiktok link> — video download\n{pn} <word> — search list, number reply = download, \"next\" = next page"
+      en: "{pn} <tiktok link> — video download\n{pn} <word> — search list, number reply = download, \"next\"/react = next page"
     }
   },
 
@@ -971,6 +1154,10 @@ module.exports = {
 
   onReply: async function (ctx) {
     return handleReply(ctx);
+  },
+
+  onReaction: async function (ctx) {
+    return onReactionRun(ctx);
   },
 
   _test: {
@@ -1007,6 +1194,15 @@ module.exports = {
     formatVideoCaption,
     formatSearchResults,
     sendSearchList,
+    onReactionRun,
+    reactPagingState,
+    advanceListState,
+    stateHasNext,
+    listStateFromSession,
+    registerListSession,
+    tikwmCall,
+    TIKWM_HOSTS,
+    BING_POOL_MAX,
     run,
     runDownload,
     handleReply,

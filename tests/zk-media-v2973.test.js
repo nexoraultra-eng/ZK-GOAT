@@ -33,7 +33,7 @@ function captureLogs(fn) {
 }
 
 test("constants: v2.9.73 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.75"); // v2.9.75 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.76"); // v2.9.76 spec change: version bump
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_DELAY_MS, 8000);
@@ -254,7 +254,7 @@ test("tiktok bing fallback: bare links build the session, no tikwm calls (v2.9.7
   assert.equal(tiktok._test.displayTitle(session.videos[0]), "@ironfan");
   assert.equal(calls.length, 1, "only the Bing fetch");
   assert.ok(calls[0].includes("bing.com/videos/search"), "Bing fetched once, first");
-  assert.ok(calls[0].includes(encodeURIComponent("iron man tiktok")), "query carries keyword + tiktok");
+  assert.ok(calls[0].includes(encodeURIComponent("site:tiktok.com/video iron man")), "v2.9.76 spec change: site: query puts real TikTok first");
   assert.deepEqual(sleeps, [], "no tikwm pacing sleeps");
 });
 
@@ -286,12 +286,16 @@ test("tiktok challenge retry: ZK_HTTP once, then fresh-socket success", async ()
   });
   assert.equal(session.videos.length, 1);
   // 1 blocked attempt + the retry's two keyword variants.
-  assert.equal(searchCalls, 3, "one blocked attempt, then the retry runs both variants");
+  // v2.9.76 spec change: the fresh-socket retry now
+  // lives inside tikwmCall (per host), so the blocked
+  // first variant retries in place and the second
+  // variant stays on the fresh dispatcher (sticky).
+  assert.equal(searchCalls, 3, "blocked attempt + fresh retry + second variant");
   const searchAttempts = calls.filter((c) => c.url.includes("/challenge/search"));
   assert.equal(searchAttempts[0].dispatcher, undefined, "first attempt on the pooled socket");
   assert.ok(searchAttempts[1].dispatcher, "retry rides a fresh dispatcher");
   assert.ok(searchAttempts[2].dispatcher, "retry variants stay on the fresh dispatcher");
-  assert.ok(logs.some((l) => /search path=challenge retry=1 afterMs=25 reason=ZK_HTTP/.test(l)), logs.join("\n"));
+  assert.ok(!logs.some((l) => l.includes("retry=1")), "v2.9.76: in-call retry recovered, outer retry never fires");
 });
 
 test("tiktok: tikwm blocked on every path falls through to Bing", async () => {
