@@ -393,6 +393,7 @@ function shortReason(err) {
   if (/fetch failed|network|ECONN|ENOTFOUND|socket|other side closed/i.test(msg)) return withCode("network problem");
   if (/no suitable format|no format|requested format is not available/i.test(msg)) return "No suitable format found";
   if (/yt-dlp not available|downloader not available/i.test(msg)) return "downloader not available on this host";
+  if (/tunnel empty/i.test(msg)) return "tunnel-empty";
   if (/did not return a download link/i.test(msg)) return "no download link returned";
   if (/sign in to confirm|not a bot|LOGIN_REQUIRED|SignInConfirmNotBot/i.test(msg)) return "YouTube blocked it as a bot";
   if (/youtube\.login/i.test(msg)) return "YouTube requires login";
@@ -428,6 +429,64 @@ function isAllNetworkClassFailure(err) {
     return err.failures.every((f) => NETWORK_CLASS_RE.test(String(f?.reason || "")));
   }
   return isNetworkClassError(err);
+}
+
+// v2.9.69: round-1 all-network-timeout detection for the
+// fast retry (flush DNS cache + refresh instances, then
+// round 2). Ohio 2026-12-19 23:19: every resolver failed
+// "network timeout" at once while the sources were alive
+// — a host-side DNS/connect stall that a cache flush and
+// a short pause can clear.
+const ALL_TIMEOUT_RETRY_DELAY_MS = 2000;
+
+function allNetworkTimeoutFailures(failures) {
+  return Array.isArray(failures) && failures.length > 0 &&
+    failures.every((f) => NETWORK_CLASS_RE.test(String(f?.reason || "")));
+}
+
+// v2.9.69: resolver FAIL lines name the DNS path that
+// served the host (doh|system|cache) plus the network
+// error code, so a mass-timeout round is diagnosable
+// from one log line.
+function dnsModeForHost(host) {
+  try { return zkWeb.getDnsMode?.(host) || "system"; } catch (_) { return "system"; }
+}
+
+function dnsModeForUrl(url) {
+  try { return dnsModeForHost(new URL(String(url || "")).hostname); } catch (_) { return "system"; }
+}
+
+function hostOfUrl(url) {
+  try { return new URL(String(url || "")).hostname; } catch (_) { return ""; }
+}
+
+function failSuffix(err, host) {
+  const code = networkErrorCode(err);
+  return `dnsMode=${dnsModeForHost(host)}${code ? ` code=${code}` : ""}`;
+}
+
+function resolverDnsHost(resolverId, deps = {}) {
+  if (resolverId === "piped" || resolverId === "invidious" || resolverId === "cobalt") {
+    const pool = instancePool(resolverId, deps);
+    return hostOfUrl(pool[0] || "");
+  }
+  if (resolverId === "api") return hostOfUrl(API_BASE);
+  return "www.youtube.com";
+}
+
+function sleepMs(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 // Every media failure reaches the user through one of these English
@@ -855,7 +914,7 @@ function searchRaceLog({ source, base, ok, ms, err }) {
   try {
     console.log(ok
       ? `[ZK Media] search source=${source} instance=${base} ok ms=${ms}`
-      : `[ZK Media] search source=${source} instance=${base} FAIL ms=${ms} reason=${shortReason(err)}`);
+      : `[ZK Media] search source=${source} instance=${base} FAIL ms=${ms} reason=${shortReason(err)} ${failSuffix(err, hostOfUrl(base))}`);
   } catch (_) { /* logging must never break a search */ }
 }
 
@@ -2535,8 +2594,15 @@ async function downloadViaYtDlp(videoId, type, dest, deps = {}) {
 // clock. The sequential fallback walks the full rotation.
 async function raceYtDlp(videoId, type, dest, deps = {}) {
   const timeoutMs = deps.ytDlpTimeoutMs ?? deps.totalTimeoutMs ?? RACE_TOTAL_MS[type] ?? RACE_TOTAL_MS.audio;
+  // v2.9.69: same deadline-at-spawn rule as the dump —
+  // queue wait counts against the child kill clock.
+  const deadlineAt = Date.now() + timeoutMs;
   return withTimeout(
-    zkHeavy.runHeavy("yt-dlp", () => ytDlpAttempt(videoId, type, dest, deps, { client: null, timeoutMs })),
+    zkHeavy.runHeavy("yt-dlp", () => {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0 || deps.signal?.aborted) throw timeoutError("yt-dlp download");
+      return ytDlpAttempt(videoId, type, dest, deps, { client: null, timeoutMs: remainingMs });
+    }),
     timeoutMs,
     "yt-dlp download",
     deps.signal
@@ -2575,9 +2641,18 @@ async function ytDlpDump(videoId, deps = {}) {
   // cannot stack with a mux/collage and starve the other
   // resolvers' timers.
   const dumpTimeoutMs = deps.ytDlpDumpTimeoutMs ?? YTDLP_RESOLVE_TIMEOUT_MS;
+  // v2.9.69: the kill clock starts at the CALL, not at
+  // spawn — a dump queued behind another heavy job used
+  // to spawn late with a fresh full timeout, so the child
+  // outlived its resolver budget (Ohio round-2 ytdlp ran
+  // 36.4s against an 8s per-resolver cap). The child now
+  // gets only the time left when it actually spawns, and
+  // a dump whose budget expired in the queue never spawns.
+  const deadlineAt = Date.now() + dumpTimeoutMs;
   const { stdout } = await withTimeout(zkHeavy.runHeavy("yt-dlp-dump", () => {
-    if (deps.signal?.aborted) throw timeoutError("yt-dlp dump");
-    return runYtDlpOnce(args, { timeoutMs: dumpTimeoutMs, signal: deps.signal, deps });
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0 || deps.signal?.aborted) throw timeoutError("yt-dlp dump");
+    return runYtDlpOnce(args, { timeoutMs: remainingMs, signal: deps.signal, deps });
   }), dumpTimeoutMs, "yt-dlp dump", deps.signal);
   const start = String(stdout || "").indexOf("{");
   if (start === -1) throw new Error("yt-dlp returned no format data");
@@ -3941,6 +4016,56 @@ function buildYtdlFastCandidates(info) {
   return candidates;
 }
 
+// v2.9.69: a Cobalt tunnel URL is only a candidate once
+// it actually delivers bytes — the VM evidence had a
+// tunnel that returned 0 bytes, and counting it burned a
+// probe/open slot on a dead URL. Open the tunnel under
+// the 4s open cap and require >0 bytes inside the cap;
+// an empty tunnel fails as tunnel-empty and the resolver
+// falls through to the next instance/source.
+const COBALT_TUNNEL_VERIFY_MS = 4000;
+
+// A fetchJson test seam owns the network; without a
+// fetchImpl seam beside it, a tunnel verify would escape
+// to the real network from inside a test — skip it there
+// (same seam rule as instance discovery).
+function cobaltVerifyEnabled(deps = {}) {
+  if (deps.skipCobaltTunnelVerify) return false;
+  if (deps.fetchJson && !deps.fetchImpl) return false;
+  return true;
+}
+
+async function verifyCobaltTunnel(url, deps = {}) {
+  const capMs = deps.cobaltTunnelVerifyMs ?? COBALT_TUNNEL_VERIFY_MS;
+  const controller = new AbortController();
+  const link = linkAbort(controller, deps.signal);
+  const timer = setTimeout(() => controller.abort(new Error("Cobalt tunnel verify timeout")), capMs);
+  try {
+    const res = await mediaFetch(url, {
+      headers: browserHeaders(url),
+      redirect: "follow",
+      signal: controller.signal
+    }, deps);
+    if (!res.ok) throw httpError(res.status, "Cobalt tunnel");
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      try {
+        const { done, value } = await withTimeout(reader.read(), capMs, "Cobalt tunnel verify", controller.signal);
+        if (done || !value || value.length === 0) throw new Error("Cobalt tunnel empty");
+      } finally {
+        try { await reader.cancel(); } catch (_) {}
+      }
+      return true;
+    }
+    const buf = Buffer.from(await withTimeout(res.arrayBuffer(), capMs, "Cobalt tunnel verify", controller.signal));
+    if (!buf.length) throw new Error("Cobalt tunnel empty");
+    return true;
+  } finally {
+    clearTimeout(timer);
+    link.unlink();
+  }
+}
+
 // Cobalt tunnel resolve (no download): the tunnel URL becomes
 // a probe-able single candidate at the requested quality.
 async function cobaltResolveTunnel(base, videoId, quality, deps = {}) {
@@ -3955,6 +4080,15 @@ async function cobaltResolveTunnel(base, videoId, quality, deps = {}) {
   let url = data?.url || null;
   if (!url && Array.isArray(data?.picker)) url = data.picker.find((p) => p?.url)?.url || null;
   if (!url) throw new Error(data?.error?.code || "API did not return a download link");
+  if (cobaltVerifyEnabled(deps)) {
+    await verifyCobaltTunnel(url, {
+      ...deps,
+      cobaltTunnelVerifyMs: Math.min(
+        deps.cobaltTunnelVerifyMs ?? COBALT_TUNNEL_VERIFY_MS,
+        deps.cobaltResolveTimeoutMs ?? COBALT_TUNNEL_VERIFY_MS
+      )
+    });
+  }
   const title = data.filename ? String(data.filename).replace(/\.[^.]+$/, "") : null;
   return { url, title };
 }
@@ -4018,7 +4152,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
         streamCandidates(candidates);
         return { candidates };
       } catch (err) {
-        log(`[ZK FastVideo] resolver round=${round} ${source} instance=${base} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)}`);
+        log(`[ZK FastVideo] resolver round=${round} ${source} instance=${base} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)} ${failSuffix(err, hostOfUrl(base))}`);
         throw err;
       }
     }, rdeps);
@@ -4111,7 +4245,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
               return candidates;
             }).catch((err) => {
               errors.push(err);
-              log(`[ZK FastVideo] resolver round=${round} innertube client=${clientType} FAIL ms=${Date.now() - clientStartedAt} reason=${shortReason(err)}`);
+              log(`[ZK FastVideo] resolver round=${round} innertube client=${clientType} FAIL ms=${Date.now() - clientStartedAt} reason=${shortReason(err)} ${failSuffix(err, "www.youtube.com")}`);
               throw err;
             });
           });
@@ -4140,7 +4274,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
             return candidates;
           } catch (err) {
             lastErr = err;
-            log(`[ZK FastVideo] resolver round=${round} innertube client=${clientType} FAIL ms=${Date.now() - clientStartedAt} reason=${shortReason(err)}`);
+            log(`[ZK FastVideo] resolver round=${round} innertube client=${clientType} FAIL ms=${Date.now() - clientStartedAt} reason=${shortReason(err)} ${failSuffix(err, "www.youtube.com")}`);
           }
         }
         throw lastErr || new Error("Innertube resolve failed");
@@ -4176,7 +4310,10 @@ async function resolveFastCandidates(videoId, deps = {}) {
     {
       id: "ytdlp", label: "YouTube (yt-dlp)",
       run: async (rdeps) => {
-        const dumpBudgetMs = Math.min(ytdlpTimeoutMs, remainingBudget(resolveStartedAt, budgetMs));
+        // v2.9.69: the dump child dies at the per-resolver
+        // cap (round 2: 8s) and never past the round
+        // budget remainder.
+        const dumpBudgetMs = Math.min(ytdlpTimeoutMs, perResolverMs, remainingBudget(resolveStartedAt, budgetMs));
         const dump = round === 2
           ? await ytDlpDumpWithClients(videoId, rdeps, rdeps.round2YtDlpClients || ROUND2_YTDLP_CLIENTS, dumpBudgetMs)
           : await ytDlpDump(videoId, { ...rdeps, ytDlpDumpTimeoutMs: dumpBudgetMs });
@@ -4194,16 +4331,22 @@ async function resolveFastCandidates(videoId, deps = {}) {
   const ytdlpIdx = resolvers.findIndex((r) => r.id === "ytdlp");
   const budgetController = new AbortController();
   const budgetLink = linkAbort(budgetController, deps.signal);
-  const settled = await new Promise((resolve) => {
-    const results = new Array(resolvers.length).fill(null);
-    const launched = new Set();
+  // v2.9.69: hard round settle. Results/launched live
+  // outside the promise so the outer hard cap can settle
+  // the round at budget+500ms from the current snapshot
+  // even if a resolver ignores every abort signal; the
+  // budget timer is ref'd so it fires on a quiet loop.
+  const roundResults = new Array(resolvers.length).fill(null);
+  const roundLaunched = new Set();
+  const settled = await withHardCap(new Promise((resolve) => {
+    const results = roundResults;
+    const launched = roundLaunched;
     let finished = false;
     let graceTimer = null;
     let ytdlpTimer = null;
     let finishAt = null;
     const okCount = () => results.reduce((n, r) => n + (r?.ok ? r.candidates.length : 0), 0);
     const budgetTimer = setTimeout(() => finish(), budgetMs);
-    if (budgetTimer.unref) budgetTimer.unref();
     function finish() {
       if (finished) return;
       finished = true;
@@ -4235,7 +4378,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
       const resolver = resolvers[i];
       const startedAt = Date.now();
       const timeoutMs = resolver.id === "ytdlp"
-        ? Math.min(ytdlpTimeoutMs, remainingBudget(resolveStartedAt, budgetMs))
+        ? Math.min(ytdlpTimeoutMs, perResolverMs, remainingBudget(resolveStartedAt, budgetMs))
         : perResolverMs;
       withAbortTimeout((signal) => resolver.run({ ...deps, signal }), timeoutMs, `${resolver.id} resolve`, budgetController.signal)
         .then((candidates) => {
@@ -4248,7 +4391,7 @@ async function resolveFastCandidates(videoId, deps = {}) {
         .catch((err) => {
           results[i] = { ok: false, err };
           if (finished) return;
-          log(`[ZK FastVideo] resolver round=${round} ${resolver.id} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)}`);
+          log(`[ZK FastVideo] resolver round=${round} ${resolver.id} FAIL ms=${Date.now() - startedAt} reason=${shortReason(err)} ${failSuffix(err, resolverDnsHost(resolver.id, deps))}`);
         })
         .finally(() => {
           if (finished) return;
@@ -4270,6 +4413,16 @@ async function resolveFastCandidates(videoId, deps = {}) {
       if (okCount() === 0) launch(ytdlpIdx);
     }, ytdlpDelayMs);
     if (ytdlpTimer.unref) ytdlpTimer.unref();
+  }), budgetMs + 500, `Fast resolve round ${round}`).catch(() => {
+    // Hard cap fired: settle from the snapshot — pending
+    // resolvers count as aborted, never awaited.
+    const abortedIdx = [...roundLaunched].filter((j) => !roundResults[j]);
+    if (abortedIdx.length) {
+      log(`[ZK FastVideo] resolve deadline round=${round} aborted=${abortedIdx.map((j) => resolvers[j].id).join(",")} resolveMs=${Date.now() - resolveStartedAt}`);
+    }
+    budgetController.abort(timeoutError("Fast resolve budget"));
+    budgetLink.unlink();
+    return { results: roundResults.slice(), launched: new Set(roundLaunched), abortedResolvers: abortedIdx.length };
   });
 
   const candidates = [];
@@ -4574,6 +4727,15 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     return await attemptFastCandidates(round1, 1);
   } catch (err) {
     if (!err.fastZeroCandidates || deps.disableRound2) throw err;
+  }
+  // v2.9.69: round 1 failed with every resolver on a
+  // network timeout (host-side DNS/connect stall) —
+  // flush the DNS caches and pause 2s before round 2.
+  if (allNetworkTimeoutFailures(round1.failures)) {
+    const retryDelayMs = deps.allTimeoutRetryDelayMs ?? ALL_TIMEOUT_RETRY_DELAY_MS;
+    log(`[ZK FastVideo] round 1 all-network-timeout — flushing DNS cache, round 2 after ${retryDelayMs}ms`);
+    try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
+    await sleepMs(retryDelayMs, deps.signal);
   }
   // Round 2 (v2.9.49): round 1 resolved zero candidates —
   // refresh the discovered instance lists, then resolve
@@ -5732,6 +5894,18 @@ async function resolveSingViaCobalt(videoId, deps = {}) {
       let url = data?.url || null;
       if (!url && Array.isArray(data?.picker)) url = data.picker.find((p) => p?.url)?.url || null;
       if (!url) throw new Error(data?.error?.code || "API did not return a download link");
+      // v2.9.69: verify the tunnel delivers bytes before
+      // it counts as a candidate (empty tunnel = fall
+      // through to the next instance).
+      if (cobaltVerifyEnabled(deps)) {
+        await verifyCobaltTunnel(url, {
+          ...deps,
+          cobaltTunnelVerifyMs: Math.min(
+            deps.cobaltTunnelVerifyMs ?? COBALT_TUNNEL_VERIFY_MS,
+            Math.max(1, remainingBudget(cobaltStartedAt, cobaltBudgetMs))
+          )
+        });
+      }
       recordInstanceResult("cobalt", base, true, Date.now() - startedAt, deps);
       if (!title && data.filename) title = String(data.filename).replace(/\.[^.]+$/, "");
       candidates.push({ url, bitrateKbps: SING_TARGET_BITRATE_KBPS, format: "audio/mpeg", instance: base, urlKind: "proxy" });
@@ -5777,11 +5951,18 @@ const SING_RESOLVERS = [
 // resolveSingAudio still gates the win, so a dead URL can
 // never be sent as a song.
 async function resolveSingViaYtDlp(videoId, deps = {}) {
+  // v2.9.69: the dump child dies at the round's
+  // per-resolver cap (round 2: 8s), not at the wider
+  // 10s yt-dlp resolve allowance.
+  const dumpTotalMs = Math.min(
+    deps.round2YtDlpResolveTimeoutMs ?? ROUND2_YTDLP_RESOLVE_TIMEOUT_MS,
+    deps.singYtDlpCapMs ?? Infinity
+  );
   const dump = await ytDlpDumpWithClients(
     videoId,
     deps,
     deps.round2YtDlpClients || ROUND2_YTDLP_CLIENTS,
-    deps.round2YtDlpResolveTimeoutMs ?? ROUND2_YTDLP_RESOLVE_TIMEOUT_MS
+    dumpTotalMs
   );
   const candidates = (Array.isArray(dump?.formats) ? dump.formats : [])
     .filter((f) => f?.url && f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"))
@@ -5968,6 +6149,7 @@ async function runSingResolveRound(videoId, deps, opts, round) {
   deps = {
     ...deps,
     singRound: round,
+    singYtDlpCapMs: perResolverMs,
     singInstanceSlice: round === 2 ? (deps.round2SingInstanceSlice ?? 8) : (deps.singInstanceSlice ?? 4),
     singInnertubeTimeoutMs: round === 2
       ? (deps.round2SingPerResolverTimeoutMs ?? ROUND2_SING_PER_RESOLVER_TIMEOUT_MS)
@@ -6062,7 +6244,7 @@ async function runSingResolveRound(videoId, deps, opts, round) {
         };
       } catch (err) {
         failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(err) });
-        slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)}`);
+        slog(`resolve candidate rejected source=${resolver.id} kind=${candidate.urlKind} capMs=${capMs} reason=${shortReason(err)} ${failSuffix(err, hostOfUrl(candidate.url))}`);
         if (!isStallishOpenError(err)) break;
       }
     }
@@ -6082,7 +6264,7 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       // v2.9.61: per-resolver outcome at info level — a
       // failed round 1 now says exactly which sources
       // failed and why, instead of one aggregate line.
-      slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)}`);
+      slog(`resolver round=${round} ${resolver.id} FAIL ms=${resolverMs} reason=${shortReason(settled.err)} ${failSuffix(settled.err, resolverDnsHost(resolver.id, deps))}`);
       failures.push({ source: resolver.id, label: resolver.label, reason: shortReason(settled.err) });
       return;
     }
@@ -6100,12 +6282,28 @@ async function runSingResolveRound(videoId, deps, opts, round) {
 
   try {
     while (pending.size || openQueue.length) {
+      // v2.9.69: hard settle — the round deadline is
+      // checked at the top of every pass, not only in
+      // the pending-wait branch, so resolveMs can never
+      // stretch past budget+500ms (Ohio round 2 logged
+      // resolveMs=36403 against a 12000 budget while a
+      // 30.3s event-loop block starved the timers).
+      if (Date.now() - startedAt >= deadlineMs) {
+        slog(`resolve deadline round=${round} pending=${[...pending.keys()].map((i) => resolvers[i].id).join(",")} resolveMs=${Date.now() - startedAt}`);
+        break;
+      }
       // v2.9.67: drain resolvers that settled while the
       // previous open was in flight, so the evidence-rank
       // pick below sees every settled candidate.
       for (const [i, p] of [...pending]) {
         const s = await Promise.race([p, Promise.resolve(null)]);
-        if (s) processSettled(s);
+        if (s) {
+          processSettled(s);
+          // v2.9.69: yield between settled resolvers so
+          // CPU-heavy resolver work cannot starve the
+          // round clocks.
+          await yieldLoop();
+        }
       }
       if (openQueue.length && opensUsed < maxOpens) {
         // v2.9.67: opens go to the best evidence-ranked
@@ -6138,8 +6336,10 @@ async function runSingResolveRound(videoId, deps, opts, round) {
       const settled = await Promise.race([
         ...pending.values(),
         new Promise((resolve) => {
-          const timer = setTimeout(() => resolve(null), remaining);
-          if (typeof timer.unref === "function") timer.unref();
+          // v2.9.69: ref'd timer — the deadline race must
+          // fire even when nothing else keeps the loop
+          // alive.
+          setTimeout(() => resolve(null), remaining);
         })
       ]);
       if (!settled) {
@@ -6204,6 +6404,18 @@ async function resolveSingAudio(videoId, deps = {}, opts = {}) {
     return await runRound(1);
   } catch (round1Err) {
     if (deps.disableRound2 || deps.signal?.aborted) throw round1Err;
+    // v2.9.69: round 1 failed with EVERY resolver on a
+    // network timeout — the host-side DNS/connect stall
+    // signature. Flush the DNS caches and pause 2s so
+    // round 2 starts on fresh lookups and sockets
+    // instead of re-hitting the same stalled paths.
+    if (allNetworkTimeoutFailures(round1Err.singFailures)) {
+      const retryDelayMs = deps.allTimeoutRetryDelayMs ?? ALL_TIMEOUT_RETRY_DELAY_MS;
+      slog(`round 1 all-network-timeout — flushing DNS cache, round 2 after ${retryDelayMs}ms`);
+      try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
+      await sleepMs(retryDelayMs, deps.signal);
+      if (deps.signal?.aborted) throw round1Err;
+    }
     slog(`round 1 resolve failed — refreshing instance lists for round 2`);
     // v2.9.67: refresh runs in the BACKGROUND under a hard
     // 2s rejecting race — round 2 starts immediately on
@@ -6942,6 +7154,12 @@ module.exports = {
   downloadPairAndMux,
   muxAudioVideo,
   cobaltPayload,
+  cobaltResolveTunnel,
+  verifyCobaltTunnel,
+  COBALT_TUNNEL_VERIFY_MS,
+  ALL_TIMEOUT_RETRY_DELAY_MS,
+  allNetworkTimeoutFailures,
+  dnsModeForHost,
   COBALT_VIDEO_QUALITIES,
   validateMediaFile,
   tryApiSource,

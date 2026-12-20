@@ -86,7 +86,10 @@ test("round settles at budget with 9 hanging candidates; opens capped at 3 per r
   const elapsed = Date.now() - startedAt;
   // Two rounds at 1500ms + refresh cap 2000 (discovery off
   // → instant) + grace: well under the old 34s stretch.
-  assert.ok(elapsed < 4500, `settled in ${elapsed}ms`);
+  // v2.9.69: round 1's failures are all network-timeout,
+  // so the mandated 2s DNS-flush pause sits between the
+  // rounds (1500 + 2000 + 1500 + grace).
+  assert.ok(elapsed < 6500, `settled in ${elapsed}ms`);
   // 3 open SLOTS per round × 2 rounds, never 9+3
   // candidates. v2.9.67: a stalled proxy slot may spend
   // one fresh-connection retry inside the slot, so raw

@@ -81,9 +81,99 @@ function parseDohJson(data) {
 const dohCache = new Map(); // host -> { expiresAt, addresses }
 const dohInflight = new Map(); // host -> Promise<addresses>
 
+// v2.9.69: DNS race. Ohio 2026-12-19 23:19 evidence: every
+// media resolver timed out at once while the sources were
+// alive — a host-side connect/DNS stall, not dead sources.
+// DoH-first alone still serializes behind a stalled DoH
+// path, so lookups now RACE Cloudflare DoH (1.5s cap)
+// against the system resolver: first non-empty answer
+// wins, the winner is cached for 5 minutes, and the
+// winning mode (doh|system|cache) is remembered per host
+// so resolver FAIL logs can name which DNS path served
+// (or stalled) the request. An all-network-timeout round
+// failure clears these caches before round 2.
+const dnsCache = new Map(); // host -> { expiresAt, addresses }
+const dnsModeByHost = new Map(); // host -> doh|system|cache
+
 function clearDohCache() {
   dohCache.clear();
   dohInflight.clear();
+  dnsCache.clear();
+  dnsModeByHost.clear();
+}
+
+function normalizeDnsHost(hostname) {
+  return String(hostname || "").trim().toLowerCase().replace(/\.$/, "");
+}
+
+function getDnsMode(hostname) {
+  return dnsModeByHost.get(normalizeDnsHost(hostname)) || "system";
+}
+
+function defaultSystemLookupAddresses(hostname) {
+  return new Promise((resolve) => {
+    dns.lookup(hostname, { family: 4, all: true }, (err, addresses) => {
+      if (err || !Array.isArray(addresses)) return resolve([]);
+      resolve(addresses
+        .filter((a) => a && net.isIP(a.address) === 4)
+        .map((a) => ({ address: a.address, family: 4 })));
+    });
+  });
+}
+
+function withDnsCap(promise, ms) {
+  let timer = null;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(() => resolve([]), ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => []), cap])
+    .finally(() => clearTimeout(timer));
+}
+
+// Race DoH against the system resolver. Returns
+// { addresses, mode } — mode names the winning path.
+async function resolveHostAddresses(hostname, opts = {}) {
+  const host = normalizeDnsHost(hostname);
+  if (!host || net.isIP(host)) return { addresses: [], mode: "system" };
+  const now = Date.now();
+  const cached = dnsCache.get(host);
+  if (cached && cached.expiresAt > now) {
+    dnsModeByHost.set(host, "cache");
+    return { addresses: cached.addresses, mode: "cache" };
+  }
+  if (cached) dnsCache.delete(host);
+  const dohTimeoutMs = opts.dohTimeoutMs ?? DOH_TIMEOUT_MS;
+  const systemLookup = opts.systemLookup || defaultSystemLookupAddresses;
+  const dohPromise = (dohEnabled() || opts.fetchImpl)
+    ? withDnsCap(dohLookupAddresses(host, opts.fetchImpl || globalThis.fetch), dohTimeoutMs)
+    : Promise.resolve([]);
+  const systemPromise = Promise.resolve()
+    .then(() => systemLookup(host))
+    .then((addresses) => (Array.isArray(addresses) ? addresses : []))
+    .catch(() => []);
+  const winner = await new Promise((resolve) => {
+    let settled = 0;
+    let done = false;
+    const onSettle = (addresses, mode) => {
+      if (done) return;
+      settled++;
+      if (addresses && addresses.length) {
+        done = true;
+        resolve({ addresses, mode });
+      } else if (settled === 2) {
+        done = true;
+        resolve({ addresses: [], mode: "system" });
+      }
+    };
+    dohPromise.then((a) => onSettle(a, "doh"), () => onSettle([], "doh"));
+    systemPromise.then((a) => onSettle(a, "system"), () => onSettle([], "system"));
+  });
+  if (winner.addresses.length) {
+    dnsCache.set(host, { expiresAt: Date.now() + DOH_CACHE_TTL_MS, addresses: winner.addresses });
+    dnsModeByHost.set(host, winner.mode);
+  }
+  return winner;
 }
 
 async function fetchDohEndpoint(endpoint, hostname, timeoutMs, fetchImpl) {
@@ -146,20 +236,21 @@ async function dohLookupAddresses(hostname, fetchImpl = globalThis.fetch) {
   }
 }
 
-// dns.lookup-compatible lookup: DoH A records first, the
-// system IPv4 lookup as the fallback. IP literals and
-// IPv6-family requests go straight to the system lookup.
+// dns.lookup-compatible lookup: DoH races the system
+// resolver (v2.9.69), first answer wins, winner cached
+// 5 minutes. IP literals and IPv6-family requests go
+// straight to the system lookup.
 function dohLookup(hostname, options, callback) {
   if (typeof options === "function") {
     callback = options;
     options = {};
   }
   const opts = options || {};
-  if (!dohEnabled() || net.isIP(String(hostname || "")) || opts.family === 6) {
+  if (net.isIP(String(hostname || "")) || opts.family === 6) {
     return ipv4Lookup(hostname, opts, callback);
   }
-  dohLookupAddresses(hostname)
-    .then((addresses) => {
+  resolveHostAddresses(hostname)
+    .then(({ addresses }) => {
       if (!addresses.length) return ipv4Lookup(hostname, opts, callback);
       if (opts.all) return callback(null, addresses.map((a) => ({ ...a })));
       return callback(null, addresses[0].address, 4);
@@ -714,7 +805,10 @@ module.exports = {
   ipv4Lookup,
   dohLookup,
   dohLookupAddresses,
+  resolveHostAddresses,
+  getDnsMode,
   clearDohCache,
+  clearDnsCache: clearDohCache,
   DOH_TIMEOUT_MS,
   DOH_CACHE_TTL_MS,
   DOH_ENDPOINTS,
@@ -742,5 +836,5 @@ module.exports = {
   safeErrorMessage,
   extensionFromContentType,
   extensionFromUrl,
-  _test: { buildUrl, isCloudflareText, headerGet, contentLengthOf, tooLargeError, assertNonEmptyDeclared, parseDohJson, dohCache }
+  _test: { buildUrl, isCloudflareText, headerGet, contentLengthOf, tooLargeError, assertNonEmptyDeclared, parseDohJson, dohCache, dnsCache, dnsModeByHost }
 };
