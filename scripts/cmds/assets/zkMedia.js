@@ -479,6 +479,21 @@ function isNetworkClassError(err) {
   return NETWORK_CLASS_RE.test(String(err?.message || err || ""));
 }
 
+// v2.9.82: download network-timeout class for the
+// FastVideo timeout-retry — the attempt never got its
+// bytes (ZK_TIMEOUT / chunk "Download timeout" /
+// ETIMEDOUT), as opposed to an HTTP refusal. 403s keep
+// their own re-order + all-403 round-2 path and are
+// never timeout-class.
+function isDownloadTimeoutError(err) {
+  if (!err) return false;
+  if (errorStatus(err)) return false;
+  if (err.code === "ZK_TIMEOUT" || err.code === "ZK_STALL") return true;
+  const code = networkErrorCode(err);
+  if (code && /TIMEOUT|ETIMEDOUT/.test(code)) return true;
+  return /timed?\s*out|timeout/i.test(String(err?.message || err || ""));
+}
+
 function isAllNetworkClassFailure(err) {
   if (!err) return false;
   if (Array.isArray(err.failures) && err.failures.length) {
@@ -4572,7 +4587,8 @@ async function probeRangeUrl(url, deps = {}, opts = {}) {
     const res = await mediaFetch(url, {
       headers: { ...browserHeaders(url), Range: `bytes=0-${probeBytes - 1}` },
       redirect: "follow",
-      signal: controller.signal
+      signal: controller.signal,
+      ...(opts.dispatcher ? { dispatcher: opts.dispatcher } : {})
     }, deps);
     if (res.status === 206) {
       const { buf, mbps } = await readProbe(res);
@@ -4764,7 +4780,8 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
     const probe = await (deps.probeRangeUrl || probeRangeUrl)(url, deps, {
       probeBytes: sizeFor(0),
       timeoutMs: opts.firstByteTimeoutMs ?? 3000,
-      signal: opts.signal
+      signal: opts.signal,
+      ...(opts.dispatcher ? { dispatcher: opts.dispatcher } : {})
     });
     if (!probe.ok) throw probe.error || new Error("Download failed");
     total = probe.totalBytes || 0;
@@ -4820,7 +4837,11 @@ async function downloadRangeParallel(url, dest, maxSize, deps = {}, opts = {}) {
           signal: chunkCtl.signal,
           // v2.9.67: the retry rides a fresh connection —
           // a stalled pooled socket is never reused.
-          ...(attempt > 1 ? { dispatcher: zkWeb.freshIpv4Dispatcher() } : {})
+          // v2.9.82: attempt 1 honors a caller-supplied
+          // dispatcher (FastVideo timeout-retry).
+          ...(attempt > 1
+            ? { dispatcher: zkWeb.freshIpv4Dispatcher() }
+            : (opts.dispatcher ? { dispatcher: opts.dispatcher } : {}))
         }, deps);
         if (res.status === 200) {
           const err = new Error("Server ignored Range request");
@@ -5976,6 +5997,7 @@ async function downloadFastCandidateInner(candidate, videoId, dest, deps = {}, c
             concurrency: 4,
             deadlineMs,
             signal: ctx.signal,
+            ...(ctx.dispatcher ? { dispatcher: ctx.dispatcher } : {}),
             collapseMinMbps: 0, stallCheckMs: 0 // audio is small; never stall-kill the pair over it
           });
         } catch (audioErr) {
@@ -5988,6 +6010,7 @@ async function downloadFastCandidateInner(candidate, videoId, dest, deps = {}, c
             concurrency: 4,
             deadlineMs: Math.max(3000, remainingBudget(attemptStartedAt, deadlineMs)),
             signal: ctx.signal,
+            ...(ctx.dispatcher ? { dispatcher: ctx.dispatcher } : {}),
             collapseMinMbps: 0, stallCheckMs: 0
           });
         }
@@ -5999,6 +6022,7 @@ async function downloadFastCandidateInner(candidate, videoId, dest, deps = {}, c
           rangeSupported: candidate.probe?.rangeSupported,
           deadlineMs,
           signal: ctx.signal,
+          ...(ctx.dispatcher ? { dispatcher: ctx.dispatcher } : {}),
           ...collapseOpts
         }),
         downloadAudioPart()
@@ -6035,6 +6059,7 @@ async function downloadFastCandidateInner(candidate, videoId, dest, deps = {}, c
       rangeSupported: candidate.probe?.rangeSupported,
       deadlineMs,
       signal: ctx.signal,
+      ...(ctx.dispatcher ? { dispatcher: ctx.dispatcher } : {}),
       ...(ctx.allowCollapse === false
         ? { collapseMinMbps: 0, stallCheckMs: 0 }
         : { probeMbps: candidate.probe?.mbps || 0, stallCheckMs: ctx.stallCheckMs ?? STALL_CHECK_MS, stallMinRatio: ctx.stallMinRatio ?? STALL_MIN_RATIO })
@@ -6085,6 +6110,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   };
   const round1 = await resolveRound(1);
   let all403Round2 = false;
+  let timeoutRound2Err = null;
   try {
     return await attemptFastCandidates(round1, 1);
   } catch (err) {
@@ -6095,7 +6121,23 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     // re-resolves fresh URLs/itags, cobalt gets
     // 10000ms, attempts stay proxy-only.
     if (err.fastAll403) all403Round2 = true;
+    // v2.9.82: every round-1 attempt died on a
+    // download network timeout (Ohio 2026-12-20
+    // 16:34: proxy attempt 1 timed out, then the
+    // round ended) — one fresh round after a 5s
+    // pause rides out the egress blackhole, like
+    // sing's whole-retry.
+    else if (err.fastAllTimeout) timeoutRound2Err = err;
     else if (!err.fastZeroCandidates) throw err;
+  }
+  if (timeoutRound2Err) {
+    const pauseMs = deps.timeoutRound2PauseMs ?? 5000;
+    log(`[ZK FastVideo] timeout-round2 pauseMs=${pauseMs} proxyOnly=${timeoutRound2Err.fastProxyOnly ? "yes" : "no"}`);
+    try { (deps.clearDnsCache || zkWeb.clearDohCache)(); } catch (_) {}
+    await sleepMs(pauseMs, deps.signal);
+    const freshRound = await resolveRound(2);
+    freshRound.failures = [...(round1.failures || []), ...(freshRound.failures || [])];
+    return attemptFastCandidates(freshRound, 2, { proxyOnly: timeoutRound2Err.fastProxyOnly === true });
   }
   if (all403Round2) {
     log(`[ZK FastVideo] round 1 all-403 — fresh piped re-resolve + cobalt round 2 (proxy only)`);
@@ -6292,7 +6334,9 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
 
   const attemptFailures = [...failures];
   const attemptStatuses = [];
+  const attemptTimeouts = [];
   let lastErr;
+  let timeoutRetry = false;
   for (let i = 0; i < attempts.length; i++) {
     const candidate = attempts[i];
     if (Date.now() - startedAt > effectiveBudgetMs) break;
@@ -6304,10 +6348,19 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     const etaDeadlineMs = candidate.etaSec
       ? Math.max(8000, Math.min(20000, Math.round(candidate.etaSec * 1500 + 4000)))
       : (deps.fastBypassDeadlineMs ?? 20000);
+    // v2.9.82: reserve a minimum slice for each later
+    // attempt so attempt 1's timeout can never eat the
+    // whole round budget and starve attempts 2-3 (Ohio
+    // 2026-12-20 16:34: only attempt 1 ran).
+    const remainingMs = Math.max(3000, effectiveBudgetMs - (Date.now() - startedAt));
+    const reserveMs = (attempts.length - i - 1) * (deps.timeoutRetryReserveMs ?? 4000);
     const attemptDeadlineMs = Math.min(
       etaDeadlineMs,
-      Math.max(3000, effectiveBudgetMs - (Date.now() - startedAt))
+      Math.max(3000, remainingMs - reserveMs)
     );
+    if (timeoutRetry) {
+      log(`[ZK FastVideo] timeout-retry attempt=${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} deadlineMs=${attemptDeadlineMs}`);
+    }
     const downloadStartedAt = Date.now();
     try {
       // v2.9.61: hard attempt cap — download + mux + validate
@@ -6316,6 +6369,10 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       const result = await withTimeout(downloadFastCandidate(candidate, videoId, dest, deps, {
         deadlineMs: attemptDeadlineMs,
         signal: deps.signal,
+        // v2.9.82: a timeout-retry rides a fresh
+        // connection — the pooled socket that just
+        // timed out is never reused.
+        ...(timeoutRetry ? { dispatcher: (deps.freshDispatcher || zkWeb.freshIpv4Dispatcher)() } : {}),
         noDirectRetry: proxyOnly,
         // Stall/collapse switching only helps when another
         // candidate is waiting; the last attempt runs to its
@@ -6358,6 +6415,12 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     } catch (err) {
       lastErr = err;
       attemptStatuses.push(errorStatus(err));
+      // v2.9.82: a download network timeout (not a
+      // 403) moves to the next ranked candidate on a
+      // fresh socket instead of ending the round.
+      const timedOut = isDownloadTimeoutError(err);
+      attemptTimeouts.push(timedOut);
+      timeoutRetry = timedOut && i < attempts.length - 1;
       await fs.remove(dest).catch(() => {});
       const switching = (err.code === "ZK_COLLAPSE" || err.code === "ZK_STALL") && i < attempts.length - 1;
       log(`[ZK FastVideo] attempt ${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} failed: ${shortReason(err)}${switching ? " (switching candidate)" : ""}`);
@@ -6384,6 +6447,13 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // re-resolves fresh proxy URLs instead of giving
   // up to the legacy chain.
   err.fastAll403 = attemptStatuses.length > 0 && attemptStatuses.every((s) => s === 403);
+  // v2.9.82: every attempt died on a download network
+  // timeout — the caller runs one fresh round after a
+  // 5s pause (blackhole ride-out). fastProxyOnly
+  // carries this round's proxy-only discipline into
+  // that fresh round.
+  err.fastAllTimeout = attemptTimeouts.length > 0 && attemptTimeouts.every(Boolean);
+  err.fastProxyOnly = proxyOnly;
   throw err;
   }
 }
@@ -9143,6 +9213,7 @@ module.exports = {
   INSTANCE_DNS_FAIL_COOLDOWN_MS,
   COBALT_403_COOLDOWN_MS,
   isNetworkClassError,
+  isDownloadTimeoutError,
   isAllNetworkClassFailure,
   CHUNK_TIMEOUT_MS,
   CHUNK_ATTEMPTS,

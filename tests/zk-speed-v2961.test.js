@@ -175,6 +175,9 @@ test("video: a hanging attempt settles at the attempt deadline", async () => {
   await assert.rejects(
     zkMedia.downloadFastVideo("abc12345678", dest, {
       log: () => {},
+      // v2.9.82 spec change: an all-timeout round earns
+      // one fresh timeout-round2; scale its pause down.
+      timeoutRound2PauseMs: 10,
       fastBypassDeadlineMs: 300,
       fastResolveCandidates: async () => ({
         candidates: [{
@@ -193,7 +196,9 @@ test("video: a hanging attempt settles at the attempt deadline", async () => {
     })
   );
   const elapsed = Date.now() - startedAt;
-  assert.ok(elapsed < 2500, `settled in ${elapsed}ms (attempt 300 + grace, no 20s hang)`);
+  // v2.9.82 spec change: bound now covers round 1 +
+  // timeout-round2 (two 300ms attempts + grace each).
+  assert.ok(elapsed < 4000, `settled in ${elapsed}ms (attempt 300 + grace x2 rounds, no 20s hang)`);
   fs.rmSync(dest, { force: true });
 });
 

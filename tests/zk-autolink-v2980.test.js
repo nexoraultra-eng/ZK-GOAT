@@ -9,6 +9,18 @@
 // These tests assert his ORIGINAL behavior through
 // config/onStart/onChat stubs only; his file is not
 // modified for tests (no _test export exists).
+//
+// v2.9.82 spec change (his go: "thik Koro r speed
+// taratari dey"): share-attachment messages carry
+// no URL in the body, so onChat returned silently
+// (live 2026-12-20 17:13 +06, zero [autolink]
+// output). Fixes, his design/texts/SHOW_ERRORS
+// untouched: attachment URL extraction
+// (facebookUrl/url), "[autolink] link found <host>"
+// + "[autolink] skip <reason>" entry logs, and the
+// site step races apiDownload in parallel (his two
+// APIs already raced inside apiDownload) with
+// yt-dlp kept as the last fallback.
 
 process.env.YTDLP_PATH = "/nonexistent/yt-dlp";
 
@@ -65,7 +77,7 @@ function cleanup() {
 }
 
 test("loads: ZK Zihad's autolink config verbatim, v2.9.81", () => {
-  assert.equal(require("../package.json").version, "2.9.81");
+  assert.equal(require("../package.json").version, "2.9.82");
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
   assert.equal(autolink.config.version, "2.0");
@@ -81,6 +93,11 @@ test("source is his original: SHOW_ERRORS=true, box caption, no gate/_test touch
   assert.match(SOURCE, /└ ⚡ \$\{secs\.toFixed\(1\)\} সেকেন্ডে/);
   assert.doesNotMatch(SOURCE, /zkMediaGate|runMediaJob/);
   assert.doesNotMatch(SOURCE, /_test/);
+  // v2.9.82 spec change: firing + speed fixes only.
+  assert.match(SOURCE, /function extractAttachmentLinks/);
+  assert.match(SOURCE, /\[autolink\] link found/);
+  assert.match(SOURCE, /\[autolink\] skip/);
+  assert.match(SOURCE, /function raceSteps/);
 });
 
 test("on/off toggle via threadsData", async () => {
@@ -203,6 +220,128 @@ test("disabled thread: onChat does nothing", async () => {
   assert.equal(ctx.reactions.length, 0);
   assert.equal(ctx.replies.length, 0);
   assert.equal(axiosCalls, 0);
+});
+
+async function captureLogs(fn) {
+  const lines = [];
+  const original = console.log;
+  console.log = (line) => { lines.push(String(line)); };
+  try { await fn(); } finally { console.log = original; }
+  return lines;
+}
+
+test("v2.9.82: share-attachment event fires onChat (attachment facebookUrl)", async () => {
+  axiosCalls = 0;
+  const buf = Buffer.concat([Buffer.from("....hdlr12345678soun...."), Buffer.alloc(2048, 7)]);
+  axiosImpl = async (url) => {
+    if (/alldown|alldl/.test(url)) {
+      return { data: { title: "তামিল লুক চাচ্ছেন? | LuXury Mart BD", play: "https://cdn.example.com/v.mp4" } };
+    }
+    if (/cdn\.example\.com/.test(url)) {
+      return { data: Readable.from([buf]), headers: { "content-length": String(buf.length) } };
+    }
+    if (/facebook\.com/.test(url)) {
+      return { data: "<html><head><title>fb</title></head><body>no video here</body></html>" };
+    }
+    throw new Error("unexpected url " + url);
+  };
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("", {
+      attachments: [{
+        type: "share",
+        facebookUrl: "https://www.facebook.com/reel/1677453014071521",
+        url: "https://www.facebook.com/share/r/1JXmm4qKTV/"
+      }]
+    }),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.deepEqual(ctx.reactions, ["⏳", "✅"], "share attachment now downloads");
+  assert.equal(ctx.replies.length, 1);
+  assert.match(ctx.replies[0].body, /├ 🎬 তামিল লুক চাচ্ছেন\?/);
+  assert.match(ctx.replies[0].body, /├ 🌐 Facebook/);
+  assert.ok(lines.some((l) => l === "[autolink] link found www.facebook.com"), lines.join("\n"));
+  await new Promise((resolve, reject) => {
+    ctx.replies[0].attachment.on("data", () => {});
+    ctx.replies[0].attachment.on("end", resolve);
+    ctx.replies[0].attachment.on("error", reject);
+  });
+  cleanup();
+});
+
+test("v2.9.82: entry logs — skip reasons are visible", async () => {
+  failNet();
+  const ctx = makeCtx();
+  const lines = await captureLogs(() => autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("https://example.com/video"),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  }));
+  assert.ok(lines.some((l) => l === "[autolink] skip no-supported-link"), lines.join("\n"));
+  assert.equal(ctx.replies.length, 0);
+
+  const offCtx = makeCtx({ enabled: false });
+  const offLines = await captureLogs(() => autolink.onChat({
+    api: offCtx.api,
+    event: chatEvent("https://www.tiktok.com/@user/video/123456"),
+    message: offCtx.message,
+    threadsData: offCtx.threadsData
+  }));
+  assert.ok(offLines.some((l) => l === "[autolink] link found www.tiktok.com"), offLines.join("\n"));
+  assert.ok(offLines.some((l) => l === "[autolink] skip disabled"), offLines.join("\n"));
+  assert.equal(offCtx.replies.length, 0);
+  cleanup();
+});
+
+test("v2.9.82: parallel race — fast API wins over slow Facebook scrape", async () => {
+  axiosCalls = 0;
+  const calls = [];
+  const buf = Buffer.concat([Buffer.from("....hdlr12345678soun...."), Buffer.alloc(2048, 7)]);
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+  axiosImpl = async (url) => {
+    calls.push(url);
+    if (/alldown|alldl/.test(url)) {
+      await delay(30);
+      return { data: { title: "Fast API Title", play: "https://cdn.example.com/fast.mp4" } };
+    }
+    if (/cdn\.example\.com/.test(url)) {
+      return { data: Readable.from([buf]), headers: { "content-length": String(buf.length) } };
+    }
+    if (/facebook\.com/.test(url)) {
+      await delay(400);
+      return {
+        data: '<html><head><meta property="og:title" content="Slow FB Title"></head>' +
+          '<body>{"playable_url":"https://cdn.example.com/slow.mp4"}</body></html>'
+      };
+    }
+    throw new Error("unexpected url " + url);
+  };
+  const ctx = makeCtx();
+  const startedAt = Date.now();
+  await autolink.onChat({
+    api: ctx.api,
+    event: chatEvent("https://www.facebook.com/reel/999888777"),
+    message: ctx.message,
+    threadsData: ctx.threadsData
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.deepEqual(ctx.reactions, ["⏳", "✅"]);
+  assert.match(ctx.replies[0].body, /├ 🎬 Fast API Title/, "first valid success wins");
+  assert.ok(calls.some((u) => /facebook\.com/.test(u)), "facebook scrape started in parallel");
+  assert.ok(calls.some((u) => /alldown|alldl/.test(u)), "API started in parallel");
+  assert.ok(elapsed < 350, `race settled in ${elapsed}ms, not behind the 400ms scrape`);
+  await new Promise((resolve, reject) => {
+    ctx.replies[0].attachment.on("data", () => {});
+    ctx.replies[0].attachment.on("end", resolve);
+    ctx.replies[0].attachment.on("error", reject);
+  });
+  // Let the losing scrape settle (its file is cleaned
+  // by the race) before removing the cache dir.
+  await delay(500);
+  cleanup();
 });
 
 test("bot's own message is ignored", async () => {

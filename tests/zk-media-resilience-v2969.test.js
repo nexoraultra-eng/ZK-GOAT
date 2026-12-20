@@ -40,7 +40,7 @@ function fakeStream(buf) {
 }
 
 test("constants: v2.9.69 budgets unchanged, new caps present", () => {
-  assert.equal(require("../package.json").version, "2.9.81"); // v2.9.81 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.82"); // v2.9.82 spec change: version bump
   assert.equal(zkMedia.ALL_TIMEOUT_RETRY_DELAY_MS, 2000);
   assert.equal(zkMedia.COBALT_TUNNEL_VERIFY_MS, 4000);
   assert.equal(zkMedia.RESOLVE_BUDGET_MS, 6000);

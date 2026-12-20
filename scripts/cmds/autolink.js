@@ -35,9 +35,27 @@ const BROWSER_UA =
 // ==========================================
 
 function extractLinks(text) {
-  const all = text.match(/https?:\/\/[^\s]+/gi) || [];
+  const all = String(text || "").match(/https?:\/\/[^\s]+/gi) || [];
   const clean = all.map(u => u.replace(/[)\]}>,.!?]+$/, ""));
   return [...new Set(clean)].filter(u => SITES.test(u));
+}
+
+// v2.9.82: শেয়ার/ভিডিও অ্যাটাচমেন্ট থেকে লিংক বের করা —
+// Messenger-এ শেয়ার করা ভিডিওর মেসেজে বডিতে লিংক থাকে না,
+// লিংক থাকে অ্যাটাচমেন্টের facebookUrl/url-এ। আগে বডি খালি
+// হলেই onChat চুপচাপ ফিরে যেত, তাই শেয়ার করা ভিডিওতে
+// কিছুই হতো না।
+function extractAttachmentLinks(event) {
+  const out = [];
+  const atts = Array.isArray(event && event.attachments) ? event.attachments : [];
+  for (const a of atts) {
+    if (!a || typeof a !== "object") continue;
+    const cands = [a.facebookUrl, a.url, a.share && a.share.uri, a.link];
+    for (const c of cands) {
+      if (typeof c === "string" && /^https?:\/\//i.test(c) && SITES.test(c)) { out.push(c); break; }
+    }
+  }
+  return [...new Set(out)];
 }
 
 // MP4 ফাইলে অডিও ট্র্যাক আছে কিনা দেখে (ffmpeg ছাড়াই)
@@ -341,33 +359,79 @@ async function youtubeDownload(url, id) {
   return { title: (info.videoDetails && info.videoDetails.title) || "", filepath };
 }
 
-// ---------- মূল ডাউনলোড: একটার পর একটা পদ্ধতি চেষ্টা ----------
+// ---------- মূল ডাউনলোড: পদ্ধতিগুলো একসাথে (race) ----------
+// v2.9.82 গতি: সাইটের পদ্ধতি আর ডাউনলোডার API একসাথে
+// চলে — শব্দসহ যেটা আগে সফল, সেটাই জেতে। আগে একটার পর
+// একটা চলত, তাই ধীর পদ্ধতিটা পুরো সময় খেয়ে ফেলত।
+// API দুটো apiDownload-এর ভেতরে আগেই Promise.any দিয়ে
+// একসাথে চলত; yt-dlp শেষ fallback হিসেবেই থাকে।
+function raceSteps(steps, url, id) {
+  return new Promise((resolve, reject) => {
+    const errors = [];
+    const missing = [];
+    let silent = null; // শব্দ ছাড়া ভিডিও পেলে রেখে দেয়, অন্য পদ্ধতিতে শব্দসহ পেলে সেটা পাঠায়
+    let settled = 0;
+    let finished = false;
+    const finishOk = (r) => { if (!finished) { finished = true; resolve(r); } };
+    const settleOne = () => {
+      if (++settled < steps.length || finished) return;
+      finished = true;
+      const err = new Error("সব পদ্ধতি ব্যর্থ");
+      err.autolinkErrors = errors;
+      err.autolinkMissing = missing;
+      err.autolinkSilent = silent;
+      reject(err);
+    };
+    steps.forEach((step, i) => {
+      Promise.resolve()
+        .then(() => step(url, `${id}_s${i}`))
+        .then(r => {
+          if (finished) { if (r && r.filepath) fs.remove(r.filepath).catch(() => {}); return; }
+          if (r && r.noAudio) {
+            if (!silent) silent = r; else fs.remove(r.filepath).catch(() => {});
+          } else {
+            if (silent) fs.remove(silent.filepath).catch(() => {});
+            return finishOk(r);
+          }
+          settleOne();
+        })
+        .catch(e => {
+          if (e && e.missing) missing.push(e.tool || step.name);
+          else errors.push(`${step.name.replace("Download", "")}: ${e && e.message}`);
+          console.error(`[autolink] ${step.name} ব্যর্থ:`, e && e.message);
+          settleOne();
+        });
+    });
+    if (!steps.length) settleOne();
+  });
+}
+
 async function download(rawUrl, id) {
   const url = await resolveUrl(rawUrl);
   const steps = [];
   if (/tiktok\.com/i.test(url)) steps.push(tiktokDownload);
   if (/facebook\.com|fb\.watch|fb\.com/i.test(url)) steps.push(facebookDownload);
   if (/youtube\.com|youtu\.be/i.test(url)) steps.push(youtubeDownload);
-  steps.push(apiDownload, ytdlpDownload);
+  steps.push(apiDownload);
 
   const errors = [];
   const missing = [];
-  let silent = null; // শব্দ ছাড়া ভিডিও পেলে রেখে দেয়, অন্য পদ্ধতিতে শব্দসহ পেলে সেটা পাঠায়
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
-    try {
-      const r = await step(url, `${id}_s${i}`);
-      if (r && r.noAudio) {
-        if (!silent) silent = r; else fs.remove(r.filepath).catch(() => {});
-        continue;
-      }
-      if (silent) fs.remove(silent.filepath).catch(() => {});
-      return r;
-    } catch (e) {
-      if (e.missing) missing.push(e.tool || step.name);
-      else errors.push(`${step.name.replace("Download", "")}: ${e.message}`);
-      console.error(`[autolink] ${step.name} ব্যর্থ:`, e.message);
-    }
+  let silent = null;
+  try {
+    return await raceSteps(steps, url, id);
+  } catch (raceErr) {
+    errors.push(...(raceErr.autolinkErrors || []));
+    missing.push(...(raceErr.autolinkMissing || []));
+    silent = raceErr.autolinkSilent || null;
+  }
+  try {
+    const r = await ytdlpDownload(url, `${id}_s${steps.length}`);
+    if (silent) fs.remove(silent.filepath).catch(() => {});
+    return r;
+  } catch (e) {
+    if (e.missing) missing.push(e.tool || "yt-dlp");
+    else errors.push(`ytdlp: ${e.message}`);
+    console.error(`[autolink] ytdlpDownload ব্যর্থ:`, e.message);
   }
   if (silent) return silent;
   let msg = errors.slice(-2).join(" | ");
@@ -530,14 +594,27 @@ module.exports = {
 
   onChat: async function ({ api, event, message, threadsData }) {
     try {
-      if (!event.body) return;
       if (event.senderID === api.getCurrentUserID()) return;
 
-      const links = extractLinks(event.body);
-      if (!links.length) return;
+      // v2.9.82: বডিতে লিংক না থাকলে শেয়ার/ভিডিও
+      // অ্যাটাচমেন্টের লিংক নেওয়া হয় (শেয়ার করা
+      // ভিডিওর বডি খালি থাকে)। লগে দেখা যায় কী হলো।
+      const bodyLinks = extractLinks(event.body);
+      const links = bodyLinks.length ? bodyLinks : extractAttachmentLinks(event);
+      if (!links.length) {
+        const hasHttp = /https?:\/\//i.test(event.body || "");
+        const hasAtt = Array.isArray(event.attachments) && event.attachments.length > 0;
+        if (hasHttp || hasAtt) console.log("[autolink] skip no-supported-link");
+        return;
+      }
+      for (const link of links) {
+        let host = link;
+        try { host = new URL(link).hostname; } catch (_) {}
+        console.log(`[autolink] link found ${host}`);
+      }
 
       const enabled = await threadsData.get(event.threadID, "data.autolink");
-      if (enabled === false) return;
+      if (enabled === false) { console.log("[autolink] skip disabled"); return; }
 
       fs.ensureDirSync(CACHE_DIR);
       try { api.setMessageReaction("⏳", event.messageID, () => {}, true); } catch (_) {}
