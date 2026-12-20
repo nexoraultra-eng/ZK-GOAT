@@ -77,7 +77,7 @@ function cleanup() {
 }
 
 test("loads: ZK Zihad's autolink config verbatim, v2.9.81", () => {
-  assert.equal(require("../package.json").version, "2.9.82");
+  assert.equal(require("../package.json").version, "2.9.83"); // v2.9.83 spec change: version bump
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
   assert.equal(autolink.config.version, "2.0");

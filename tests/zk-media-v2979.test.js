@@ -40,7 +40,7 @@ const http403 = () => {
 };
 
 test("constants: v2.9.79", () => {
-  assert.equal(require("../package.json").version, "2.9.82"); // v2.9.82 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.83"); // v2.9.83 spec change: version bump
   assert.equal(zkMedia.PIPED_RESOLVE_TIMEOUT_MS, 6000);
   assert.equal(zkMedia.RESOLVER_STAGGER_MS, 1000);
   assert.equal(zkMedia.COBALT_403_ROUND2_TIMEOUT_MS, 10000);
