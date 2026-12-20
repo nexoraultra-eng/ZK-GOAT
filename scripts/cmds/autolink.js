@@ -2,15 +2,13 @@ const fs = require("fs-extra");
 const path = require("path");
 const axios = require("axios");
 const { execFile } = require("child_process");
-// ZK Bot v2.9.80: ডাউনলোড media gate দিয়ে যাবে (sing-এর সাথে একসাথে ভারী কাজ জমবে না)
-const { runMediaJob } = require("./assets/zkMediaGate.js");
 
 // ================= সেটিংস =================
 // লিংকের কোনো লিমিট নেই — যত লিংক দেবে সব ডাউনলোড হবে
 const CONCURRENCY = 4;        // একসাথে কয়টা ডাউনলোড চলবে
 const SEND_LIMIT_MB = 24;     // মেসেঞ্জারে সরাসরি পাঠানোর সাইজ; এর বড় হলে অটো ছোট (কমপ্রেস) করবে
 const HARD_LIMIT_MB = 500;    // এর চেয়ে বড় ফাইল নামাবে না (সার্ভার বাঁচাতে)
-const SHOW_ERRORS = false;    // false দিলে ডাউনলোড ফেইল হলে চ্যাটে কিছু লিখবে না (শুধু কনসোলে দেখাবে) — ZK Bot v2.9.80: ফেইল হলে শুধু ❌ react
+const SHOW_ERRORS = true;     // false দিলে ডাউনলোড ফেইল হলে চ্যাটে কিছু লিখবে না (শুধু কনসোলে দেখাবে)
 const COMPRESS = true;        // বড় ভিডিও অটো ছোট করে পাঠাবে (ffmpeg লাগে)
 const TIMEOUT_MS = 90000;     // সংযোগ আটকে গেলে থামানোর সীমা
 const LONG_TIMEOUT_MS = 600000; // বড় ডাউনলোড/কমপ্রেসের সর্বোচ্চ সময় (১০ মিনিট)
@@ -416,11 +414,13 @@ function platformName(url) {
   return hit ? hit[1] : "Web";
 }
 
-// ক্যাপশন ডিজাইন (ZK Bot v2.9.80: simple — শুধু টাইটেল + সাইজ)
+// ক্যাপশন ডিজাইন
 function buildCaption({ title, platform, sizeMB, origMB, secs }) {
-  const lines = [];
-  if (title) lines.push(`🎬 ${title}`);
-  lines.push(`📦 ${sizeMB.toFixed(2)} MB` + (origMB ? ` (মূল ${origMB.toFixed(1)} MB, কমপ্রেসড)` : ""));
+  const lines = ["┌─ 📥 VIDEO DOWNLOAD ♨", "│"];
+  if (title) lines.push(`├ 🎬 ${title}`);
+  lines.push(`├ 🌐 ${platform}`);
+  lines.push(`├ 📦 ${sizeMB.toFixed(2)} MB` + (origMB ? ` (মূল ${origMB.toFixed(1)} MB, কমপ্রেসড)` : ""));
+  lines.push(`└ ⚡ ${secs.toFixed(1)} সেকেন্ডে`);
   return lines.join("\n");
 }
 
@@ -542,13 +542,9 @@ module.exports = {
       fs.ensureDirSync(CACHE_DIR);
       try { api.setMessageReaction("⏳", event.messageID, () => {}, true); } catch (_) {}
 
-      let okCount = 0, skipCount = 0;
+      let okCount = 0;
       await runPool(links, CONCURRENCY, async (link, i) => {
         const id = `${event.messageID}_${i}`.replace(/[^\w-]/g, "");
-        // ZK Bot v2.9.80: gate ব্যস্ত থাকলে চুপচাপ বাদ (⏳ react থেকে যাবে, কোনো লেখা না)
-        const gated = await runMediaJob(
-          { threadID: event.threadID, senderID: event.senderID, command: "autolink", query: link, event, api },
-          async () => {
         let file, smallPath;
         try {
           const t0 = Date.now();
@@ -586,17 +582,11 @@ module.exports = {
           if (file && file.filepath) fs.remove(file.filepath).catch(() => {});
           if (smallPath) fs.remove(smallPath).catch(() => {});
         }
-          }
-        );
-        if (gated.status !== "ran") skipCount++;
       });
 
-      try { api.setMessageReaction(okCount ? "✅" : skipCount ? "⏳" : "❌", event.messageID, () => {}, true); } catch (_) {}
+      try { api.setMessageReaction(okCount ? "✅" : "❌", event.messageID, () => {}, true); } catch (_) {}
     } catch (err) {
       console.error("[autolink]", err);
     }
   }
 };
-
-// ZK Bot v2.9.80: টেস্টের জন্য (লজিকে কোনো বদল না)
-module.exports._test = { extractLinks, buildCaption, cleanTitle, platformName, SHOW_ERRORS };
