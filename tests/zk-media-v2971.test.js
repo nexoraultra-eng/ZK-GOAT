@@ -51,7 +51,7 @@ function tmpDest(ext = "bin") {
 }
 
 test("constants: v2.9.71 priority + cooldowns", () => {
-  assert.equal(require("../package.json").version, "2.9.84"); // v2.9.84 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
   assert.equal(zkMedia.COBALT_403_COOLDOWN_MS, 10 * 60 * 1000);
   assert.equal(zkMedia.INSTANCE_DNS_FAIL_COOLDOWN_MS, 30 * 60 * 1000);
   // Ohio order: piped -> cobalt -> api -> innertube ->

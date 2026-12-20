@@ -33,7 +33,7 @@ function captureLogs(fn) {
 }
 
 test("constants: v2.9.73 caps", () => {
-  assert.equal(require("../package.json").version, "2.9.84"); // v2.9.84 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND3_DELAY_MS, 8000);

@@ -29,7 +29,7 @@ const T = tiktok._test;
 const MB = 1024 * 1024;
 
 test("constants: v2.9.78", () => {
-  assert.equal(require("../package.json").version, "2.9.84"); // v2.9.84 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
   assert.equal(T.CHALLENGE_CAP_MS, 4000);
   assert.equal(T.SD_TARGET_BYTES, 8 * MB);
   assert.equal(zkMedia.SEARCH_BLACKHOLE_RETRY_DELAY_MS, 6000);

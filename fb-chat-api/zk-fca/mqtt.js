@@ -168,7 +168,25 @@ function classifyMqttError(err) {
   return { class: classified.class, code: classified.code != null ? classified.code : numeric, message: classified.message };
 }
 
-/** MQTT username payload (JSON) — field set the gateway expects. */
+/**
+ * MQTT username payload (JSON) — the field set edge-chat's web
+ * gateway accepts.
+ *
+ * ZK v2.9.85: align types/fields with the gateway-proven web
+ * shape. Live flip 2026-12-20: WS upgrade OK, then the gateway
+ * closed every generation (1000 "Bye") right after CONNECT, no
+ * CONNACK. Byte-diffing our CONNECT against the working nx
+ * engine's showed three divergences: `aid` rode as a string
+ * (gateway expects the numeric web MQTT app id), the `p` /
+ * `php_override` fields were missing, and an `a` (UA) field the
+ * gateway shape does not carry was present. The UA still rides
+ * the WS upgrade headers; it does not belong in the username.
+ * `aid` is pinned to the numeric web MQTT app id: a
+ * page-extracted appID can be a different app's id, and the
+ * gateway rejects a CONNECT whose aid is not its own.
+ */
+const MQTT_WEB_APP_ID = 219994525426954;
+
 function buildUsername(session) {
   const opts = (session && session.options) || {};
   const userID = session && typeof session.getCurrentUserID === "function"
@@ -181,7 +199,8 @@ function buildUsername(session) {
     fg: false,
     d: ensureClientIdOf(session),
     ct: "websocket",
-    aid: session && session.mqttAppId ? String(session.mqttAppId) : "219994525426954",
+    aid: MQTT_WEB_APP_ID,
+    aids: null,
     mqtt_sid: "",
     cp: 3,
     ecp: 10,
@@ -191,8 +210,8 @@ function buildUsername(session) {
     no_auto_fg: true,
     gas: null,
     pack: [],
-    a: mqttUserAgent(session),
-    aids: null
+    p: null,
+    php_override: ""
   };
 }
 
@@ -268,16 +287,29 @@ function cookieKeysOf(cookieHeader) {
 /**
  * MQTT CONNECT options for the edge-chat gateway.
  *
- * ZK v2.8.6 protocol fix: MQTT 3.1.1 ("MQTT", version 4). The
- * previous 3.1 settings (MQIsdp / 3) encode a 3.1 CONNECT;
- * edge-chat closed every such generation immediately with no
- * CONNACK (live, same cookie the nx engine connected with).
+ * ZK v2.9.85 CONNECT fix: MQTT 3.1 ("MQIsdp", version 3) and NO
+ * password field. Live flip 2026-12-20: the WS upgrade
+ * succeeded (ws-open) and the gateway then closed every
+ * generation immediately (1000 "Bye", no CONNACK) — it was
+ * rejecting the CONNECT itself. Byte-diffing against the
+ * working nx engine's CONNECT (same cookie, connects fine)
+ * showed ours diverged in exactly the CONNECT header: protocol
+ * "MQTT"/4 instead of "MQIsdp"/3, and connect-flags 0xc2
+ * instead of 0x82 — our `password: ""` set the password flag
+ * and appended a zero-length password (mqtt-packet sets the
+ * flag for any non-null password, empty string included).
+ * edge-chat's web gateway speaks the 3.1 CONNECT shape with no
+ * password field; that is what we now encode. (The v2.8.6
+ * switch to 3.1.1 bundled this with a mobile-UA fix; the UA
+ * was that round's real cure, and 3.1.1 + empty password
+ * stayed as a latent rejection — ZK MQTT had never actually
+ * reached CONNACK live.)
  *
  * ZK v2.8.7: the WS handshake must offer NO subprotocol —
  * edge-chat selects none, and a client that offered one aborts
  * ("Server sent no subprotocol"). The stream builder in
  * defaultConnect passes an empty protocol list; these options
- * only drive the MQTT 3.1.1 CONNECT encoding.
+ * only drive the MQTT CONNECT encoding.
  *
  * wsOptions reproduce a browser WS upgrade from facebook.com:
  * Origin/Referer, desktop UA, Accept-Language, sec-fetch hints,
@@ -296,9 +328,13 @@ function buildConnectOptions(session, cookieHeader) {
   return {
     clientId: "mqttwsclient",
     username: JSON.stringify(buildUsername(session)),
-    password: "",
-    protocolId: "MQTT",
-    protocolVersion: 4,
+    // ZK v2.9.85: no password key at all. An empty-string
+    // password still sets the CONNECT password flag (mqtt-packet
+    // checks != null) and appends a zero-length field, which
+    // edge-chat rejects. Absent key = flag clear, as the
+    // gateway expects.
+    protocolId: "MQIsdp",
+    protocolVersion: 3,
     clean: true,
     reconnectPeriod: 0,
     connectTimeout: 15000,
@@ -1232,7 +1268,15 @@ function createMqttListener(session, graphql, deps = {}) {
     if (gen !== state.generation || state.stopped) return;
     state.connected = true;
     const returnCode = packet && packet.returnCode != null ? packet.returnCode : 0;
-    diag(`mqtt step=connack gen=${gen} returnCode=${returnCode} sessionPresent=${packet && packet.sessionPresent ? "yes" : "no"}`);
+    const sessionPresent = Boolean(packet && packet.sessionPresent);
+    // ZK v2.9.85: log the CONNACK verdict explicitly — return
+    // code plus the CONNACK flags (session-present is the only
+    // flag bit the gateway sets) — so a re-flip proves CONNECT
+    // acceptance from one line.
+    diag(
+      `mqtt step=connack gen=${gen} ok=${returnCode === 0 ? "yes" : "no"} returnCode=${returnCode} ` +
+      `sessionPresent=${sessionPresent ? "yes" : "no"} flags=0x${sessionPresent ? "01" : "00"}`
+    );
     if (returnCode !== 0) {
       const err = new Error(`MQTT connection refused (connack ${returnCode})`);
       err.returnCode = returnCode;
@@ -1324,7 +1368,8 @@ function createMqttListener(session, graphql, deps = {}) {
         diag(
           `mqtt step=connect-params ${endpointDiag(endpoint)} cookie=${cookie ? "yes" : "no"} ` +
           `cookieKeys=${keys.length ? keys.join(",") : "none"} ` +
-          `ua=${isMobileUserAgent(options().userAgent) ? "desktop-fallback" : "session"} subprotocol=none protocol=mqtt311`
+          `ua=${isMobileUserAgent(options().userAgent) ? "desktop-fallback" : "session"} subprotocol=none ` +
+          `protocol=mqisdp3 password=none aid=${MQTT_WEB_APP_ID} usernameKeys=${Object.keys(buildUsername(session)).join(",")}`
         );
         if (gen !== state.generation || state.stopped) return;
         const connect = mqttConnectFn(gen);
@@ -1476,6 +1521,7 @@ module.exports = {
   createMqttListener,
   SUBSCRIBE_TOPICS,
   SYNC_QUEUE_TOPIC,
+  MQTT_WEB_APP_ID,
   buildUsername,
   buildEndpoint,
   buildSyncQueuePayload,

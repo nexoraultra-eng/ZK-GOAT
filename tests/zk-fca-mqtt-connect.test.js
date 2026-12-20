@@ -7,14 +7,26 @@
  * cookie the nx engine connected with, ZK FCA login + getSeqID
  * succeeded but edge-chat closed every MQTT generation before
  * CONNACK ("mqtt step=close healthy=no", class=network).
- * Causes fixed: MQTT 3.1 (MQIsdp) made mqtt.js offer the
- * "mqttv3.1" WS subprotocol and encode a 3.1 CONNECT; the
- * Android mobile session UA rode the WS upgrade and the
- * username `a` field against a web aid/ct; a page-extracted
- * endpoint could keep Facebook's own sid/cid, mismatching the
- * CONNECT username; the cookie header was computed for the www
- * host instead of the edge-chat host; and a pre-CONNACK close
+ * Causes fixed: the Android mobile session UA rode the WS
+ * upgrade against a web aid/ct; a page-extracted endpoint
+ * could keep Facebook's own sid/cid, mismatching the CONNECT
+ * username; the cookie header was computed for the www host
+ * instead of the edge-chat host; and a pre-CONNACK close
  * logged no WS close code or upgrade status.
+ *
+ * ZK v2.9.85 supersedes this file's original protocol claim.
+ * The 2026-12-20 live flip (Ohio, session + getSeqID ok,
+ * ws-open, then immediate 1000 "Bye" with no CONNACK on 4
+ * attempts) proved edge-chat was rejecting the CONNECT
+ * itself. Byte-diffing against the working nx engine's
+ * CONNECT showed ours encoded MQTT 3.1.1 ("MQTT"/4) with
+ * connect-flags 0xc2 — `password: ""` set the password flag
+ * and appended a zero-length password — plus a string `aid`
+ * and a username field set the gateway shape does not carry.
+ * The gateway accepts the 3.1 CONNECT shape: "MQIsdp"/3, no
+ * password field (flags 0x82), numeric web aid, `p` /
+ * `php_override` present, no `a` field. The tests below pin
+ * that byte shape.
  *
  * The integration tests run a real local ws server speaking
  * enough MQTT (via mqtt-packet) to capture the upgrade + CONNECT
@@ -76,8 +88,9 @@ test("mqtt connect: mobile session UA falls back to desktop for MQTT", () => {
 	const ua = mqttUserAgent(session);
 	assert.equal(isMobileUserAgent(ua), false);
 	assert.match(ua, /Windows NT|Macintosh|X11/);
-	// username `a` carries the same desktop UA
-	assert.equal(buildUsername(session).a, ua);
+	// v2.9.85: the UA rides the WS upgrade headers only; the
+	// gateway username shape carries no `a` field.
+	assert.equal("a" in buildUsername(session), false);
 
 	const desktop = makeSession("Mozilla/5.0 (Windows NT 10.0; Win64; x64) CustomDesktop/1.0");
 	assert.equal(mqttUserAgent(desktop), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CustomDesktop/1.0");
@@ -93,13 +106,16 @@ test("mqtt connect: endpoint overwrites stale sid/cid to match CONNECT username"
 	assert.equal(url.searchParams.get("region"), "cln");
 });
 
-test("mqtt connect: options are MQTT 3.1.1 with browser-shaped ws upgrade", () => {
+test("mqtt connect: options encode the gateway 3.1 CONNECT shape with browser-shaped ws upgrade", () => {
 	const session = makeSession(MOBILE_UA);
 	const opts = buildConnectOptions(session, "c_user=111; xs=SECRET_XS_VALUE");
-	assert.equal(opts.protocolId, "MQTT");
-	assert.equal(opts.protocolVersion, 4);
+	assert.equal(opts.protocolId, "MQIsdp");
+	assert.equal(opts.protocolVersion, 3);
 	assert.equal(opts.clientId, "mqttwsclient");
-	assert.equal(opts.password, "");
+	// v2.9.85: no password key at all — an empty-string password
+	// still sets the CONNECT password flag and edge-chat
+	// rejects the packet.
+	assert.equal("password" in opts, false);
 	assert.equal(opts.clean, true);
 	assert.equal(opts.keepalive, 60);
 	assert.equal(opts.reconnectPeriod, 0, "adapter owns reconnect; no mqtt.js auto-reconnect");
@@ -108,7 +124,7 @@ test("mqtt connect: options are MQTT 3.1.1 with browser-shaped ws upgrade", () =
 	assert.equal(typeof username.s, "number");
 	assert.match(username.d, /^[0-9a-f-]{36}$/i);
 	assert.equal(username.ct, "websocket");
-	assert.equal(username.aid, "219994525426954");
+	assert.equal(username.aid, 219994525426954, "aid is the numeric web MQTT app id");
 	assert.equal(username.mqtt_sid, "");
 	assert.equal(username.cp, 3);
 	assert.equal(username.ecp, 10);
@@ -119,15 +135,65 @@ test("mqtt connect: options are MQTT 3.1.1 with browser-shaped ws upgrade", () =
 	assert.equal(username.gas, null);
 	assert.deepEqual(username.pack, []);
 	assert.equal(username.aids, null);
-	assert.equal(isMobileUserAgent(username.a), false);
+	assert.equal(username.p, null);
+	assert.equal(username.php_override, "");
+	assert.equal("a" in username, false, "gateway username shape carries no `a` field");
 
 	const headers = opts.wsOptions.headers;
-	assert.equal(headers["User-Agent"], username.a, "WS UA matches username `a`");
+	assert.equal(headers["User-Agent"], mqttUserAgent(session), "WS UA is the desktop-fallback UA");
 	assert.equal(headers.Origin, "https://www.facebook.com");
 	assert.equal(headers.Referer, "https://www.facebook.com/");
 	assert.match(headers.Cookie, /c_user=111/);
 	assert.equal(opts.wsOptions.perMessageDeflate, false);
 	assert.equal(opts.wsOptions.origin, "https://www.facebook.com");
+});
+
+test("mqtt connect: CONNECT bytes match the gateway-accepted shape (v2.9.85)", () => {
+	// Encode exactly what mqtt.js will put on the wire from our
+	// options and pin the bytes edge-chat accepts: protocol
+	// name "MQIsdp" level 3, connect flags 0x82 (username +
+	// clean session, NO password flag), no password field.
+	const session = makeSession(MOBILE_UA);
+	const opts = buildConnectOptions(session, "c_user=111");
+	const bytes = mqttPacket.generate({
+		cmd: "connect",
+		protocolId: opts.protocolId,
+		protocolVersion: opts.protocolVersion,
+		clean: opts.clean,
+		clientId: opts.clientId,
+		username: opts.username,
+		password: opts.password,
+		keepalive: opts.keepalive
+	});
+	// Fixed header 0x10 + remaining-length varint, then variable
+	// header: 00 06 'M' 'Q' 'I' 's' 'd' 'p' 03 <flags> 00 3c
+	assert.equal(bytes[0], 0x10, "CONNECT fixed header");
+	let vh = 1;
+	while (bytes[vh] & 0x80) vh += 1;
+	vh += 1; // first variable-header byte
+	const nameLen = bytes.readUInt16BE(vh);
+	assert.equal(bytes.subarray(vh + 2, vh + 2 + nameLen).toString("utf8"), "MQIsdp");
+	assert.equal(bytes[vh + 2 + nameLen], 3, "protocol level 3");
+	const flags = bytes[vh + 3 + nameLen];
+	assert.equal(flags, 0x82, "flags: username + clean, password flag clear");
+	assert.equal(bytes.readUInt16BE(vh + 4 + nameLen), 60, "keepalive 60");
+	// Round-trip parse: no password field on the wire.
+	const parser = mqttPacket.parser();
+	let parsed = null;
+	parser.on("packet", (p) => { parsed = p; });
+	parser.parse(bytes);
+	assert.ok(parsed, "CONNECT parses");
+	assert.equal(parsed.password, undefined, "no password field encoded");
+	assert.equal(parsed.protocolId, "MQIsdp");
+	assert.equal(parsed.protocolVersion, 3);
+	const username = JSON.parse(parsed.username);
+	assert.equal(username.aid, 219994525426954);
+	assert.equal(typeof username.aid, "number");
+	assert.deepEqual(
+		Object.keys(username).sort(),
+		["aid", "aids", "chat_on", "cp", "ct", "d", "dc", "ecp", "fg", "gas", "mqtt_sid", "no_auto_fg", "p", "pack", "php_override", "pm", "s", "st", "u"].sort(),
+		"username field set matches the gateway shape exactly"
+	);
 });
 
 // ---------------- integration: real ws server ----------------
@@ -218,16 +284,17 @@ test("mqtt connect: real WS upgrade sends NO subprotocol, desktop UA, full cooki
 
 		const connect = seen.packets.find((p) => p.cmd === "connect");
 		assert.ok(connect, "CONNECT received");
-		assert.equal(connect.protocolId, "MQTT");
-		assert.equal(connect.protocolVersion, 4);
+		assert.equal(connect.protocolId, "MQIsdp");
+		assert.equal(connect.protocolVersion, 3);
 		assert.equal(connect.clientId, "mqttwsclient");
 		assert.equal(connect.clean, true);
 		assert.equal(connect.keepalive, 60);
 		const username = JSON.parse(connect.username);
 		assert.equal(String(username.s), url.searchParams.get("sid"), "username s matches sid param");
 		assert.equal(username.d, url.searchParams.get("cid"), "username d matches cid param");
-		assert.equal(username.a, upgrade.headers["user-agent"], "username a matches WS UA");
-		assert.equal(String(connect.password || ""), "");
+		assert.equal("a" in username, false, "no `a` field in gateway username shape");
+		assert.equal(username.aid, 219994525426954);
+		assert.equal(connect.password, undefined, "no password field on the wire (v2.9.85)");
 
 		assert.ok(seen.publishes.some((p) => p.topic === "/messenger_sync_create_queue"));
 		const joined = logs.join("\n");
@@ -235,7 +302,8 @@ test("mqtt connect: real WS upgrade sends NO subprotocol, desktop UA, full cooki
 		assert.ok(joined.includes("subprotocol=none"), joined);
 		assert.ok(joined.includes("cookieKeys=") && joined.includes("presence"), joined);
 		assert.ok(joined.includes("ua=desktop-fallback"), joined);
-		assert.ok(joined.includes("step=connack") && joined.includes("returnCode=0"), joined);
+		assert.ok(joined.includes("protocol=mqisdp3") && joined.includes("password=none"), joined);
+		assert.ok(joined.includes("step=connack") && joined.includes("ok=yes") && joined.includes("returnCode=0") && joined.includes("flags=0x"), joined);
 		assert.ok(!joined.includes("SECRET_XS_VALUE"), "cookie values never logged");
 		await listener.stopListeningAsync();
 	} finally {
@@ -247,8 +315,8 @@ test("mqtt connect: server selecting NO subprotocol completes handshake and reac
 	// Live edge-chat behavior: the server selects no
 	// Sec-WebSocket-Protocol. A client that offered "mqtt"
 	// aborts here with "Server sent no subprotocol" (1006);
-	// offering none must handshake, CONNECT (3.1.1), CONNACK,
-	// and go healthy on the /t_ms publish.
+	// offering none must handshake, CONNECT (3.1 gateway
+	// shape), CONNACK, and go healthy on the /t_ms publish.
 	const { wss, seen, port } = await startMqttWsServer({
 		handleProtocols: () => false
 	});
@@ -268,8 +336,9 @@ test("mqtt connect: server selecting NO subprotocol completes handshake and reac
 		assert.equal(upgrade.protocol, "");
 		const connect = seen.packets.find((p) => p.cmd === "connect");
 		assert.ok(connect, "CONNECT received after no-subprotocol handshake");
-		assert.equal(connect.protocolId, "MQTT");
-		assert.equal(connect.protocolVersion, 4, "CONNECT still encodes MQTT 3.1.1");
+		assert.equal(connect.protocolId, "MQIsdp");
+		assert.equal(connect.protocolVersion, 3, "CONNECT encodes the gateway 3.1 shape");
+		assert.equal(connect.password, undefined, "no password field on the wire");
 		const joined = logs.join("\n");
 		assert.ok(joined.includes("step=connack") && joined.includes("returnCode=0"), joined);
 		assert.ok(joined.includes("step=t_ms ok=yes"), joined);

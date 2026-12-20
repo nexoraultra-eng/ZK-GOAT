@@ -204,10 +204,15 @@ test("mqtt: username payload carries gateway fields with GUID device id", () => 
 	assert.equal(typeof username.s, "number");
 	assert.match(username.d, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 	assert.equal(username.ct, "websocket");
-	assert.equal(username.aid, "219994525426954");
+	// v2.9.85: aid is the numeric web MQTT app id; the gateway
+	// username shape carries p/php_override and no `a` field
+	// (the UA rides the WS upgrade headers instead).
+	assert.equal(username.aid, 219994525426954);
 	assert.equal(username.cp, 3);
 	assert.equal(username.ecp, 10);
-	assert.equal(username.a, "ZKTestAgent/1.0");
+	assert.equal("a" in username, false);
+	assert.equal(username.p, null);
+	assert.equal(username.php_override, "");
 	assert.equal(username.aids, null);
 	assert.equal(username.chat_on, true);
 	assert.equal(username.no_auto_fg, true);
@@ -323,7 +328,14 @@ test("mqtt: seq resolves before connect; sync queue published qos1; /t_ms withou
 	assert.equal(username.u, "111");
 	assert.equal(typeof username.s, "number");
 	assert.match(username.d, /^[0-9a-f-]{36}$/i);
-	assert.equal(username.a, "ZKTestAgent/1.0");
+	// v2.9.85: gateway CONNECT shape — MQIsdp/3, no password
+	// field, numeric aid, no username `a` (UA is a WS header).
+	assert.equal(connectArgs.opts.protocolId, "MQIsdp");
+	assert.equal(connectArgs.opts.protocolVersion, 3);
+	assert.equal("password" in connectArgs.opts, false);
+	assert.equal(username.aid, 219994525426954);
+	assert.equal("a" in username, false);
+	assert.equal(connectArgs.opts.wsOptions.headers["User-Agent"], "ZKTestAgent/1.0");
 	assert.match(connectArgs.opts.wsOptions.headers.Cookie, /c_user=111/);
 	assert.equal(connectArgs.opts.wsOptions.headers.Host, "edge-chat.facebook.com");
 	assert.equal(connectArgs.opts.wsOptions.protocolVersion, 13);

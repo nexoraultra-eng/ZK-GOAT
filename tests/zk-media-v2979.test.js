@@ -40,7 +40,7 @@ const http403 = () => {
 };
 
 test("constants: v2.9.79", () => {
-  assert.equal(require("../package.json").version, "2.9.84"); // v2.9.84 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
   assert.equal(zkMedia.PIPED_RESOLVE_TIMEOUT_MS, 6000);
   assert.equal(zkMedia.RESOLVER_STAGGER_MS, 1000);
   assert.equal(zkMedia.COBALT_403_ROUND2_TIMEOUT_MS, 10000);

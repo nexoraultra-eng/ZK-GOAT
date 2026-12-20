@@ -37,7 +37,7 @@ const http403 = () => {
 const netTimeout = () => new Error("Download timeout");
 
 test("constants: v2.9.82", () => {
-  assert.equal(require("../package.json").version, "2.9.84"); // v2.9.84 spec change: version bump
+  assert.equal(require("../package.json").version, "2.9.85"); // v2.9.85 spec change: version bump (ZK FCA MQTT CONNECT gateway-shape fix)
 });
 
 test("isDownloadTimeoutError: timeout class only, never HTTP refusals", () => {

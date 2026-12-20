@@ -6177,12 +6177,35 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   // v2.9.62: the 45s user-facing video deadline caps the
   // fast budget too — round 2's 60s fast budget can no
   // longer stretch the command past 45s total.
+  // v2.9.85: that cap starved round 2 of attempts. The
+  // budget was measured from downloadFastVideo's
+  // startedAt, so by the time round 2 resolved, round
+  // 1's attempts (up to 25s) + the 5s timeout-round2
+  // pause + round-2 resolve (up to 12s) + probes had
+  // already spent the whole 45s video deadline — the
+  // attempt loop broke before attempt 1 and round 2
+  // downloaded nothing (live 2026-12-20 18:08 +06:
+  // timeout-round2 ran, resolver round=2 piped ok,
+  // then zero attempt lines). Round 2 now gets its
+  // own fresh attempt budget measured from this
+  // round's start: whatever is left of the video
+  // deadline, but never less than
+  // round2MinAttemptBudgetMs (default 20000), capped
+  // at the round budget. Round 1 keeps the v2.9.62
+  // video-deadline cap measured from startedAt.
+  const roundStartedAt = Date.now();
   const roundBudgetMs = round === 2
     ? (deps.round2FastBudgetMs ?? ROUND2_FAST_BUDGET_MS)
     : (deps.fastBudgetMs ?? FAST_BUDGET_MS);
-  const effectiveBudgetMs = deps.videoDeadlineAt
-    ? Math.min(roundBudgetMs, Math.max(3000, deps.videoDeadlineAt - startedAt))
-    : roundBudgetMs;
+  const effectiveBudgetMs = round === 2
+    ? Math.min(roundBudgetMs, Math.max(
+      deps.round2MinAttemptBudgetMs ?? 20000,
+      deps.videoDeadlineAt ? deps.videoDeadlineAt - roundStartedAt : roundBudgetMs
+    ))
+    : (deps.videoDeadlineAt
+      ? Math.min(roundBudgetMs, Math.max(3000, deps.videoDeadlineAt - startedAt))
+      : roundBudgetMs);
+  const budgetStartedAt = round === 2 ? roundStartedAt : startedAt;
   const failures = resolveResult.failures || [];
   const abortedResolvers = resolveResult.abortedResolvers ?? 0;
   const resolveBudgetMs = resolveResult.resolveBudgetMs ?? (deps.fastResolveDeadlineMs ?? RESOLVE_BUDGET_MS);
@@ -6339,7 +6362,11 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
   let timeoutRetry = false;
   for (let i = 0; i < attempts.length; i++) {
     const candidate = attempts[i];
-    if (Date.now() - startedAt > effectiveBudgetMs) break;
+    // v2.9.85: the budget clock is per-round (round 2
+    // measures from its own start), and attempt 1
+    // always runs — a fresh round that attempts
+    // nothing is the 18:08 live failure.
+    if (i > 0 && Date.now() - budgetStartedAt > effectiveBudgetMs) break;
     if (!probedIds.has(candidate.id)) {
       const segStartedAt = Date.now();
       await runProbe(candidate);
@@ -6352,12 +6379,15 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
     // attempt so attempt 1's timeout can never eat the
     // whole round budget and starve attempts 2-3 (Ohio
     // 2026-12-20 16:34: only attempt 1 ran).
-    const remainingMs = Math.max(3000, effectiveBudgetMs - (Date.now() - startedAt));
+    const remainingMs = Math.max(3000, effectiveBudgetMs - (Date.now() - budgetStartedAt));
     const reserveMs = (attempts.length - i - 1) * (deps.timeoutRetryReserveMs ?? 4000);
     const attemptDeadlineMs = Math.min(
       etaDeadlineMs,
       Math.max(3000, remainingMs - reserveMs)
     );
+    if (round === 2) {
+      log(`[ZK FastVideo] round2 attempt=${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} deadlineMs=${attemptDeadlineMs}`);
+    }
     if (timeoutRetry) {
       log(`[ZK FastVideo] timeout-retry attempt=${i + 1} source=${candidate.source} urlKind=${candidate.urlKind || "?"} height=${candidate.height || "?"} deadlineMs=${attemptDeadlineMs}`);
     }
@@ -6387,7 +6417,7 @@ async function downloadFastVideo(videoId, dest, deps = {}) {
       const sizeMB = stat ? stat.size / 1048576 : (candidate.estBytes || 0) / 1048576;
       const probeInfo = await ffprobeVideo(dest, {
         ...deps,
-        ffprobeTimeoutMs: Math.min(deps.ffprobeTimeoutMs ?? 3000, Math.max(500, remainingBudget(startedAt, effectiveBudgetMs)))
+        ffprobeTimeoutMs: Math.min(deps.ffprobeTimeoutMs ?? 3000, Math.max(500, remainingBudget(budgetStartedAt, effectiveBudgetMs)))
       });
       log(
         `[ZK FastVideo] winner source=${candidate.source} kind=${candidate.kind} urlKind=${candidate.urlKind || "?"} height=${probeInfo?.height || candidate.height || "?"} ` +
