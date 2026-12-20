@@ -38,7 +38,15 @@ const zkErrors = require("../src/zkErrors");
 const { getTextEffectId, getEffectInfo, getPowerUpFields, resolveEffectInfo } = require("../src/zkTextEffects");
 
 const SEND_URL = "https://www.facebook.com/messaging/send/";
-const UPLOAD_URL = "https://www.facebook.com/ajax/mercury/upload.php?__a=1";
+// v2.9.94: the proven legacy upload wire (fb-chat-api/src/
+// sendMessage.js + uploadAttachment.js, the route that
+// delivered media on legacy/nx) posts to the upload host —
+// not www — with the file under field "upload_1024" plus
+// voice_clip=true. FCA ZK posted to www with field "file"
+// and no voice_clip: Facebook answered every upload with
+// no attachment id (live 2026-12-20 22:12 +06, 6/6).
+const UPLOAD_URL = "https://upload.facebook.com/ajax/mercury/upload.php";
+const UPLOAD_FILE_FIELD = "upload_1024";
 const TYPING_URL = "https://www.facebook.com/ajax/messaging/typ.php";
 const MQTT_SEND_TOPIC = "/send_message2";
 const MQTT_TYPING_TOPIC = "/thread_typing";
@@ -333,7 +341,9 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       try {
         const res = await http.postMultipart(url, {
           ...fields,
-          file: {
+          // v2.9.94: legacy field name — "file" uploads came
+          // back with no attachment id (see UPLOAD_URL note).
+          [UPLOAD_FILE_FIELD]: {
             buffer: file.buffer,
             filename: file.filename,
             contentType: file.contentType
@@ -355,7 +365,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       if (fields[key] != null) fd.append(key, String(fields[key]));
     }
     fd.append(
-      "file",
+      UPLOAD_FILE_FIELD,
       new Blob([file.buffer], { type: file.contentType }),
       file.filename
     );
@@ -522,6 +532,67 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
   // bytes per stream object and reuse them on re-upload.
   const streamFileCache = new WeakMap();
 
+  // v2.9.94: Facebook's upload endpoint types the file by
+  // filename extension + content type. A music preview
+  // stream named just "file" with application/octet-stream
+  // uploads as an untyped blob the endpoint will not turn
+  // into an audio attachment. Sniff the audio magic bytes
+  // and make sure filename extension and content type
+  // agree (m4a -> audio/mp4, mp3 -> audio/mpeg).
+  function sniffAudio(buffer) {
+    if (!buffer || buffer.length < 4) return null;
+    const head = buffer.toString("ascii", 0, 4);
+    if (head.startsWith("ID3") || (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0)) {
+      return { ext: "mp3", contentType: "audio/mpeg" };
+    }
+    if (head === "OggS") return { ext: "ogg", contentType: "audio/ogg" };
+    if (head === "RIFF" && buffer.length >= 12 && buffer.toString("ascii", 8, 12) === "WAVE") {
+      return { ext: "wav", contentType: "audio/wav" };
+    }
+    if (buffer.length >= 12 && buffer.toString("ascii", 4, 8) === "ftyp") {
+      const brand = buffer.toString("ascii", 8, 12);
+      if (/^M4[ABP]/.test(brand)) return { ext: "m4a", contentType: "audio/mp4" };
+      return { ext: "mp4", contentType: "video/mp4" };
+    }
+    return null;
+  }
+
+  const MIME_TO_EXT = {
+    "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/mpeg": "mp3",
+    "audio/ogg": "ogg",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4"
+  };
+
+  function normalizeUploadFile(buffer, filename, contentType) {
+    let name = String(filename || "file");
+    let type = String(contentType || "").split(";")[0].trim().toLowerCase();
+    const dot = name.lastIndexOf(".");
+    let ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+    const sniffed = sniffAudio(buffer);
+    if (ext === "m4a") type = "audio/mp4";
+    else if (ext === "mp3") type = "audio/mpeg";
+    if (!ext) {
+      const derived = (sniffed && sniffed.ext) || MIME_TO_EXT[type] || "";
+      if (derived) {
+        name = `${name}.${derived}`;
+        ext = derived;
+      }
+    }
+    if ((!type || type === "application/octet-stream") && sniffed) {
+      type = sniffed.contentType;
+    }
+    if (!type) type = mimeForFilename(name);
+    return { filename: name, contentType: type };
+  }
+
   async function attachmentToFile(attachment) {
     if (attachment == null) throw validationError("Attachment should not be empty");
     if (
@@ -612,6 +683,11 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     }
     if (!filename) filename = "file";
     if (!contentType) contentType = mimeForFilename(filename);
+    // v2.9.94: extension/content-type agreement for the
+    // upload endpoint (audio magic sniff; see above).
+    const normalized = normalizeUploadFile(buffer, filename, contentType);
+    filename = normalized.filename;
+    contentType = normalized.contentType;
     const check = zkErrors.validateAttachments([{ size: buffer.length, filename }]);
     if (!check.ok) throw validationError(check.error);
     const file = { buffer, filename, contentType };
@@ -630,6 +706,15 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     if (Array.isArray(parsed.metadata) && parsed.metadata.length) {
       return parsed.metadata[0];
     }
+    // v2.9.94: some surfaces answer metadata as a bare
+    // object instead of the legacy one-element array.
+    if (
+      parsed.metadata &&
+      typeof parsed.metadata === "object" &&
+      !Array.isArray(parsed.metadata)
+    ) {
+      return parsed.metadata;
+    }
     for (const key of Object.keys(parsed)) {
       const found = findUploadMetadata(parsed[key], (depth || 0) + 1);
       if (found) return found;
@@ -637,10 +722,103 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return null;
   }
 
+  const UPLOAD_ID_KEYS = [
+    "id", "fbid", "image_id", "video_id", "file_id",
+    "audio_id", "attachment_id", "attachmentID"
+  ];
+
+  // v2.9.94: fallback id locations — payload (or the root
+  // object) carrying the id fields directly, with no
+  // metadata wrapper.
+  function directUploadMeta(parsed) {
+    if (!parsed || typeof parsed !== "object") return null;
+    for (const holder of [parsed.payload, parsed]) {
+      if (!holder || typeof holder !== "object") continue;
+      if (UPLOAD_ID_KEYS.some((k) => holder[k] != null && String(holder[k]) !== "")) {
+        return holder;
+      }
+    }
+    return null;
+  }
+
+  // v2.9.94: sanitized Facebook error summary for the
+  // route=upload log line — error code + first 120 chars
+  // of the description, control chars stripped. FB error
+  // descriptions carry no cookies/tokens; nothing else
+  // from the response is logged.
+  function sanitizeFbErrorText(text) {
+    return String(text || "")
+      .replace(/[\u0000-\u001f\u007f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+  }
+
+  function uploadErrorFrom(err, parsed) {
+    let code = null;
+    let message = "";
+    if (err && typeof err === "object") {
+      const rawCode = err.code != null ? err.code : err.error;
+      if (rawCode != null && /^\d+$/.test(String(rawCode))) code = String(rawCode);
+      message = sanitizeFbErrorText(err.errorDescription || err.message || "");
+    }
+    if (parsed && typeof parsed === "object") {
+      for (const holder of [parsed, parsed.payload]) {
+        if (!holder || typeof holder !== "object") continue;
+        const rawCode = holder.error != null ? holder.error : holder.errorCode;
+        if (code == null && rawCode != null && /^\d+$/.test(String(rawCode)) && Number(rawCode) !== 0) {
+          code = String(rawCode);
+        }
+        if (!message) {
+          message = sanitizeFbErrorText(
+            holder.errorDescription ||
+              holder.errorSummary ||
+              holder.error_description ||
+              holder.message ||
+              ""
+          );
+        }
+        if (!message && Array.isArray(holder.errors) && holder.errors.length) {
+          const first = holder.errors[0] || {};
+          if (code == null && first.code != null && /^\d+$/.test(String(first.code))) {
+            code = String(first.code);
+          }
+          message = sanitizeFbErrorText(first.message || first.summary || "");
+        }
+      }
+    }
+    if (!message) {
+      const keys =
+        parsed && typeof parsed === "object"
+          ? Object.keys(parsed).slice(0, 8).join(",")
+          : "";
+      message = `no attachment id in Facebook response${keys ? ` (keys: ${keys})` : ""}`;
+    }
+    const out = new Error(`fb_error_${code || "unknown"}:${message}`);
+    out.code = code || "ZK_UPLOAD_NO_ID";
+    out.zkErrorClass =
+      (err && err.zkErrorClass) || (parsed ? "unknown" : "unknown");
+    if (err && err.statusCode != null) out.statusCode = err.statusCode;
+    return out;
+  }
+
   async function uploadAttachmentImpl(attachment) {
     const file = await attachmentToFile(attachment);
-    const parsed = await postMultipart(UPLOAD_URL, commonForm(), file);
-    const meta = findUploadMetadata(parsed, 0) || {};
+    let parsed;
+    try {
+      // v2.9.94: legacy wire — upload host, upload_1024
+      // file field (in postMultipart), voice_clip=true,
+      // common form fields (__user/__a/__req/__rev/
+      // fb_dtsg/jazoest via commonForm).
+      parsed = await postMultipart(
+        UPLOAD_URL,
+        { ...commonForm(), voice_clip: "true" },
+        file
+      );
+    } catch (err) {
+      throw uploadErrorFrom(err, null);
+    }
+    const meta = findUploadMetadata(parsed, 0) || directUploadMeta(parsed) || {};
     const id =
       meta.id ||
       meta.fbid ||
@@ -652,9 +830,7 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       meta.attachmentID ||
       "";
     if (!id) {
-      const err = new Error("Upload failed: no attachment id in Facebook response");
-      err.zkErrorClass = "unknown";
-      throw err;
+      throw uploadErrorFrom(null, parsed);
     }
     let kind = "file";
     if (meta.image_id) kind = "image";
@@ -1193,7 +1369,9 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
             const rawKind = String(zkErrors.detectAttachmentKind(mm.attachment[0]) || "file");
             const kind = rawKind === "image" ? "photo" : rawKind === "audio" || rawKind === "video" ? rawKind : "file";
             logEffectSend(
-              `[ZK Send] attach kind=${kind} route=upload ok=no verify=fail ms=${Date.now() - startedAt} detail=${String((uploadErr && uploadErr.message) || uploadErr || "").slice(0, 80)}`
+              // v2.9.94: detail carries fb_error_<code>:<msg>
+              // (msg capped at 120 chars in uploadErrorFrom).
+              `[ZK Send] attach kind=${kind} route=upload ok=no verify=fail ms=${Date.now() - startedAt} detail=${String((uploadErr && uploadErr.message) || uploadErr || "").slice(0, 170)}`
             );
             throw uploadErr;
           }

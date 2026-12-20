@@ -383,7 +383,7 @@ test("ZK sender uploadAttachment: bare WebP Buffer is typed as an image", async 
   let capturedFile = null;
   const http = {
     postMultipart: async (url, fields) => {
-      capturedFile = fields.file;
+      capturedFile = fields.upload_1024; // v2.9.94 spec change: legacy upload field name
       return {
         status: 200,
         body: JSON.stringify({ payload: { metadata: [{ image_id: "555001" }] } })

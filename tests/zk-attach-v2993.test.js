@@ -368,7 +368,7 @@ test("music: engine-verified send ends in ✅", async () => {
 
 // ---------- version pin ----------
 
-test("v2.9.93 version pin", () => {
+test("v2.9.94 version pin", () => {
   const pkg = require(path.join(FORK, "package.json"));
-  assert.equal(pkg.version, "2.9.93");
+  assert.equal(pkg.version, "2.9.94");
 });

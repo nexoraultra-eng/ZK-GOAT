@@ -165,7 +165,7 @@ test("attach: drained stream re-upload reuses cached bytes (route retry shape)",
 	const sent2 = await sender.sendMessage({ body: "cap", attachment: stream }, "999");
 	assert.equal(sent2.route, "mqtt");
 	assert.equal(state.uploads.length, 2);
-	const secondUpload = state.uploads[1].fields.file;
+	const secondUpload = state.uploads[1].fields.upload_1024; // v2.9.94 spec change: legacy upload field name
 	assert.ok(secondUpload.buffer.length > 0, "cached bytes re-uploaded");
 });
 
@@ -340,5 +340,5 @@ test("engine: text sends skip attachment verification entirely", async () => {
 
 test("v2.9.92 version pin", () => {
 	const pkg = require(path.join(FORK, "package.json"));
-	assert.equal(pkg.version, "2.9.93");
+	assert.equal(pkg.version, "2.9.94");
 });

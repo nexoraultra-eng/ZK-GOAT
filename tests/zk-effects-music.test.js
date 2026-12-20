@@ -177,7 +177,7 @@ test("ZK sender avatar effect name sends plain, no upload (v2.9.7)", async () =>
   const uploads = [];
   const http = {
     postMultipart: async (url, fields) => {
-      uploads.push(fields.file);
+      uploads.push(fields.upload_1024); // v2.9.94 spec change: legacy upload field name
       return { status: 200, body: JSON.stringify({ payload: { metadata: [{ image_id: "img9" }] } }) };
     },
     postForm: async (url, form) => {
