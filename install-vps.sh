@@ -10,8 +10,9 @@
 #   ZK_REPO_URL=<your-zk-bot-repo-url> bash install-vps.sh [/opt/zk-bot]
 #
 # It installs Node 20 + PM2 + canvas system libraries, installs the
-# bot's production dependencies, creates .env from .env.example if
-# missing, and starts the bot under PM2 (survives reboots).
+# bot's production dependencies, and starts the bot under PM2
+# (survives reboots). Fork-ready (v3.1.3): no env vars needed —
+# account.txt (cookie) + config.json (name/prefix/adminBot) only.
 set -euo pipefail
 
 APP_DIR="${1:-/opt/zk-bot}"
@@ -70,15 +71,12 @@ if [ ! -f "$APP_DIR/package.json" ]; then
 fi
 cd "$APP_DIR"
 
-# --- Dependencies + .env ----------------------------------------------------------
+# --- Dependencies ------------------------------------------------------------------
 echo "-- Installing production dependencies (npm workspaces: FCA ZK links automatically)..."
 npm install --omit=dev --no-audit --no-fund
 
-if [ ! -f .env ] && [ -f .env.example ]; then
-  cp .env.example .env
-  chmod 600 .env
-  echo "-- Created .env from .env.example (fill it in, see next steps)."
-fi
+# No .env needed (v3.1.3): account.txt + config.json is enough.
+# An optional .env (see .env.example) is loaded by zkEnv.js if present.
 touch account.txt
 
 # --- Start under PM2 ---------------------------------------------------------------
@@ -95,12 +93,13 @@ pm2 startup systemd -u "$(id -un)" --hp "$HOME" || true
 cat <<'NEXT'
 
 == Next steps ==
-1. Cookie: put the bot alt-account cookie in account.txt
-   (or set FB_COOKIE in .env). Never share the cookie.
-2. Config: edit config.json — bot name, "prefix", and your
-   Facebook UID in "adminBot".
-3. Engine: keep ZK_FCA_ENGINE=zk (FCA ZK, the only engine).
-4. Restart after edits:  pm2 restart zk-bot --update-env
+1. Cookie: put the bot alt-account cookie in account.txt.
+   Never share the cookie.
+2. Config: edit config.json — "nickNameBot" (bot name),
+   "prefix", and your Facebook UID in "adminBot".
+3. Deploy done: no env vars needed (FCA ZK is the default
+   engine, the public GoatStore works out of the box).
+4. Restart after edits:  pm2 restart zk-bot
 5. Watch logs:           pm2 logs zk-bot
 6. Dashboard/uptime:     http://<vps-ip>:3001/uptime
 

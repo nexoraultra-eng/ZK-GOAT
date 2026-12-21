@@ -1,9 +1,16 @@
-# ZK Bot v2.1 — Render.com deployment (by ZK Zihad; base: Goat-Bot-V2 by NTKhang)
-# Secrets go in env vars (sync: false = Render asks you for the value in the
-# dashboard on first deploy), never in repo files. zkEnv.js applies them at
-# startup. NODE_ENV is intentionally not set: Goat-Bot-V2 reads *.dev.json
-# config files when NODE_ENV=production/development; zkEnv.js mirrors them
-# if a platform sets it, but the tested default path is unset.
+# ZK Bot — Render.com deployment (by ZK Zihad; base: Goat-Bot-V2 by NTKhang)
+#
+# Fork-ready (v3.1.3): NO env vars are required. A fork only
+# needs account.txt (bot cookie) + config.json (bot name,
+# prefix, admin UID) in the repo, then deploy. FCA ZK is the
+# default engine and the public GoatStore API is the code
+# default, so this blueprint prompts for nothing.
+# Optional env overrides (FB_COOKIE, FB_EMAIL/FB_PASSWORD,
+# GEMINI_API_KEY, ...) can be added later in the dashboard —
+# see .env.example. NODE_ENV is intentionally not set:
+# Goat-Bot-V2 reads *.dev.json config files when
+# NODE_ENV=production/development; zkEnv.js mirrors them if
+# a platform sets it, but the tested default path is unset.
 services:
   - type: web
     name: zk-bot
@@ -18,33 +25,3 @@ services:
     # "/" check rendered the dashboard home page and timed out
     # under load, restart-looping the instance every ~5 minutes.
     healthCheckPath: /healthz
-    envVars:
-      # REQUIRED: bot alt-account cookie (Cookie-Editor -> Export -> Header String)
-      - key: FB_COOKIE
-        sync: false
-      # Alternative to FB_COOKIE: appstate JSON (set only one of the two)
-      - key: FB_APPSTATE
-        sync: false
-      # REQUIRED: your Facebook UID (comma-separated for multiple admins)
-      - key: ADMIN_UID
-        sync: false
-      # Optional: free Gemini key for /gpt chat (aistudio.google.com)
-      - key: GEMINI_API_KEY
-        sync: false
-      # Optional: OpenAI key for /gpt (free Pollinations is used without any key)
-      - key: OPENAI_API_KEY
-        sync: false
-      # Optional: Telegram bot token for session-error alerts
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      # FCA engine (v2.5.0): zk = FCA ZK original engine by ZK Zihad (live test),
-      # zk = FCA ZK (only adapted engine; nx removed v2.9.87), legacy = bundled ZK fb-chat-api
-      - key: ZK_FCA_ENGINE
-        value: zk
-      # Optional non-secret overrides (safe to keep as-is)
-      - key: BOT_PREFIX
-        value: /
-      - key: BOT_NAME
-        value: ZK Bot
-      - key: BOT_TIMEZONE
-        value: Asia/Dhaka

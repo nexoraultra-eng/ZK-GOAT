@@ -203,7 +203,17 @@ test("config: cloud guide, version 2.1, browse stays role 0", () => {
   assert.match(goatCmd.config.guide.en, /install <id>/);
   assert.match(goatCmd.config.guide.en, /upload <file>/);
   assert.match(goatCmd.config.guide.en, /Reply "in"/);
-  assert.equal(core.storeApiBase({}), "https://store.cloudrx.cyou");
+  // v3.1.3 fork-ready: default is ZK Zihad's own public
+  // GoatStore API (was rX's store.cloudrx.cyou), so a fresh
+  // fork needs no ZK_STORE_API_BASE env var.
+  const savedStoreBase = process.env.ZK_STORE_API_BASE;
+  delete process.env.ZK_STORE_API_BASE;
+  try {
+    assert.equal(core.DEFAULT_STORE_API_BASE, "https://zk-goatstore-api.onrender.com");
+    assert.equal(core.storeApiBase({}), "https://zk-goatstore-api.onrender.com");
+  } finally {
+    if (savedStoreBase != null) process.env.ZK_STORE_API_BASE = savedStoreBase;
+  }
   assert.equal(core.storeApiBase({ storeApiBase: "https://x.example/" }), "https://x.example");
   assert.equal(core.cloudEnabled({ cloud: false }), false);
 });

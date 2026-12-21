@@ -145,12 +145,12 @@
 		"notes": "Document here: https://github.com/ntkhang03/fb-chat-api/blob/master/DOCS.md#apisetoptionsoptions "
 	},
 	"_zkSetup": {
-		"notes": "ZK Bot v2 setup by ZK Zihad",
-		"step1": "account.txt te bot er alt Facebook account er cookie JSON boshao (format: account.txt.example dekho)",
-		"step2": "adminBot array te tomar Facebook UID boshao",
-		"step3": "npm install, tarpor npm start",
-		"antiSuspend": "Bot ek server/IP theke chalao, cookie share koiro na, /guard diye session check koro, /guard backup diye backup rakho",
-		"hosting": "README.md dekho — Docker, Render, Railway, VPS (PM2) shob ready ache",
-		"prefix": "Prefix change korte chaile upore 'prefix' value change koro"
+		"notes": "ZK Bot fork setup by ZK Zihad — only 3 steps, no env vars needed",
+		"step1": "Put the bot account cookie (C3C fbstate) in account.txt — format: see account.txt.example",
+		"step2": "In this file set nickNameBot (bot name), prefix, and your Facebook UID in adminBot — these are the only config edits a fork needs",
+		"step3": "Deploy (Render / Railway / Replit / VPS files included) or run: npm install, then npm start",
+		"antiSuspend": "Run the bot from one server/IP, never share the cookie, never run the same cookie on two servers at once",
+		"hosting": "See README.md — Docker, Render, Railway, Replit and VPS (PM2) are all ready; no environment variables are required",
+		"prefix": "To change the prefix, edit the 'prefix' value above"
 	}
 }

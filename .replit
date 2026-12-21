@@ -1,7 +1,9 @@
-# ZK Bot v2.1 — Replit config (by ZK Zihad; base: Goat-Bot-V2 by NTKhang)
+# ZK Bot — Replit config (by ZK Zihad; base: Goat-Bot-V2 by NTKhang)
 # Import flow: Replit -> Create -> Import from GitHub -> pick this repo.
-# Secrets go in Replit Secrets (lock icon), never in files:
-#   FB_COOKIE (required), ADMIN_UID (required), GEMINI_API_KEY (optional)
+# Fork-ready (v3.1.3): no Secrets needed — put the bot cookie in
+# account.txt and set nickNameBot/prefix/adminBot in config.json.
+# Optional overrides (FB_COOKIE, GEMINI_API_KEY, ...) can go in
+# Replit Secrets (lock icon) instead — see .env.example.
 # First run: open Shell and run `npm install` once, then press Run.
 # Free repls sleep when idle — use a Reserved VM deployment (below) or an
 # uptime pinger (e.g. UptimeRobot) hitting the repl URL every 5 minutes.

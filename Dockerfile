@@ -54,9 +54,11 @@ RUN mkdir -p scripts/cmds/assets/font scripts/cmds/assets/image dashboard/images
       fi; \
     done
 
-# account.txt must exist at boot (login.js stats it). The repo copy is empty;
-# zkEnv.js overwrites it from FB_COOKIE/FB_APPSTATE env at startup.
-# Never bake a real cookie into the image — use env vars.
+# account.txt must exist at boot (login.js stats it). Fork-ready
+# (v3.1.3): the cookie lives in account.txt in the (private) repo
+# and is copied in with the source; an optional FB_COOKIE/
+# FB_APPSTATE env var overrides it at startup via zkEnv.js.
+# Keep the repo private — the cookie is a live session.
 RUN touch account.txt account.dev.txt
 
 # NOTE: do not set NODE_ENV=production here. Goat-Bot-V2 switches to

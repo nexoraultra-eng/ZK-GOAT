@@ -13,7 +13,10 @@
  * Index sources:
  *   1. Cloud store API (MiraiStore-compatible public
  *      endpoints under ZK_STORE_API_BASE, default
- *      https://store.cloudrx.cyou) — search, list,
+ *      https://zk-goatstore-api.onrender.com — ZK
+ *      Zihad's own public GoatStore API, so a fresh
+ *      fork gets the full store with zero config) —
+ *      search, list,
  *      trending, today's updates, like, raw download
  *      and upload, all through a rate limiter
  *      (150ms min gap, 12 requests / 10s, server
@@ -312,7 +315,10 @@ function resolveRawUrl(entry, deps = {}) {
 // carry remainingSeconds. All requests pass one limiter:
 // 150ms minimum gap, at most 12 per rolling 10s window.
 
-const DEFAULT_STORE_API_BASE = "https://store.cloudrx.cyou";
+// v3.1.3 fork-ready: the default is ZK Zihad's own public
+// GoatStore API (not rX's store.cloudrx.cyou), so a fresh
+// fork needs no ZK_STORE_API_BASE env var. Env still wins.
+const DEFAULT_STORE_API_BASE = "https://zk-goatstore-api.onrender.com";
 const API_MIN_GAP_MS = 150;
 const API_WINDOW_MS = 10 * 1000;
 const API_MAX_PER_WINDOW = 12;
@@ -1478,6 +1484,7 @@ module.exports = {
   CATALOG_TIMEOUT_MS,
   CATALOG_RETRY_DELAY_MS,
   // Cloud store API client
+  DEFAULT_STORE_API_BASE,
   storeApiBase,
   cloudEnabled,
   storeRequest,

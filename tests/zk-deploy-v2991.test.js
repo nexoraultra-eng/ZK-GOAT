@@ -21,7 +21,7 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8");
 const exists = (p) => fs.existsSync(path.join(ROOT, p));
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "3.1.2");
+	assert.equal(require("../package.json").version, "3.1.3");
 	assert.equal(require("../package.json").main, "index.js");
 	assert.ok(exists("index.js"), "npm start entry index.js exists");
 });
@@ -84,7 +84,9 @@ test("install-vps.sh: Node 20 nodesource, pm2, clone hint, next steps", () => {
 	assert.match(s, /pm2 startup/);
 	assert.match(s, /account\.txt/);
 	assert.match(s, /config\.json/);
-	assert.match(s, /ZK_FCA_ENGINE=zk/);
+	// v3.1.3 fork-ready: no env vars needed (FCA ZK default)
+	assert.match(s, /no env vars/i);
+	assert.doesNotMatch(s, /ZK_FCA_ENGINE=zk/);
 	assert.match(s, /adminBot/);
 });
 
@@ -190,7 +192,10 @@ test("shell scripts are bash -n clean and executable", () => {
 test("README deploy sections name the set-first items", () => {
 	for (const f of ["README.md"]) { // README_ZK merged into README.md (cleanup 2026-12-20)
 		const s = read(f);
-		assert.match(s, /ZK_FCA_ENGINE=zk/, `${f}: engine`);
+		// v3.1.3 fork-ready: FCA ZK is the default engine — the
+		// README names it without asking for any env var.
+		assert.match(s, /FCA ZK is the default engine/, `${f}: engine`);
+		assert.doesNotMatch(s, /ZK_FCA_ENGINE=zk/, `${f}: no engine env ask`);
 		assert.match(s, /account\.txt/, `${f}: cookie file`);
 		assert.match(s, /adminBot/, `${f}: admin UID field`);
 		assert.match(s, /run\.sh/, `${f}: run file`);

@@ -9,7 +9,7 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v3.1.2-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.1.3-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Commands](https://img.shields.io/badge/Commands-99-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
@@ -22,17 +22,21 @@ Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](h
 - Node.js 18 or newer (20 recommended)
 - A separate Facebook account for the bot (never your main account)
 
-## ⚙️ Setup
+## ⚙️ Fork setup (3 steps)
+
+Fork this repo, then:
+
+1. Put the bot account cookie (C3C fbstate) in `account.txt`.
+2. In `config.json` set `nickNameBot` (bot name), `prefix` (default `_`), and your Facebook UID in `adminBot`.
+3. Deploy — Render, Railway, Replit and VPS files are included.
+
+That is all. No env vars, no tokens, no extra setup: FCA ZK is the default engine and the public GoatStore works out of the box.
 
 ```bash
-git clone https://github.com/ventronai/zk-bot.git
+git clone <your-fork-url>
 cd zk-bot
 npm install
 ```
-
-1. Put the bot account cookie (C3C fbstate) in `account.txt` — or set `FB_COOKIE` in the host env.
-2. In `config.json` set the bot `name`, `prefix` (default `_`), and your Facebook UID in `adminBot`.
-3. Keep `ZK_FCA_ENGINE=zk` (FCA ZK is the only engine; `legacy` is a rollback).
 
 ## ▶️ Run
 
@@ -42,9 +46,11 @@ npm start          # or: bash run.sh
 
 ## 🚀 Deploy
 
-- **Render:** connect the repo (Dockerfile + `render.yaml` included), set env, deploy.
-- **Railway:** deploy from GitHub (`railway.json` included), set env.
-- **Replit:** import from GitHub, add Secrets, press Run.
+No env vars are needed on any host — `account.txt` + `config.json` is enough.
+
+- **Render:** connect the repo (Dockerfile + `render.yaml` included), deploy.
+- **Railway:** deploy from GitHub (`railway.json` included).
+- **Replit:** import from GitHub, press Run.
 - **VPS:** `bash install-vps.sh` (Node 20 + PM2).
 
 ## 🧩 Commands

@@ -1,11 +1,18 @@
 /**
  * ZK Bot — environment bootstrap (by ZK Zihad)
  *
- * Lets hosting platforms (Railway / Render / Docker) configure the bot
- * through environment variables, so no secret ever has to live in the
- * GitHub repo. That makes the repo safe to fork/share as a template.
+ * v3.1.3 fork-ready: NO environment variables are required.
+ * A fresh fork runs with only account.txt (bot cookie) and
+ * config.json (bot name + prefix + admin UID). Everything
+ * below is an OPTIONAL override for hosts that prefer env
+ * vars (Railway / Render / Docker) so no secret ever has to
+ * live in the GitHub repo.
  *
- * Supported variables:
+ * An optional .env file next to this file is loaded first
+ * (KEY=VALUE lines; values the host already set always win).
+ * Missing .env is fine — boot stays clean with zero env.
+ *
+ * Supported variables (all optional):
  *   FB_COOKIE     Facebook cookie header string ("c_user=...; xs=...; datr=...")
  *                 or appstate JSON. Written to account.txt at startup.
  *   ADMIN_UID     Your Facebook UID (comma-separated for multiple admins).
@@ -38,6 +45,29 @@ function log(msg) {
 }
 
 try {
+	// 0) Optional .env file (v3.1.3): load KEY=VALUE lines
+	// without overriding values the host already set. This
+	// keeps PM2 / plain `node index.js` working with no
+	// --env-file flag and no .env file at all.
+	try {
+		const envPath = path.join(root, ".env");
+		if (fs.existsSync(envPath)) {
+			for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+				const trimmed = line.trim();
+				if (!trimmed || trimmed.startsWith("#")) continue;
+				const eq = trimmed.indexOf("=");
+				if (eq <= 0) continue;
+				const key = trimmed.slice(0, eq).trim();
+				if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+				if (process.env[key] != null && process.env[key] !== "") continue;
+				let value = trimmed.slice(eq + 1).trim();
+				if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+					value = value.slice(1, -1);
+				process.env[key] = value;
+			}
+		}
+	} catch (e) { /* .env is optional — never block startup */ }
+
 	// 1) Facebook cookie / appstate from environment
 	const cookie = (process.env.FB_COOKIE || process.env.FB_APPSTATE || "").trim();
 	if (cookie) {
