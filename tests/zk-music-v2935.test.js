@@ -13,6 +13,14 @@ const assert = require("node:assert/strict");
 
 const musicEngine = require("../fb-chat-api/fca-zk/music");
 
+// v2.9.99: the IG route now caches results 6h and parks
+// on 429 (module-level state) — reset it before each IG
+// wire test so cache hits cannot leak between tests.
+function resetIgState() {
+  musicEngine.igCatalogState.cache.clear();
+  musicEngine.igCatalogState.parkedUntil = 0;
+}
+
 function fakeSession() {
   return { userID: "61597621354473" };
 }
@@ -156,6 +164,7 @@ test("extractIgTracks: catalog fields normalize, id-less and duplicates skipped"
 // ---------- IG search wire ----------
 
 test("searchMusicInstagram: music/search hit with session params + IGT auth", async () => {
+  resetIgState();
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), init });
@@ -176,6 +185,7 @@ test("searchMusicInstagram: music/search hit with session params + IGT auth", as
 });
 
 test("searchMusicInstagram: empty first endpoint falls to audio_global_search POST", async () => {
+  resetIgState();
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url: String(url), init });
@@ -197,6 +207,7 @@ test("searchMusicInstagram: empty first endpoint falls to audio_global_search PO
 });
 
 test("searchMusicInstagram: login_required stops the chain and returns no tracks", async () => {
+  resetIgState();
   let calls = 0;
   const fetchImpl = async () => {
     calls++;
@@ -212,6 +223,7 @@ test("searchMusicInstagram: login_required stops the chain and returns no tracks
 });
 
 test("searchMusicInstagram: not configured -> null and no request", async () => {
+  resetIgState();
   let calls = 0;
   const fetchImpl = async () => {
     calls++;
@@ -225,6 +237,7 @@ test("searchMusicInstagram: not configured -> null and no request", async () => 
 // ---------- searchMusic integration ----------
 
 test("searchMusic: IG hit wins before the FB text probe", async () => {
+  resetIgState();
   let graphqlCalls = 0;
   const graphql = {
     postGraphql: async () => {
@@ -247,6 +260,7 @@ test("searchMusic: IG hit wins before the FB text probe", async () => {
 });
 
 test("searchMusic: IG login_required falls through to the FB probe", async () => {
+  resetIgState();
   const graphql = { postGraphql: async () => fbCatalogPayload };
   const fetchImpl = async (url) => {
     if (String(url).includes("i.instagram.com")) return igResponse({ message: "login_required", status: "fail" }, 400);
@@ -262,6 +276,7 @@ test("searchMusic: IG login_required falls through to the FB probe", async () =>
 });
 
 test("searchMusic: IG track sends natively with the audio-asset id", async () => {
+  resetIgState();
   const sentPayloads = [];
   const lsTask = async (opts) => {
     sentPayloads.push(JSON.parse(opts.tasks[0].payload));

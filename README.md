@@ -9,9 +9,9 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v2.9.97-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v2.9.99-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
-[![Commands](https://img.shields.io/badge/Commands-98-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Commands](https://img.shields.io/badge/Commands-99-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
 </div>
 
@@ -63,6 +63,7 @@ npm start          # or: bash run.sh
 | `_goatstore` | Public command store (search/list/install) |
 | `_raw` | Paste link (bot admin only) |
 | `_shell <command>` | Run a server command (bot admin only) |
+| `_effect <love\|gift\|celebration\|fire> <text>` | Native Messenger text effect |
 | `_msgcount` | Message counts |
 | `_wl on/off` | Whitelist mode |
 | `_pending` | Approve pending requests (admin) |
@@ -76,7 +77,7 @@ npm start          # or: bash run.sh
 - Checkpoint: approve "This was me" in the Facebook app first, then use a fresh cookie and restart once.
 - Admin 😡 reaction on any bot message unsends it.
 - Media failures show only a ❌ reaction, no error text.
-- Native text effects / avatar effects / music stickers: FCA ZK contains the native code paths; live proof pending (commands return only after live native rendering is proven).
+- Native text effects are live-proven (`_effect`). Avatar effects use captured native stickers only; music stickers use the native catalog route — lookalikes are not shipped.
 
 ## 🛠️ Scripts
 

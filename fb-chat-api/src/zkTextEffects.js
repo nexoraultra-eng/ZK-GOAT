@@ -64,11 +64,20 @@ const SRC_CANDIDATE =
   "no captured power-up entry in any public source (2026-12-21 research); " +
   "name from fca-nx effect alias list — id is a guess, nativetest-only";
 
+// liveProof (v2.9.98): gift + fire rendered natively on
+// ZK Zihad's account 2026-12-21 09:32 +06 (his screenshot,
+// THIR 13 EN GHOSTS: gift bubble + fire bubble visible).
+// love/celebration share the captured wire but have no
+// screenshot proof yet, so liveProof stays null for them.
+const SRC_LIVE_PROOF_20261221 =
+  "live-proven 2026-12-21 09:32 +06: _nativetest effect gift/fire rendered " +
+  "natively in ZK Zihad's group (screenshot evidence)";
+
 const EFFECT_CATALOG = Object.freeze([
-  { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, powerUpName: "LOVE", emoji: "❤️", label: "Hearts / Love", source: SRC_CAPTURED_ENUM },
-  { name: "gift_wrap", kind: "text", id: "2", fallbackId: "2", verified: true, powerUpName: "GIFTWRAP", emoji: "🎁", label: "Gift Wrap", source: SRC_CAPTURED_ENUM },
-  { name: "celebration", kind: "text", id: "3", fallbackId: "3", verified: true, powerUpName: "CELEBRATION", emoji: "🎉", label: "Celebration / Confetti", source: SRC_CAPTURED_ENUM },
-  { name: "fire", kind: "text", id: "4", fallbackId: "4", verified: true, powerUpName: "FIRE", emoji: "🔥", label: "Fire", source: SRC_CAPTURED_ENUM },
+  { name: "love", kind: "text", id: "1", fallbackId: "1", verified: true, liveProof: null, powerUpName: "LOVE", emoji: "❤️", label: "Hearts / Love", source: SRC_CAPTURED_ENUM },
+  { name: "gift_wrap", kind: "text", id: "2", fallbackId: "2", verified: true, liveProof: SRC_LIVE_PROOF_20261221, powerUpName: "GIFTWRAP", emoji: "🎁", label: "Gift Wrap", source: SRC_CAPTURED_ENUM },
+  { name: "celebration", kind: "text", id: "3", fallbackId: "3", verified: true, liveProof: null, powerUpName: "CELEBRATION", emoji: "🎉", label: "Celebration / Confetti", source: SRC_CAPTURED_ENUM },
+  { name: "fire", kind: "text", id: "4", fallbackId: "4", verified: true, liveProof: SRC_LIVE_PROOF_20261221, powerUpName: "FIRE", emoji: "🔥", label: "Fire", source: SRC_CAPTURED_ENUM },
   // magic/sparkles: no captured power-up entry (Nexus-FCA's
   // live-verified list stops at fire=4), so id 5 is an
   // unverified candidate that degrades to celebration.
@@ -91,15 +100,33 @@ const EFFECT_CATALOG = Object.freeze([
 // send paths) must never resolve these. Only
 // api.zkNative.sendAvatarPowerUp (admin _nativetest)
 // sends them, always candidate=yes in the log.
+//
+// v2.9.99 LIVE VERDICT (2026-12-21 09:49 +06, ZK Zihad's
+// screenshot): avatarpower sends acked but rendered as
+// PLAIN TEXT on his BD phone (selfie=no) — live-render
+// FAILED on this account. US research says avatar
+// creation is an editor flow (FB app Menu > Avatars)
+// that mints the avatar asset + sticker pack server-
+// side; the power-up style alone creates nothing and
+// most likely presupposes that asset. Entries carry
+// liveRenderFailed until a retest after avatar
+// creation renders natively. The working avatar route
+// is capture -> re-share (SelfieSticker), nothing else.
 const SRC_AVATAR_POWERUP =
   "ghowk-fca 7.8.0 docs effect table (socket.dev/npm/package/ghowk-fca): " +
-  "AVATAR_LOVE/ANGER/LAUGH/CRY = 1000-1003 (unverified), payload.power_up_style";
+  "AVATAR_LOVE/ANGER/LAUGH/CRY = 1000-1003 (unverified), payload.power_up_style; " +
+  "VN fork @trhieustudio/fca-unofficial docs (socket.dev, read 2026-12-21) list " +
+  "the same four avatar names (avatar_love/anger/laugh/cry) + a client-side " +
+  "random_avatar pick — no avatar id beyond 1000-1003 exists in any public " +
+  "source found (v2.9.98 VN research). NOTE: that VN package phones home to a " +
+  "license server with the bot UID hourly — studied for ID facts only, never " +
+  "installed in ZK Bot.";
 
 const AVATAR_POWERUP_CATALOG = Object.freeze([
-  { name: "avatar_love", short: "love", kind: "avatar_powerup", id: "1000", verified: false, powerUpName: "AVATAR_LOVE", emoji: "😍", label: "Avatar Love", source: SRC_AVATAR_POWERUP },
-  { name: "avatar_anger", short: "anger", kind: "avatar_powerup", id: "1001", verified: false, powerUpName: "AVATAR_ANGER", emoji: "😡", label: "Avatar Anger", source: SRC_AVATAR_POWERUP },
-  { name: "avatar_laugh", short: "laugh", kind: "avatar_powerup", id: "1002", verified: false, powerUpName: "AVATAR_LAUGH", emoji: "😂", label: "Avatar Laugh", source: SRC_AVATAR_POWERUP },
-  { name: "avatar_cry", short: "cry", kind: "avatar_powerup", id: "1003", verified: false, powerUpName: "AVATAR_CRY", emoji: "😢", label: "Avatar Cry", source: SRC_AVATAR_POWERUP },
+  { name: "avatar_love", short: "love", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1000", verified: false, powerUpName: "AVATAR_LOVE", emoji: "😍", label: "Avatar Love", source: SRC_AVATAR_POWERUP },
+  { name: "avatar_anger", short: "anger", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1001", verified: false, powerUpName: "AVATAR_ANGER", emoji: "😡", label: "Avatar Anger", source: SRC_AVATAR_POWERUP },
+  { name: "avatar_laugh", short: "laugh", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1002", verified: false, powerUpName: "AVATAR_LAUGH", emoji: "😂", label: "Avatar Laugh", source: SRC_AVATAR_POWERUP },
+  { name: "avatar_cry", short: "cry", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1003", verified: false, powerUpName: "AVATAR_CRY", emoji: "😢", label: "Avatar Cry", source: SRC_AVATAR_POWERUP },
 ]);
 
 const AVATAR_POWERUP_BY_KEY = new Map(
@@ -119,6 +146,16 @@ function resolveAvatarPowerUp(name) {
   return AVATAR_POWERUP_BY_KEY.get(key) || null;
 }
 
+/**
+ * Random avatar power-up (v2.9.98). The VN Messenger UI
+ * and VN forks offer a "random avatar" pick; it is a
+ * client-side choice among 1000-1003, not a fifth wire
+ * id. _nativetest avatarpower random uses this.
+ */
+function randomAvatarPowerUp(randomFn) {
+  return randomFrom(AVATAR_POWERUP_CATALOG, randomFn);
+}
+
 function listAvatarPowerUps() {
   return AVATAR_POWERUP_CATALOG.map((e) => ({
     name: e.name,
@@ -127,6 +164,7 @@ function listAvatarPowerUps() {
     emoji: e.emoji,
     label: e.label,
     verified: e.verified === true,
+    liveRenderFailed: e.liveRenderFailed || null,
     powerUpName: e.powerUpName,
     source: e.source
   }));
@@ -342,6 +380,7 @@ module.exports = {
   getPowerUpFields,
   getCandidatePowerUpFields,
   resolveAvatarPowerUp,
+  randomAvatarPowerUp,
   listAvatarPowerUps,
   randomTextEffect,
   randomAvatarEffect

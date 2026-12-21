@@ -46,7 +46,6 @@ global.utils = {
 const translateCmd = require(path.join(FORK, "scripts/cmds/translate.js"));
 const gpt = require(path.join(FORK, "scripts/cmds/gpt.js"));
 const weather = require(path.join(FORK, "scripts/cmds/weather.js"));
-const avatar = require(path.join(FORK, "scripts/cmds/avatar.js"));
 const emojimix = require(path.join(FORK, "scripts/cmds/emojimix.js"));
 const moon = require(path.join(FORK, "scripts/cmds/moon.js"));
 const texttoimage = require(path.join(FORK, "scripts/cmds/texttoimage.js"));
@@ -266,19 +265,10 @@ test("weather: hung geocoding call rejects with ZK_TIMEOUT", async () => {
 
 // ---------------- image commands: deadlines ----------------
 
-test("avatar: fetchAvatar builds DiceBear 9.x URL and times out when hung", async () => {
-  let seenUrl = "";
-  const buf = await avatar._test.fetchAvatar("adventurer", "ZK", "#00bfff", {
-    httpGetBuffer: async (url) => { seenUrl = url; return Buffer.from([0x89, 0x50]); }
-  });
-  assert.ok(seenUrl.startsWith("https://api.dicebear.com/9.x/adventurer/png?"), seenUrl);
-  assert.ok(seenUrl.includes("backgroundColor=00bfff"), seenUrl);
-  assert.equal(buf.length, 2);
-
-  await assert.rejects(
-    avatar._test.fetchAvatar("adventurer", "ZK", "", { httpGetBuffer: never, timeoutMs: 30 }),
-    (err) => err.code === "ZK_TIMEOUT"
-  );
+// v2.9.99: scripts/cmds/avatar.js (DiceBear, non-native) removed —
+// "shudu native gula thakbe" (only native features stay).
+test("avatar command removed (non-native)", () => {
+  assert.equal(require("node:fs").existsSync(path.join(FORK, "scripts/cmds/avatar.js")), false);
 });
 
 test("emojimix: fetchMix returns null for tiny buffers and times out when hung", async () => {

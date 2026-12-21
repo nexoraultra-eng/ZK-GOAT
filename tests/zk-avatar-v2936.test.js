@@ -244,7 +244,7 @@ test("sendAvatarEffect: no profile picture -> ZK_AVATAR_NO_PIC, nothing sent", a
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
   await assert.rejects(
-    core.sendAvatarEffect("love", "t1"),
+    core.sendAvatarEffect("love", "t1", { allowCompositing: true }),
     (err) => err.code === "ZK_AVATAR_NO_PIC" && /profile picture/i.test(err.message)
   );
   assert.equal(calls.upload.length, 0);
@@ -266,7 +266,7 @@ test("sendAvatarEffect: default silhouette bytes -> ZK_AVATAR_NO_PIC", async () 
     })
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  await assert.rejects(core.sendAvatarEffect("cry", "t1"), (err) => err.code === "ZK_AVATAR_NO_PIC");
+  await assert.rejects(core.sendAvatarEffect("cry", "t1", { allowCompositing: true }), (err) => err.code === "ZK_AVATAR_NO_PIC");
   assert.equal(calls.upload.length, 0);
   assert.equal(calls.send.length, 0);
 });
@@ -283,7 +283,7 @@ test("sendAvatarEffect: unknown effect and missing thread are validation errors"
 test("sendAvatarEffect: native LS send verified ends the chain", async () => {
   const { calls, sender, deps } = fakeCoreDeps();
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  const result = await core.sendAvatarEffect("laugh", "t1", { text: "haha", replyToMessage: "e1" });
+  const result = await core.sendAvatarEffect("laugh", "t1", { allowCompositing: true, text: "haha", replyToMessage: "e1" });
   assert.equal(result.via, "avatar-ls");
   assert.equal(result.verified, true);
   assert.equal(result.effect, "laugh");
@@ -309,7 +309,7 @@ test("sendAvatarEffect: native verify=false falls to the attachment send", async
     }
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  const result = await core.sendAvatarEffect("love", "t1", { text: "hi" });
+  const result = await core.sendAvatarEffect("love", "t1", { allowCompositing: true, text: "hi" });
   assert.equal(result.via, "avatar-attachment");
   assert.equal(result.verified, true);
   assert.equal(calls.send.length, 1);
@@ -325,7 +325,7 @@ test("sendAvatarEffect: native + attachment invisible -> verified text effect", 
     verifySent: async () => false
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  const result = await core.sendAvatarEffect("anger", "t1", { text: "grr" });
+  const result = await core.sendAvatarEffect("anger", "t1", { allowCompositing: true, text: "grr" });
   assert.equal(result.via, "avatar-text-fallback");
   assert.equal(calls.send.length, 2, "attachment attempt, then text effect");
   assert.equal(calls.send[1].effect, "fire", "anger degrades to the verified FIRE text effect");
@@ -341,7 +341,7 @@ test("sendAvatarEffect: session-dead native failure never falls back", async () 
     }
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  await assert.rejects(core.sendAvatarEffect("love", "t1"), (err) => err.zkErrorClass === "auth");
+  await assert.rejects(core.sendAvatarEffect("love", "t1", { allowCompositing: true }), (err) => err.zkErrorClass === "auth");
   assert.equal(calls.send.length, 0);
 });
 
@@ -434,7 +434,7 @@ test("FCA ZK adapter: sendAvatarEffect runs the shared core over lsTask", async 
   }, "nx");
   assert.equal(typeof api.sendAvatarEffect, "function");
   assert.deepEqual(api.listAvatarEffects().map((e) => e.name), ["love", "anger", "laugh", "cry"]);
-  const result = await api.sendAvatarEffect("cry", "t1", { text: "sad" });
+  const result = await api.sendAvatarEffect("cry", "t1", { allowCompositing: true, text: "sad" });
   assert.equal(result.via, "avatar-ls");
   assert.equal(result.verified, true);
   assert.equal(lsCalls.length, 1);

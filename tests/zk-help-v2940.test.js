@@ -115,15 +115,21 @@ test("removed commands are absent from the registry and help", async () => {
   const { commands, aliases } = loadRealCommands();
   assert.ok(commands.size >= 70, `expected most commands to load, got ${commands.size}`);
 
-  for (const gone of ["avt", "effect", "aniwallpaper", "sticker"])
+  // v2.9.99: _effect restored (native text effects
+  // live-proven 2026-12-21; "shudu native gula
+  // thakbe"). avt/aniwallpaper/sticker stay removed,
+  // and the DiceBear avatar command is gone too.
+  for (const gone of ["avt", "aniwallpaper", "sticker", "avatar"])
     assert.ok(!commands.has(gone), `${gone} must not load`);
-  for (const goneAlias of ["avatarfx", "fx", "texteffect", "aniwall", "animewallpaper", "waifu", "stk"])
+  assert.ok(commands.has("effect"), "effect must load (restored v2.9.99)");
+  for (const goneAlias of ["avatarfx", "texteffect", "aniwall", "animewallpaper", "waifu", "stk"])
     assert.ok(!aliases.has(goneAlias), `alias ${goneAlias} must not resolve`);
 
   const help = loadHelp(commands, aliases);
   const text = await runHelp(help, [], 0);
-  for (const gone of ["avt", "effect", "aniwallpaper", "sticker"])
+  for (const gone of ["avt", "aniwallpaper", "sticker"])
     assert.doesNotMatch(text, new RegExp(`(^|\\s)${gone}(\\s|$)`, "m"), `help must not list ${gone}`);
+  assert.match(text, /(^|\s)effect(\s|$)/m, "help must list effect");
 
   const missing = await runHelp(help, ["avt"], 0);
   assert.match(missing, /❌ Command "avt" not found\./);

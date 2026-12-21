@@ -1,5 +1,18 @@
 # ZK Bot Changelog
 
+## v2.9.99 — US native routes: IG catalog hardening + avatar facts (2026-12-21, built; deploy pending ZK Zihad's go)
+
+- US-route research: no public Polaris/web GraphQL music-search doc_id exists — IG music search is the mobile private REST surface (`i.instagram.com/api/v1/music/...`), which FCA ZK already speaks. Added `music/keyword_search` to the IG chain, 6h IG result cache, 10-minute park on HTTP 429.
+- IG tracks now carry all three ids (`audio_asset_id`, `audio_cluster_id`, `music_canonical_id`) plus `highlight_start_times_in_ms` as the 30s clip start; `ZK_IG_XMA_ID_FIELD=asset|cluster` selects the XMA candidate id (asset default) so the one-capture proof can flip it without code. IG tracks stay `verified=false` until a live XMA send renders and plays; native music log lines now name `source/idfield/asset/cluster/canonical/candidate`.
+- Avatar facts (US research): creation is an editor flow (FB app Menu > Avatars), not an LS task — the send wire is region-blind, catalog eligibility follows the account. `_nativetest` guidance now says to create the avatar on the bot account first; region is not the blocker (BD avatar creation is documented). SelfieSticker create-from-scratch remains capture-only.
+- Catalog scope follows the IG account's market (per-territory licensing; US egress IP does not confer a US catalog); playback is rights-checked per viewer territory.
+- "Shudu native gula thakbe" (only native features stay): public `_effect` restored (love/gift/celebration/fire on the proven native wire; failure = ❌ reaction only); `scripts/cmds/avatar.js` (DiceBear, non-native) removed; avatar power-ups 1000–1003 marked live-render-failed (2026-12-21 09:49 +06: acked, plain-text render) — capture→re-share is the only avatar route; compositing send path now off by default on every surface (`allowCompositing` internal opt-in only). Music: native sticker via the IG/US route; the 30s audio preview stays as fallback until native delivery is proven, then native-only.
+
+## v2.9.98 — VN native research + live-proof marks (2026-12-21, built; deploy pending ZK Zihad's go)
+
+- Native text effects gift + fire LIVE-PROVEN 2026-12-21 09:32 +06 (ZK Zihad's screenshot); catalog entries now carry the live-proof note.
+- Vietnam-region research: VN Messenger's avatar effects + music sticker creator map to the same wire set (text 1–4, avatar power-ups 1000–1003); no avatar id beyond 1003 and no public music-search doc_id exists. `_nativetest avatarpower random` added (client-side pick). SelfieSticker captures now record AvatarViewSize/AvatarCount/TargetId/MustacheText (LSInsertStickerAttachment fields 25/26/27/30). Music catalog categories from the VN creator UI recorded.
+
 ## v2.9.97 — US native IDs + ZK shell command (2026-12-21, built; deploy pending ZK Zihad's go)
 
 - FCA ZK: US-region native IDs wired in (avatar power-ups 1000–1003 unverified, candidate text effects proof-only via `_nativetest`); public paths stay strict until live native proof.

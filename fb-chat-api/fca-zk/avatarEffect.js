@@ -1145,7 +1145,13 @@ function createAvatarEffect(session, http, graphql, sender, deps = {}) {
 		// must never receive the composited lookalike —
 		// fail honestly until a SelfieSticker capture
 		// exists (nativeEffects.sendAvatarNative).
-		if (opts.nativeOnly === true) {
+		// v2.9.99 (ZK Zihad: "shudu native gula thakbe" —
+		// only native features stay): compositing is OFF
+		// by default on every surface. The composited
+		// WebP path below runs only for an explicit
+		// internal allowCompositing opt-in (research);
+		// public callers get the honest capture error.
+		if (opts.allowCompositing !== true) {
 			const err = new Error(
 				"Native avatar effect needs a captured SelfieSticker; compositing is not native rendering"
 			);

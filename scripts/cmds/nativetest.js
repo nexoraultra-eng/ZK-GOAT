@@ -96,10 +96,16 @@ async function runEffect(ctx, args) {
 
 async function runAvatarPower(ctx, args) {
   const { api, event, message } = ctx;
-  const effect = String(args[0] || "").toLowerCase();
+  let effect = String(args[0] || "").toLowerCase();
   const text = args.slice(1).join(" ").trim();
+  // v2.9.98: "random" = client-side pick among the four
+  // avatar power-ups (VN Messenger random_avatar parity;
+  // not a fifth wire id).
+  if (effect === "random" || effect === "random_avatar") {
+    effect = AVATAR_EFFECT_NAMES[Math.floor(Math.random() * AVATAR_EFFECT_NAMES.length)];
+  }
   if (!AVATAR_EFFECT_NAMES.includes(effect)) {
-    return message.reply(`Usage: _nativetest avatarpower <${AVATAR_EFFECT_NAMES.join("|")}> [text]`);
+    return message.reply(`Usage: _nativetest avatarpower <${AVATAR_EFFECT_NAMES.join("|")}|random> [text]`);
   }
   const native = nativeApi(api);
   if (!native || typeof native.sendAvatarPowerUp !== "function") {
@@ -135,8 +141,9 @@ async function runAvatar(ctx, args) {
     nlog("kind=avatar route=ls ack=none reason=needs-capture");
     react(ctx, "❌");
     return message.reply(
-      "No captured SelfieSticker yet. Send a native avatar effect in a bot group once " +
-        "(it is captured automatically), then run _nativetest avatar again."
+      "No captured SelfieSticker yet. Create the avatar on the bot account first " +
+        "(Facebook app > Menu > Avatars), then send one avatar sticker in a bot group " +
+        "(captured automatically), then run _nativetest avatar again."
     );
   }
   react(ctx, "⏳");
@@ -179,9 +186,12 @@ async function runMusic(ctx, args) {
     const result = await native.sendMusicNative(track, event.threadID, {
       replyToMessage: event.messageID
     });
-    nlog(`kind=music route=${result.route} ack=${result.messageID} shape=${result.shape} verify=${result.verified ? "ok" : "skip"}`);
+    nlog(`kind=music route=${result.route} ack=${result.messageID} shape=${result.shape} verify=${result.verified ? "ok" : "skip"} source=${result.source || "unknown"} idfield=${result.idField || "asset"} candidate=${result.candidate ? "yes" : "no"}`);
     react(ctx, "✅");
-    return message.reply(`${resultLine("music", result)} shape=${result.shape} (${result.title} - ${result.artist})`);
+    return message.reply(
+      `${resultLine("music", result)} shape=${result.shape} source=${result.source || "unknown"} ` +
+        `idfield=${result.idField || "asset"}${result.candidate ? " candidate=yes" : ""} (${result.title} - ${result.artist}) — check it plays`
+    );
   } catch (err) {
     nlog(`kind=music route=xma ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
     react(ctx, "❌");
@@ -206,9 +216,9 @@ async function runList(ctx) {
       "Native test (admin only)",
       `Text effects (verified): ${verified || "none"}`,
       `Candidates (unverified): ${candidates || "none"}`,
-      `Avatar power-ups (unverified): ${avatarPowers}`,
+      `Avatar power-ups (live-render FAILED 2026-12-21, needs avatar asset): ${avatarPowers}`,
       `Avatar: ${entries.length} captured SelfieSticker(s)`,
-      "Music: native ids via capture catalog / IG session",
+      `Music: IG catalog ${process.env.ZK_IG_SESSIONID ? "configured" : "not configured (set ZK_IG_SESSIONID in Render env)"} / capture catalog`,
       "Usage: _nativetest effect love <text> | avatarpower laugh <text> | avatar laugh | music <song>"
     ].join("\n")
   );
@@ -218,7 +228,7 @@ module.exports = {
   config: {
     name: "nativetest",
     aliases: ["nt"],
-    version: "1.1",
+    version: "1.3",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
@@ -228,7 +238,7 @@ module.exports = {
     category: "admin",
     guide: {
       en: "{pn} effect <love|gift_wrap|celebration|fire> <text>\n"
-        + "{pn} avatarpower <love|anger|laugh|cry> [text]\n"
+        + "{pn} avatarpower <love|anger|laugh|cry|random> [text]\n"
         + "{pn} avatar <love|anger|laugh|cry>\n"
         + "{pn} music <song>\n"
         + "{pn} list"

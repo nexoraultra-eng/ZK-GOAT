@@ -680,9 +680,16 @@ function createNativeEffects(deps = {}) {
       }
       const messageID = ackMessageID(ack, attempt.otid);
       const { verdict, attachments } = await verifyNative(threadID, messageID);
+      // v2.9.99: name the XMA id candidate in the proof
+      // line — the capture comparison reads asset vs
+      // cluster straight off this log.
+      const idField = typeof musicCore.igXmaIdField === "function" ? musicCore.igXmaIdField(opts) : "asset";
       nlog(
         `kind=music route=xma ack=${messageID} shape=${attempt.kind} ` +
-          `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}${xmaLogFields(attachments)}`
+          `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}${xmaLogFields(attachments)} ` +
+          `source=${t.source || "unknown"} idfield=${idField} asset=${t.audioAssetId ? "yes" : "no"} ` +
+          `cluster=${t.audioClusterId ? "yes" : "no"} canonical=${t.musicCanonicalId ? "yes" : "no"} ` +
+          `candidate=${t.verified ? "no" : "yes"}`
       );
       if (verdict === false) {
         lastErr = new Error(`Native music (${attempt.kind}) acked but not visible in thread`);
@@ -699,6 +706,9 @@ function createNativeEffects(deps = {}) {
         shape: attempt.kind,
         title: t.title,
         artist: t.artist,
+        source: t.source || "unknown",
+        idField: typeof musicCore.igXmaIdField === "function" ? musicCore.igXmaIdField(opts) : "asset",
+        candidate: !t.verified,
         verified: verdict === true,
         native: true
       };

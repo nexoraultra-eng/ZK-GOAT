@@ -245,8 +245,8 @@ test("music caption and image cards carry no footer branding", () => {
 	assert.ok(!music.includes('lines.push("ZK Bot • by ZK Zihad")'));
 	const zkFcaSrc = fs.readFileSync(path.join(FORK, "scripts/cmds/assets/zkFca.js"), "utf8");
 	assert.ok(!zkFcaSrc.includes('fillText("ZK Bot • by ZK Zihad"'));
-	const avatar = fs.readFileSync(path.join(FORK, "scripts/cmds/avatar.js"), "utf8");
-	assert.ok(!avatar.includes('fillText("ZK Bot • by ZK Zihad"'));
+	// v2.9.99: avatar.js (DiceBear, non-native) removed.
+	assert.equal(fs.existsSync(path.join(FORK, "scripts/cmds/avatar.js")), false);
 });
 
 test("gpt caps long answers, quran splits long ayahs, help uses category boxes", () => {

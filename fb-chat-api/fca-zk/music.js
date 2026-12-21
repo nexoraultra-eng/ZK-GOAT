@@ -129,6 +129,26 @@
  *      resends once via an in-core fetched stream.
  *   5. Caption-only send when no audio route lands.
  *
+ *   - v2.9.99 US-route research (2026-12-21, public
+ *     sources): no Polaris/web GraphQL music-search
+ *     doc_id is published — IG music search is the
+ *     mobile private REST surface below, full stop.
+ *     IG tracks carry THREE ids (audio_asset_id,
+ *     audio_cluster_id, music_canonical_id); Meta runs
+ *     one licensed library for IG+FB and IG Direct
+ *     music notes consume audio_asset_id directly, so
+ *     audio_asset_id stays XMA candidate #1 and
+ *     audio_cluster_id candidate #2 — switchable via
+ *     ZK_IG_XMA_ID_FIELD=asset|cluster so the one
+ *     capture proof can flip the field without code.
+ *     Catalog scope follows the IG ACCOUNT's market
+ *     (licensing is per-territory; a US egress IP does
+ *     not confer a US catalog), and playback is
+ *     rights-checked per viewer territory — IG tracks
+ *     therefore stay verified=false until a live XMA
+ *     send renders AND plays. IG pacing: results cache
+ *     6h, HTTP 429 parks the IG route 10 minutes.
+ *
  * v2.9.41 speed round: searchMusic races the native-id
  * sources against iTunes concurrently (2.6s budget,
  * 600ms native grace, 10-minute per-query cache) and
@@ -418,12 +438,26 @@ function normalizeTrack(raw, source) {
     imageUrlOf(merged.cover) ||
     imageUrlOf(merged.image) ||
     imageUrlOf(merged.thumbnail);
+  // v2.9.99: IG catalog tracks carry three ids and a
+  // chorus marker. music_canonical_id is a grouping id
+  // (17-18 digits) — kept for the capture comparison,
+  // never sent. highlight_start_times_in_ms[0] is the
+  // 30s clip start Meta's own pickers use.
+  const musicCanonicalId = firstString(merged, ["music_canonical_id", "musicCanonicalId"]) || null;
+  const highlightList = Array.isArray(merged.highlight_start_times_in_ms)
+    ? merged.highlight_start_times_in_ms
+    : [];
+  const highlightStartMs = highlightList.length && Number.isFinite(Number(highlightList[0]))
+    ? Number(highlightList[0])
+    : null;
   const startTimeRaw = Number(merged.startTime != null ? merged.startTime : merged.start_time);
   return {
     id: String(merged.id || merged.trackId || fbMusicId || ""),
     fbMusicId,
     audioAssetId,
     audioClusterId,
+    musicCanonicalId,
+    highlightStartMs,
     mediaContentFbid,
     attachmentFbid,
     songId: fbMusicId,
@@ -439,8 +473,19 @@ function normalizeTrack(raw, source) {
       "progressive_download_url"
     ]),
     url: String(merged.url || merged.trackViewUrl || merged.attribution_link || merged.link || ""),
-    startTime: Number.isFinite(startTimeRaw) && startTimeRaw > 0 ? startTimeRaw : 0,
+    startTime: Number.isFinite(startTimeRaw) && startTimeRaw > 0
+      ? startTimeRaw
+      : (highlightStartMs != null && highlightStartMs > 0 ? highlightStartMs : 0),
     vinylEligible: merged.is_eligible_for_vinyl_sticker === true,
+    // v2.9.99: licensed tracks carry per-territory
+    // validity; presence is recorded so a live proof
+    // can tell a rights-blocked playback from a bad id.
+    hasTerritoryValidity: Array.isArray(merged.territory_validity_periods)
+      ? merged.territory_validity_periods.length > 0
+      : merged.territory_validity_periods != null,
+    // IG-sourced ids are candidates until a live XMA
+    // send renders and plays (v2.9.99 US research).
+    verified: merged.verified === true,
     source: source || merged.source || "unknown"
   };
 }
@@ -485,7 +530,7 @@ function hasNativeMusicIds(track) {
  * (3) carries attachment_fbids. Shape mirrors the public
  * SendMessageTask fields (see header).
  */
-function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage, idKind } = {}) {
+function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage, idKind, xmaIdField } = {}) {
   const t = normalizeTrack(track, track && track.source) || {};
   // v2.9.32: a music sticker carries two ids — the
   // media-content id (the server-built XMA) and the
@@ -494,8 +539,9 @@ function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage, 
   // v2.9.33: a MEDIA re-share (send_type 3) of a captured
   // sticker carries its attachment fbid first — that is
   // the id the received XMA itself is addressed by.
+  // v2.9.99: the audio id honors ZK_IG_XMA_ID_FIELD.
   const sendId = idKind === "audio"
-    ? (t.audioAssetId || t.fbMusicId)
+    ? xmaAudioIdOf(t, { xmaIdField })
     : sendType === SEND_TYPE_MEDIA
       ? (t.attachmentFbid || t.mediaContentFbid || t.fbMusicId)
       : (t.mediaContentFbid || t.fbMusicId);
@@ -559,6 +605,24 @@ const XMA_FIELD_INDEX = Object.freeze({
   loggingGenericXmaContentType: 129, loggingGenericXmaContentIdV2: 130
 });
 
+// Music sticker catalog categories (v2.9.98, VN
+// research): ZK Zihad's VN Messenger screenshot
+// (2026-12-21) shows the music-sticker creator with
+// genre chips Opera / K-pop / Bolero / Vinahouse —
+// app-side catalog categories, not wire ids. No public
+// Messenger music-search doc_id exists for VN or any
+// region (persisted-query ids rotate, mobile-only);
+// native track ids still come from capture catalog /
+// IG session / ZK_MUSIC_SEARCH_DOC_ID. These names are
+// recorded so a future configured-doc search can pass
+// the same category vocabulary the VN client shows.
+const MUSIC_CATALOG_CATEGORIES = Object.freeze([
+  { name: "opera", label: "Opera", source: "VN Messenger music-sticker creator screenshot 2026-12-21" },
+  { name: "kpop", label: "K-pop", source: "VN Messenger music-sticker creator screenshot 2026-12-21" },
+  { name: "bolero", label: "Bolero", source: "VN Messenger music-sticker creator screenshot 2026-12-21" },
+  { name: "vinahouse", label: "Vinahouse", source: "VN Messenger music-sticker creator screenshot 2026-12-21" }
+]);
+
 function xmaPick(raw, keys) {
   for (const key of keys) {
     const value = raw && raw[key];
@@ -618,6 +682,21 @@ function readXmaFields(attachment) {
 }
 
 /** Native LS attempts, in order, as lsTask option bags. */
+// v2.9.99: which IG id the XMA "audio" shapes carry.
+// audio_asset_id is candidate #1 (IG Direct music
+// notes consume it directly); audio_cluster_id is
+// candidate #2. ZK_IG_XMA_ID_FIELD=cluster flips the
+// choice after the one-capture proof, no code change.
+function igXmaIdField(opts = {}) {
+  const raw = String(opts.xmaIdField || process.env.ZK_IG_XMA_ID_FIELD || "asset").trim().toLowerCase();
+  return raw === "cluster" ? "cluster" : "asset";
+}
+
+function xmaAudioIdOf(t, opts = {}) {
+  if (igXmaIdField(opts) === "cluster") return t.audioClusterId || t.audioAssetId || t.fbMusicId;
+  return t.audioAssetId || t.fbMusicId;
+}
+
 function buildNativeMusicTasks(track, threadID, opts = {}) {
   const t = normalizeTrack(track, track && track.source) || {};
   // v2.9.32: try the media-content id before the
@@ -645,7 +724,7 @@ function buildNativeMusicTasks(track, threadID, opts = {}) {
   const attempts = [];
   for (const { kind, sendType, idKind } of shapes) {
     const sendId = idKind === "audio"
-      ? (t.audioAssetId || t.fbMusicId)
+      ? xmaAudioIdOf(t, opts)
       : sendType === SEND_TYPE_MEDIA
         ? (t.attachmentFbid || t.mediaContentFbid || t.fbMusicId)
         : (t.mediaContentFbid || t.fbMusicId);
@@ -658,6 +737,7 @@ function buildNativeMusicTasks(track, threadID, opts = {}) {
       sendType,
       otid,
       idKind,
+      xmaIdField: opts.xmaIdField,
       replyToMessage: opts.replyToMessage
     });
     attempts.push({
@@ -1027,14 +1107,52 @@ function igEndpointPlans(query) {
         search_session_id: searchSessionId,
         browse_session_id: browseSessionId
       }
+    },
+    {
+      // v2.9.99: WIMN's measured chain ends with the
+      // keyword/typeahead step; kept last so the three
+      // proven-shape plans run first.
+      name: "music/keyword_search",
+      method: "GET",
+      url: `${IG_API_BASE}/music/keyword_search/?${new URLSearchParams({
+        query: q,
+        search_session_id: searchSessionId,
+        browse_session_id: browseSessionId
+      }).toString()}`,
+      body: null
     }
   ];
+}
+
+// v2.9.99 IG catalog pacing (US-route research): IG
+// throttles the private music surface with bare 429s
+// and no reset time, so results cache 6h and a 429
+// parks the route 10 minutes (stale cache still
+// serves). State is module-level: one IG session per
+// process by design.
+const IG_CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const IG_PARK_MS = 10 * 60 * 1000;
+const igCatalogState = { cache: new Map(), parkedUntil: 0 };
+
+function igCacheKey(query, limit) {
+  return `${String(query || "").trim().toLowerCase()}|${limit}`;
 }
 
 async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, log } = {}) {
   const cfg = igMusicConfig(deps);
   if (!cfg) return null; // not configured — caller skips silently
   const mlog = typeof log === "function" ? log : (() => {});
+  const now = typeof deps.igNow === "function" ? deps.igNow() : Date.now();
+  const cacheKey = igCacheKey(query, limit);
+  const cached = igCatalogState.cache.get(cacheKey);
+  if (cached && now - cached.at < IG_CATALOG_CACHE_TTL_MS) {
+    mlog(`ig-search cache=hit tracks=${cached.tracks.length}`);
+    return cached.tracks;
+  }
+  if (now < igCatalogState.parkedUntil) {
+    mlog(`ig-search parked reason=rate-limit retryInMs=${igCatalogState.parkedUntil - now}`);
+    return cached ? cached.tracks : [];
+  }
   const fetchFn = getMusicFetch(fetchImpl);
   if (!fetchFn) {
     mlog("ig-search skipped reason=no-fetch");
@@ -1069,7 +1187,13 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
         const status = res ? res.status : "no-response";
         const igMessage = parsed ? String(parsed.message || parsed.error || "") : "";
         mlog(`ig-search endpoint=${plan.name} FAIL http=${status}${igMessage ? ` ig=${igMessage.slice(0, 60)}` : ""}`);
-        if (res && res.status === 429) break; // IG rate limit: stop the chain, fall through
+        if (res && res.status === 429) {
+          // v2.9.99: park the IG route — bare 429s carry
+          // no reset time, retrying only extends the ban.
+          igCatalogState.parkedUntil = now + IG_PARK_MS;
+          mlog(`ig-search parked ms=${IG_PARK_MS}`);
+          break;
+        }
         if (igMessage === "login_required" || (parsed && parsed.error_type === "login_required")) break; // stale session: every endpoint would say the same
         continue;
       }
@@ -1079,7 +1203,10 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
       }
       const tracks = extractIgTracks(parsed, limit);
       mlog(`ig-search endpoint=${plan.name} tracks=${tracks.length}`);
-      if (tracks.length) return tracks;
+      if (tracks.length) {
+        igCatalogState.cache.set(cacheKey, { at: now, tracks });
+        return tracks;
+      }
     } catch (err) {
       const timedOut = controller && controller.signal.aborted;
       mlog(`ig-search endpoint=${plan.name} FAIL reason=${timedOut ? "timeout" : errorText(err).slice(0, 80)}`);
@@ -1692,6 +1819,7 @@ module.exports = {
   buildNativeMusicTasks,
   ATTACHMENT_TYPE,
   XMA_FIELD_INDEX,
+  MUSIC_CATALOG_CATEGORIES,
   readXmaFields,
   buildFbSearchStrategies,
   audioAssetIdOf,
@@ -1705,6 +1833,11 @@ module.exports = {
   buildIgAuthHeaders,
   extractIgTracks,
   igEndpointPlans,
+  igXmaIdField,
+  xmaAudioIdOf,
+  igCatalogState,
+  IG_CATALOG_CACHE_TTL_MS,
+  IG_PARK_MS,
   searchMusicInstagram,
   warmMusicConnections,
   isRateLimited,

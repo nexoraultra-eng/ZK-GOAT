@@ -1,6 +1,6 @@
 "use strict";
 
-// v2.9.97 US-region native IDs: avatar power-ups
+// v2.9.98 US-region native IDs: avatar power-ups
 // 1000-1003 (unverified), candidate power_up_style
 // wire field, XMA field evidence. Payload-shape tests
 // only — live native rendering is proven by
@@ -225,7 +225,7 @@ test("sendMusicNative logs XMA layout/template evidence from history", async () 
 
 test("nativetest routes avatarpower and marks candidate effects", async () => {
   const cmd = require("../scripts/cmds/nativetest.js");
-  assert.equal(cmd.config.version, "1.1");
+  assert.equal(cmd.config.version, "1.3"); // v2.9.99: US-route music/avatar guidance
   const replies = [];
   const calls = [];
   const ctx = {
@@ -270,5 +270,5 @@ test("nativetest routes avatarpower and marks candidate effects", async () => {
   replies.length = 0;
   ctx.args = ["list"];
   await cmd.onStart(ctx);
-  assert.ok(replies.some((r) => r.includes("Avatar power-ups (unverified): laugh (1002)")));
+  assert.ok(replies.some((r) => r.includes("Avatar power-ups (live-render FAILED 2026-12-21, needs avatar asset): laugh (1002)"))); // v2.9.99 live verdict
 });

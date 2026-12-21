@@ -36,6 +36,30 @@ const LOG_JSON_CAP = 4000;
 // verbose capture log prints structures).
 const SENSITIVE_KEY = /(cookie|token|session|password|passwd|secret|auth|xs|datr|sb|fr|c_user|dtsg|fb_dtsg|appstate|credential)/i;
 
+// LSInsertStickerAttachment field indexes (v2.9.98,
+// mautrix-meta table package, pkg.go.dev read
+// 2026-12-21): a received SelfieSticker carries its
+// avatar presentation in these fields. Captures record
+// them so a future create-shape round has the exact
+// presentation values a real VN/US client produced.
+const STICKER_ATTACHMENT_FIELD_INDEX = Object.freeze({
+  PlayableUrl: 0,
+  PreviewUrl: 4,
+  PreviewWidth: 9,
+  PreviewHeight: 10,
+  AttachmentIndex: 12,
+  ThreadKey: 14,
+  TimestampMs: 17,
+  MessageId: 18,
+  AttachmentFbid: 19,
+  ImageUrl: 20,
+  AvatarViewSize: 25,
+  AvatarCount: 26,
+  TargetId: 27,
+  MustacheText: 30,
+  AuthorityLevel: 31
+});
+
 function catalogPath() {
   if (process.env.ZK_AVATAR_CATALOG_PATH) return process.env.ZK_AVATAR_CATALOG_PATH;
   return path.join(process.cwd(), "database", "zk-avatar-catalog.json");
@@ -97,10 +121,20 @@ function entryFromNode(node, attachment) {
     "effect_id", "effectId", "selfie_effect", "selfieEffect",
     "avatar_effect", "avatarEffect", "power_up_style", "text_effect_id"
   ]) || null;
+  // SelfieSticker presentation fields (v2.9.98;
+  // LSInsertStickerAttachment indexes 25/26/27/30).
+  const avatarViewSize = firstString(merged, ["avatarViewSize", "avatar_view_size", "AvatarViewSize"]) || null;
+  const avatarCount = firstString(merged, ["avatarCount", "avatar_count", "AvatarCount"]) || null;
+  const targetId = firstString(merged, ["targetId", "target_id", "TargetId"]) || null;
+  const mustacheText = firstString(merged, ["mustacheText", "mustache_text", "MustacheText"]) || null;
   return {
     stickerId,
     attachmentFbid: attachmentFbid && attachmentFbid !== stickerId ? attachmentFbid : attachmentFbid,
     effectHint,
+    avatarViewSize,
+    avatarCount,
+    targetId,
+    mustacheText,
     shapeKeys: shapeKeysOf(attachment && typeof attachment === "object" ? attachment : node)
   };
 }
@@ -196,6 +230,10 @@ function recordEntry(entry, meta = {}) {
     stickerId: entry.stickerId || (existing && existing.stickerId) || null,
     attachmentFbid: entry.attachmentFbid || (existing && existing.attachmentFbid) || null,
     effectHint: entry.effectHint || (existing && existing.effectHint) || null,
+    avatarViewSize: entry.avatarViewSize || (existing && existing.avatarViewSize) || null,
+    avatarCount: entry.avatarCount || (existing && existing.avatarCount) || null,
+    targetId: entry.targetId || (existing && existing.targetId) || null,
+    mustacheText: entry.mustacheText || (existing && existing.mustacheText) || null,
     shapeKeys: entry.shapeKeys && entry.shapeKeys.length
       ? entry.shapeKeys
       : (existing && existing.shapeKeys) || [],
@@ -278,7 +316,9 @@ function captureFromEvent(event, opts = {}) {
     log(
       `[ZK AvatarCap] cataloged stickerId=${record.stickerId ? "yes" : "no"} ` +
         `attachmentFbid=${record.attachmentFbid ? "yes" : "no"} ` +
-        `effectHint=${record.effectHint || "none"} seen=${record.seenCount}`
+        `effectHint=${record.effectHint || "none"} ` +
+        `view=${record.avatarViewSize || "none"} count=${record.avatarCount || "none"} ` +
+        `seen=${record.seenCount}`
     );
     return { captured: true, entry: record, selfieish: true };
   } catch (_) {
@@ -287,6 +327,7 @@ function captureFromEvent(event, opts = {}) {
 }
 
 module.exports = {
+  STICKER_ATTACHMENT_FIELD_INDEX,
   captureFromEvent,
   extractSelfieSticker,
   isSelfieNode,

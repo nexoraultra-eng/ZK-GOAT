@@ -117,7 +117,7 @@ test("FCA ZK routing without raw sendAvatarEffect: shared avatar core runs, musi
     }
   };
   zkEngine.adaptApi(api, { fetchImpl: fakeFetch(photo) }, "zk");
-  const result = await api.sendAvatarEffect("anger", "t1", { text: "hahah" });
+  const result = await api.sendAvatarEffect("anger", "t1", { allowCompositing: true, text: "hahah" });
   assert.equal(result.via, "avatar-ls");
   assert.equal(result.verified, true);
   assert.equal(rawAvatarCalls.length, 0, "no raw sendAvatarEffect exists to run");
@@ -140,7 +140,7 @@ test("zk routing: FCA ZK's own raw sendAvatarEffect is trusted", async () => {
     }
   };
   zkEngine.adaptApi(api, {}, "zk");
-  const result = await api.sendAvatarEffect("love", "t1", { text: "hi" });
+  const result = await api.sendAvatarEffect("love", "t1", { allowCompositing: true, text: "hi" });
   assert.equal(result.messageID, "mid.zk");
   assert.equal(rawCalls.length, 1);
   assert.equal(rawCalls[0].effect, "love");
@@ -200,7 +200,7 @@ test("native ack rejection -> history scan finds landed send, no attachment fall
     }
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  const result = await core.sendAvatarEffect("anger", "t1", { text: "hahah" });
+  const result = await core.sendAvatarEffect("anger", "t1", { allowCompositing: true, text: "hahah" });
   assert.equal(result.via, "avatar-ls");
   assert.equal(result.verified, true);
   assert.equal(result.messageID, "mid.scan");
@@ -216,7 +216,7 @@ test("native verify=false -> scan hit ends the chain", async () => {
     scanSent: async () => ({ messageID: "mid.scan2" })
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  const result = await core.sendAvatarEffect("love", "t1", { text: "hi" });
+  const result = await core.sendAvatarEffect("love", "t1", { allowCompositing: true, text: "hi" });
   assert.equal(result.via, "avatar-ls");
   assert.equal(result.messageID, "mid.scan2");
   assert.equal(calls.send.length, 0);
@@ -228,7 +228,7 @@ test("native verify=false + scan miss -> attachment fallback (same WebP)", async
     verifySent: async (threadID, messageID) => messageID === "sent-1"
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  const result = await core.sendAvatarEffect("cry", "t1", { text: "sad" });
+  const result = await core.sendAvatarEffect("cry", "t1", { allowCompositing: true, text: "sad" });
   assert.equal(result.via, "avatar-attachment");
   assert.equal(calls.send.length, 1);
   assert.ok(Buffer.isBuffer(calls.send[0].attachment), "fallback sends the composite WebP buffer");
@@ -245,7 +245,7 @@ test("session-dead native failure never scans or falls back", async () => {
     }
   });
   const core = avatarEngine.createAvatarEffect({}, null, null, sender, deps);
-  await assert.rejects(core.sendAvatarEffect("love", "t1"), (err) => err.zkErrorClass === "auth");
+  await assert.rejects(core.sendAvatarEffect("love", "t1", { allowCompositing: true }), (err) => err.zkErrorClass === "auth");
   assert.equal(calls.scan.length, 0);
   assert.equal(calls.send.length, 0);
 });
@@ -302,7 +302,7 @@ test("legacy: attachLegacyAvatar wires the shared core (stream upload, verified 
   zkEngine.attachLegacyAvatar(api, { fetchImpl: fakeFetch(photo) });
   assert.equal(typeof api.sendAvatarEffect, "function");
   assert.deepEqual(api.listAvatarEffects().map((e) => e.name), ["love", "anger", "laugh", "cry"]);
-  const result = await api.sendAvatarEffect("laugh", "t1", { text: "haha" });
+  const result = await api.sendAvatarEffect("laugh", "t1", { allowCompositing: true, text: "haha" });
   assert.equal(result.via, "avatar-attachment");
   assert.equal(result.verified, true);
   assert.equal(uploads.length, 1);

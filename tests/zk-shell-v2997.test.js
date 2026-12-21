@@ -1,6 +1,6 @@
 "use strict";
 
-// v2.9.97 ZK shell command (original, author ZK
+// v2.9.98 ZK shell command (original, author ZK
 // Zihad): role-2 gate, protected-file refusal,
 // secret redaction, 30s timeout kill, 3500-char
 // cap, Running... -> edit-in-place delivery.
