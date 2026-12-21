@@ -54,17 +54,26 @@
 
 const avatarPackCore = require("./avatarPack");
 
+// Doc candidates: Jan-2026 registry (rev 1031867840)
+// first, Oct-2024 fbtm values after. Doc_ids rotate
+// per web rev; env overrides win.
 const SAVE_STYLE2_FRIENDLY_NAME = "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation";
-const SAVE_STYLE2_DOC_IDS = Object.freeze(["7552814304811983"]);
+const SAVE_STYLE2_DOC_IDS = Object.freeze(["9099431110162141", "7552814304811983"]);
 const SAVE_FRIENDLY_NAME = "AvatarEditorSaveAvatarDynamicConfigMutation";
-const SAVE_DOC_IDS = Object.freeze(["7981616108537699", "6154773307912986"]);
+const SAVE_DOC_IDS = Object.freeze(["24018944091044518", "7981616108537699", "6154773307912986"]);
 const EDITOR_ROOT_FRIENDLY_NAME = "CometAvatarEditorRootQuery";
-const EDITOR_ROOT_DOC_IDS = Object.freeze(["7343099025793550", "8740411045978103"]);
+const EDITOR_ROOT_DOC_IDS = Object.freeze(["24758791783821166", "7343099025793550", "8740411045978103"]);
 const CHOICES_QUERIES = Object.freeze([
-  { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["7827735430646616"] },
+  { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["9698871773539492", "7827735430646616"] },
   { friendlyName: "UseAvatarCategoryChoicesQueriesRootQuery", docIds: ["7627932380621143"] },
   { friendlyName: "UseAvatarFetchNoneAndDefaultColorStyleChoiceQuery", docIds: ["7695287913899373"] },
-  { friendlyName: "CDSAvatarEditorStyle2Queries_fullPreviewQuery", docIds: ["7966872443402516"] }
+  // Blended presets = Style2 starter avatars (preset
+  // configs); autogen = server-recommended config
+  // (photo-dependent — may return nothing for a bot
+  // account, harmless to try).
+  { friendlyName: "CDSAvatarEditorStyle2Queries_blendedPresetsQuery", docIds: ["24700483002938422", "7711450508978237"] },
+  { friendlyName: "CDSAvatarEditorAutogenQuery", docIds: ["9466849333427699", "6357904027576995"] },
+  { friendlyName: "CDSAvatarEditorStyle2Queries_fullPreviewQuery", docIds: ["10071081059578418", "7966872443402516"] }
 ]);
 const CREATE_TIMEOUT_MS = 15000;
 
@@ -327,41 +336,64 @@ function createAvatarCreator(deps = {}) {
     return { entries: [...byKey.values()], sources };
   }
 
-  /** One save attempt per candidate shape/doc; returns the winning attempt or throws. */
-  async function saveAvatar(entries, opts = {}) {
+  /**
+   * Ordered save-attempt plan, capped at 8 attempts:
+   * the bot account is young and checkpoint-prone, so
+   * creation must never become a mutation storm. The
+   * documented www pattern (sibling avatar mutation
+   * AST) is a single `input` variable carrying
+   * client_mutation_id + payload fields, so shape A
+   * (input.config_entries — config_entries is the
+   * documented read field name) leads.
+   */
+  function buildSaveAttemptPlan(entries, opts = {}) {
     const shapes = buildSaveVariableShapes(entries, viewerId());
-    const mutations = [
-      { friendlyName: SAVE_STYLE2_FRIENDLY_NAME, docIds: docCandidates("ZK_AVATAR_SAVE_DOC_ID", SAVE_STYLE2_DOC_IDS, opts.saveDocId), style: "style2" },
-      { friendlyName: SAVE_FRIENDLY_NAME, docIds: docCandidates("ZK_AVATAR_SAVE_DOC_ID", SAVE_DOC_IDS, opts.saveDocId), style: "style1" }
-    ];
+    const byName = new Map(shapes.map((s) => [s.name, s]));
+    const style2Docs = docCandidates("ZK_AVATAR_SAVE_DOC_ID", SAVE_STYLE2_DOC_IDS, opts.saveDocId);
+    const style1Docs = docCandidates("ZK_AVATAR_SAVE_DOC_ID", SAVE_DOC_IDS, opts.saveDocId);
+    const plan = [];
+    const add = (style, friendlyName, docId, shapeName) => {
+      if (!docId || !byName.has(shapeName)) return;
+      plan.push({ style, friendlyName, docId, shape: byName.get(shapeName) });
+    };
+    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "input.config_entries");
+    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "input.dynamic_config_entries");
+    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], "input.config_entries");
+    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "config_entries-top");
+    add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.config_entries");
+    add("style1", SAVE_FRIENDLY_NAME, style1Docs[1], "input.config_entries");
+    add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.dynamic_config_entries");
+    add("style1", SAVE_FRIENDLY_NAME, style1Docs[2], "input.config_entries");
+    return plan.slice(0, 8);
+  }
+
+  /** Execute the capped save plan; returns the winning attempt or throws. */
+  async function saveAvatar(entries, opts = {}) {
+    const plan = buildSaveAttemptPlan(entries, opts);
     const attempts = [];
-    for (const mutation of mutations) {
-      for (const shape of shapes) {
-        for (const docId of mutation.docIds) {
-          try {
-            const parsed = await withTimeout(
-              postGraphql({
-                docId,
-                friendlyName: mutation.friendlyName,
-                variables: shape.variables,
-                form: viewerId() ? { av: viewerId() } : {}
-              }),
-              timeoutMs,
-              "Avatar save"
-            );
-            const hasAvatar = saveResponseHasAvatar(parsed);
-            const gqlErrors = parsed && Array.isArray(parsed.errors) && parsed.errors.length
-              ? String((parsed.errors[0] && parsed.errors[0].message) || "graphql error").slice(0, 120)
-              : null;
-            attempts.push({ style: mutation.style, docId, shape: shape.name, ok: !gqlErrors, hasAvatar, error: gqlErrors });
-            plog(`save style=${mutation.style} doc=${docId} shape=${shape.name} ok=${gqlErrors ? "no" : "yes"} avatar=${hasAvatar ? "yes" : "no"}${gqlErrors ? ` reason=${gqlErrors}` : ""}`);
-            if (!gqlErrors) return { style: mutation.style, docId, shape: shape.name, hasAvatar, attempts };
-          } catch (err) {
-            if (isSessionDead(err)) throw err;
-            attempts.push({ style: mutation.style, docId, shape: shape.name, ok: false, hasAvatar: false, error: String((err && (err.code || err.message)) || err).slice(0, 120) });
-            plog(`save style=${mutation.style} doc=${docId} shape=${shape.name} ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
-          }
-        }
+    for (const step of plan) {
+      try {
+        const parsed = await withTimeout(
+          postGraphql({
+            docId: step.docId,
+            friendlyName: step.friendlyName,
+            variables: step.shape.variables,
+            form: viewerId() ? { av: viewerId() } : {}
+          }),
+          timeoutMs,
+          "Avatar save"
+        );
+        const hasAvatar = saveResponseHasAvatar(parsed);
+        const gqlErrors = parsed && Array.isArray(parsed.errors) && parsed.errors.length
+          ? String((parsed.errors[0] && parsed.errors[0].message) || "graphql error").slice(0, 120)
+          : null;
+        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: !gqlErrors, hasAvatar, error: gqlErrors });
+        plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=${gqlErrors ? "no" : "yes"} avatar=${hasAvatar ? "yes" : "no"}${gqlErrors ? ` reason=${gqlErrors}` : ""}`);
+        if (!gqlErrors) return { style: step.style, docId: step.docId, shape: step.shape.name, hasAvatar, attempts };
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: false, hasAvatar: false, error: String((err && (err.code || err.message)) || err).slice(0, 120) });
+        plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
       }
     }
     const err = createError(
@@ -419,7 +451,7 @@ function createAvatarCreator(deps = {}) {
     return { created: true, alreadyExisted: false, verified, stickers, entries, save };
   }
 
-  return { probeExistingAvatar, fetchEditorDefaults, saveAvatar, createAvatarDefault };
+  return { probeExistingAvatar, fetchEditorDefaults, saveAvatar, createAvatarDefault, buildSaveAttemptPlan };
 }
 
 module.exports = {

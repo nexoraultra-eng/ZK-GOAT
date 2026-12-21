@@ -624,6 +624,17 @@ test("_nativetest avatarcreate reports failure with the server reason", async ()
   assert.match(replies[0], /Invalid config entry/);
 });
 
+test("save attempt plan is capped and Style2/doc-fresh first", () => {
+  const creator = avatarCreate.createAvatarCreator({ postGraphql: async () => ({}), log: () => {} });
+  const plan = creator.buildSaveAttemptPlan([{ entry_key: "a/parameter", serialized_entry_value: "FLOAT_RANGE:float:0.5" }], {});
+  assert.ok(plan.length <= 8);
+  assert.equal(plan[0].style, "style2");
+  assert.equal(plan[0].docId, "9099431110162141");
+  assert.equal(plan[0].shape.name, "input.config_entries");
+  assert.equal(plan[0].shape.variables.input.config_entries[0].entry_key, "a/parameter");
+  assert.ok(plan.some((s) => s.style === "style1" && s.docId === "24018944091044518"));
+});
+
 test("_nativetest avatarpack reports the missing-avatar guidance", async () => {
   const nativetest = require("../scripts/cmds/nativetest.js");
   const native = {
