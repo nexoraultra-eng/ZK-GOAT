@@ -55,6 +55,7 @@ const { createSender } = require("./send");
 const { createActions } = require("./actions");
 const { createMusic } = require("./music");
 const { createAvatarEffect } = require("./avatarEffect");
+const { createNativeEffects } = require("./nativeEffects");
 const { createTokenRefresher, resolveTokenRefreshMs } = require("./tokenRefresh");
 
 function dual(promise, callback) {
@@ -124,7 +125,7 @@ function buildApi(session, deps = {}) {
 	// attachment landed; a bare file with no URL does not.
 	function isRenderableAvatarAttachment(a) {
 		if (!a || typeof a !== "object") return false;
-		if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+		if (["animated_image", "photo", "image", "sticker", "selfie_sticker"].includes(String(a.type || ""))) return true;
 		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
 		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
 		return false;
@@ -179,6 +180,19 @@ function buildApi(session, deps = {}) {
 		getCurrentUserID: () => session.getCurrentUserID(),
 		getUserInfo: info.getUserInfo,
 		sendAvatarNative: (args) => sender.sendAvatarAttachment(args)
+	});
+	// v2.9.96: true-native effects (LS power-up text
+	// effects, captured SelfieSticker re-share, native
+	// XMA music). Strict LS-only sends with ack +
+	// fetch-back verify and [FCA ZK Native] log lines;
+	// no plain/composited degradation. Used by the
+	// admin-only _nativetest command until live native
+	// rendering is proven.
+	const zkNative = createNativeEffects({
+		lsTask,
+		fetchHistoryMessage: fetchHistory,
+		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyMusicSent,
+		log: (line) => { try { require("npmlog").info("nativeEffects", line); } catch (_) { /* logging must never break a send */ } }
 	});
 
 	// ZK v2.8.3: session-token refresh. v2.9.90: failure-driven
@@ -423,6 +437,7 @@ function buildApi(session, deps = {}) {
 		sendMusicSticker: music.sendMusicSticker,
 		sendAvatarEffect: avatar.sendAvatarEffect,
 		listAvatarEffects: avatar.listAvatarEffects,
+		zkNative,
 		// ZK v2.9.37: native Lightspeed surface (adapter parity
 		// with the nx api.lsTask) + fetch-back verifiers.
 		lsTask,

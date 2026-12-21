@@ -374,10 +374,16 @@ function nodeTransport(url, opts = {}) {
 /** Serialise a FormData body for the Node transport. */
 async function serializeMultipart(formData) {
 	const boundary = `----ZKFormBoundary${require("crypto").randomBytes(12).toString("hex")}`;
+	// v2.9.95: disposition name/filename must never carry
+	// a quote or CRLF into the header line (the legacy
+	// form-data library escapes these; raw interpolation
+	// would corrupt the part header).
+	const dispositionValue = (v) => String(v == null ? "" : v).replace(/["\r\n]/g, "_");
 	const chunks = [];
-	for (const [name, value] of formData.entries()) {
+	for (const [rawName, value] of formData.entries()) {
+		const name = dispositionValue(rawName);
 		if (value != null && typeof value === "object" && typeof value.arrayBuffer === "function") {
-			const filename = value.name || "file";
+			const filename = dispositionValue(value.name || "file");
 			const type = value.type || "application/octet-stream";
 			chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`, "utf8"));
 			chunks.push(Buffer.from(await value.arrayBuffer()));

@@ -237,32 +237,108 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return JSON.parse(body);
   }
 
-  function fbErrorFrom(parsed) {
+  // v2.9.95: deep Facebook-error search. Live 2026-12-20
+  // 22:38 +06 (v2.9.94 legacy wire) the upload response
+  // carried keys __ar,rid,payload,lid — a payload existed
+  // but the shallow parser (root + payload.error only)
+  // found neither an id nor an error, so the failure was
+  // undiagnosable. Search the whole response tree for
+  // strong error signals: numeric error/errorCode/code,
+  // errors[] entries, error objects, errorDescription/
+  // errorSummary/error_description. A bare message/title
+  // is only a weak candidate (diagnostics, never thrown
+  // on its own — successful responses carry message
+  // fields too).
+  function deepFindFbError(parsed) {
     if (!parsed || typeof parsed !== "object") return null;
-    const candidates = [parsed, parsed.payload].filter(
-      (c) => c && typeof c === "object"
-    );
-    for (const c of candidates) {
-      const code = c.error != null ? Number(c.error) : null;
-      if (code != null && Number.isFinite(code) && code !== 0) {
-        const err = new Error(
-          c.errorDescription || c.errorSummary || c.error_description || `Facebook error ${code}`
+    const queue = [{ node: parsed, depth: 0 }];
+    const seen = new Set();
+    let nodes = 0;
+    let weak = null;
+    while (queue.length) {
+      const { node, depth } = queue.shift();
+      if (!node || typeof node !== "object" || seen.has(node) || depth > 6) continue;
+      seen.add(node);
+      if (++nodes > 800) break;
+      if (Array.isArray(node)) {
+        for (const item of node) queue.push({ node: item, depth: depth + 1 });
+        continue;
+      }
+      if (Array.isArray(node.errors) && node.errors.length) {
+        const first = node.errors[0] || {};
+        const code =
+          first.code != null && /^\d+$/.test(String(first.code)) ? Number(first.code) : null;
+        const msg = sanitizeFbErrorText(first.message || first.summary || first.title || "");
+        if (code != null || msg) return { code, message: msg || `Facebook error ${code}` };
+      }
+      if (node.error && typeof node.error === "object") {
+        const e = node.error;
+        const code = e.code != null && /^\d+$/.test(String(e.code)) ? Number(e.code) : null;
+        const msg = sanitizeFbErrorText(
+          e.message || e.errorDescription || e.errorSummary || e.title || ""
         );
-        err.code = code;
-        err.error = code;
-        return classifiedError(err);
+        if (code != null || msg) return { code, message: msg || `Facebook error ${code}` };
       }
-      if (Array.isArray(c.errors) && c.errors.length) {
-        const first = c.errors[0] || {};
-        const err = new Error(first.message || first.summary || "Facebook returned an error");
-        if (first.code != null) err.code = first.code;
-        return classifiedError(err);
+      const rawCode = node.error != null ? node.error : node.errorCode;
+      const code =
+        rawCode != null && /^\d+$/.test(String(rawCode)) && Number(rawCode) !== 0
+          ? Number(rawCode)
+          : null;
+      const msg = sanitizeFbErrorText(
+        node.errorDescription || node.errorSummary || node.error_description || ""
+      );
+      if (code != null) {
+        return {
+          code,
+          message: msg || sanitizeFbErrorText(node.message || node.title || "") || `Facebook error ${code}`
+        };
       }
-      if (typeof c.errorSummary === "string" && c.errorSummary) {
-        return classifiedError(new Error(c.errorSummary));
+      if (msg) return { code: null, message: msg };
+      if (typeof node.error === "string" && node.error.trim()) {
+        return { code: null, message: sanitizeFbErrorText(node.error) };
       }
+      if (!weak) {
+        const m = sanitizeFbErrorText(node.message || node.title || "");
+        if (m) weak = { code: null, message: m, weak: true };
+      }
+      for (const key of Object.keys(node)) queue.push({ node: node[key], depth: depth + 1 });
     }
-    return null;
+    return weak;
+  }
+
+  // v2.9.95: sanitized upload-response diagnostics for
+  // the route=upload log line: the payload's key names
+  // and the deepest error found (code + 120-char
+  // message). Key names and FB error text only — never
+  // ids, cookies or tokens.
+  function payloadDiag(parsed) {
+    if (!parsed || typeof parsed !== "object") {
+      return { payloadKeys: "none", payloadError: "none" };
+    }
+    const payload =
+      parsed.payload && typeof parsed.payload === "object" ? parsed.payload : parsed;
+    const payloadKeys = Object.keys(payload).slice(0, 10).join(",") || "none";
+    const found = deepFindFbError(parsed);
+    const payloadError = found
+      ? `${found.code != null ? found.code : "unknown"}:${found.message}`
+      : "none";
+    return { payloadKeys, payloadError };
+  }
+
+  function fbErrorFrom(parsed) {
+    const found = deepFindFbError(parsed);
+    if (!found || found.weak) return null;
+    const err = new Error(found.message);
+    if (found.code != null) {
+      err.code = found.code;
+      err.error = found.code;
+    }
+    // v2.9.95: keep the payload diagnostics on the thrown
+    // error so the upload layer can log payloadKeys/
+    // payloadError even though normalizeHttpResponse
+    // throws before the upload parser sees the body.
+    err.zkFbDiag = payloadDiag(parsed);
+    return classifiedError(err);
   }
 
   function normalizeHttpResponse(res) {
@@ -336,7 +412,25 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     }
   }
 
-  async function postMultipart(url, fields, file) {
+  // v2.9.95: legacy postFormDataWithDefault merges the
+  // defaults into BOTH the multipart form and the query
+  // string (mergeWithDefaults(form) + mergeWithDefaults
+  // (qs), each bumping __req). FCA ZK sent no query
+  // string at all. Mirror the proven wire: form defaults
+  // first, then a second defaults set as the QS
+  // (__user/__req/__rev/__a/fb_dtsg/jazoest).
+  function uploadUrlWithDefaults() {
+    const qsForm = commonForm();
+    const qs = new URLSearchParams();
+    for (const key of ["__user", "__req", "__rev", "__a", "fb_dtsg", "jazoest"]) {
+      const value = qsForm[key];
+      if (value != null && String(value) !== "") qs.append(key, String(value));
+    }
+    const text = qs.toString();
+    return text ? `${UPLOAD_URL}?${text}` : UPLOAD_URL;
+  }
+
+  async function postMultipart(url, fields, file, afterFileFields) {
     if (http && typeof http.postMultipart === "function") {
       try {
         const res = await http.postMultipart(url, {
@@ -347,7 +441,12 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
             buffer: file.buffer,
             filename: file.filename,
             contentType: file.contentType
-          }
+          },
+          // v2.9.95: legacy field order — defaults, file,
+          // then voice_clip (mergeWithDefaults puts the
+          // caller's fields after the defaults in their
+          // original order: upload_1024, voice_clip).
+          ...(afterFileFields || {})
         });
         return normalizeHttpResponse(res);
       } catch (err) {
@@ -369,6 +468,9 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       new Blob([file.buffer], { type: file.contentType }),
       file.filename
     );
+    for (const key of Object.keys(afterFileFields || {})) {
+      if (afterFileFields[key] != null) fd.append(key, String(afterFileFields[key]));
+    }
     const headers = {};
     try {
       if (session && session.jar && typeof session.jar.headerFor === "function") {
@@ -701,44 +803,81 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     return file;
   }
 
-  function findUploadMetadata(parsed, depth) {
-    if (!parsed || typeof parsed !== "object" || (depth || 0) > 5) return null;
-    if (Array.isArray(parsed.metadata) && parsed.metadata.length) {
-      return parsed.metadata[0];
-    }
-    // v2.9.94: some surfaces answer metadata as a bare
-    // object instead of the legacy one-element array.
-    if (
-      parsed.metadata &&
-      typeof parsed.metadata === "object" &&
-      !Array.isArray(parsed.metadata)
-    ) {
-      return parsed.metadata;
-    }
-    for (const key of Object.keys(parsed)) {
-      const found = findUploadMetadata(parsed[key], (depth || 0) + 1);
-      if (found) return found;
-    }
+  // v2.9.95: deep upload-id search over the payload
+  // subtree. The v2.9.94 parser only checked
+  // metadata[0]/metadata-object/direct payload fields;
+  // the live 22:38 response had a payload the parser
+  // could not read an id from. Priority: (1) specific id
+  // keys (audio_id/video_id/image_id/file_id/fbid/
+  // attachment_id) anywhere in the payload, shallowest
+  // first; (2) the legacy metadata rule — metadata[0]'s
+  // first key; (3) a generic id inside a metadata
+  // container. Top-level rid/lid request ids are never
+  // candidates (the search starts at payload).
+  const UPLOAD_SPECIFIC_ID_KEYS = [
+    "audio_id", "video_id", "image_id", "file_id",
+    "fbid", "attachment_id", "attachmentID"
+  ];
+
+  function kindFromIdKey(key) {
+    if (key === "audio_id") return "audio";
+    if (key === "video_id") return "video";
+    if (key === "image_id") return "image";
+    if (key === "file_id") return "file";
     return null;
   }
 
-  const UPLOAD_ID_KEYS = [
-    "id", "fbid", "image_id", "video_id", "file_id",
-    "audio_id", "attachment_id", "attachmentID"
-  ];
+  function scalarId(value) {
+    if (value == null || typeof value === "object") return "";
+    const text = String(value).trim();
+    return text === "0" ? "" : text;
+  }
 
-  // v2.9.94: fallback id locations — payload (or the root
-  // object) carrying the id fields directly, with no
-  // metadata wrapper.
-  function directUploadMeta(parsed) {
+  function findUploadId(parsed) {
     if (!parsed || typeof parsed !== "object") return null;
-    for (const holder of [parsed.payload, parsed]) {
-      if (!holder || typeof holder !== "object") continue;
-      if (UPLOAD_ID_KEYS.some((k) => holder[k] != null && String(holder[k]) !== "")) {
-        return holder;
+    const root =
+      parsed.payload && typeof parsed.payload === "object" ? parsed.payload : parsed;
+    const queue = [{ node: root, depth: 0, inMeta: false }];
+    const seen = new Set();
+    let nodes = 0;
+    let metaFirstKey = null;
+    let metaGenericId = null;
+    while (queue.length) {
+      const { node, depth, inMeta } = queue.shift();
+      if (!node || typeof node !== "object" || seen.has(node) || depth > 6) continue;
+      seen.add(node);
+      if (++nodes > 800) break;
+      if (Array.isArray(node)) {
+        for (const item of node) queue.push({ node: item, depth: depth + 1, inMeta });
+        continue;
+      }
+      for (const key of UPLOAD_SPECIFIC_ID_KEYS) {
+        const id = scalarId(node[key]);
+        if (id) return { id, kind: kindFromIdKey(key), via: key };
+      }
+      if (node.metadata && typeof node.metadata === "object") {
+        const meta = Array.isArray(node.metadata) ? node.metadata[0] : node.metadata;
+        if (meta && typeof meta === "object" && !metaFirstKey) {
+          const keys = Object.keys(meta);
+          if (keys.length) {
+            const id = scalarId(meta[keys[0]]);
+            if (id) metaFirstKey = { id, kind: kindFromIdKey(keys[0]), via: `metadata.${keys[0]}` };
+          }
+        }
+      }
+      if (inMeta && !metaGenericId) {
+        const id = scalarId(node.id);
+        if (id) metaGenericId = { id, kind: null, via: "metadata.id" };
+      }
+      for (const key of Object.keys(node)) {
+        queue.push({
+          node: node[key],
+          depth: depth + 1,
+          inMeta: inMeta || key === "metadata"
+        });
       }
     }
-    return null;
+    return metaFirstKey || metaGenericId;
   }
 
   // v2.9.94: sanitized Facebook error summary for the
@@ -762,31 +901,19 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       if (rawCode != null && /^\d+$/.test(String(rawCode))) code = String(rawCode);
       message = sanitizeFbErrorText(err.errorDescription || err.message || "");
     }
+    // v2.9.95: deep error search + payload diagnostics.
+    // The thrown path carries zkFbDiag from fbErrorFrom;
+    // the parsed path computes it here.
+    let diag = err && err.zkFbDiag ? err.zkFbDiag : null;
     if (parsed && typeof parsed === "object") {
-      for (const holder of [parsed, parsed.payload]) {
-        if (!holder || typeof holder !== "object") continue;
-        const rawCode = holder.error != null ? holder.error : holder.errorCode;
-        if (code == null && rawCode != null && /^\d+$/.test(String(rawCode)) && Number(rawCode) !== 0) {
-          code = String(rawCode);
-        }
-        if (!message) {
-          message = sanitizeFbErrorText(
-            holder.errorDescription ||
-              holder.errorSummary ||
-              holder.error_description ||
-              holder.message ||
-              ""
-          );
-        }
-        if (!message && Array.isArray(holder.errors) && holder.errors.length) {
-          const first = holder.errors[0] || {};
-          if (code == null && first.code != null && /^\d+$/.test(String(first.code))) {
-            code = String(first.code);
-          }
-          message = sanitizeFbErrorText(first.message || first.summary || "");
-        }
+      const found = deepFindFbError(parsed);
+      if (found) {
+        if (code == null && found.code != null) code = String(found.code);
+        if (!message) message = found.message;
       }
+      diag = payloadDiag(parsed);
     }
+    if (!diag) diag = { payloadKeys: "none", payloadError: "none" };
     if (!message) {
       const keys =
         parsed && typeof parsed === "object"
@@ -794,10 +921,28 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
           : "";
       message = `no attachment id in Facebook response${keys ? ` (keys: ${keys})` : ""}`;
     }
-    const out = new Error(`fb_error_${code || "unknown"}:${message}`);
+    const out = new Error(
+      `fb_error_${code || "unknown"}:${message} payloadKeys=${diag.payloadKeys} payloadError=${diag.payloadError}`
+    );
     out.code = code || "ZK_UPLOAD_NO_ID";
-    out.zkErrorClass =
-      (err && err.zkErrorClass) || (parsed ? "unknown" : "unknown");
+    out.zkFbDiag = diag;
+    // v2.9.95: classify from the FB code/message so a
+    // checkpoint/auth verdict inside the payload is a
+    // hard stop (no alternate-route retry storm), not an
+    // "unknown" the adapter keeps retrying.
+    let cls = err && err.zkErrorClass ? err.zkErrorClass : null;
+    if (!cls) {
+      try {
+        cls = zkErrors.classifyError({
+          code: code != null ? Number(code) : null,
+          error: code != null ? Number(code) : null,
+          message
+        }).class;
+      } catch (_) {
+        cls = "unknown";
+      }
+    }
+    out.zkErrorClass = cls || "unknown";
     if (err && err.statusCode != null) out.statusCode = err.statusCode;
     return out;
   }
@@ -810,40 +955,30 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
       // file field (in postMultipart), voice_clip=true,
       // common form fields (__user/__a/__req/__rev/
       // fb_dtsg/jazoest via commonForm).
-      parsed = await postMultipart(
-        UPLOAD_URL,
-        { ...commonForm(), voice_clip: "true" },
-        file
-      );
+      // v2.9.95: legacy field order (defaults, file,
+      // voice_clip) + defaults in the query string too
+      // (postFormDataWithDefault merges defaults into
+      // both; the form merge bumps __req first).
+      const form = commonForm();
+      parsed = await postMultipart(uploadUrlWithDefaults(), form, file, {
+        voice_clip: "true"
+      });
     } catch (err) {
       throw uploadErrorFrom(err, null);
     }
-    const meta = findUploadMetadata(parsed, 0) || directUploadMeta(parsed) || {};
-    const id =
-      meta.id ||
-      meta.fbid ||
-      meta.image_id ||
-      meta.video_id ||
-      meta.file_id ||
-      meta.audio_id ||
-      meta.attachment_id ||
-      meta.attachmentID ||
-      "";
-    if (!id) {
+    const found = findUploadId(parsed);
+    if (!found) {
       throw uploadErrorFrom(null, parsed);
     }
-    let kind = "file";
-    if (meta.image_id) kind = "image";
-    else if (meta.video_id) kind = "video";
-    else if (meta.audio_id) kind = "audio";
-    else if (meta.file_id) kind = "file";
-    else kind = zkErrors.detectAttachmentKind({ filename: file.filename, contentType: file.contentType });
+    const kind =
+      found.kind ||
+      zkErrors.detectAttachmentKind({ filename: file.filename, contentType: file.contentType });
     return {
-      ID: String(id),
-      id: String(id),
-      attachmentID: String(id),
+      ID: String(found.id),
+      id: String(found.id),
+      attachmentID: String(found.id),
       kind,
-      ids: [String(id)]
+      ids: [String(found.id)]
     };
   }
 
@@ -1371,7 +1506,8 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
             logEffectSend(
               // v2.9.94: detail carries fb_error_<code>:<msg>
               // (msg capped at 120 chars in uploadErrorFrom).
-              `[ZK Send] attach kind=${kind} route=upload ok=no verify=fail ms=${Date.now() - startedAt} detail=${String((uploadErr && uploadErr.message) || uploadErr || "").slice(0, 170)}`
+              // v2.9.95: + payloadKeys/payloadError diagnostics.
+              `[ZK Send] attach kind=${kind} route=upload ok=no verify=fail ms=${Date.now() - startedAt} detail=${String((uploadErr && uploadErr.message) || uploadErr || "").slice(0, 340)}`
             );
             throw uploadErr;
           }

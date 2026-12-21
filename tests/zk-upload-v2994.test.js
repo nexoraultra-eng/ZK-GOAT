@@ -89,7 +89,10 @@ test("upload: legacy wire — upload host, upload_1024 field, voice_clip, common
   assert.equal(up.id, "777001");
   assert.equal(state.uploads.length, 1);
   const { url, fields } = state.uploads[0];
-  assert.equal(url, "https://upload.facebook.com/ajax/mercury/upload.php");
+  // v2.9.95 spec change: legacy defaults also ride the
+  // query string (postFormDataWithDefault double-merge).
+  assert.ok(url.startsWith("https://upload.facebook.com/ajax/mercury/upload.php?"), url);
+  assert.equal(new URL(url).searchParams.get("__a"), "1");
   assert.equal(fields.voice_clip, "true");
   assert.equal(fields.file, undefined, "old wrong field name is gone");
   assert.ok(fields.upload_1024, "file rides upload_1024");
@@ -196,9 +199,11 @@ test("upload: long FB description is capped at 120 chars, control chars stripped
     uploadResponse: { error: 42, errorDescription: long }
   });
   await assert.rejects(sender.uploadAttachment(musicStream()), (err) => {
-    const msg = err.message.replace(/^fb_error_42:/, "");
+    // v2.9.95 spec change: message carries payloadKeys/
+    // payloadError diagnostics after the capped FB text.
+    const msg = err.message.replace(/^fb_error_42:/, "").split(" payloadKeys=")[0];
     assert.ok(msg.length <= 120, `capped: ${msg.length}`);
-    assert.ok(!/[\n\r]/.test(msg), "no control chars");
+    assert.ok(!/[\n\r]/.test(err.message), "no control chars");
     return true;
   });
 });
@@ -241,5 +246,5 @@ test("upload: .m4a filename forces audio/mp4 even with a generic content type", 
 
 test("v2.9.94 version pin", () => {
   const pkg = require(path.join(FORK, "package.json"));
-  assert.equal(pkg.version, "2.9.94");
+  assert.equal(pkg.version, "2.9.96");
 });

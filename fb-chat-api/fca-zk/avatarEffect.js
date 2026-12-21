@@ -1,7 +1,17 @@
 "use strict";
 
 /**
- * FCA ZK — native avatar effects (original code by ZK Zihad, v2.9.36)
+ * FCA ZK — avatar effects (original code by ZK Zihad, v2.9.36)
+ *
+ * v2.9.96 classification (ZK Zihad: the composited result
+ * looks like a GIF, not a native effect): this module is
+ * IMAGE COMPOSITING — canvas frames + sharp animated
+ * WebP with the avatar baked in — presented with the
+ * unverified send_type 9 / source 65556 pair. It is NOT
+ * Messenger-native rendering. True-native avatar sends
+ * live in nativeEffects.js (captured SelfieSticker
+ * re-share over LS); opts.nativeOnly here throws
+ * ZK_NATIVE_NEEDS_CAPTURE instead of compositing.
  *
  * Wire-format facts this module is built on (researched
  * 2026-12-18/19 from public sources — facts only, all code
@@ -1131,6 +1141,18 @@ function createAvatarEffect(session, http, graphql, sender, deps = {}) {
 			throw validationError("Please pass a threadID to send the avatar effect to");
 		const tid = String(threadID);
 		const text = String(opts.text != null ? opts.text : (opts.body || "")).trim().slice(0, 500);
+		// v2.9.96: nativeOnly callers (true-native tests)
+		// must never receive the composited lookalike —
+		// fail honestly until a SelfieSticker capture
+		// exists (nativeEffects.sendAvatarNative).
+		if (opts.nativeOnly === true) {
+			const err = new Error(
+				"Native avatar effect needs a captured SelfieSticker; compositing is not native rendering"
+			);
+			err.code = "ZK_NATIVE_NEEDS_CAPTURE";
+			err.zkErrorClass = "validation";
+			throw err;
+		}
 		alog(`send start effect=${effect.name} text=${text ? "yes" : "no"}`);
 
 		const avatarBuffer = await fetchBotAvatar();

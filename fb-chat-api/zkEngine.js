@@ -1208,7 +1208,7 @@ function adaptApi(api, deps = {}, engine = "zk") {
 	// non-renderable (it is not an avatar effect).
 	function isRenderableAvatarAttachment(a) {
 		if (!a || typeof a !== "object") return false;
-		if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+		if (["animated_image", "photo", "image", "sticker", "selfie_sticker"].includes(String(a.type || ""))) return true;
 		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
 		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
 		return false;
@@ -1323,6 +1323,24 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		const { listAvatarEffects } = require("./fca-zk/avatarEffect");
 		return listAvatarEffects();
 	};
+
+	// v2.9.96 true-native effects: FCA ZK ships api.zkNative
+	// (LS power-up text effects, captured SelfieSticker
+	// re-share, native XMA music — strict, no plain or
+	// composited degradation). Engines without it get a
+	// shared core over their lsTask when one exists;
+	// without an LS transport the native sends throw
+	// ZK_NATIVE_LS_UNAVAILABLE instead of faking native.
+	if (!api.zkNative || typeof api.zkNative.sendTextEffect !== "function") {
+		const { createNativeEffects } = require("./fca-zk/nativeEffects");
+		api.zkNative = createNativeEffects({
+			lsTask: typeof api.lsTask === "function" ? (opts) => api.lsTask(opts) : null,
+			verifySent: typeof api.zkVerifySent === "function"
+				? (threadID, messageID) => api.zkVerifySent(threadID, messageID)
+				: null,
+			log: (line) => { try { log.info("nativeEffects", line); } catch (_) { /* logging must never break a send */ } }
+		});
+	}
 
 	// v2.9.15 unsend: normalize unsendMessage across engines.
 	// Some engines' unsendMessage(messageID, threadID,
@@ -1726,7 +1744,7 @@ function attachLegacyAvatar(api, deps = {}) {
 
 	function isRenderable(a) {
 		if (!a || typeof a !== "object") return false;
-		if (["animated_image", "photo", "image", "sticker"].includes(String(a.type || ""))) return true;
+		if (["animated_image", "photo", "image", "sticker", "selfie_sticker"].includes(String(a.type || ""))) return true;
 		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
 		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
 		return false;

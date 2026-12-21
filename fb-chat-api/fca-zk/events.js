@@ -276,6 +276,13 @@ function attachmentTypeOf(att) {
   const raw = String(
     att.attach_type || att.attachType || att.type || att.__typename || att.kind || ""
   ).toLowerCase();
+  // v2.9.96: a native avatar effect lands as a
+  // SelfieSticker attachment (mautrix-meta
+  // AttachmentType 10) — keep it distinct from a plain
+  // sticker so the avatar catalog can capture it.
+  if (raw.includes("selfie")) return "selfie_sticker";
+  if (Number(att.attachment_type != null ? att.attachment_type : att.attachmentType) === 10)
+    return "selfie_sticker";
   if (raw.includes("sticker")) return "sticker";
   if (raw.includes("animated") || raw.includes("gif")) return "animated_image";
   if (raw.includes("video")) return "video";
@@ -380,8 +387,21 @@ function normalizeAttachment(att) {
     out.title = firstString(share.title, att.title);
     out.description = firstString(share.description, att.description);
   }
-  if (type === "sticker") {
+  if (type === "sticker" || type === "selfie_sticker") {
     out.stickerID = id;
+  }
+  // v2.9.96: preserve the raw typename so native-kind
+  // detection (SelfieSticker, music XMA) survives
+  // normalization instead of collapsing to "sticker".
+  const typename = firstString(att.__typename, att.typename);
+  if (typename) out.typename = typename;
+  if (type === "selfie_sticker") {
+    out.attachmentFbid = firstString(
+      att.attachment_fbid,
+      att.attachmentFbid,
+      att.legacy_attachment_id,
+      att.fbid
+    ) || id;
   }
   return out;
 }
