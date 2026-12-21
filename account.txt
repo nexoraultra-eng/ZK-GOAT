@@ -1,84 +1,12 @@
 [
 	{
-		"key": "dbln",
-		"value": "%7B%2261597770214321%22%3A%22wSUDIps6%22%7D",
-		"domain": "facebook.com",
-		"path": "/login/device-based/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.357Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "datr",
-		"value": "8Zcoa5Jii-05s2kbAVnN4HJm",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "sb",
-		"value": "8Zcoa-TNt0WTfhnvzW5nSqIt",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "m_pixel_ratio",
-		"value": "2",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "wd",
-		"value": "360x806",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "ps_l",
-		"value": "1",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "ps_n",
-		"value": "1",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "locale",
-		"value": "en_US",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
 		"key": "pas",
 		"value": "61597770214321%3AFMbklfEhbP",
 		"domain": "facebook.com",
 		"path": "/",
 		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
+		"creation": "2026-12-21T10:49:02.965Z",
+		"lastAccessed": "2026-12-21T10:49:02.966Z"
 	},
 	{
 		"key": "vpd",
@@ -86,52 +14,34 @@
 		"domain": "facebook.com",
 		"path": "/",
 		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "c_user",
-		"value": "61597770214321",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
-	},
-	{
-		"key": "xs",
-		"value": "36%3AMg_vjJ9noP181Q%3A2%3A1797827872%3A-1%3A-1",
-		"domain": "facebook.com",
-		"path": "/",
-		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
+		"creation": "2026-12-21T10:49:02.966Z",
+		"lastAccessed": "2026-12-21T10:49:02.966Z"
 	},
 	{
 		"key": "fr",
-		"value": "0s8pVB0urQRqHqmHY.AWd2l-4GgF2ngxVML5etvof8ZPfFIzIf9xD61jn_em4zOd8Ayss.BrKJfx..AAA.0.0.BrKK2c.AWf_taqLV5Dj3pupqHtjSffgN-M",
+		"value": "0s8pVB0urQRqHqmHY.AWf6AbdgqLcsKyGwuRWTLq7RpU6ohK0DjeOKAu54mITyDzSx5QQ.BrKJfx..AAA.0.0.BrKQQX.AWfaGOEJAX1p_h2Suy1O57HwHTg",
 		"domain": "facebook.com",
 		"path": "/",
 		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
+		"creation": "2026-12-21T10:49:02.966Z",
+		"lastAccessed": "2026-12-21T10:49:02.966Z"
 	},
 	{
 		"key": "wl_cbv",
-		"value": "v2%3Bclient_version%3A3401%3Btimestamp%3A1797827996",
+		"value": "v2%3Bclient_version%3A3401%3Btimestamp%3A1797850135",
 		"domain": "facebook.com",
 		"path": "/",
 		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
+		"creation": "2026-12-21T10:49:02.966Z",
+		"lastAccessed": "2026-12-21T10:49:02.966Z"
 	},
 	{
 		"key": "fbl_st",
-		"value": "101418248%3BT%3A29963799",
+		"value": "100420355%3BT%3A29964168",
 		"domain": "facebook.com",
 		"path": "/",
 		"hostOnly": false,
-		"creation": "2026-12-21T04:40:13.358Z",
-		"lastAccessed": "2026-12-21T04:40:13.358Z"
+		"creation": "2026-12-21T10:49:02.966Z",
+		"lastAccessed": "2026-12-21T10:49:02.966Z"
 	}
 ]
