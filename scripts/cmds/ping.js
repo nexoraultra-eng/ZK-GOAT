@@ -4,6 +4,7 @@
 // ============================================
 
 const { simpleBox } = require("./assets/zkBox.js");
+const { sendEffectReply } = require("./assets/zkEffectReply.js");
 
 // "-"/prefix alive check: exact "-" or the thread's current
 // prefix alone -> one short reply
@@ -50,14 +51,14 @@ function aliveReplyText(prefix) {
   return `ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ ${prefix}ʜᴇʟᴘ`;
 }
 
-async function onChat({ event, message, prefix, utils }) {
+async function onChat({ api, event, message, prefix, utils }) {
   if (!event?.body) return;
   const body = String(event.body).trim();
   const threadPrefix = typeof prefix === "string" ? prefix : currentPrefix(event.threadID, utils);
   if (body !== "-" && !(threadPrefix && body === threadPrefix)) return;
   if (seenRecently(event.messageID)) return;
   if (threadCoolingDown(event.threadID)) return;
-  return () => message.reply(aliveReplyText(threadPrefix));
+  return () => sendEffectReply({ api, event, message }, aliveReplyText(threadPrefix));
 }
 
 function formatUptime(seconds) {
@@ -77,7 +78,7 @@ module.exports = {
   config: {
     name: "ping",
     aliases: ["speed"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,

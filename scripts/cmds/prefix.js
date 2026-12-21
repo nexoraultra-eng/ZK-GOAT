@@ -15,6 +15,7 @@
  */
 
 const fs = require("fs-extra");
+const { sendEffectReply } = require("./assets/zkEffectReply.js");
 
 const ONCE_GUARD_MS = 30 * 1000;
 const seenBarePrefix = new Map(); // messageID -> timestamp
@@ -61,15 +62,15 @@ async function clearNoPrefix(threadsData, threadID) {
   await threadsData.set(threadID, null, "data.prefixBeforeNoPrefix");
 }
 
-async function onStart({ message, role, args = [], commandName, event, threadsData }) {
+async function onStart({ api, message, role, args = [], commandName, event, threadsData }) {
   if (!args[0]) {
-    return message.reply(prefixCard(event.threadID));
+    return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
   }
 
   if (String(args[0]).toLowerCase() === "reset") {
     await threadsData.set(event.threadID, null, "data.prefix");
     await clearNoPrefix(threadsData, event.threadID);
-    return message.reply(prefixCard(event.threadID));
+    return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
   }
 
   const newPrefix = args[0];
@@ -81,7 +82,7 @@ async function onStart({ message, role, args = [], commandName, event, threadsDa
     }
     global.GoatBot.config.prefix = newPrefix;
     fs.writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
-    return message.reply(prefixCard(event.threadID));
+    return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
   }
 
   const info = await message.reply("React to this message to confirm the group prefix change.");
@@ -97,24 +98,24 @@ async function onStart({ message, role, args = [], commandName, event, threadsDa
   return info;
 }
 
-async function onReaction({ message, threadsData, event, Reaction }) {
+async function onReaction({ api, message, threadsData, event, Reaction }) {
   const { author, newPrefix } = Reaction;
   if (String(event.userID) !== String(author)) return;
   await threadsData.set(event.threadID, newPrefix, "data.prefix");
   await clearNoPrefix(threadsData, event.threadID);
-  return message.reply(prefixCard(event.threadID));
+  return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
 }
 
-async function onChat({ event, message }) {
+async function onChat({ api, event, message }) {
   if (!event?.body || String(event.body).trim().toLowerCase() !== "prefix") return;
   if (seenRecently(event.messageID)) return;
-  return () => message.reply(prefixCard(event.threadID));
+  return () => sendEffectReply({ api, event, message }, prefixCard(event.threadID));
 }
 
 module.exports = {
   config: {
     name: "prefix",
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
