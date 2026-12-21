@@ -150,10 +150,13 @@ test("homeCloudData: one light list call supplies total; failure stays offline",
   const { fetchImpl, calls } = mockApi();
   const online = await core.homeCloudData({ ...deps, fetchImpl });
   assert.deepEqual(online, { online: true, total: 123, today: [], trending: [] });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].path, "/miraistore/list");
-  assert.equal(calls[0].params.get("limit"), "1");
-  assert.equal(calls[0].params.get("kind"), "command");
+  // v3.2.0: the raw catalog is tried first (mock 404s
+  // it), then exactly one light API list call.
+  const apiCalls = calls.filter((c) => c.path.startsWith("/miraistore/"));
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].path, "/miraistore/list");
+  assert.equal(apiCalls[0].params.get("limit"), "1");
+  assert.equal(apiCalls[0].params.get("kind"), "command");
 
   // v2.9.71 spec change: the successful call above
   // cached the catalog total, so a failing API now

@@ -11,20 +11,31 @@
  * written or loaded.
  *
  * Index sources:
- *   1. Cloud store API (MiraiStore-compatible public
+ *   1. Static raw catalog (v3.2.0): index.json +
+ *      files/<id>.js from ZK Zihad's GitHub data repo
+ *      (ZK_STORE_RAW_BASE, default
+ *      raw.githubusercontent.com/ventronai/
+ *      zk-goatstore-data/main) — the raw CDN never
+ *      sleeps, so reads are always on for any fork
+ *      with zero config, like a public website. The
+ *      index caches in memory + disk snapshot (30-min
+ *      TTL); search/list/trending/today run
+ *      client-side; installs download the raw file
+ *      (safety scan unchanged).
+ *   2. Cloud store API (MiraiStore-compatible public
  *      endpoints under ZK_STORE_API_BASE, default
  *      https://zk-goatstore-api.onrender.com — ZK
- *      Zihad's own public GoatStore API, so a fresh
- *      fork gets the full store with zero config) —
- *      search, list,
- *      trending, today's updates, like, raw download
- *      and upload, all through a rate limiter
- *      (150ms min gap, 12 requests / 10s, server
- *      remainingSeconds backoff respected).
- *   2. database/zk-goatstore-index.json (local, seeded
+ *      Zihad's own public GoatStore API) — read
+ *      fallback when raw fails (e.g. data repo still
+ *      private), wake-wait + stale snapshot (v3.1.9);
+ *      writes (like, upload, publish, install
+ *      report) always go through the API, all
+ *      requests rate-limited (150ms min gap, 12
+ *      requests / 10s, remainingSeconds respected).
+ *   3. database/zk-goatstore-index.json (local, seeded
  *      with ZK Bot's own original commands) — merged
  *      as the fallback when the cloud API is down.
- *   3. ZK_GOATSTORE_INDEX_URL env (optional remote JSON
+ *   4. ZK_GOATSTORE_INDEX_URL env (optional remote JSON
  *      index, merged + cached 1h) — lets the public
  *      store grow without code changes.
  * Raw URLs resolve from the entry itself, else from the
@@ -332,9 +343,29 @@ const API_TIMEOUT_MS = 8000;
 // 2026-12-20: bot showed total 37 during the API's
 // ~6-min boot recovery). Install/remove/upload/like
 // stay live-only — no stale installs.
+// v3.1.9: the memory cache died with every bot restart,
+// so a deploy + sleeping API showed 37 again (Ohio live
+// 2026-12-21 22:15 +06: API healthz total=4516, bot
+// showed 37). Catalog reads now WAKE-WAIT: retry with
+// backoff for up to ~75s (free Render wake is ~30-50s),
+// and the last-good catalog snapshot persists to disk
+// (database/zk-goatstore-snapshot.json) so restarts
+// serve the real total stale. With no snapshot and the
+// API unreachable, catalog reads fail ZK_STORE_
+// UNREACHABLE and the command reacts ❌ only — the
+// local 37-entry seed is never shown as the store total.
 const CATALOG_TIMEOUT_MS = 20000;
 const CATALOG_RETRY_DELAY_MS = 3000;
 const CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
+const CATALOG_WAKE_BUDGET_MS = 75000;
+const CATALOG_WAKE_MAX_ATTEMPTS = 8;
+const CATALOG_WAKE_DELAYS_MS = [3000, 5000, 8000, 10000, 10000, 10000, 10000];
+const DEFAULT_SNAPSHOT_PATH = path.join(ROOT, "database", "zk-goatstore-snapshot.json");
+const SNAPSHOT_MAX_KEYS = 200;
+
+function snapshotPath(deps = {}) {
+  return deps.snapshotPath || process.env.ZK_GOATSTORE_SNAPSHOT_PATH || path.join(deps.rootDir || ROOT, "database", "zk-goatstore-snapshot.json");
+}
 
 function storeApiBase(deps = {}) {
   if (deps.cloud === false) return "";
@@ -425,9 +456,9 @@ async function storeRequest(method, pathSuffix, opts = {}, deps = {}) {
     body = JSON.stringify({ clientFp: String(clientFp), ...(opts.body || {}) });
   }
 
-  const attempt = async () => {
+  const attempt = async (timeoutMs) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? deps.apiTimeoutMs ?? API_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs ?? opts.timeoutMs ?? deps.apiTimeoutMs ?? API_TIMEOUT_MS);
     try {
       const res = await fetchImpl(url, { method, headers, body, signal: controller.signal });
       const text = res && typeof res.text === "function" ? await res.text() : "";
@@ -450,7 +481,9 @@ async function storeRequest(method, pathSuffix, opts = {}, deps = {}) {
       }
       if (res && typeof res.ok === "boolean" && !res.ok) {
         const err = new Error((data && (data.message || data.error)) || `Store API error (HTTP ${status})`);
-        err.code = "ZK_STORE_API_ERROR";
+        // v3.1.9: 502/503/504 on a catalog read = the free
+        // instance is still waking — retryable, not final.
+        err.code = opts.retryOnTimeout && [502, 503, 504].includes(status) ? "ZK_STORE_WAKING" : "ZK_STORE_API_ERROR";
         err.status = status;
         err.data = data;
         throw err;
@@ -462,24 +495,56 @@ async function storeRequest(method, pathSuffix, opts = {}, deps = {}) {
   };
 
   try {
-    return await scheduleApi(deps, attempt);
+    return await scheduleApi(deps, () => attempt());
   } catch (err) {
     // One bounded retry after a short server backoff.
     if (err && err.code === "ZK_STORE_RATE_LIMITED" && err.remainingSeconds * 1000 <= (deps.maxRateLimitWaitMs ?? 30000)) {
       await sleepMs(err.remainingSeconds * 1000 + 100, deps);
       apiState(deps).blockedUntil = 0;
-      return scheduleApi(deps, attempt);
+      return scheduleApi(deps, () => attempt());
     }
-    // v2.9.71: catalog reads retry once after 3s on a
-    // timeout/network failure — the first request is
-    // what wakes a spun-down free instance, so the
-    // retry often lands on a booting (or booted) API.
-    if (opts.retryOnTimeout && isCatalogTimeoutError(err)) {
-      await sleepMs(opts.retryDelayMs ?? deps.catalogRetryDelayMs ?? CATALOG_RETRY_DELAY_MS, deps);
-      return scheduleApi(deps, attempt);
+    // v3.1.9 wake-wait: catalog reads retry with backoff
+    // until the wake budget (~75s) is spent — the first
+    // request wakes a spun-down free instance, and the
+    // wake takes ~30-50s, so a single 3s retry (v2.9.71)
+    // still landed on a sleeping API. Virtual elapsed
+    // (attempt timeout + delay per round) bounds the loop
+    // even under a frozen test clock; real elapsed and an
+    // attempt cap bound it in production.
+    if (opts.retryOnTimeout && isCatalogRetryableError(err)) {
+      const budgetMs = deps.catalogWakeBudgetMs ?? CATALOG_WAKE_BUDGET_MS;
+      const maxAttempts = deps.catalogWakeMaxAttempts ?? CATALOG_WAKE_MAX_ATTEMPTS;
+      const perAttemptMs = opts.timeoutMs ?? deps.catalogTimeoutMs ?? CATALOG_TIMEOUT_MS;
+      const startedAt = Date.now();
+      let virtualMs = perAttemptMs;
+      let lastErr = err;
+      for (let n = 2; n <= maxAttempts; n++) {
+        if (virtualMs >= budgetMs || Date.now() - startedAt >= budgetMs) break;
+        const rawDelayMs = opts.retryDelayMs ?? deps.catalogRetryDelayMs ?? CATALOG_WAKE_DELAYS_MS[Math.min(n - 2, CATALOG_WAKE_DELAYS_MS.length - 1)];
+        const delayMs = Math.min(rawDelayMs, Math.max(0, budgetMs - virtualMs));
+        console.log(`[ZK GoatStore] fetch retry n=${n} path=${pathSuffix} reason=${String((lastErr && (lastErr.code || lastErr.message)) || lastErr).slice(0, 60)}`);
+        await sleepMs(delayMs, deps);
+        virtualMs += delayMs;
+        try {
+          return await scheduleApi(deps, () => attempt(Math.min(perAttemptMs, Math.max(budgetMs - virtualMs, 1))));
+        } catch (retryErr) {
+          if (retryErr && retryErr.code === "ZK_STORE_RATE_LIMITED") throw retryErr;
+          if (!isCatalogRetryableError(retryErr)) throw retryErr;
+          lastErr = retryErr;
+          virtualMs += perAttemptMs;
+        }
+      }
+      const unreachable = new Error(`Store API unreachable after wake-wait: ${String((lastErr && lastErr.message) || lastErr).slice(0, 80)}`);
+      unreachable.code = "ZK_STORE_UNREACHABLE";
+      unreachable.cause = lastErr;
+      throw unreachable;
     }
     throw err;
   }
+}
+
+function isCatalogRetryableError(err) {
+  return Boolean(err && (err.code === "ZK_STORE_WAKING" || isCatalogTimeoutError(err)));
 }
 
 function isCatalogTimeoutError(err) {
@@ -492,14 +557,66 @@ function isCatalogTimeoutError(err) {
 // v2.9.71: last-successful catalog cache. Lives on the
 // apiState so production shares one cache and tests
 // isolate by passing their own apiState.
+// v3.1.9: the cache is backed by a disk snapshot
+// (database/zk-goatstore-snapshot.json) — loaded lazily
+// on first use, rewritten on every successful catalog
+// fetch — so a bot restart still serves the real total
+// stale while the API wakes, instead of the 37 seed.
 function catalogCache(deps = {}) {
   const state = apiState(deps);
   if (!state.catalogCache) state.catalogCache = new Map();
+  if (!state.snapshotLoaded) {
+    state.snapshotLoaded = true;
+    loadCatalogSnapshot(deps, state.catalogCache);
+  }
   return state.catalogCache;
+}
+
+function stripSnapshotValue(value) {
+  if (!value || typeof value !== "object") return value;
+  const copy = { ...value };
+  if (Array.isArray(copy.entries)) {
+    copy.entries = copy.entries.map((e) => ({ ...e, rawCode: "" }));
+  }
+  return copy;
+}
+
+function loadCatalogSnapshot(deps, cache) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(snapshotPath(deps), "utf8"));
+    const entries = parsed && typeof parsed === "object" ? parsed.entries : null;
+    if (!entries || typeof entries !== "object") return;
+    for (const [key, hit] of Object.entries(entries)) {
+      if (hit && typeof hit === "object" && hit.value && typeof hit.value === "object") {
+        cache.set(key, { at: Number(hit.at) || 0, value: hit.value });
+      }
+    }
+  } catch {
+    // No snapshot yet — first successful fetch writes one.
+  }
+}
+
+function saveCatalogSnapshot(deps) {
+  try {
+    const cache = catalogCache(deps);
+    const rows = [...cache.entries()]
+      .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+      .slice(0, SNAPSHOT_MAX_KEYS);
+    const entries = {};
+    for (const [key, hit] of rows) entries[key] = { at: hit.at, value: stripSnapshotValue(hit.value) };
+    const target = snapshotPath(deps);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, savedAt: nowMs(deps), entries }, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, target);
+  } catch {
+    // Snapshot is best-effort; the memory cache still serves.
+  }
 }
 
 function catalogCacheSet(deps, key, value) {
   catalogCache(deps).set(key, { at: nowMs(deps), value });
+  saveCatalogSnapshot(deps);
 }
 
 function catalogCacheGet(deps, key) {
@@ -550,6 +667,257 @@ function bucketFilters(bucket) {
   return BUCKETS[String(bucket || "").toLowerCase()] || null;
 }
 
+// ————————————————— static raw catalog (v3.2.0) —————————————————
+//
+// GoatStore reads are static-first: the catalog lives
+// in ZK Zihad's GitHub data repo (ventronai/
+// zk-goatstore-data — the API's own storage), served
+// by the raw GitHub CDN, which never sleeps. A fork
+// therefore gets always-on reads with zero config,
+// like a public website — no hosted API to run or
+// wake. Paths mirror the API storage layout
+// (lib/storage-github.js): index.json at the repo
+// root, approved code at files/<id>.js. The index is
+// cached in memory + the disk snapshot (30-min TTL,
+// refreshed on demand); search/list/trending/today
+// run client-side over it with the API's semantics.
+// When raw fails (data repo still private → 404,
+// CDN error) reads fall back to the API wake-wait
+// path (v3.1.9), then to the stale snapshot. Writes
+// (like/upload/publish/install-report) stay on the
+// API. ZK_STORE_RAW_BASE overrides the base; "" (or
+// deps.raw === false) disables static reads.
+//
+// Admin approval (ZK Zihad is the approving admin):
+// uploads/publishes go to the API pending queue and
+// ONLY the admin-key-gated API approve/reject moves
+// them. Raw reads touch ONLY index.json (approved
+// entries) and files/<id>.js (approved code) —
+// pending.json and pending/<id>.js are never read,
+// listed or installed, even though the public data
+// repo makes them visible. Approval writes the
+// entry into index.json + files/, and raw reads
+// pick it up on the next refresh (a search miss
+// forces one refresh, so approvals are findable
+// immediately).
+
+const DEFAULT_STORE_RAW_BASE = "https://raw.githubusercontent.com/ventronai/zk-goatstore-data/main";
+const RAW_TIMEOUT_MS = 15000;
+const RAW_CATALOG_TTL_MS = 30 * 60 * 1000;
+const RAW_CATALOG_KEY = "raw:catalog";
+
+function storeRawBase(deps = {}) {
+  if (deps.raw === false) return "";
+  if (deps.storeRawBase != null) return String(deps.storeRawBase).replace(/\/+$/, "");
+  if (process.env.ZK_STORE_RAW_BASE != null && process.env.ZK_STORE_RAW_BASE !== "") {
+    return String(process.env.ZK_STORE_RAW_BASE).replace(/\/+$/, "");
+  }
+  if (process.env.ZK_STORE_RAW_BASE === "") return "";
+  // Legacy remote-off switches (cloud disabled) also
+  // disable static reads unless raw was set explicitly.
+  if (deps.cloud === false || deps.storeApiBase === "") return "";
+  return DEFAULT_STORE_RAW_BASE;
+}
+
+function rawEnabled(deps = {}) {
+  return Boolean(storeRawBase(deps));
+}
+
+function storeReadsEnabled(deps = {}) {
+  return rawEnabled(deps) || cloudEnabled(deps);
+}
+
+function rawFileUrl(id, deps = {}) {
+  const base = storeRawBase(deps);
+  return base ? `${base}/files/${encodeURIComponent(String(id))}.js` : "";
+}
+
+function rawCatalogCacheGet(deps = {}) {
+  const hit = catalogCache(deps).get(RAW_CATALOG_KEY);
+  if (!hit || !hit.value || !Array.isArray(hit.value.entries)) return null;
+  const ageMs = Math.max(0, nowMs(deps) - hit.at);
+  return {
+    entries: hit.value.entries,
+    total: hit.value.entries.length,
+    ageMs,
+    fresh: ageMs <= (deps.rawCatalogTtlMs ?? RAW_CATALOG_TTL_MS)
+  };
+}
+
+async function fetchRawCatalog(deps = {}) {
+  const base = storeRawBase(deps);
+  if (!base) {
+    const err = new Error("Static store reads are disabled.");
+    err.code = "ZK_STORE_RAW_OFF";
+    throw err;
+  }
+  const fetchImpl = deps.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== "function") throw new Error("No fetch available");
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    deps.rawTimeoutMs ?? deps.catalogTimeoutMs ?? RAW_TIMEOUT_MS
+  );
+  try {
+    const res = await fetchImpl(`${base}/index.json`, {
+      headers: { accept: "application/json" },
+      signal: controller.signal
+    });
+    const status = res && typeof res.status === "number" ? res.status : 200;
+    if (!res || (typeof res.ok === "boolean" && !res.ok)) {
+      const err = new Error(`Raw catalog fetch failed (HTTP ${status})`);
+      err.code = "ZK_STORE_RAW_FAIL";
+      err.status = status;
+      throw err;
+    }
+    const parsed = JSON.parse(await res.text());
+    const list = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.entries) ? parsed.entries : null;
+    if (!list) {
+      const err = new Error("Raw catalog has no entries list.");
+      err.code = "ZK_STORE_RAW_FAIL";
+      throw err;
+    }
+    const entries = list
+      .map((raw) => {
+        const entry = normalizeEntry(raw, "raw");
+        if (entry && entry.id) entry.url = rawFileUrl(entry.id, deps);
+        return entry;
+      })
+      .filter(Boolean);
+    catalogCacheSet(deps, RAW_CATALOG_KEY, { entries, total: entries.length });
+    return { entries, total: entries.length };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Fresh raw catalog, refreshing on TTL expiry. Fetch
+// failure serves the stale snapshot catalog when one
+// exists (source "stale"); with no snapshot the error
+// propagates so callers fall back to the API path.
+async function getRawCatalog(deps = {}) {
+  const cached = rawCatalogCacheGet(deps);
+  if (cached && cached.fresh) return { ...cached, source: "raw", stale: false };
+  const startedAt = nowMs(deps);
+  try {
+    const fetched = await fetchRawCatalog(deps);
+    console.log(`[ZK GoatStore] source=raw total=${fetched.total} ms=${Math.max(0, nowMs(deps) - startedAt)}`);
+    return { ...fetched, ageMs: 0, fresh: true, source: "raw", stale: false };
+  } catch (err) {
+    if (cached) {
+      console.log(`[ZK GoatStore] source=stale total=${cached.total} ageMs=${cached.ageMs} reason=${String((err && (err.code || err.message)) || err).slice(0, 60)}`);
+      return { ...cached, source: "stale", stale: true, rawError: err };
+    }
+    throw err;
+  }
+}
+
+// Client-side mirrors of the API's store semantics
+// (lib/store.js _filters/_score/_page/list/trending).
+function rawFilters(entries, opts = {}) {
+  const bucket = bucketFilters(opts.bucket);
+  const framework = String(opts.framework || (bucket && bucket.framework) || "").toLowerCase();
+  const kind = String(opts.kind || (bucket && bucket.kind) || "").toLowerCase();
+  const category = String(opts.category || "").toLowerCase();
+  const author = String(opts.author || "").toLowerCase();
+  return entries.filter((e) => {
+    if (framework && e.framework !== framework) return false;
+    if (kind && e.kind !== kind) return false;
+    if (category && e.category !== category) return false;
+    if (author && !e.author.toLowerCase().includes(author)) return false;
+    return true;
+  });
+}
+
+function rawScore(entry, q) {
+  if (!q) return 0;
+  let s = 0;
+  if (entry.name === q) s += 100;
+  else if (entry.name.startsWith(q)) s += 60;
+  else if (entry.name.includes(q)) s += 40;
+  if (entry.aliases.some((a) => a === q)) s += 50;
+  else if (entry.aliases.some((a) => a.includes(q))) s += 25;
+  if (entry.author.toLowerCase().includes(q)) s += 15;
+  if (entry.category.includes(q)) s += 10;
+  if ((entry.desc || "").toLowerCase().includes(q)) s += 5;
+  return s;
+}
+
+function rawPage(list, opts = {}, source) {
+  const limit = Math.min(Math.max(1, Number(opts.limit) || PAGE_SIZE), 50);
+  const total = list.length;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(Math.max(1, Number(opts.page) || 1), pages);
+  const start = (page - 1) * limit;
+  return { entries: list.slice(start, start + limit), total, page, pages, pageSize: limit, source };
+}
+
+function searchRawCatalog(catalog, query, opts = {}) {
+  const q = String(query || "").trim().toLowerCase();
+  const source = catalog.source || "raw";
+  if (/^\d+$/.test(q)) {
+    const hit = catalog.entries.find((e) => e.id === q);
+    const list = hit ? [hit] : [];
+    return { entries: list, total: list.length, page: 1, pages: 1, pageSize: Math.min(Math.max(1, Number(opts.limit) || PAGE_SIZE), 50), source };
+  }
+  let list = rawFilters(catalog.entries, opts);
+  if (opts.alias) {
+    list = list.filter((e) => e.aliases.some((a) => a === q || a.includes(q)));
+  } else if (q) {
+    list = list.filter((e) => rawScore(e, q) > 0);
+  }
+  list = [...list].sort((a, b) => rawScore(b, q) - rawScore(a, q) || a.name.localeCompare(b.name));
+  return rawPage(list, opts, source);
+}
+
+function listRawCatalog(catalog, opts = {}) {
+  const list = rawFilters(catalog.entries, opts).sort(
+    (a, b) => String(b.uploadDate).localeCompare(String(a.uploadDate)) || Number(b.id) - Number(a.id)
+  );
+  return rawPage(list, opts, catalog.source || "raw");
+}
+
+function trendingRawCatalog(catalog, limit = 5) {
+  const score = (e) => (e.likes || 0) + (e.installs || 0) + (e.views || 0);
+  return [...catalog.entries]
+    .sort((a, b) => score(b) - score(a) || String(b.uploadDate).localeCompare(String(a.uploadDate)) || Number(b.id) - Number(a.id))
+    .slice(0, limit);
+}
+
+function todayRawCatalog(catalog, deps = {}) {
+  const today = new Date(nowMs(deps)).toDateString();
+  return catalog.entries.filter((e) => e.uploadDate && new Date(e.uploadDate).toDateString() === today);
+}
+
+async function searchRaw(query, opts = {}, deps = {}) {
+  const catalog = await getRawCatalog(deps);
+  const result = searchRawCatalog(catalog, query, opts);
+  return { ...result, catalogTotal: catalog.total, stale: Boolean(catalog.stale) };
+}
+
+async function listRaw(opts = {}, deps = {}) {
+  const catalog = await getRawCatalog(deps);
+  const result = listRawCatalog(catalog, opts);
+  return { ...result, catalogTotal: catalog.total, stale: Boolean(catalog.stale) };
+}
+
+async function fetchRawEntry(id, deps = {}) {
+  const catalog = await getRawCatalog(deps);
+  return catalog.entries.find((e) => e.id === String(id)) || null;
+}
+
+async function downloadRawFile(id, deps = {}) {
+  const url = rawFileUrl(id, deps);
+  if (!url) {
+    const err = new Error("Static store reads are disabled.");
+    err.code = "ZK_STORE_RAW_OFF";
+    throw err;
+  }
+  const text = await downloadCode(url, deps);
+  console.log(`[ZK GoatStore] source=raw file id=${id}`);
+  return text;
+}
+
 async function searchCloud(query, opts = {}, deps = {}) {
   const limit = Math.min(Math.max(1, Number(opts.limit) || PAGE_SIZE), 50);
   const page = Math.max(1, Number(opts.page) || 1);
@@ -564,6 +932,7 @@ async function searchCloud(query, opts = {}, deps = {}) {
   if (framework) params.framework = framework;
   if (kind) params.kind = kind;
   if (opts.category) params.category = opts.category;
+  const startedAt = nowMs(deps);
   const data = await storeRequest("GET", "/miraistore/search", {
     params,
     clientFp: opts.senderID,
@@ -571,6 +940,7 @@ async function searchCloud(query, opts = {}, deps = {}) {
     retryOnTimeout: true
   }, deps);
   const { entries, total } = cloudEntries(data, deps);
+  console.log(`[ZK GoatStore] fetch ok total=${total} ms=${Math.max(0, nowMs(deps) - startedAt)}`);
   const pages = Math.max(1, Math.ceil(total / limit));
   return { entries, total, page: Math.min(page, pages), pages, pageSize: limit, source: "cloud" };
 }
@@ -585,6 +955,7 @@ async function listCloud(opts = {}, deps = {}) {
     framework: opts.framework || "goat",
     kind: opts.kind || "command"
   };
+  const startedAt = nowMs(deps);
   const data = await storeRequest("GET", "/miraistore/list", {
     params,
     clientFp: opts.senderID,
@@ -592,11 +963,21 @@ async function listCloud(opts = {}, deps = {}) {
     retryOnTimeout: true
   }, deps);
   const { entries, total } = cloudEntries(data, deps);
+  console.log(`[ZK GoatStore] fetch ok total=${total} ms=${Math.max(0, nowMs(deps) - startedAt)}`);
   const pages = Math.max(1, Math.ceil(total / limit));
   return { entries, total, page: Math.min(page, pages), pages, pageSize: limit, source: "cloud" };
 }
 
 async function trendingCloud(limit = 5, deps = {}) {
+  if (rawEnabled(deps)) {
+    try {
+      const catalog = await getRawCatalog(deps);
+      const top = trendingRawCatalog(catalog, limit);
+      if (top.length) return top;
+    } catch {
+      // fall through to the API
+    }
+  }
   const data = await storeRequest("GET", "/miraistore/trending", {
     params: { limit },
     clientFp: deps.senderID,
@@ -607,6 +988,14 @@ async function trendingCloud(limit = 5, deps = {}) {
 }
 
 async function todayCloud(deps = {}) {
+  if (rawEnabled(deps)) {
+    try {
+      const catalog = await getRawCatalog(deps);
+      if (catalog.total > 0) return todayRawCatalog(catalog, deps);
+    } catch {
+      // fall through to the API
+    }
+  }
   const data = await storeRequest(
     "GET",
     "/miraistore/list",
@@ -651,6 +1040,14 @@ async function likeCloud(id, deps = {}) {
 }
 
 async function fetchCloudEntry(id, deps = {}) {
+  if (rawEnabled(deps)) {
+    try {
+      const rawEntry = await fetchRawEntry(id, deps);
+      if (rawEntry) return rawEntry;
+    } catch {
+      // fall through to the API
+    }
+  }
   const data = await storeRequest(
     "GET",
     "/miraistore/search",
@@ -829,6 +1226,35 @@ async function searchStore(query, opts = {}, deps = {}) {
   const page = Math.max(1, Number(opts.page) || 1);
   const localSearch = async () =>
     searchIndex(localFilter(await getIndex(deps), { ...opts, aliasQuery: query }), opts.author ? "" : query, page);
+  // v3.2.0 static-first: the raw GitHub catalog serves
+  // the search client-side; raw failure (private repo,
+  // CDN down) falls through to the API wake-wait path.
+  if (rawEnabled(deps)) {
+    try {
+      let raw = await searchRaw(query, { ...opts, page }, deps);
+      if (raw.total === 0 && !raw.stale && query) {
+        // A just-approved upload lands in index.json
+        // immediately but the cached catalog can be up
+        // to one TTL old — one forced refresh on a
+        // search miss makes approvals findable at once.
+        // Pending (unapproved) items are never in
+        // index.json, so they stay invisible either way.
+        try {
+          const catalog = await fetchRawCatalog(deps);
+          raw = { ...searchRawCatalog({ ...catalog, source: "raw" }, query, { ...opts, page }), catalogTotal: catalog.total, stale: false };
+        } catch {
+          // keep the miss result; local fallback below
+        }
+      }
+      if (raw.total > 0 || opts.cloudOnly) {
+        return { ...raw, results: raw.entries, all: raw.entries, query: String(query || "") };
+      }
+      const local = await localSearch();
+      return { ...local, source: "local-fallback", cloudEmpty: true };
+    } catch (rawErr) {
+      console.log(`[ZK GoatStore] source=api reason=raw-failed ${String((rawErr && (rawErr.code || rawErr.message)) || rawErr).slice(0, 60)}`);
+    }
+  }
   if (cloudEnabled(deps)) {
     const cacheKey = catalogCacheKey("search", [
       String(query || "").toLowerCase(), page, opts.limit || PAGE_SIZE,
@@ -846,7 +1272,7 @@ async function searchStore(query, opts = {}, deps = {}) {
     } catch (err) {
       const cached = catalogCacheGet(deps, cacheKey);
       if (cached) {
-        console.log(`[ZK GoatStore] catalog cache served search ageMs=${cached.ageMs} fresh=${cached.fresh} reason=${String((err && err.message) || err).slice(0, 60)}`);
+        console.log(`[ZK GoatStore] stale total=${cached.value.total} ageMs=${cached.ageMs} fresh=${cached.fresh} reason=${String((err && err.message) || err).slice(0, 60)}`);
         return {
           ...cached.value,
           results: cached.value.entries,
@@ -857,8 +1283,10 @@ async function searchStore(query, opts = {}, deps = {}) {
           cloudError: err
         };
       }
-      const local = await localSearch();
-      return { ...local, source: "local-fallback", cloudError: err };
+      // v3.1.9: no snapshot to serve — fail unreachable
+      // (command reacts ❌ only) instead of showing the
+      // 37-entry local seed as the store.
+      throw toUnreachable(err);
     }
   }
   const local = await localSearch();
@@ -868,6 +1296,20 @@ async function searchStore(query, opts = {}, deps = {}) {
 async function listStore(opts = {}, deps = {}) {
   const page = Math.max(1, Number(opts.page) || 1);
   const kind = opts.kind || "command";
+  // v3.2.0 static-first list (see searchStore).
+  if (rawEnabled(deps)) {
+    try {
+      const raw = await listRaw({ ...opts, page, kind }, deps);
+      if (raw.catalogTotal > 0) {
+        return { ...raw, results: raw.entries, all: raw.entries, query: "" };
+      }
+      // Raw catalog answered empty: fall through to the
+      // API/snapshot logic below — never the local seed.
+      console.log("[ZK GoatStore] source=api reason=raw-empty");
+    } catch (rawErr) {
+      console.log(`[ZK GoatStore] source=api reason=raw-failed ${String((rawErr && (rawErr.code || rawErr.message)) || rawErr).slice(0, 60)}`);
+    }
+  }
   if (cloudEnabled(deps)) {
     const cacheKey = catalogCacheKey("list", [kind, page, opts.limit || PAGE_SIZE, opts.framework || "goat"]);
     try {
@@ -876,10 +1318,25 @@ async function listStore(opts = {}, deps = {}) {
         catalogCacheSet(deps, cacheKey, cloud);
         return { ...cloud, results: cloud.entries, all: cloud.entries, query: "" };
       }
+      // API answered but empty (mid-boot catalog): serve
+      // the snapshot, never the local seed list.
+      const cachedEmpty = catalogCacheGet(deps, cacheKey);
+      if (cachedEmpty) {
+        console.log(`[ZK GoatStore] stale total=${cachedEmpty.value.total} ageMs=${cachedEmpty.ageMs} fresh=${cachedEmpty.fresh} reason=cloud-empty`);
+        return {
+          ...cachedEmpty.value,
+          results: cachedEmpty.value.entries,
+          all: cachedEmpty.value.entries,
+          query: "",
+          source: "cloud-cache",
+          stale: true
+        };
+      }
+      throw toUnreachable(new Error("Store API returned an empty catalog."));
     } catch (err) {
       const cached = catalogCacheGet(deps, cacheKey);
       if (cached) {
-        console.log(`[ZK GoatStore] catalog cache served list ageMs=${cached.ageMs} fresh=${cached.fresh} reason=${String((err && err.message) || err).slice(0, 60)}`);
+        console.log(`[ZK GoatStore] stale total=${cached.value.total} ageMs=${cached.ageMs} fresh=${cached.fresh} reason=${String((err && err.message) || err).slice(0, 60)}`);
         return {
           ...cached.value,
           results: cached.value.entries,
@@ -890,8 +1347,7 @@ async function listStore(opts = {}, deps = {}) {
           cloudError: err
         };
       }
-      const local = searchIndex((await getIndex(deps)).filter((e) => e.kind === kind), "", page);
-      return { ...local, source: "local-fallback", cloudError: err };
+      throw toUnreachable(err);
     }
   }
   const local = searchIndex((await getIndex(deps)).filter((e) => e.kind === kind), "", page);
@@ -899,23 +1355,61 @@ async function listStore(opts = {}, deps = {}) {
 }
 
 async function homeCloudData(deps = {}) {
-  if (!cloudEnabled(deps)) return { online: false, total: 0, today: [], trending: [] };
+  // v3.2.0 static-first home total: goat commands in
+  // the raw catalog (mirrors the API list total).
+  if (rawEnabled(deps)) {
+    try {
+      const catalog = await getRawCatalog(deps);
+      const total = rawFilters(catalog.entries, { framework: "goat", kind: "command" }).length;
+      if (total > 0) {
+        catalogCacheSet(deps, catalogCacheKey("home", ["command"]), { total });
+        return { online: true, total, today: [], trending: [], source: catalog.source, stale: Boolean(catalog.stale) };
+      }
+      console.log("[ZK GoatStore] source=api reason=raw-empty");
+    } catch (rawErr) {
+      console.log(`[ZK GoatStore] source=api reason=raw-failed ${String((rawErr && (rawErr.code || rawErr.message)) || rawErr).slice(0, 60)}`);
+    }
+  }
+  if (!cloudEnabled(deps)) return { online: false, disabled: true, total: 0, today: [], trending: [] };
   const cacheKey = catalogCacheKey("home", ["command"]);
   try {
     const list = await listCloud({ limit: 1, kind: "command" }, deps);
-    if (list.total > 0) catalogCacheSet(deps, cacheKey, { total: list.total });
-    return { online: true, total: list.total, today: [], trending: [] };
+    if (list.total > 0) {
+      catalogCacheSet(deps, cacheKey, { total: list.total });
+      return { online: true, total: list.total, today: [], trending: [] };
+    }
+    // API answered empty (mid-boot): snapshot or offline —
+    // never let the home screen fall back to the seed.
+    const cachedEmpty = catalogCacheGet(deps, cacheKey);
+    if (cachedEmpty && cachedEmpty.value.total > 0) {
+      console.log(`[ZK GoatStore] stale total=${cachedEmpty.value.total} ageMs=${cachedEmpty.ageMs} fresh=${cachedEmpty.fresh} reason=cloud-empty`);
+      return { online: true, stale: true, total: cachedEmpty.value.total, today: [], trending: [] };
+    }
+    return { online: false, total: 0, today: [], trending: [], error: toUnreachable(new Error("Store API returned an empty catalog.")) };
   } catch (err) {
     // v2.9.71: serve the last known catalog total while
     // the API wakes — the home screen must not drop to
-    // the 37-entry seed total.
+    // the 37-entry seed total. v3.1.9: the snapshot is
+    // disk-backed, so this also holds across restarts.
     const cached = catalogCacheGet(deps, cacheKey);
     if (cached && cached.value.total > 0) {
-      console.log(`[ZK GoatStore] catalog cache served home total=${cached.value.total} ageMs=${cached.ageMs} fresh=${cached.fresh}`);
+      console.log(`[ZK GoatStore] stale total=${cached.value.total} ageMs=${cached.ageMs} fresh=${cached.fresh}`);
       return { online: true, stale: true, total: cached.value.total, today: [], trending: [], error: err };
     }
-    return { online: false, total: 0, today: [], trending: [], error: err };
+    return { online: false, total: 0, today: [], trending: [], error: toUnreachable(err) };
   }
+}
+
+function toUnreachable(err) {
+  if (err && err.code === "ZK_STORE_UNREACHABLE") return err;
+  const wrapped = new Error(`Store API unreachable: ${String((err && err.message) || err).slice(0, 80)}`);
+  wrapped.code = "ZK_STORE_UNREACHABLE";
+  wrapped.cause = err;
+  return wrapped;
+}
+
+function isStoreUnreachable(err) {
+  return Boolean(err && err.code === "ZK_STORE_UNREACHABLE");
 }
 
 // ————————————————— safety scan —————————————————
@@ -1213,6 +1707,16 @@ async function downloadCode(url, deps = {}) {
 
 async function fetchEntryCode(entry, deps = {}) {
   if (entry.rawCode) return entry.rawCode;
+  // v3.2.0: install code comes from the raw file
+  // (files/<id>.js) first; the safety scan in
+  // installEntry still gates every byte.
+  if (entry.id && rawEnabled(deps)) {
+    try {
+      return await downloadRawFile(entry.id, deps);
+    } catch {
+      // fall through to the API routes below
+    }
+  }
   if (entry.id && cloudEnabled(deps)) {
     try {
       return await downloadCloudRaw(entry.id, deps);
@@ -1483,10 +1987,27 @@ module.exports = {
   CATALOG_CACHE_TTL_MS,
   CATALOG_TIMEOUT_MS,
   CATALOG_RETRY_DELAY_MS,
+  CATALOG_WAKE_BUDGET_MS,
+  CATALOG_WAKE_MAX_ATTEMPTS,
+  isStoreUnreachable,
+  snapshotPath,
   // Cloud store API client
   DEFAULT_STORE_API_BASE,
   storeApiBase,
   cloudEnabled,
+  // Static raw catalog (v3.2.0)
+  DEFAULT_STORE_RAW_BASE,
+  RAW_CATALOG_TTL_MS,
+  storeRawBase,
+  rawEnabled,
+  storeReadsEnabled,
+  rawFileUrl,
+  fetchRawCatalog,
+  getRawCatalog,
+  searchRaw,
+  listRaw,
+  fetchRawEntry,
+  downloadRawFile,
   storeRequest,
   searchCloud,
   listCloud,
@@ -1509,10 +2030,20 @@ module.exports = {
     BLOCK_RULES,
     resetRemoteCache: () => { remoteCache = { at: 0, url: "", entries: [] }; },
     resetApiState: () => { apiState.shared = { times: [], chain: Promise.resolve(), blockedUntil: 0 }; },
-    resetCatalogCache: (deps = {}) => { catalogCache(deps).clear(); },
+    resetCatalogCache: (deps = {}) => {
+      catalogCache(deps).clear();
+      const state = apiState(deps);
+      state.snapshotLoaded = false;
+      try { fs.unlinkSync(snapshotPath(deps)); } catch { /* no snapshot file */ }
+    },
     catalogCacheGet,
     isCatalogTimeoutError,
     cloudEntries,
+    rawCatalogCacheGet,
+    searchRawCatalog,
+    listRawCatalog,
+    trendingRawCatalog,
+    todayRawCatalog,
     stampZkUpload,
     safeStoreName
   }

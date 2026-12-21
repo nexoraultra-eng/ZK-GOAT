@@ -9,7 +9,7 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v3.1.8-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.2.0-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Commands](https://img.shields.io/badge/Commands-99-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
@@ -30,7 +30,7 @@ Fork this repo, then:
 2. In `config.json` set `nickNameBot` (bot name), `prefix` (default `_`), and your Facebook UID in `adminBot`.
 3. Deploy — Render, Railway, Replit and VPS files are included.
 
-That is all. No env vars, no tokens, no extra setup: FCA ZK is the default engine and the public GoatStore works out of the box.
+That is all. No env vars, no tokens, no extra setup: FCA ZK is the default engine and the public GoatStore works out of the box — its catalog reads come from a static GitHub catalog that never sleeps, so the store is always on.
 
 ```bash
 git clone <your-fork-url>

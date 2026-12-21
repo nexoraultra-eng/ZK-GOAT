@@ -340,5 +340,5 @@ test("engine: text sends skip attachment verification entirely", async () => {
 
 test("v2.9.92 version pin", () => {
 	const pkg = require(path.join(FORK, "package.json"));
-	assert.equal(pkg.version, "3.1.8");
+	assert.equal(pkg.version, "3.2.0");
 });

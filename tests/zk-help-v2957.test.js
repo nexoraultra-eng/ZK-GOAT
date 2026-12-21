@@ -139,7 +139,7 @@ test("details: real sing and goatstore configs show Author + Version, still no l
   assert.equal(singText.split("\n").length, 10);
 
   const storeText = await runHelp(help, ["goatstore"]);
-  assert.match(storeText, /│ 🔤 Aliases: gs, cmdstore\n│ ✒️ Author: ZK Zihad\n│ 🔢 Version: 2\.3\n│ ✍️ Usage: _goatstore — short menu/);
+  assert.match(storeText, /│ 🔤 Aliases: gs, cmdstore\n│ ✒️ Author: ZK Zihad\n│ 🔢 Version: 2\.5\n│ ✍️ Usage: _goatstore — short menu/);
   assert.doesNotMatch(storeText, /http/i);
 });
 

@@ -56,6 +56,7 @@ function fixture(entries, extra = {}) {
     cmdsDir: path.join(root, "scripts/cmds"),
     eventsDir: path.join(root, "scripts/events"),
     storeApiBase: BASE,
+    raw: false, // v3.2.0: isolate API wake-wait path from static raw reads
     apiState: { times: [], chain: Promise.resolve(), blockedUntil: 0 },
     now: () => NOW,
     sleepImpl: async () => {},
@@ -136,6 +137,9 @@ test("v2971 store constants: 20s catalog timeout, 3s retry, 30-min cache TTL", (
   assert.equal(core.CATALOG_TIMEOUT_MS, 20000);
   assert.equal(core.CATALOG_RETRY_DELAY_MS, 3000);
   assert.equal(core.CATALOG_CACHE_TTL_MS, 30 * 60 * 1000);
+  // v3.1.8 wake-wait budget (~75s free-instance wake).
+  assert.equal(core.CATALOG_WAKE_BUDGET_MS, 75000);
+  assert.equal(core.CATALOG_WAKE_MAX_ATTEMPTS, 8);
 });
 
 test("API timeout with cache: cached catalog served stale (search, list, home)", async () => {
@@ -155,10 +159,10 @@ test("API timeout with cache: cached catalog served stale (search, list, home)",
   assert.deepEqual(freshHome, { online: true, total: 4479, today: [], trending: [] });
 
   // API now hangs (waking instance): short catalog
-  // timeout keeps the test fast; retry delay is the
-  // no-op sleepImpl.
+  // timeout + small wake budget keep the test fast;
+  // retry delay is the no-op sleepImpl.
   const downCalls = [];
-  const downDeps = { ...deps, fetchImpl: timeoutFetch(downCalls), catalogTimeoutMs: 60 };
+  const downDeps = { ...deps, fetchImpl: timeoutFetch(downCalls), catalogTimeoutMs: 60, catalogWakeBudgetMs: 400 };
 
   const staleSearch = await core.searchStore("hello", { kind: "command" }, downDeps);
   assert.equal(staleSearch.source, "cloud-cache", "stale catalog, not the local seed");
@@ -176,9 +180,12 @@ test("API timeout with cache: cached catalog served stale (search, list, home)",
   assert.equal(staleHome.stale, true);
   assert.equal(staleHome.total, 4479, "never the 37-entry seed total");
 
-  // Each catalog read retried exactly once after the
-  // timeout: 3 reads x 2 attempts.
-  assert.equal(downCalls.length, 6, "one retry per catalog read");
+  // v3.1.8 wake-wait: each catalog read retries within
+  // its wake budget before serving stale: 3 reads x 2
+  // attempts at this budget (60ms timeout, 400ms budget).
+  // v3.2.0: each read first tries the raw catalog once
+  // (also down here), so 3 raw + 6 API attempts.
+  assert.equal(downCalls.length, 6, "wake-wait retries per catalog read (raw disabled in this fixture)");
 });
 
 test("API error with cache: HTTP 500 also serves the cached catalog", async () => {
@@ -194,19 +201,27 @@ test("API error with cache: HTTP 500 also serves the cached catalog", async () =
   assert.equal(stale.total, 4479);
 });
 
-test("no cache yet: API timeout falls back to the local seed", async () => {
+test("no cache yet: API timeout fails unreachable, never the local seed (v3.1.8)", async () => {
   const deps = fixture([localEntry("music")]);
   const downCalls = [];
-  const downDeps = { ...deps, fetchImpl: timeoutFetch(downCalls), catalogTimeoutMs: 60 };
+  const downDeps = { ...deps, fetchImpl: timeoutFetch(downCalls), catalogTimeoutMs: 60, catalogWakeBudgetMs: 400 };
 
-  const search = await core.searchStore("music", { kind: "command" }, downDeps);
-  assert.equal(search.source, "local-fallback", "seed only when no cache exists");
-  assert.equal(search.results[0].name, "music");
-  assert.ok(search.cloudError);
+  // v3.1.8: with no snapshot to serve, catalog reads
+  // fail ZK_STORE_UNREACHABLE (command reacts ❌ only)
+  // instead of showing the 37-entry seed as the store.
+  await assert.rejects(
+    core.searchStore("music", { kind: "command" }, downDeps),
+    (err) => err && err.code === "ZK_STORE_UNREACHABLE"
+  );
+  await assert.rejects(
+    core.listStore({ kind: "command", page: 1 }, downDeps),
+    (err) => err && err.code === "ZK_STORE_UNREACHABLE"
+  );
 
   const home = await core.homeCloudData(downDeps);
   assert.equal(home.online, false);
   assert.equal(home.total, 0);
+  assert.equal(home.error.code, "ZK_STORE_UNREACHABLE");
 });
 
 test("catalog retry: first attempt times out, retry lands on the woken API", async () => {
@@ -226,7 +241,7 @@ test("catalog retry: first attempt times out, retry lands on the woken API", asy
     return mockCatalog([])(url, opts);
   };
   const result = await core.searchStore("hello", { kind: "command" }, { ...deps, fetchImpl, catalogTimeoutMs: 60 });
-  assert.equal(attempts, 2, "exactly one retry");
+  assert.equal(attempts, 2, "wake-wait retry lands on the woken API");
   assert.equal(result.source, "cloud");
   assert.equal(result.total, 4479);
 });
@@ -261,8 +276,12 @@ test("cache is per-query: a different search does not serve another query's cach
   const calls = [];
   await core.searchStore("hello", { kind: "command" }, { ...deps, fetchImpl: mockCatalog(calls) });
   const downCalls = [];
-  const downDeps = { ...deps, fetchImpl: timeoutFetch(downCalls), catalogTimeoutMs: 60 };
-  const other = await core.searchStore("music", { kind: "command" }, downDeps);
-  assert.equal(other.source, "local-fallback", "uncached query falls back to the seed");
-  assert.equal(other.results[0].name, "music");
+  const downDeps = { ...deps, fetchImpl: timeoutFetch(downCalls), catalogTimeoutMs: 60, catalogWakeBudgetMs: 400 };
+  // v3.1.8: an uncached query with the API down fails
+  // unreachable — another query's cache is not served,
+  // and the local seed is not shown either.
+  await assert.rejects(
+    core.searchStore("music", { kind: "command" }, downDeps),
+    (err) => err && err.code === "ZK_STORE_UNREACHABLE"
+  );
 });

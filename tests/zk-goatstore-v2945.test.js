@@ -76,6 +76,7 @@ function fixture(entries) {
     cmdsDir: path.join(root, "scripts/cmds"),
     eventsDir: path.join(root, "scripts/events"),
     storeApiBase: BASE,
+    raw: false, // v3.2.0: isolate API wake-wait path from static raw reads
     apiState: { times: [], chain: Promise.resolve(), blockedUntil: 0 },
     now: () => NOW,
     sleepImpl: async () => {}
@@ -197,8 +198,8 @@ test.beforeEach(() => {
   global.GoatBot = { onReply: new Map() };
 });
 
-test("config: cloud guide, version 2.1, browse stays role 0", () => {
-  assert.equal(goatCmd.config.version, "2.3");
+test("config: cloud guide, version 2.5, browse stays role 0", () => {
+  assert.equal(goatCmd.config.version, "2.5");
   assert.equal(goatCmd.config.role, 0);
   assert.match(goatCmd.config.guide.en, /install <id>/);
   assert.match(goatCmd.config.guide.en, /upload <file>/);
@@ -405,13 +406,15 @@ test("uploadCloudFile: ZK stamp, body shape, index upsert; blocked + mirai refus
   );
 });
 
-test("API down: searchStore falls back to local index", async () => {
+test("API down: searchStore fails unreachable, never the local seed (v3.1.8)", async () => {
   const deps = fixture([localEntry("music", { featured: true })]);
   const fetchImpl = async () => { throw new Error("network down"); };
-  const result = await core.searchStore("music", { kind: "command" }, { ...deps, fetchImpl });
-  assert.equal(result.source, "local-fallback");
-  assert.equal(result.results[0].name, "music");
-  assert.ok(result.cloudError);
+  // v3.1.8: no snapshot + API down = ZK_STORE_UNREACHABLE
+  // (command reacts ❌ only); the local seed is not served.
+  await assert.rejects(
+    core.searchStore("music", { kind: "command" }, { ...deps, fetchImpl, catalogWakeBudgetMs: 400 }),
+    (err) => err && err.code === "ZK_STORE_UNREACHABLE"
+  );
 });
 
 test("command: short home uses cloud total, cloud search, reply in installs (admin only)", async () => {
@@ -488,11 +491,19 @@ test("command: bare id details + reply in; like; -e search; upload admin gate", 
   assert.match(adminUpload.replies[0], /ID 99/);
 });
 
-test("command: API down search shows local fallback line", async () => {
+test("command: API down search reacts ❌ only, zero messages (v3.1.8)", async () => {
   const deps = fixture([localEntry("music")]);
-  const fetchImpl = async () => { throw new Error("down"); };
-  const ctx = fakeCtx({ args: ["search", "music"] });
-  await goatCmd._test.run(ctx, { ...deps, fetchImpl });
-  assert.match(ctx.replies[0], /music/);
-  assert.match(ctx.replies[0], /Cloud store unreachable/);
+  const fetchImpl = async () => { throw new Error("network down"); };
+  const reactions = [];
+  const ctx = fakeCtx({
+    args: ["search", "music"],
+    event: { threadID: "t1", senderID: "u1", body: "", messageID: "cmd1" },
+    message: {
+      reply: async (text) => { ctx.replies.push(String(text)); return { messageID: "m1" }; },
+      reaction: async (emoji) => { reactions.push(emoji); }
+    }
+  });
+  await goatCmd._test.run(ctx, { ...deps, fetchImpl, catalogWakeBudgetMs: 400 });
+  assert.deepEqual(ctx.replies, [], "no error text, no local-seed list");
+  assert.deepEqual(reactions, ["⏳", "❌"], "working reaction, then ❌ only");
 });

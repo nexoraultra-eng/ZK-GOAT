@@ -2,11 +2,18 @@
 
 /**
  * GOATSTORE — ZK Bot (by ZK Zihad)
- * Public cloud command store: browse, search, trend,
- * like and install GoatBot commands/events from the
- * MiraiStore-compatible cloud API (ZK_STORE_API_BASE),
- * with the local seeded index as fallback when the
- * cloud is unreachable. Browsing is public; install,
+ * Public command store: browse, search, trend, like
+ * and install GoatBot commands/events. Reads are
+ * static-first (v3.2.0): the catalog comes from the
+ * raw GitHub data repo (index.json + files/<id>.js),
+ * which never sleeps — always on for any fork, like
+ * a public website. When raw fails, reads fall back
+ * to the cloud API with wake-wait (⏳ reaction
+ * meanwhile) and the last-good disk snapshot; with
+ * no snapshot and everything down they react ❌
+ * only — the local seeded index is never shown as
+ * the store total. Writes (like/upload/publish)
+ * stay on the API. Browsing is public; install,
  * remove, publish and upload are bot-admin only, and
  * every install passes the safety scan first.
  *
@@ -38,6 +45,31 @@ const reactPagingState = new Map(); // list messageID -> { lastAt, inFlight }
 
 function sessionKey(event) {
   return `${event.threadID}:${event.senderID}`;
+}
+
+// v3.1.9: catalog fetches can wake-wait ~75s for the
+// sleeping free API — ⏳ on the user's message while
+// waiting, ✅ when the reply lands, ❌ only (no error
+// text) when the API is unreachable with no snapshot.
+function reactStore(ctx, emoji) {
+  try {
+    const { message, event, api } = ctx || {};
+    if (message && typeof message.reaction === "function" && event && event.messageID) {
+      const p = message.reaction(emoji, event.messageID);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return;
+    }
+    if (api && typeof api.setMessageReaction === "function" && event && event.messageID) {
+      const p = api.setMessageReaction(emoji, event.messageID);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } catch (_) { /* reactions are cosmetic */ }
+}
+
+function storeUnreachable(ctx, err) {
+  console.log(`[ZK GoatStore] unreachable react=❌ reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+  reactStore(ctx, "❌");
+  return undefined;
 }
 
 function setSession(event, data, deps = {}) {
@@ -242,6 +274,7 @@ function resolveToken(entries, token, event, deps) {
 
 async function sendDetails(ctx, entry, deps) {
   const sent = await ctx.message.reply(formatDetails(entry, deps));
+  reactStore(ctx, "✅");
   registerReply(sent, ctx.event, {
     type: "details",
     singleId: entry.id || "",
@@ -257,6 +290,7 @@ async function sendDetails(ctx, entry, deps) {
 async function sendResultList(ctx, result, meta, deps) {
   const { message, event } = ctx;
   if (!result.total) {
+    reactStore(ctx, "✅");
     return message.reply(simpleBox(TITLE, [`No commands found${meta.query ? ` for "${meta.query}"` : ""}.`], "❌"));
   }
   const offset = (result.page - 1) * result.pageSize;
@@ -275,6 +309,7 @@ async function sendResultList(ctx, result, meta, deps) {
   };
   setSession(event, data, deps);
   const sent = await message.reply(formatSearch(result, meta.title));
+  reactStore(ctx, "✅");
   registerReply(sent, event, data);
   if (result.page < result.pages) registerReaction(sent, event, data);
   return sent;
@@ -287,12 +322,12 @@ async function doInstall(ctx, target, deps, kindOverride) {
     let done;
     if (target && typeof target === "object") {
       done = await store.installEntry(target, { ...deps, kind: kindOverride || target.kind });
-    } else if (/^\d+$/.test(String(target)) && store.cloudEnabled(deps)) {
+    } else if (/^\d+$/.test(String(target)) && store.storeReadsEnabled(deps)) {
       done = await store.installCloudId(String(target), { ...deps, kind: kindOverride });
     } else {
       const entries = await store.getIndex(deps);
       let entry = resolveToken(entries, target, ctx.event, deps);
-      if (!entry && store.cloudEnabled(deps)) {
+      if (!entry && store.storeReadsEnabled(deps)) {
         const found = await store.searchCloud(String(target), { limit: 5, kind: kindOverride || "command", senderID: ctx.event.senderID }, deps);
         entry = found.entries.find((e) => e.name === String(target).toLowerCase()) || found.entries[0] || null;
       }
@@ -350,15 +385,22 @@ async function run(ctx, deps = {}) {
 
   try {
     if (!sub) {
+      reactStore(ctx, "⏳");
       const entries = await store.getIndex(coreDeps);
       const cloud = await store.homeCloudData(coreDeps);
+      // v3.1.9: API down + no snapshot → ❌ only. The
+      // local seed total (37) is never shown as the store.
+      if (!cloud.online && !cloud.disabled) return storeUnreachable(ctx, cloud.error);
+      reactStore(ctx, "✅");
       return message.reply(formatHome(entries, cloud));
     }
 
     if (sub === "n" || sub === "today" || sub === "updates" || sub === "new") {
-      if (!store.cloudEnabled(coreDeps)) return message.reply(errorBox(TITLE, "Cloud store is disabled."));
+      if (!store.storeReadsEnabled(coreDeps)) return message.reply(errorBox(TITLE, "Cloud store is disabled."));
+      reactStore(ctx, "⏳");
       try {
         const today = await store.todayCloud(coreDeps);
+        reactStore(ctx, "✅");
         const sent = await message.reply(formatToday(today));
         if (today.length) {
           registerReply(sent, event, { type: "search", mode: "today", query: "", page: 1, totalPages: 1, offset: 0, results: today, filters: {} });
@@ -366,13 +408,15 @@ async function run(ctx, deps = {}) {
         }
         return sent;
       } catch (err) {
+        if (store.isStoreUnreachable(err)) return storeUnreachable(ctx, err);
         return message.reply(errorBox(TITLE, String((err && err.message) || err)));
       }
     }
 
     if (sub === "trend" || sub === "trending") {
+      reactStore(ctx, "⏳");
       let entries = [];
-      if (store.cloudEnabled(coreDeps)) {
+      if (store.storeReadsEnabled(coreDeps)) {
         try {
           entries = await store.trendingCloud(5, coreDeps);
         } catch {
@@ -380,6 +424,7 @@ async function run(ctx, deps = {}) {
         }
       }
       if (!entries.length) entries = store.featured(await store.getIndex(coreDeps), 5);
+      reactStore(ctx, "✅");
       const sent = await message.reply(formatTrending(entries));
       registerReply(sent, event, { type: "search", mode: "trend", query: "", page: 1, totalPages: 1, offset: 0, results: entries, filters: {} });
       setSession(event, { results: entries, offset: 0, query: "", page: 1, mode: "trend", filters: {} }, deps);
@@ -399,18 +444,21 @@ async function run(ctx, deps = {}) {
     }
 
     if (sub === "search" || sub === "find") {
+      reactStore(ctx, "⏳");
       const result = await store.searchStore(rest, { kind: "command", page: 1 }, coreDeps);
       return sendResultList(ctx, result, { query: rest, filters: { kind: "command" }, mode: "search" }, deps);
     }
 
     if (sub === "-a" || sub === "--author" || sub === "author") {
       if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -a <author>"]));
+      reactStore(ctx, "⏳");
       const result = await store.searchStore("", { author: rest, page: 1 }, coreDeps);
       return sendResultList(ctx, result, { query: rest, filters: { author: rest }, mode: "search", title: `Author: ${rest}` }, deps);
     }
 
     if (sub === "-al" || sub === "--alias" || sub === "alias") {
       if (!rest) return message.reply(simpleBox(TITLE, ["Usage:", "_goatstore -al <alias>"]));
+      reactStore(ctx, "⏳");
       const result = await store.searchStore(rest, { alias: true, kind: "command", page: 1 }, coreDeps);
       return sendResultList(ctx, result, { query: rest, filters: { alias: true, kind: "command" }, mode: "search", title: `Alias: ${rest}` }, deps);
     }
@@ -422,6 +470,7 @@ async function run(ctx, deps = {}) {
       }
       const filters = parseCategoryFilters(token);
       const query = args.slice(2).join(" ").trim();
+      reactStore(ctx, "⏳");
       const result = await store.searchStore(query, { ...filters, page: 1 }, coreDeps);
       return sendResultList(ctx, result, { query, filters, mode: "search", title: `Category: ${token}` }, deps);
     }
@@ -442,6 +491,7 @@ async function run(ctx, deps = {}) {
         return removeReply(ctx, args.slice(2).join(" "), "event", coreDeps);
       }
       const query = args.slice(1).join(" ").trim();
+      reactStore(ctx, "⏳");
       const result = query
         ? await store.searchStore(query, { kind: "event", page: 1 }, coreDeps)
         : await store.listStore({ kind: "event", page: 1 }, coreDeps);
@@ -452,6 +502,7 @@ async function run(ctx, deps = {}) {
       const isEvent = String(args[1] || "").toLowerCase() === "event";
       const page = Math.max(1, Number(isEvent ? args[2] : args[1]) || 1);
       const kind = isEvent ? "event" : "command";
+      reactStore(ctx, "⏳");
       const result = await store.listStore({ kind, page }, coreDeps);
       return sendResultList(ctx, result, { query: "", filters: { kind }, kind, mode: "list", title: isEvent ? "Events" : "Commands" }, deps);
     }
@@ -510,8 +561,10 @@ async function run(ctx, deps = {}) {
       if (!entry) return message.reply(errorBox(TITLE, `Command not found: ${bare}`));
       return sendDetails(ctx, entry, coreDeps);
     }
+    reactStore(ctx, "⏳");
     const result = await store.searchStore(bare, { kind: "command", page: 1 }, coreDeps);
     if (!result.total) {
+      reactStore(ctx, "✅");
       return message.reply(simpleBox(TITLE, [
         `Command not found: ${bare}`,
         "Try _goatstore search <text>"
@@ -520,6 +573,9 @@ async function run(ctx, deps = {}) {
     if (result.total === 1) return sendDetails(ctx, result.results[0], coreDeps);
     return sendResultList(ctx, result, { query: bare, filters: { kind: "command" }, mode: "search" }, deps);
   } catch (err) {
+    // v3.1.9: API unreachable + no snapshot = ❌ only,
+    // zero error text (his failure rule).
+    if (store.isStoreUnreachable(err)) return storeUnreachable(ctx, err);
     return message.reply(errorBox(TITLE, "Store error — try again in a bit."));
   }
 }
@@ -527,7 +583,7 @@ async function run(ctx, deps = {}) {
 async function resolveDetails(token, ctx, coreDeps, deps) {
   const text = String(token || "").trim();
   if (!text) return null;
-  if (/^\d+$/.test(text) && store.cloudEnabled(coreDeps)) {
+  if (/^\d+$/.test(text) && store.storeReadsEnabled(coreDeps)) {
     try {
       const cloud = await store.fetchCloudEntry(text, coreDeps);
       if (cloud) return cloud;
@@ -538,7 +594,7 @@ async function resolveDetails(token, ctx, coreDeps, deps) {
   const entries = await store.getIndex(coreDeps);
   const local = resolveToken(entries, text, ctx.event, deps);
   if (local) return local;
-  if (store.cloudEnabled(coreDeps)) {
+  if (store.storeReadsEnabled(coreDeps)) {
     try {
       const found = await store.searchCloud(text, { limit: 5, kind: "command", senderID: ctx.event.senderID }, coreDeps);
       return found.entries.find((e) => e.name === text.toLowerCase()) || found.entries[0] || null;
@@ -624,7 +680,13 @@ async function onReplyRun(ctx, deps = {}) {
     if (target < 1 || (Reply.totalPages && target > Reply.totalPages)) {
       return message.reply(simpleBox(TITLE, ["No more pages."], "⏳"));
     }
-    const result = await fetchPage(ctx, Reply, target, deps);
+    let result;
+    try {
+      result = await fetchPage(ctx, Reply, target, deps);
+    } catch (err) {
+      if (store.isStoreUnreachable(err)) return storeUnreachable(ctx, err);
+      throw err;
+    }
     if (result.page === Reply.page && target !== Reply.page) {
       return message.reply(simpleBox(TITLE, ["No more pages."], "⏳"));
     }
@@ -755,6 +817,9 @@ async function onReactionRun(ctx, deps = {}) {
       try { await api.unsendMessage(messageID, Reaction.threadID || event.threadID); } catch (_) {}
     }
     return sent;
+  } catch (err) {
+    if (store.isStoreUnreachable(err)) return storeUnreachable(ctx, err);
+    throw err;
   } finally {
     const current = reactPagingState.get(messageID);
     if (current) current.inFlight = false;
@@ -765,7 +830,7 @@ module.exports = {
   config: {
     name: "goatstore",
     aliases: ["gs", "cmdstore"],
-    version: "2.3",
+    version: "2.5",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,
@@ -774,7 +839,7 @@ module.exports = {
     },
     shortDescription: "Cloud command store",
     longDescription:
-      "Browse the public cloud GoatStore (MiraiStore-compatible API): search by name, author or alias, browse categories and events, see today's updates and trending files, like files, and let the bot admin install commands/events after a safety scan or upload local files. The local seeded index is the fallback when the cloud is unreachable.",
+      "Browse the public cloud GoatStore (MiraiStore-compatible API): search by name, author or alias, browse categories and events, see today's updates and trending files, like files, and let the bot admin install commands/events after a safety scan or upload local files. Reads are static-first from the raw GitHub catalog (always on); the API is the fallback and handles writes.",
     category: "utility",
     guide: {
       en: "{pn} — short menu\n{pn} <query|id> — search / details\n{pn} search <text> — search commands\n{pn} -a <author> — by author\n{pn} -al <alias> — by alias\n{pn} -c <goatcmd|goatevent|category> — browse\n{pn} -e <text> — search events\n{pn} list [page] — command list\n{pn} n — today's updates\n{pn} trend — trending\n{pn} like <id> — like\n{pn} install <id> — install (bot admin)\n{pn} upload <file> — upload (bot admin)\n{pn} installed — installed list\n{pn} remove <name> — remove (bot admin)\nReply \"in\" / \"in <id>\" — install from a result\nReact to a list — next page"
