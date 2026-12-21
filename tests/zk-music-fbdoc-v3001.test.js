@@ -1,24 +1,15 @@
 "use strict";
 
 // v3.0.1: Messenger-native music route without
-// Instagram — FB music doc_id candidates (env list +
-// auto-rediscovery from FB web JS), Comet variable
-// shapes, and cluster/canonical id parsing. Research
-// basis: mautrix-meta TaskLabels has no music search
-// task; no public FB music-search doc_id exists;
-// Relay persisted ops embed name+doc_id in page JS.
+// Instagram — FB music doc_id candidates (env list),
+// Comet variable shapes, and cluster/canonical id
+// parsing. v3.1.0: doc auto-rediscovery removed (it
+// only ever logged candidates=0 on this account).
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const musicEngine = require("../fb-chat-api/fca-zk/music");
-
-function resetDocState() {
-  musicEngine.fbDocState.candidates = [];
-  musicEngine.fbDocState.at = 0;
-  musicEngine.fbDocState.parkedUntil = 0;
-  musicEngine.fbDocState.inFlight = null;
-}
 
 const fbCatalogPayload = {
   data: {
@@ -88,72 +79,23 @@ test("buildFbDocStrategies: flat + params shapes per candidate", () => {
   assert.equal(strategies[2].friendlyName, "AudioPickerQuery");
 });
 
-test("buildFbSearchStrategies: env candidates outrank discovered, text probe stays opt-in", () => {
+test("buildFbSearchStrategies: env candidates ride the doc shapes, text probe stays opt-in", () => {
   const strategies = musicEngine.buildFbSearchStrategies("x", 5, {
-    musicSearchDocId: "111",
-    musicDiscoveredDocs: [{ docId: "999", friendlyName: "DiscoveredMusicSearchQuery" }]
+    musicSearchDocId: "111,999",
+    musicSearchFriendlyName: "MusicSearchQuery,AudioPickerQuery"
   });
   assert.deepEqual(strategies.map((s) => s.name), ["doc", "doc-params", "doc-2", "doc-2-params"]);
   assert.equal(strategies[2].docId, "999");
+  assert.equal(strategies[2].friendlyName, "AudioPickerQuery");
   const none = musicEngine.buildFbSearchStrategies("x", 5, { musicSearchDocId: "" });
   assert.deepEqual(none, []);
 });
 
 // ---------- doc_id harvester ----------
 
-test("isMusicDocName: music/audio search operations only", () => {
-  assert.equal(musicEngine.isMusicDocName("CometMusicSearchQuery"), true);
-  assert.equal(musicEngine.isMusicDocName("AudioLibraryPickerQuery"), true);
-  assert.equal(musicEngine.isMusicDocName("MusicTypeaheadQuery"), true);
-  assert.equal(musicEngine.isMusicDocName("CometFeedQuery"), false);
-  assert.equal(musicEngine.isMusicDocName("MusicPlayerQuery"), false);
-});
-
-test("extractFbMusicDocIds: both Relay key orders, non-music ignored, deduped", () => {
-  const html = `
-    {"name":"CometMusicSearchQuery","operationKind":"query","id":"1234567890123"}
-    {"id":"9876543210987","name":"AudioPickerSearchQuery"}
-    {"name":"CometFeedQuery","id":"5555555555555"}
-    {"name":"CometMusicSearchQuery","id":"1234567890123"}
-  `;
-  const found = musicEngine.extractFbMusicDocIds(html);
-  assert.deepEqual(found, [
-    { docId: "1234567890123", friendlyName: "CometMusicSearchQuery" },
-    { docId: "9876543210987", friendlyName: "AudioPickerSearchQuery" }
-  ]);
-});
-
-test("extractBundleUrls: fbcdn js bundles only", () => {
-  const html = `<script src="https://static.xx.fbcdn.net/rsrc.php/v4/abc.js"></script><img src="https://example.com/x.js">`;
-  assert.deepEqual(musicEngine.extractBundleUrls(html), ["https://static.xx.fbcdn.net/rsrc.php/v4/abc.js"]);
-});
-
-test("discoverFbMusicDocIds: harvests, caches 24h, parks on empty round", async () => {
-  resetDocState();
-  let fetches = 0;
-  const httpGet = async () => {
-    fetches += 1;
-    return { text: `{"name":"CometMusicSearchQuery","id":"1234567890123"}` };
-  };
-  const logs = [];
-  const found = await musicEngine.discoverFbMusicDocIds(httpGet, { log: (l) => logs.push(l), now: () => 1000 });
-  assert.equal(found.length, 1);
-  assert.equal(found[0].friendlyName, "CometMusicSearchQuery");
-  assert.ok(logs.some((l) => l.includes("fb-doc-discover found name=CometMusicSearchQuery")));
-  const again = await musicEngine.discoverFbMusicDocIds(httpGet, { now: () => 2000 });
-  assert.equal(again.length, 1);
-  assert.equal(fetches, 1); // cache hit — no second round
-
-  resetDocState();
-  const empty = await musicEngine.discoverFbMusicDocIds(async () => ({ text: "<html>no ops</html>" }), { now: () => 5000 });
-  assert.deepEqual(empty, []);
-  assert.ok(musicEngine.fbDocState.parkedUntil > 5000);
-});
-
 // ---------- search integration ----------
 
-test("searchMusic: discovered FB doc yields facebook tracks with cluster ids, no Instagram", async () => {
-  resetDocState();
+test("searchMusic: env FB doc yields facebook tracks with cluster ids, no Instagram", async () => {
   const seen = [];
   const graphql = {
     postGraphql: async (opts) => {
@@ -161,10 +103,10 @@ test("searchMusic: discovered FB doc yields facebook tracks with cluster ids, no
       return fbCatalogPayload;
     }
   };
-  const httpGet = async () => ({ text: `{"name":"CometMusicSearchQuery","id":"1234567890123"}` });
   const music = musicEngine.createMusic({ userID: "1" }, null, graphql, null, {
     fetchImpl: async () => itunesResponse(),
-    httpGet,
+    musicSearchDocId: "1234567890123",
+    musicSearchFriendlyName: "CometMusicSearchQuery",
     log: () => {},
     searchGraceMs: 500
   });
@@ -173,20 +115,12 @@ test("searchMusic: discovered FB doc yields facebook tracks with cluster ids, no
   assert.equal(result.tracks[0].audioAssetId, "88001");
   assert.equal(result.tracks[0].audioClusterId, "77001");
   assert.equal(result.tracks[0].musicCanonicalId, "66001");
-  // v3.0.5: the FB picker routes run before
-  // discovered docs; the picker extractors find no
-  // picker container in this payload, then the
-  // discovered doc answers.
-  assert.equal(seen[0].docId, "24439058322365411");
-  assert.equal(seen[0].friendlyName, "useMWInboxTrayMusicNoteTypeaheadDataSourceQuery");
-  assert.ok(seen.some((s) => s.docId === "28390145833987158"));
-  const discovered = seen.find((s) => s.docId === "1234567890123");
-  assert.ok(discovered);
-  assert.equal(discovered.friendlyName, "CometMusicSearchQuery");
+  const envDoc = seen.find((s) => s.docId === "1234567890123");
+  assert.ok(envDoc);
+  assert.equal(envDoc.friendlyName, "CometMusicSearchQuery");
 });
 
-test("searchMusic: reel empty + discovery empty + no env doc falls through to iTunes", async () => {
-  resetDocState();
+test("searchMusic: reel empty + no env doc falls through to iTunes", async () => {
   const logs = [];
   const seen = [];
   const graphql = {
@@ -197,37 +131,33 @@ test("searchMusic: reel empty + discovery empty + no env doc falls through to iT
   };
   const music = musicEngine.createMusic({ userID: "1" }, null, graphql, null, {
     fetchImpl: async () => itunesResponse(),
-    httpGet: async () => ({ text: "<html>nothing</html>" }),
     log: (l) => logs.push(l),
     searchGraceMs: 500
   });
   const result = await music.searchMusic("saiyaara", { limit: 5 });
   assert.equal(result.source, "itunes");
-  // v3.0.5: the built-in picker routes are always
-  // tried (no discovery needed); all answer empty
-  // here: MW x4 + reel x2 + lasso x2 + library.
-  assert.equal(seen.length, 9);
+  // v3.0.10: the built-in picker routes are always
+  // tried; all answer empty here: MW x5 + stories +
+  // reel x2 + lasso x2 + library x2.
+  assert.equal(seen.length, 12);
   assert.equal(seen[0].docId, "24439058322365411");
-  assert.equal(seen[4].docId, "28390145833987158");
-  assert.equal(seen[5].docId, "29428851906717346");
-  assert.equal(seen[8].docId, "28724710223787312");
+  assert.equal(seen[5].docId, "23943555345255534");
+  assert.equal(seen[6].docId, "28390145833987158");
+  assert.equal(seen[7].docId, "29428851906717346");
+  assert.equal(seen[11].docId, "28724710223787312");
   assert.ok(logs.some((l) => l.includes("fb-picker-search route=fb-reel tracks=0")));
 });
 
-test("searchMusic: env doc_id skips discovery entirely", async () => {
-  resetDocState();
-  let discoveryFetches = 0;
+test("searchMusic: env doc_id yields facebook tracks directly", async () => {
   const graphql = { postGraphql: async () => fbCatalogPayload };
   const music = musicEngine.createMusic({ userID: "1" }, null, graphql, null, {
     fetchImpl: async () => itunesResponse(),
-    httpGet: async () => { discoveryFetches += 1; return { text: "" }; },
     musicSearchDocId: "424242",
     log: () => {},
     searchGraceMs: 0
   });
   const result = await music.searchMusic("saiyaara", { limit: 5 });
   assert.equal(result.source, "facebook");
-  assert.equal(discoveryFetches, 0);
 });
 
 test("extractFbTracks: cluster + canonical ids parse from FB payload", () => {

@@ -22,9 +22,7 @@
  * by id. Text effects go through ../src/zkTextEffects: the LS,
  * MQTT and HTTP payloads carry text_effect_id plus the captured
  * power-up fields (power_up_style + metadata_dataclass.power_up)
- * for the verified ids 1-4. Avatar effects live in the
- * dedicated sendAvatarEffect API (v2.9.36,
- * fb-chat-api/fca-zk/avatarEffect.js): generic avatar_*
+ * for the verified ids 1-4. Generic avatar_*
  * effect names still resolve to no effect here and send
  * plain, so the removed _effect surface stays removed.
  *
@@ -559,9 +557,6 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     out.mentionsList = normalizeMentionsForSend(out, out.body);
     out.textEffectId = getTextEffectId(out);
     out.effectInfo = getEffectInfo(out);
-    // v2.9.7: avatar effects removed — avatarEffect stays
-    // null; avatar_* names resolve to no effect (plain send).
-    out.avatarEffect = null;
     return out;
   }
 
@@ -1317,73 +1312,6 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     };
   }
 
-  // ---------- avatar effect send (v2.9.36) ----------
-
-  // Native avatar presentation on FCA ZK's MQTT send path:
-  // the composited animated WebP (already uploaded) rides
-  // with the captured avatar pair send_type 9 / source
-  // 65556, string attachment_fbids and sync_group 1 (the
-  // LS label-46 field shapes). attachment_ids is included
-  // alongside for the legacy /send_message2 field name.
-  // Body stays empty unless the bubble truncated (the
-  // caller passes the full text then). See
-  // fb-chat-api/fca-zk/avatarEffect.js for the research
-  // notes and fallbacks.
-  function buildAvatarMqttPayload({ attachmentId, threadID, text, replyToMessage, isSingleUser, offlineId }) {
-    const payload = {
-      body: text ? String(text) : "",
-      thread_id: String(threadID),
-      message_id: offlineId,
-      offline_threading_id: offlineId,
-      timestamp: Date.now(),
-      send_type: 9,
-      source: 65556,
-      sync_group: 1,
-      attachment_fbids: [String(attachmentId)],
-      attachment_ids: [String(attachmentId)],
-      is_group_thread: isSingleUser !== true
-    };
-    if (replyToMessage) payload.reply_to_message_id = String(replyToMessage);
-    return payload;
-  }
-
-  async function sendAvatarAttachment({ attachmentId, threadID, text, replyToMessage, isSingleUser } = {}) {
-    const tid = assertThreadID(threadID);
-    if (attachmentId == null || String(attachmentId).trim() === "")
-      throw validationError("Please pass an uploaded attachment id for the avatar effect");
-    const mqtt = mqttOf();
-    if (!mqtt || !mqttConnected(mqtt)) {
-      const err = new Error("MQTT not connected");
-      err.zkErrorClass = "network";
-      err.code = "MQTT_NOT_CONNECTED";
-      throw err;
-    }
-    if (typeof mqtt.waitForAck !== "function") {
-      const err = new Error("MQTT ack tracking unavailable");
-      err.zkErrorClass = "network";
-      throw err;
-    }
-    const offlineId = generateOfflineThreadingId();
-    const payload = buildAvatarMqttPayload({
-      attachmentId,
-      threadID: tid,
-      text,
-      replyToMessage,
-      isSingleUser,
-      offlineId
-    });
-    const ackPromise = mqtt.waitForAck(offlineId, (deps && deps.ackTimeoutMs) || ACK_TIMEOUT_MS);
-    ackPromise.catch(() => {});
-    await mqttPublish(mqtt, MQTT_SEND_TOPIC, JSON.stringify(payload), { qos: 0 });
-    const ack = await ackPromise;
-    logEffectSend(`[ZK Send] avatar wire=zk-mqtt-avatar send_type=9 messageID=${(ack && ack.messageID) || offlineId}`);
-    return {
-      threadID: tid,
-      messageID: (ack && ack.messageID) || offlineId,
-      timestamp: (ack && ack.timestamp) || Date.now()
-    };
-  }
-
   // ---------- HTTP send ----------
 
   function findMessageId(parsed, depth) {
@@ -1721,8 +1649,6 @@ function createSender(session, http, graphql, getMqtt, deps = {}) {
     zkSendHttp,
     sendTypingIndicator,
     uploadAttachment,
-    sendAvatarAttachment,
-    buildAvatarMqttPayload,
     // ZK v2.9.37: LS transport passthroughs for the actions
     // layer (reactions/unsend/read) + testable payload builder.
     buildLsSendPayload,

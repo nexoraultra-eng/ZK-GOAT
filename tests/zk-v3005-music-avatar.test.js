@@ -19,41 +19,64 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const musicEngine = require("../fb-chat-api/fca-zk/music");
-const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.5 version", () => {
-  assert.equal(require("../package.json").version, "3.0.9");
+  assert.equal(require("../package.json").version, "3.1.0");
 });
 
 // ---------- music: harvested route shapes ----------
 
-test("MW typeahead: harvested doc + variables (FB_NOTES product)", () => {
+test("MW typeahead: harvested doc + variables (Messenger sticker products lead)", () => {
   const doc = musicEngine.mwMusicDoc({});
   assert.equal(doc.docId, "24439058322365411");
   assert.equal(doc.friendlyName, "useMWInboxTrayMusicNoteTypeaheadDataSourceQuery");
+  // v3.0.10: first:20 (harvested data-source limit);
+  // the Messenger sticker product leads — the old
+  // "MESSENGER"/"MUSIC_NOTES" values are not in the
+  // harvested AudioLibraryProduct enum and answered
+  // noncoercible_variable_value live.
   assert.deepEqual(musicEngine.buildMwMusicVariables("mood off", 5, {}), {
-    params: { first: 5, search_text: "mood off" },
+    params: { first: 20, search_text: "mood off" },
+    product: "MSGR_DIRECT_MUSIC_STICKER"
+  });
+  assert.deepEqual(musicEngine.buildMwMusicVariables("mood off", 5, { product: "FB_NOTES" }), {
+    params: { first: 20, search_text: "mood off" },
     product: "FB_NOTES"
   });
-  assert.deepEqual(musicEngine.MW_MUSIC_PRODUCTS, ["FB_NOTES", "MESSENGER", "FB_LASSO_BLUE", "MUSIC_NOTES"]);
+  assert.deepEqual(musicEngine.MW_MUSIC_PRODUCTS, [
+    "MSGR_DIRECT_MUSIC_STICKER",
+    "FB_MUSIC_STICKER_MSGR_SEND_MIXTAPE_CONNECTION_HUB",
+    "FB_NOTES",
+    "MSGR_NOTES",
+    "FB_LASSO_BLUE"
+  ]);
 });
 
 test("reel library: harvested entrypoint variables", () => {
   const doc = musicEngine.reelLibraryDoc({});
   assert.equal(doc.docId, "28724710223787312");
+  // v3.0.10: harvested entrypoint first:10; both
+  // endpoint values are tried (justknob 5583 gates
+  // the web choice).
   assert.deepEqual(musicEngine.buildReelLibraryVariables("saiyaara", 5), {
-    fbParams: { caller_id: "www_reels_composer", first: 5, product: "FB_REELS_COMET", search_text: "saiyaara" },
+    fbParams: { caller_id: "www_reels_composer", first: 10, product: "FB_REELS_COMET", search_text: "saiyaara" },
     musicPickerUXImprovementsEnabled: false,
-    params: { first: 5, search_text: "saiyaara" },
+    params: { first: 10, search_text: "saiyaara" },
     useFBEndpoint: true
   });
+  assert.equal(musicEngine.buildReelLibraryVariables("saiyaara", 5, { useFBEndpoint: false }).useFBEndpoint, false);
 });
 
-test("reel LASSO variant: FB_LASSO_BLUE + PRE_CAPTURE params", () => {
+test("reel LASSO variant: harvested dashboard literal shape", () => {
   const vars = musicEngine.buildReelMusicVariables("x", 5, { actorId: "7", browseSessionId: "s1", variant: "lasso" });
   assert.equal(vars.params.product, "FB_LASSO_BLUE");
   assert.equal(vars.params.music_picker_mode, "PRE_CAPTURE");
-  assert.equal(vars.params.creation_tools_actor_id, "7");
+  // v3.0.10: the harvested FB_LASSO_BLUE call is the
+  // professional-dashboard literal — dashboard caller,
+  // no creation_tools_actor_id (the creator-actor mix
+  // field_exception'd on the FB doc live).
+  assert.equal(vars.params.caller_id, "www_professional_dashboard");
+  assert.equal(vars.params.creation_tools_actor_id, undefined);
 });
 
 const mwPayload = {
@@ -129,15 +152,15 @@ test("searchMusicFbReel: MW route wins first with harvested variables", async ()
   assert.equal(tracks.length, 2);
   assert.equal(seen.length, 1);
   assert.equal(seen[0].docId, "24439058322365411");
-  assert.deepEqual(seen[0].variables, { params: { first: 5, search_text: "mood off" }, product: "FB_NOTES" });
-  assert.ok(logs.some((l) => l.includes("fb-picker-search route=mw-fb_notes tracks=2")));
+  assert.deepEqual(seen[0].variables, { params: { first: 20, search_text: "mood off" }, product: "MSGR_DIRECT_MUSIC_STICKER" });
+  assert.ok(logs.some((l) => l.includes("fb-picker-search route=mw-msgr_direct_music_sticker tracks=2")));
 });
 
 test("searchMusicFbReel: MW product variants, then reel, lasso, library order", async () => {
   const routes = [];
   const graphql = {
     postGraphql: async (opts) => {
-      routes.push(`${opts.docId}:${opts.variables.product || opts.variables.params?.product || (opts.variables.useFBEndpoint ? "LIBRARY" : "?")}`);
+      routes.push(`${opts.docId}:${opts.variables.product || opts.variables.params?.product || (opts.variables.useFBEndpoint ? "LIBRARY" : "LIBRARY-PLAIN")}`);
       return { data: {} };
     }
   };
@@ -150,15 +173,18 @@ test("searchMusicFbReel: MW product variants, then reel, lasso, library order", 
   });
   assert.deepEqual(tracks, []);
   assert.deepEqual(routes, [
+    "24439058322365411:MSGR_DIRECT_MUSIC_STICKER",
+    "24439058322365411:FB_MUSIC_STICKER_MSGR_SEND_MIXTAPE_CONNECTION_HUB",
     "24439058322365411:FB_NOTES",
-    "24439058322365411:MESSENGER",
+    "24439058322365411:MSGR_NOTES",
     "24439058322365411:FB_LASSO_BLUE",
-    "24439058322365411:MUSIC_NOTES",
+    "23943555345255534:FB_CAMERA",
     "28390145833987158:CREATOR_STUDIO",
     "29428851906717346:CREATOR_STUDIO",
     "28390145833987158:FB_LASSO_BLUE",
     "29428851906717346:FB_LASSO_BLUE",
-    "28724710223787312:LIBRARY"
+    "28724710223787312:LIBRARY",
+    "28724710223787312:LIBRARY-PLAIN"
   ]);
 });
 
@@ -182,7 +208,7 @@ test("searchMusicFbReel: route failure logs error class, next route still tried"
     actorId: "1"
   });
   assert.equal(tracks.length, 1);
-  assert.ok(logs.some((l) => l.includes("route=mw-fb_notes FAIL") && l.includes("class=validation")));
+  assert.ok(logs.some((l) => l.includes("route=mw-msgr_direct_music_sticker FAIL") && l.includes("class=validation")));
   assert.ok(logs.some((l) => l.includes("route=fb-reel tracks=1")));
 });
 
@@ -203,164 +229,8 @@ test("searchMusicFbReel: budget caps the route set", async () => {
     actorId: "1"
   });
   assert.deepEqual(tracks, []);
-  assert.ok(calls < 9, `budget stopped the route set after ${calls} calls`);
+  assert.ok(calls < 12, `budget stopped the route set after ${calls} calls`);
 });
 
 // ---------- avatar: harvested editor shapes ----------
 
-test("editor docs: harvested current doc ids lead", () => {
-  assert.equal(avatarCreate.EDITOR_ROOT_DOC_IDS[0], "24758791783821166");
-  const style2 = avatarCreate.CHOICES_QUERIES.find((q) => q.friendlyName === "useAvatarEditorChoicesStyle2QueryRootQuery");
-  const category = avatarCreate.CHOICES_QUERIES.find((q) => q.friendlyName === "UseAvatarCategoryChoicesQueriesRootQuery");
-  assert.equal(style2.docIds[0], "33917002814612662");
-  assert.equal(category.docIds[0], "26761160003495598");
-});
-
-test("editor root variables: entryPoint variants for 1675012", () => {
-  // v3.0.7: harvested enum values, never null
-  assert.deepEqual(avatarCreate.buildEditorRootVariables("NEWS_FEED"), {
-    entryPoint: "NEWS_FEED",
-    npcID: null,
-    postID: null
-  });
-  assert.deepEqual(avatarCreate.EDITOR_ENTRY_POINTS, ["NEWS_FEED", "SELF_PROFILE", "CHAT_STICKER_TRAY"]);
-});
-
-test("graphqlErrorInfo: code + 200-char message; 1675012 is a variable error", () => {
-  const err = new Error("x".repeat(300));
-  err.fbErrors = [{ code: 1675012, message: "Variable $entryPoint is required" }];
-  const info = avatarCreate.graphqlErrorInfo(err);
-  assert.equal(info.code, 1675012);
-  assert.ok(info.message.includes("entryPoint"));
-  assert.equal(avatarCreate.isVariableError(info), true);
-  const parsedInfo = avatarCreate.graphqlErrorInfo({ errors: [{ code: 1675012, message: "bad variable" }] });
-  assert.equal(avatarCreate.isVariableError(parsedInfo), true);
-  assert.equal(avatarCreate.isVariableError({ code: 1357001, message: "checkpoint" }), false);
-});
-
-test("harvestEditorCategories: grouping + entry_key pairs from root response", () => {
-  const root = {
-    data: {
-      avatar_editor_info: {
-        categories: [
-          { grouping: "HAIR", entry_key: "hair_style", id: "c1" },
-          { grouping: "FACE", entry_key: "face_shape", id: "c2" },
-          { grouping: "HAIR", entry_key: "hair_style", id: "c1" }
-        ]
-      }
-    }
-  };
-  const categories = avatarCreate.harvestEditorCategories(root);
-  assert.equal(categories.length, 2);
-  assert.deepEqual(categories[0], { entryKey: "hair_style", grouping: "HAIR", id: "c1" });
-});
-
-test("choices variables: harvested Style2 + Category shapes", () => {
-  const input = avatarCreate.buildChoicesInput(
-    { entryKey: "hair_style", grouping: "HAIR" },
-    [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
-    { avatarSessionId: "sess-1" }
-  );
-  // v3.0.7: toDynamicConfig entry shape carries entry_value: null
-  assert.deepEqual(input, {
-    avatar_config_entries: [{ entry_key: "skin_tone", entry_value: null, serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
-    avatar_session_id: "sess-1",
-    render_style: "MANNEQUIN",
-    surface_type: "WEB",
-    entry_path: "hair_style"
-  });
-  assert.deepEqual(avatarCreate.buildChoicesVariables("style2", input), {
-    count: 24,
-    cursor: null,
-    input,
-    is_color_category: false,
-    is_style_2_illustration_category: false,
-    request_preview_image: true
-  });
-  assert.deepEqual(avatarCreate.buildChoicesVariables("category", input), { after: null, first: 24, input });
-});
-
-test("fetchEditorDefaults: root categories drive per-category choices; entries harvested", async () => {
-  const seen = [];
-  const postGraphql = async (opts) => {
-    seen.push(opts);
-    if (opts.friendlyName === "CometAvatarEditorRootQuery") {
-      return {
-        data: {
-          avatar_editor_info: {
-            categories: [{ grouping: "HAIR", entry_key: "hair_style", id: "c1" }],
-            config: [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }]
-          }
-        }
-      };
-    }
-    if (opts.friendlyName === "useAvatarEditorChoicesStyle2QueryRootQuery") {
-      return { data: { choices: [{ entry_key: "hair_style", serialized_entry_value: "hair:asset:id:12345" }] } };
-    }
-    return { data: {} };
-  };
-  const creator = avatarCreate.createAvatarCreator({
-    postGraphql,
-    getCurrentUserID: () => "61597770214321",
-    log: () => {}
-  });
-  const { entries, categories } = await creator.fetchEditorDefaults({ avatarSessionId: "sess-1" });
-  assert.equal(categories.length, 1);
-  const keys = entries.map((e) => e.entry_key).sort();
-  assert.deepEqual(keys, ["hair_style", "skin_tone"]);
-  const style2Call = seen.find((s) => s.friendlyName === "useAvatarEditorChoicesStyle2QueryRootQuery");
-  assert.equal(style2Call.docId, "33917002814612662");
-  assert.equal(style2Call.variables.count, 24);
-  assert.equal(style2Call.variables.input.entry_path, "hair_style");
-  assert.equal(style2Call.variables.input.render_style, "MANNEQUIN");
-  const rootCall = seen.find((s) => s.friendlyName === "CometAvatarEditorRootQuery");
-  assert.equal(rootCall.docId, "24758791783821166");
-  assert.deepEqual(rootCall.variables, { entryPoint: "NEWS_FEED", npcID: null, postID: null });
-});
-
-test("fetchEditorDefaults: 1675012 on root advances the entryPoint variant", async () => {
-  const rootVariables = [];
-  const postGraphql = async (opts) => {
-    if (opts.friendlyName === "CometAvatarEditorRootQuery") {
-      rootVariables.push(opts.variables.entryPoint);
-      if (opts.variables.entryPoint === "NEWS_FEED") {
-        const err = new Error("Variable validation failed");
-        err.fbErrors = [{ code: 1675012, message: "noncoercible_variable_value" }];
-        throw err;
-      }
-      return { data: { avatar_editor_info: { categories: [] } } };
-    }
-    return { data: {} };
-  };
-  const logs = [];
-  const creator = avatarCreate.createAvatarCreator({
-    postGraphql,
-    getCurrentUserID: () => "1",
-    log: (l) => logs.push(l)
-  });
-  await creator.fetchEditorDefaults({ avatarSessionId: "sess-1" });
-  assert.deepEqual(rootVariables, ["NEWS_FEED", "SELF_PROFILE"]);
-  assert.ok(logs.some((l) => l.includes("fbCode=1675012") && l.includes("noncoercible_variable_value")));
-});
-
-test("fetchEditorDefaults: no categories -> input fallbacks still run", async () => {
-  const style2Inputs = [];
-  const postGraphql = async (opts) => {
-    if (opts.friendlyName === "useAvatarEditorChoicesStyle2QueryRootQuery") {
-      style2Inputs.push(opts.variables.input);
-      return { data: { choices: [{ entry_key: "hair_style", serialized_entry_value: "hair:asset:id:9" }] } };
-    }
-    return { data: {} };
-  };
-  const creator = avatarCreate.createAvatarCreator({
-    postGraphql,
-    getCurrentUserID: () => "1",
-    log: () => {}
-  });
-  const { entries } = await creator.fetchEditorDefaults({ avatarSessionId: "sess-1" });
-  // v3.0.7: fallback entry_path candidates, entry_path always present
-  assert.equal(style2Inputs.length, 5);
-  assert.equal(style2Inputs[0].entry_path, "SKIN_TONE");
-  assert.equal(style2Inputs[1].entry_path, "HAIR");
-  assert.ok(entries.some((e) => e.entry_key === "hair_style"));
-});

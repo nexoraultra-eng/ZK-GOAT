@@ -9,9 +9,9 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v3.0.9-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.1.0-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
-[![Commands](https://img.shields.io/badge/Commands-100-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Commands](https://img.shields.io/badge/Commands-99-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
 </div>
 
@@ -54,7 +54,7 @@ npm start          # or: bash run.sh
 | `_help` | Command list; `_help <command>` shows details |
 | `_uptime` | Uptime and session status |
 | `_sing <song>` | Full song audio (`-c 10` = names-only list) |
-| `_music <song>` | 30-second audio preview |
+| `_music <song>` | 30-second audio preview; native sticker when catalog ids are available |
 | `_video` / `_ytb <video>` | YouTube video/audio download |
 | `_tiktok <word>` | TikTok search + download; react = next page |
 | `_autolink on/off/check` | Auto-download http links in chat |
@@ -64,7 +64,6 @@ npm start          # or: bash run.sh
 | `_raw` | Paste link (bot admin only) |
 | `_shell <command>` | Run a server command (bot admin only) |
 | `_effect <love\|gift\|celebration\|fire> <text>` | Native Messenger text effect |
-| `_bump` | Forward a message natively (reply to it) |
 | `_msgcount` | Message counts |
 | `_wl on/off` | Whitelist mode |
 | `_pending` | Approve pending requests (admin) |
@@ -78,7 +77,7 @@ npm start          # or: bash run.sh
 - Checkpoint: approve "This was me" in the Facebook app first, then use a fresh cookie and restart once.
 - Admin 😡 reaction on any bot message unsends it.
 - Media failures show only a ❌ reaction, no error text.
-- Native text effects are live-proven (`_effect`). Avatar effects use captured native stickers only; music stickers use the native catalog route — lookalikes are not shipped.
+- Native text effects are live-proven (`_effect`). Music plays as an audio preview; the native sticker route is used when the catalog returns native ids.
 
 ## 🛠️ Scripts
 

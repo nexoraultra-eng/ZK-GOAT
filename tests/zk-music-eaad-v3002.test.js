@@ -24,10 +24,9 @@ function resetEaadState() {
   musicEngine.eaadState.igUserId = "";
   musicEngine.eaadState.igUserIdAt = 0;
   musicEngine.eaadState.igUserVia = "";
-  musicEngine.fbDocState.candidates = [];
-  musicEngine.fbDocState.at = 0;
-  musicEngine.fbDocState.parkedUntil = 0;
-  musicEngine.fbDocState.inFlight = null;
+
+
+
 }
 
 const igAudioPayload = {
@@ -298,10 +297,9 @@ test("searchMusic: env doc capture outranks reel + EAAD (v3.0.4 order)", async (
 
 test("searchMusic: reel empty, then EAAD wins over discovered docs", async () => {
   resetEaadState();
-  musicEngine.fbDocState.candidates = [];
-  musicEngine.fbDocState.at = 0;
-  musicEngine.fbDocState.parkedUntil = 0;
-  musicEngine.fbDocState.inFlight = null;
+
+
+
   const seen = [];
   const graphql = {
     postGraphql: async (opts) => {
@@ -309,7 +307,7 @@ test("searchMusic: reel empty, then EAAD wins over discovered docs", async () =>
       // v3.0.5 picker docs (MW + reel + library)
       // answer empty; the discovered doc would
       // answer tracks — EAAD must win first.
-      if (["24439058322365411", "28390145833987158", "29428851906717346", "28724710223787312"].includes(opts.docId)) return { data: {} };
+      if (["24439058322365411", "23943555345255534", "28390145833987158", "29428851906717346", "28724710223787312"].includes(opts.docId)) return { data: {} };
       return fbCatalogPayload;
     }
   };
@@ -336,12 +334,11 @@ test("searchMusic: reel empty, then EAAD wins over discovered docs", async () =>
   assert.ok(reelAt >= 0 && eaadAt > reelAt);
 });
 
-test("searchMusic: reel + EAAD failure falls through to the discovered FB doc", async () => {
+test("searchMusic: reel + EAAD failure falls through to iTunes (doc discovery removed v3.1.0)", async () => {
   resetEaadState();
-  musicEngine.fbDocState.candidates = [];
-  musicEngine.fbDocState.at = 0;
-  musicEngine.fbDocState.parkedUntil = 0;
-  musicEngine.fbDocState.inFlight = null;
+
+
+
   const graphql = {
     postGraphql: async (opts) => {
       if (opts.docId === "28390145833987158" || opts.docId === "29428851906717346") return { data: {} };
@@ -356,13 +353,17 @@ test("searchMusic: reel + EAAD failure falls through to the discovered FB doc", 
     fetchImpl,
     fbAccessToken: TOKEN,
     igUserId: "17841400008460056",
-    httpGet: async () => ({ text: `{"name":"CometMusicSearchQuery","id":"1234567890123"}` }),
     log: () => {},
     searchGraceMs: 500
   });
+  // v3.1.0: the FB doc auto-discovery probe was
+  // removed (it only ever logged candidates=0), so
+  // a picker + EAAD miss lands on the iTunes audio
+  // fallback; an env ZK_MUSIC_SEARCH_DOC_ID capture
+  // still outranks every built-in route.
   const result = await music.searchMusic("saiyaara", { limit: 5 });
-  assert.equal(result.source, "facebook");
-  assert.equal(result.tracks[0].audioAssetId, "88001");
+  assert.equal(result.source, "itunes");
+  assert.equal(result.tracks.length, 1);
 });
 
 test("searchMusic: no token configured keeps the old routes untouched", async () => {

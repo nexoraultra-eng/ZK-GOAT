@@ -1,22 +1,17 @@
 "use strict";
 
 // v2.9.96 true-native effects: LS power-up text effects,
-// captured SelfieSticker re-share, native XMA music.
-// Payload-shape tests only — live native rendering is
-// proven by _nativetest on a real account, never here.
+// native XMA music. Payload-shape tests only — live
+// native rendering is proven by _nativetest on a real
+// account, never here. v3.1.0: avatar re-share tests removed.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("fs");
-const os = require("os");
-const path = require("path");
 
 const {
   createNativeEffects,
   buildTextEffectLsPayload,
   buildTextEffectLsTask,
-  buildSelfieReshareTasks,
-  isSelfieStickerAttachment,
   listTextEffects
 } = require("../fb-chat-api/fca-zk/nativeEffects");
 
@@ -88,45 +83,6 @@ test("sendTextEffect acks and verifies via history", async () => {
   assert.ok(logs.some((l) => l.includes("[FCA ZK Native] kind=effect route=ls ack=mid.1")));
 });
 
-test("selfie re-share tasks: sticker shape then media shape", () => {
-  const tasks = buildSelfieReshareTasks({ stickerId: "111", attachmentFbid: "222" }, "55");
-  assert.equal(tasks.length, 2);
-  assert.equal(tasks[0].shape, "sticker");
-  assert.equal(payloadOf(tasks[0].lsTaskOpts).send_type, 2);
-  assert.equal(payloadOf(tasks[0].lsTaskOpts).sticker_id, "111");
-  assert.equal(tasks[1].shape, "media");
-  assert.equal(payloadOf(tasks[1].lsTaskOpts).send_type, 3);
-  assert.deepEqual(payloadOf(tasks[1].lsTaskOpts).attachment_fbids, ["222"]);
-  assert.deepEqual(buildSelfieReshareTasks({}, "55"), []);
-  assert.deepEqual(buildSelfieReshareTasks(null, "55"), []);
-});
-
-test("sendAvatarNative without a capture throws needs-capture (no compositing)", async () => {
-  const native = createNativeEffects({ lsTask: async () => ({ messageID: "x" }), log: () => {} });
-  await assert.rejects(
-    () => native.sendAvatarNative(null, "55"),
-    (err) => err.code === "ZK_NATIVE_NEEDS_CAPTURE"
-  );
-});
-
-test("sendAvatarNative verifies a SelfieSticker landed in history", async () => {
-  const logs = [];
-  const native = createNativeEffects({
-    lsTask: async () => ({ messageID: "mid.9" }),
-    fetchHistoryMessage: async () => ({
-      messageID: "mid.9",
-      attachments: [{ type: "selfie_sticker", typename: "SelfieSticker" }]
-    }),
-    log: (line) => logs.push(line)
-  });
-  const result = await native.sendAvatarNative({ stickerId: "111" }, "55");
-  assert.equal(result.verified, true);
-  assert.equal(result.shape, "sticker");
-  assert.ok(logs.some((l) => l.includes("kind=avatar route=ls ack=mid.9")));
-  assert.equal(isSelfieStickerAttachment({ error: "Don't know about attachment type SelfieSticker" }), true);
-  assert.equal(isSelfieStickerAttachment({ type: "photo" }), false);
-});
-
 test("sendMusicNative refuses tracks without native ids", async () => {
   const native = createNativeEffects({ lsTask: async () => ({ messageID: "x" }), log: () => {} });
   await assert.rejects(
@@ -151,57 +107,6 @@ test("sendMusicNative sends the XMA sticker shape for native ids", async () => {
   const payload = payloadOf(seenOpts);
   assert.equal(payload.send_type, 2);
   assert.equal(payload.sticker_id, "999");
-});
-
-test("avatar catalog captures a SelfieSticker event and dedupes", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zk-avatar-cat-"));
-  process.env.ZK_AVATAR_CATALOG_PATH = path.join(tmp, "cat.json");
-  delete require.cache[require.resolve("../scripts/cmds/assets/zkAvatarCatalog.js")];
-  const catalog = require("../scripts/cmds/assets/zkAvatarCatalog.js");
-  const event = {
-    threadID: "55",
-    senderID: "1001",
-    messageID: "mid.cap1",
-    attachments: [{
-      type: "selfie_sticker",
-      typename: "SelfieSticker",
-      ID: "222",
-      stickerID: "111",
-      attachmentFbid: "222",
-      url: "https://example.invalid/x.webp"
-    }]
-  };
-  const first = catalog.captureFromEvent(event, { botID: "9999", log: () => {} });
-  assert.equal(first.captured, true);
-  assert.equal(first.entry.stickerId, "111");
-  assert.equal(first.entry.attachmentFbid, "222");
-  const latest = catalog.latestEntry();
-  assert.equal(latest.stickerId, "111");
-  // Same message again inside the seen window: no double capture.
-  const second = catalog.captureFromEvent(event, { botID: "9999", log: () => {} });
-  assert.equal(second.captured, false);
-  // Bot's own messages are never captured.
-  const own = catalog.captureFromEvent(
-    { ...event, senderID: "9999", messageID: "mid.cap2" },
-    { botID: "9999", log: () => {} }
-  );
-  assert.equal(own.captured, false);
-  delete process.env.ZK_AVATAR_CATALOG_PATH;
-});
-
-test("events normalize SelfieSticker attachments as selfie_sticker", () => {
-  const events = require("../fb-chat-api/fca-zk/events.js");
-  const normalize = events.normalizeAttachment || (events._test && events._test.normalizeAttachment);
-  if (!normalize) {
-    // Fallback: exercise through the module's delta path if
-    // the helper is not exported (covered by catalog test).
-    assert.ok(events);
-    return;
-  }
-  const out = normalize({ __typename: "SelfieSticker", id: "111", legacy_attachment_id: "222" });
-  assert.equal(out.type, "selfie_sticker");
-  assert.equal(out.typename, "SelfieSticker");
-  assert.equal(out.stickerID, "111");
 });
 
 test("nativetest command is bot-admin only and routes subcommands", async () => {
@@ -230,17 +135,4 @@ test("nativetest command is bot-admin only and routes subcommands", async () => 
   await cmd.onStart(ctx);
   assert.deepEqual(sent, [{ effect: "love", text: "hello world", threadID: "55" }]);
   assert.ok(replies.some((r) => r.includes("Native effect sent")));
-});
-
-test("avatarEffect nativeOnly refuses compositing", async () => {
-  const { createAvatarEffect } = require("../fb-chat-api/fca-zk/avatarEffect.js");
-  const core = createAvatarEffect({}, null, null, {}, {
-    getCurrentUserID: () => "42",
-    getUserInfo: async () => ({ 42: { profilePicture: "https://example.invalid/p.jpg" } }),
-    log: () => {}
-  });
-  await assert.rejects(
-    () => core.sendAvatarEffect("laugh", "55", { nativeOnly: true }),
-    (err) => err.code === "ZK_NATIVE_NEEDS_CAPTURE"
-  );
 });

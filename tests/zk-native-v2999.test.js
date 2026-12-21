@@ -39,7 +39,7 @@ function resetIgState() {
 }
 
 test("v2.9.99 version", () => {
-  assert.equal(require("../package.json").version, "3.0.9");
+  assert.equal(require("../package.json").version, "3.1.0");
 });
 
 test("IG endpoint plans include keyword_search last", () => {
@@ -246,29 +246,6 @@ test("public _effect never offers candidate effects", async () => {
   await cmd.onStart(ctx);
   assert.equal(sent, 0);
   assert.equal(replies.length, 1); // usage only
-});
-
-test("avatar power-ups carry the live-render-failed mark", () => {
-  const { listAvatarPowerUps } = require("../fb-chat-api/src/zkTextEffects.js");
-  const powers = listAvatarPowerUps();
-  assert.equal(powers.length, 4);
-  for (const p of powers) {
-    assert.equal(p.verified, false);
-    assert.match(String(p.liveRenderFailed), /2026-12-21 09:49/);
-  }
-});
-
-test("compositing avatar send is off by default", async () => {
-  const { createAvatarEffect } = require("../fb-chat-api/fca-zk/avatarEffect.js");
-  const core = createAvatarEffect({}, null, null, {}, {
-    getCurrentUserID: () => "42",
-    getUserInfo: async () => ({ 42: { profilePicture: "https://example.invalid/p.jpg" } }),
-    log: () => {}
-  });
-  await assert.rejects(
-    core.sendAvatarEffect("laugh", "55", { text: "haha" }),
-    (err) => err.code === "ZK_NATIVE_NEEDS_CAPTURE"
-  );
 });
 
 test("IG search without a session stays unconfigured (null)", async () => {

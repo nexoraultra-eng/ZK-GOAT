@@ -276,13 +276,11 @@ function attachmentTypeOf(att) {
   const raw = String(
     att.attach_type || att.attachType || att.type || att.__typename || att.kind || ""
   ).toLowerCase();
-  // v2.9.96: a native avatar effect lands as a
-  // SelfieSticker attachment (mautrix-meta
-  // AttachmentType 10) — keep it distinct from a plain
-  // sticker so the avatar catalog can capture it.
-  if (raw.includes("selfie")) return "selfie_sticker";
+  // SelfieSticker attachments (mautrix-meta
+  // AttachmentType 10) normalize as plain stickers.
+  if (raw.includes("selfie")) return "sticker";
   if (Number(att.attachment_type != null ? att.attachment_type : att.attachmentType) === 10)
-    return "selfie_sticker";
+    return "sticker";
   if (raw.includes("sticker")) return "sticker";
   if (raw.includes("animated") || raw.includes("gif")) return "animated_image";
   if (raw.includes("video")) return "video";
@@ -387,13 +385,9 @@ function normalizeAttachment(att) {
     out.title = firstString(share.title, att.title);
     out.description = firstString(share.description, att.description);
   }
-  if (type === "sticker" || type === "selfie_sticker") {
+  if (type === "sticker") {
     out.stickerID = id;
-    // v3.0.0: keep pack + label + SelfieSticker
-    // presentation fields so the avatar capture catalog
-    // can identify the account's avatar pack and map
-    // stickers to emotions. Before this, normalization
-    // dropped them and captures recorded null data.
+    // Keep generic sticker pack + label fields.
     const pack = att.pack && typeof att.pack === "object" ? att.pack : {};
     const packID = firstString(pack.id, pack.pack_id, pack.packId, att.packID, att.pack_id, att.packId);
     if (packID) out.packID = packID;
@@ -412,28 +406,11 @@ function normalizeAttachment(att) {
       : (att.spriteImage && typeof att.spriteImage === "object" ? att.spriteImage : {});
     const spriteUrl = firstString(att.spriteUrl, att.sprite_url, sprite.uri, sprite.url);
     if (spriteUrl) out.spriteUrl = spriteUrl;
-    if (att.avatarViewSize != null) out.avatarViewSize = att.avatarViewSize;
-    else if (att.avatar_view_size != null) out.avatarViewSize = att.avatar_view_size;
-    if (att.avatarCount != null) out.avatarCount = att.avatarCount;
-    else if (att.avatar_count != null) out.avatarCount = att.avatar_count;
-    const targetId = firstString(att.targetId, att.target_id);
-    if (targetId) out.targetId = targetId;
-    const mustacheText = firstString(att.mustacheText, att.mustache_text);
-    if (mustacheText) out.mustacheText = mustacheText;
   }
-  // v2.9.96: preserve the raw typename so native-kind
-  // detection (SelfieSticker, music XMA) survives
-  // normalization instead of collapsing to "sticker".
+  // Preserve the raw typename so native-kind
+  // detection (music XMA) survives normalization.
   const typename = firstString(att.__typename, att.typename);
   if (typename) out.typename = typename;
-  if (type === "selfie_sticker") {
-    out.attachmentFbid = firstString(
-      att.attachment_fbid,
-      att.attachmentFbid,
-      att.legacy_attachment_id,
-      att.fbid
-    ) || id;
-  }
   return out;
 }
 

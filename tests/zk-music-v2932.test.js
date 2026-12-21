@@ -124,10 +124,10 @@ test("searchMusic walks strategies until one returns tracks", async () => {
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { musicFbTextQuery: true }); // v3.0.0 discovery walk
   const result = await music.searchMusic("nested", { limit: 5 });
   assert.equal(result.source, "facebook");
-  // v3.0.5: 9 picker routes first (throw/empty/miss
+  // v3.0.10: 12 picker routes first (throw/empty/miss
   // on this payload), then the first text strategy
   // answers the audio_search payload.
-  assert.equal(calls.length, 10);
+  assert.equal(calls.length, 13);
   assert.equal(result.tracks[0].title, "Nested Song", "nested audio_track title extracted");
   assert.equal(result.tracks[0].artist, "Nested Artist");
   assert.equal(result.tracks[0].previewUrl, "https://audio.example/nested.m4a");
@@ -176,7 +176,7 @@ test("searchMusic: all FB strategies empty -> iTunes fallback", async () => {
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicFbTextQuery: true }); // v3.0.0 discovery walk
   const result = await music.searchMusic("saiyara", { limit: 3 });
-  assert.equal(calls, 15); // v3.0.5: 9 FB picker routes (MW x4 + reel x2 + lasso x2 + library) + 6 text strategies
+  assert.equal(calls, 18); // v3.0.10: 12 FB picker routes (MW x5 + stories + reel x2 + lasso x2 + library x2) + 6 text strategies
   assert.equal(result.source, "itunes");
   assert.equal(result.tracks[0].fbMusicId, null);
 });

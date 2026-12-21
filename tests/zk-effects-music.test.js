@@ -89,9 +89,8 @@ test("power-up ids 1-4 verified (celebration=3, fire=4); magic/seasonal unverifi
   assert.equal(zkTextEffects.getPowerUpFields("avatar_laugh"), null);
 });
 
-test("random effect helpers stay in their pools; avatar helpers return null (v2.9.7)", () => {
+test("random effect helpers stay in their pools; avatar names resolve to null", () => {
   assert.equal(zkTextEffects.randomTextEffect(() => 0).kind, "text");
-  assert.equal(zkTextEffects.randomAvatarEffect(() => 0), null);
   assert.equal(zkFca.randomAvatarEffect(() => 0.99), null);
   assert.equal(zkFca.resolveEffect("avatar_cry"), null);
   assert.equal(zkFca.EFFECT_LIST.length, 10);

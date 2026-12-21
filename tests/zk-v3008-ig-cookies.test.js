@@ -34,8 +34,8 @@ const IG_JSON = [
   { name: "wd", value: "360x640", domain: ".instagram.com", path: "/" }
 ];
 
-test("version 3.0.9", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.9");
+test("version 3.0.10", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.1.0");
 });
 
 test("ig cookies: Cookie Editor JSON array filters to instagram.com and rebuilds the header", () => {

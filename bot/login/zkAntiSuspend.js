@@ -65,7 +65,7 @@ const SLOW_COMMANDS = new Set([
 	"sing", "song", "mp3", "video", "ytv", "mp4", "vid", "ytb",
 	"music", "weather", "define", "currency", "lyrics", "songinfo",
 	"pinterest", "tiktok", "translate", "gpt", "meme",
-	"wallpaper", "qr", "emojimix", "avatar",
+	"wallpaper", "qr", "emojimix",
 	"hubble", "moon", "texttoimage", "appstore", "emojimean",
 	"namaz", "quran", "image", "imagine"
 ]);

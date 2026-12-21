@@ -40,7 +40,7 @@ const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "3.0.9");
+	assert.equal(require("../package.json").version, "3.1.0");
 	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 6 * HOUR); // v3.0.0: 6h window
 	assert.equal(budget.LOGIN_BUDGET_MAX, 1);
 	assert.equal(CHECKPOINT_QUIET_MS, 24 * HOUR, "quiet default 24h");

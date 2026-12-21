@@ -151,15 +151,10 @@ function formatAttachmentsGraphQLResponse(attachment) {
 				isVoiceMail: attachment.is_voicemail
 			};
 		case "SelfieSticker":
-			// v2.9.96 (FCA ZK): a native avatar effect lands
-			// as a SelfieSticker attachment. Format it as
-			// its own kind so native sends can be verified
-			// in history instead of reading as an unknown
-			// typename. Field names follow the other
-			// Message* attachment shapes (legacy id +
-			// preview/animated image uris when present).
+			// Format as a plain sticker so it renders
+			// instead of reading as an unknown typename.
 			return {
-				type: "selfie_sticker",
+				type: "sticker",
 				typename: "SelfieSticker",
 				ID: attachment.legacy_attachment_id || attachment.id || attachment.fbid || "",
 				stickerID: attachment.sticker_id || attachment.id || "",

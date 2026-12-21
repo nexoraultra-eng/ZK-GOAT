@@ -599,7 +599,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		*/
 		async function onReply() {
 			// v3.0.1: number-reply routing reads the same
-			// normalized target bump uses — nested
+			// normalized reply target — nested
 			// messageReply first, flat accessor as fallback,
 			// so a spelling miss cannot strand sing/tiktok/
 			// ytb number replies.

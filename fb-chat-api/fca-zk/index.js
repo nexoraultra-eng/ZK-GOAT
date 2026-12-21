@@ -21,9 +21,6 @@
  *   - native music stickers: FB/IG/iTunes catalog search plus
  *     the label-46 sticker/media send chain, fetch-back
  *     verified against getThreadHistory (v2.9.37)
- *   - native avatar effects (v2.9.36): profile-picture fetch
- *     with silhouette rejection, animated-WebP compositing
- *     and the send_type 9 avatar send (avatarEffect.js)
  *   - typing (LS label-3 signal), reactions (LS label 29),
  *     unsend (LS label 33), read receipts (/mark_thread),
  *     delivery receipts, message requests, thread/user info,
@@ -54,7 +51,6 @@ const { createMqttListener } = require("./mqtt");
 const { createSender } = require("./send");
 const { createActions } = require("./actions");
 const { createMusic } = require("./music");
-const { createAvatarEffect } = require("./avatarEffect");
 const { createNativeEffects } = require("./nativeEffects");
 const { createTokenRefresher, resolveTokenRefreshMs } = require("./tokenRefresh");
 
@@ -119,83 +115,20 @@ function buildApi(session, deps = {}) {
 		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
 		return attachments.length > 0;
 	}
-	// v2.9.39: same renderable rule as the nx adapter —
-	// an attachment object the formatter could not type
-	// (unknown-typename error object) still proves a real
-	// attachment landed; a bare file with no URL does not.
-	function isRenderableAvatarAttachment(a) {
-		if (!a || typeof a !== "object") return false;
-		if (["animated_image", "photo", "image", "sticker", "selfie_sticker"].includes(String(a.type || ""))) return true;
-		if (a.animatedWebpUrl || a.rawWebpImage || a.animatedGifUrl || a.url || a.facebookUrl || a.previewUrl) return true;
-		if (typeof a.error === "string" && /attachment type/i.test(a.error)) return true;
-		return false;
-	}
-	async function verifyAvatarSent(threadID, messageID) {
-		const mine = await fetchHistory(threadID, messageID);
-		if (mine == null || mine === false) return mine;
-		const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
-		return attachments.some(isRenderableAvatarAttachment);
-	}
-	// v2.9.39: scan for a landed native avatar send whose
-	// ack id is unusable (newest bot message at/after
-	// sinceMs with a renderable attachment).
-	async function scanAvatarSent(threadID, sinceMs) {
-		let history;
-		try {
-			history = await info.getThreadHistory(String(threadID), 15, null);
-		} catch (_) {
-			return null;
-		}
-		if (!Array.isArray(history)) return null;
-		const botID = String(session.getCurrentUserID() || "");
-		const floor = (Number(sinceMs) || 0) - 5000;
-		for (const m of history) {
-			if (!m || !m.messageID) continue;
-			if (botID && String(m.senderID || "") !== botID) continue;
-			const ts = Number(m.timestamp);
-			if (Number.isFinite(ts) && ts > 0 && ts < floor) continue;
-			const attachments = Array.isArray(m.attachments) ? m.attachments : [];
-			if (attachments.some(isRenderableAvatarAttachment))
-				return { messageID: String(m.messageID) };
-		}
-		return null;
-	}
-
 	const music = createMusic(session, http, graphql, sender, {
 		...deps,
 		lsTask,
 		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyMusicSent
 	});
-	// v2.9.36: native avatar effects. The avatar core
-	// fetches the bot profile picture through info, uploads
-	// through the sender and sends natively over the LS
-	// avatar task (v2.9.37 wires the real lsTask transport;
-	// the sender's MQTT avatar path stays as fallback),
-	// fetch-back verified against thread history.
-	const avatar = createAvatarEffect(session, http, graphql, sender, {
-		...deps,
-		lsTask,
-		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyAvatarSent,
-		scanSent: typeof deps.scanSent === "function" ? deps.scanSent : scanAvatarSent,
-		getCurrentUserID: () => session.getCurrentUserID(),
-		getUserInfo: info.getUserInfo,
-		sendAvatarNative: (args) => sender.sendAvatarAttachment(args)
-	});
 	// v2.9.96: true-native effects (LS power-up text
-	// effects, captured SelfieSticker re-share, native
-	// XMA music). Strict LS-only sends with ack +
-	// fetch-back verify and [FCA ZK Native] log lines;
-	// no plain/composited degradation. Used by the
-	// admin-only _nativetest command until live native
-	// rendering is proven.
+	// effects + native XMA music). Strict LS-only
+	// sends with ack + fetch-back verify and
+	// [FCA ZK Native] log lines; no plain degradation.
+	// Used by _effect and the admin-only _nativetest.
 	const zkNative = createNativeEffects({
 		lsTask,
 		fetchHistoryMessage: fetchHistory,
 		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyMusicSent,
-		// v3.0.0: avatar pack fetch rides the documented
-		// sticker-search GraphQL surface (avatarPack.js).
-		postGraphql: (opts) => graphql.postGraphql(opts),
-		getCurrentUserID: () => session.getCurrentUserID(),
 		log: (line) => { try { require("npmlog").info("nativeEffects", line); } catch (_) { /* logging must never break a send */ } }
 	});
 
@@ -439,18 +372,11 @@ function buildApi(session, deps = {}) {
 		uploadAttachment: sender.uploadAttachment,
 		searchMusic: music.searchMusic,
 		sendMusicSticker: music.sendMusicSticker,
-		sendAvatarEffect: avatar.sendAvatarEffect,
-		listAvatarEffects: avatar.listAvatarEffects,
 		zkNative,
-		// v3.0.0: native forward (bump) — LS label-46
-		// send_type 5 + forwarded_msg_id (nativeEffects).
-		forwardMessage: zkNative.forwardMessage,
 		// ZK v2.9.37: native Lightspeed surface (adapter parity
 		// with the nx api.lsTask) + fetch-back verifiers.
 		lsTask,
 		zkVerifySent: verifyMusicSent,
-		zkVerifyAvatarSent: verifyAvatarSent,
-		zkScanAvatarSent: scanAvatarSent,
 
 		getUserInfo: info.getUserInfo,
 		getThreadInfo(threadID, callback) {

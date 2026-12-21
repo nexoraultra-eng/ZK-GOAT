@@ -12,7 +12,6 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const events = require("../fb-chat-api/fca-zk/events");
-const bump = require("../scripts/cmds/bump.js");
 
 const GROUP = "4752447851652499";
 const BOT = "61597770214321";
@@ -242,83 +241,4 @@ test("replyIdOf reads every id spelling", () => {
   assert.equal(events.replyIdOf({ messageMetadata: { messageId: "mid.5" } }), "mid.5");
   assert.equal(events.replyIdOf(null), "");
   assert.equal(events.replyIdOf({}), "");
-});
-
-// ---------- bump from a normalized reply event ----------
-
-function bumpCtx(event) {
-  const calls = { replies: [], reactions: [], forwards: [] };
-  const ctx = {
-    api: {
-      forwardMessage: async (mid, tid, opts) => {
-        calls.forwards.push({ mid, tid, opts });
-        return { messageID: "mid.new", verified: true, forwarded: true };
-      },
-      setMessageReaction: async (emoji) => { calls.reactions.push(emoji); }
-    },
-    event,
-    args: [],
-    role: 0,
-    message: {
-      reply: async (text) => { calls.replies.push(text); },
-      reaction: async (emoji) => { calls.reactions.push(emoji); }
-    },
-    getLang: (key) => bump.langs.en[key] || key
-  };
-  return { ctx, calls };
-}
-
-test("bump forwards from a normalized NewMessage reply event (mock LS ack)", async () => {
-  const out = tms([newMessage({ replySourceId: "mid.$orig" })]);
-  const { ctx, calls } = bumpCtx(out[0]);
-  await bump.onStart(ctx);
-  assert.deepEqual(calls.forwards, [{ mid: "mid.$orig", tid: GROUP, opts: {} }]);
-  assert.deepEqual(calls.reactions, ["✅"]);
-  assert.equal(calls.replies.length, 0);
-});
-
-test("bump forwards from a merged same-frame reply event", async () => {
-  const plain = newMessage();
-  const replyInner = [
-    {
-      deltaMessageReply: {
-        message: {
-          body: "_bump",
-          messageMetadata: {
-            threadKey: { threadFbId: GROUP },
-            messageId: "mid.cmd",
-            actorFbId: ADMIN,
-            timestamp: "1797770001000"
-          }
-        },
-        replyToMessageId: { id: "mid.$orig" }
-      }
-    }
-  ];
-  const out = tms([plain, clientPayloadDelta(replyInner)]);
-  const { ctx, calls } = bumpCtx(out[0]);
-  await bump.onStart(ctx);
-  assert.deepEqual(calls.forwards, [{ mid: "mid.$orig", tid: GROUP, opts: {} }]);
-  assert.deepEqual(calls.reactions, ["✅"]);
-});
-
-test("bump reads flat replyToMessageId when messageReply is absent", async () => {
-  const { ctx, calls } = bumpCtx({
-    threadID: GROUP,
-    messageID: "mid.cmd",
-    senderID: ADMIN,
-    replyToMessageId: "mid.$flat"
-  });
-  await bump.onStart(ctx);
-  assert.deepEqual(calls.forwards, [{ mid: "mid.$flat", tid: GROUP, opts: {} }]);
-  assert.deepEqual(calls.reactions, ["✅"]);
-});
-
-test("bump on a plain normalized message still shows usage", async () => {
-  const out = tms([newMessage()]);
-  const { ctx, calls } = bumpCtx(out[0]);
-  await bump.onStart(ctx);
-  assert.equal(calls.forwards.length, 0);
-  assert.equal(calls.replies.length, 1);
-  assert.match(calls.replies[0], /Reply to a message/);
 });

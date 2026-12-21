@@ -257,10 +257,10 @@ test("searchMusic: IG hit wins after a reel miss, before the FB text probe", asy
   const result = await music.searchMusic("saiyara", { limit: 5 });
   assert.equal(result.source, "instagram");
   assert.equal(result.tracks[0].audioAssetId, "88001");
-  // v3.0.5: the 9 FB picker routes run before IG
+  // v3.0.10: the 12 FB picker routes run before IG
   // (all miss on this payload); the FB text probe
   // still never runs after an IG hit.
-  assert.equal(graphqlCalls, 9, "only the picker routes ran before the IG hit");
+  assert.equal(graphqlCalls, 12, "only the picker routes ran before the IG hit");
 });
 
 test("searchMusic: IG login_required falls through to the FB probe", async () => {

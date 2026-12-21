@@ -40,13 +40,10 @@
  *     The wire field is payload.power_up_style (fca-nx
  *     lineage docs); mautrix-meta's SendMessageTask is
  *     label "46" and carries no power-up field itself.
- *   - AVATAR power-ups: AVATAR_LOVE/ANGER/LAUGH/CRY =
- *     1000-1003 (unverified) ride the same power_up_style
- *     field (ghowk-fca 7.8.0 docs table). They live in
- *     AVATAR_POWERUP_CATALOG below — deliberately outside
- *     EFFECT_CATALOG so public send paths can never pick
- *     them up; only the admin _nativetest proof path
- *     (api.zkNative.sendAvatarPowerUp) may send them.
+ *   - Avatar power-ups (1000-1003) were removed in
+ *     v3.1.0 (live-render failed 2026-12-21; ZK Zihad's
+ *     cleanup order). avatar_* names resolve to no
+ *     effect and send plain.
  *   - Effects do not render in E2EE inboxes (documented
  *     client behavior); the text still sends plain.
  *   - Every entry records its `source` so an id's
@@ -91,84 +88,6 @@ const EFFECT_CATALOG = Object.freeze([
   { name: "valentines_day", kind: "seasonal", id: "9", fallbackId: "1", verified: false, powerUpName: null, emoji: "💝", label: "Valentines Day", source: SRC_CANDIDATE },
   { name: "anti_valentines", kind: "seasonal", id: "10", fallbackId: "4", verified: false, powerUpName: null, emoji: "💔", label: "Anti Valentines", source: SRC_CANDIDATE },
 ]);
-
-// Avatar power-ups (v2.9.97): AVATAR_LOVE/ANGER/LAUGH/CRY =
-// 1000-1003 ride payload.power_up_style on a plain-text
-// label-46 send (ghowk-fca 7.8.0 docs table, marked
-// unverified there too). Kept OUT of EFFECT_CATALOG on
-// purpose: resolveEffectInfo / getTextEffectId (public
-// send paths) must never resolve these. Only
-// api.zkNative.sendAvatarPowerUp (admin _nativetest)
-// sends them, always candidate=yes in the log.
-//
-// v2.9.99 LIVE VERDICT (2026-12-21 09:49 +06, ZK Zihad's
-// screenshot): avatarpower sends acked but rendered as
-// PLAIN TEXT on his BD phone (selfie=no) — live-render
-// FAILED on this account. US research says avatar
-// creation is an editor flow (FB app Menu > Avatars)
-// that mints the avatar asset + sticker pack server-
-// side; the power-up style alone creates nothing and
-// most likely presupposes that asset. Entries carry
-// liveRenderFailed until a retest after avatar
-// creation renders natively. The working avatar route
-// is capture -> re-share (SelfieSticker), nothing else.
-const SRC_AVATAR_POWERUP =
-  "ghowk-fca 7.8.0 docs effect table (socket.dev/npm/package/ghowk-fca): " +
-  "AVATAR_LOVE/ANGER/LAUGH/CRY = 1000-1003 (unverified), payload.power_up_style; " +
-  "VN fork @trhieustudio/fca-unofficial docs (socket.dev, read 2026-12-21) list " +
-  "the same four avatar names (avatar_love/anger/laugh/cry) + a client-side " +
-  "random_avatar pick — no avatar id beyond 1000-1003 exists in any public " +
-  "source found (v2.9.98 VN research). NOTE: that VN package phones home to a " +
-  "license server with the bot UID hourly — studied for ID facts only, never " +
-  "installed in ZK Bot.";
-
-const AVATAR_POWERUP_CATALOG = Object.freeze([
-  { name: "avatar_love", short: "love", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1000", verified: false, powerUpName: "AVATAR_LOVE", emoji: "😍", label: "Avatar Love", source: SRC_AVATAR_POWERUP },
-  { name: "avatar_anger", short: "anger", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1001", verified: false, powerUpName: "AVATAR_ANGER", emoji: "😡", label: "Avatar Anger", source: SRC_AVATAR_POWERUP },
-  { name: "avatar_laugh", short: "laugh", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1002", verified: false, powerUpName: "AVATAR_LAUGH", emoji: "😂", label: "Avatar Laugh", source: SRC_AVATAR_POWERUP },
-  { name: "avatar_cry", short: "cry", kind: "avatar_powerup", liveRenderFailed: "2026-12-21 09:49 +06 BD account: acked, plain-text render, selfie=no", id: "1003", verified: false, powerUpName: "AVATAR_CRY", emoji: "😢", label: "Avatar Cry", source: SRC_AVATAR_POWERUP },
-]);
-
-const AVATAR_POWERUP_BY_KEY = new Map(
-  AVATAR_POWERUP_CATALOG.flatMap((e) => [
-    [e.name, e],
-    [e.short, e],
-    [e.powerUpName.toLowerCase(), e],
-    [e.id, e]
-  ])
-);
-
-/** Resolve an avatar power-up by short name, full name, or id. */
-function resolveAvatarPowerUp(name) {
-  if (name == null) return null;
-  const key = normalizeEffectKey(name);
-  if (!key) return null;
-  return AVATAR_POWERUP_BY_KEY.get(key) || null;
-}
-
-/**
- * Random avatar power-up (v2.9.98). The VN Messenger UI
- * and VN forks offer a "random avatar" pick; it is a
- * client-side choice among 1000-1003, not a fifth wire
- * id. _nativetest avatarpower random uses this.
- */
-function randomAvatarPowerUp(randomFn) {
-  return randomFrom(AVATAR_POWERUP_CATALOG, randomFn);
-}
-
-function listAvatarPowerUps() {
-  return AVATAR_POWERUP_CATALOG.map((e) => ({
-    name: e.name,
-    short: e.short,
-    id: e.id,
-    emoji: e.emoji,
-    label: e.label,
-    verified: e.verified === true,
-    liveRenderFailed: e.liveRenderFailed || null,
-    powerUpName: e.powerUpName,
-    source: e.source
-  }));
-}
 
 const EFFECT_ALIASES = Object.freeze({
   hearts: "love",
@@ -338,7 +257,7 @@ function getPowerUpFields(effect) {
  * payload.power_up_style; the named
  * metadata_dataclass.power_up.power_up_style is added
  * only when the catalog carries a documented name
- * (avatar power-ups). Used ONLY by the admin
+ * (documented candidate names). Used ONLY by the admin
  * _nativetest proof path (api.zkNative) — public send
  * paths keep using getPowerUpFields, which returns
  * null for candidates without a captured entry.
@@ -361,27 +280,16 @@ function randomTextEffect(randomFn) {
   return randomFrom(EFFECT_CATALOG.filter((e) => e.kind === "text"), randomFn);
 }
 
-// v2.9.7: avatar effects removed — kept as a null-returning
-// stub so older callers degrade to plain sends.
-function randomAvatarEffect() {
-  return null;
-}
-
 module.exports = {
   EFFECT_PROPERTIES,
   TEXT_EFFECTS,
   EFFECT_CATALOG,
   EFFECT_ALIASES,
-  AVATAR_POWERUP_CATALOG,
   getTextEffectId,
   toTextEffectId,
   resolveEffectInfo,
   getEffectInfo,
   getPowerUpFields,
   getCandidatePowerUpFields,
-  resolveAvatarPowerUp,
-  randomAvatarPowerUp,
-  listAvatarPowerUps,
-  randomTextEffect,
-  randomAvatarEffect
+  randomTextEffect
 };
