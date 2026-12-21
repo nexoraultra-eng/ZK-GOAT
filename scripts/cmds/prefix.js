@@ -37,12 +37,14 @@ function threadPrefix(threadID, utilsImpl) {
   return prefix === "" ? "(no prefix)" : prefix;
 }
 
+// Compact card (no box borders): Messenger does not render the
+// native text-effect background on the long boxed card, so keep
+// the same header + info lines without the border lines.
 function prefixCard(threadID, utilsImpl) {
   return [
-    "╭───「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
-    `│ 🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : ${globalPrefix()}`,
-    `│ 🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : ${threadPrefix(threadID, utilsImpl)}`,
-    "╰───────────────"
+    "「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
+    `🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : ${globalPrefix()}`,
+    `🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : ${threadPrefix(threadID, utilsImpl)}`
   ].join("\n");
 }
 
@@ -117,7 +119,7 @@ async function onChat({ api, event, message }) {
 module.exports = {
   config: {
     name: "prefix",
-    version: "2.2",
+    version: "2.3",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,

@@ -51,13 +51,15 @@ test("config: ZK Zihad, countDown 5, role 0, config category", () => {
 
 test("card render: exact user design with global + group prefix", () => {
   // v2.9.10: ZK Zihad's updated card design (small-caps labels).
+  // v3.1.6: compact card — box-border lines dropped so the native
+  // text-effect background renders (header + info lines unchanged).
   const card = _test.prefixCard("t-custom");
   assert.equal(card, [
-    "╭───「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
-    "│ 🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : _",
-    "│ 🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : !",
-    "╰───────────────"
+    "「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
+    "🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : _",
+    "🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : !"
   ].join("\n"));
+  assert.doesNotMatch(card, /[╭│╰]/);
 });
 
 test("_prefix with no args replies the card", async () => {
