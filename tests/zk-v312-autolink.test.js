@@ -13,6 +13,7 @@
 // instruction). Success path unchanged.
 
 process.env.YTDLP_PATH = "/nonexistent/yt-dlp";
+process.env.ZK_AUTOLINK_CACHE_DIR = require("node:path").join(__dirname, "..", "scripts", "cmds", "cache", "autolink-v312");
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -41,7 +42,7 @@ axios.get = async () => { axiosCalls++; throw new Error("net down (test stub)");
 
 const autolink = require("../scripts/cmds/autolink.js");
 const SOURCE = fs.readFileSync(path.join(__dirname, "..", "scripts", "cmds", "autolink.js"), "utf8");
-const CACHE_DIR = path.join(__dirname, "..", "scripts", "cmds", "cache", "autolink");
+const CACHE_DIR = path.join(__dirname, "..", "scripts", "cmds", "cache", "autolink-v312");
 
 function makeCtx() {
   const reactions = [];
@@ -139,8 +140,8 @@ const NON_VIDEO_URLS = [
 ];
 
 test("v3.1.2: version pins", () => {
-  assert.equal(require("../package.json").version, "3.1.7");
-  assert.equal(autolink.config.version, "2.1");
+  assert.equal(require("../package.json").version, "3.1.8");
+  assert.equal(autolink.config.version, "2.2");
   assert.equal(autolink.config.author, "Zihad");
 });
 

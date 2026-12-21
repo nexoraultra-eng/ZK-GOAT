@@ -77,8 +77,8 @@ function setMode(enabled) {
   zkNoPrefix._test.resetCache();
 }
 
-test("version: package is 3.1.7", () => {
-  assert.equal(require("../package.json").version, "3.1.7");
+test("version: package is 3.1.8", () => {
+  assert.equal(require("../package.json").version, "3.1.8");
 });
 
 // ---------- zkNoPrefix unit ----------

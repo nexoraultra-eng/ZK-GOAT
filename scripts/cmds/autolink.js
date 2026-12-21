@@ -1,7 +1,19 @@
 const fs = require("fs-extra");
 const path = require("path");
+const crypto = require("crypto");
 const axios = require("axios");
 const { execFile } = require("child_process");
+
+// v3.1.8: সব ডাউনলোড zkWeb-এর keep-alive IPv4/DoH
+// agent দিয়ে যায় (Ohio egress-এ প্রতি রিকোয়েস্টে নতুন
+// TCP+TLS handshake আর system-DNS stall সময় খেত)।
+// zkWeb না থাকলে default agent-ই চলবে।
+let zkWeb = null;
+try { zkWeb = require("./assets/zkWeb.js"); } catch (_) {}
+function netAgents() {
+  if (!zkWeb) return {};
+  return { httpsAgent: zkWeb.ipv4HttpsAgent, httpAgent: zkWeb.ipv4HttpAgent };
+}
 
 // ================= সেটিংস =================
 // লিংকের কোনো লিমিট নেই — যত লিংক দেবে সব ডাউনলোড হবে
@@ -12,7 +24,27 @@ const HARD_LIMIT_MB = 500;    // এর চেয়ে বড় ফাইল �
 const COMPRESS = true;        // বড় ভিডিও অটো ছোট করে পাঠাবে (ffmpeg লাগে)
 const TIMEOUT_MS = 90000;     // সংযোগ আটকে গেলে থামানোর সীমা
 const LONG_TIMEOUT_MS = 600000; // বড় ডাউনলোড/কমপ্রেসের সর্বোচ্চ সময় (১০ মিনিট)
-const CACHE_DIR = path.join(__dirname, "cache", "autolink");
+// v3.1.8 গতি: প্রতিটা পদ্ধতির নিজের hard deadline —
+// আগে ytdl stream আটকে গেলে race অনির্দিষ্টকাল ঝুলে
+// থাকত, তারপর yt-dlp আরও ১০ মিনিট নিত। এখন ধীর
+// পদ্ধতি সময়মতো বাদ পড়ে, ❌-ও তাড়াতাড়ি আসে।
+const STEP_DEADLINE_MS = { youtube: 100000, tiktok: 45000, facebook: 60000, api: 45000 };
+const RACE_SETTLE_MS = 110000;   // race-এর সর্বোচ্চ সময়
+const YTDLP_TIMEOUT_MS = 180000; // yt-dlp fallback-এর সীমা (আগে ৬০০s)
+const STALL_MS = 12000;          // stream-এ এতক্ষণ কোনো byte না এলে বাদ
+const PARALLEL_MIN_BYTES = 8 * 1024 * 1024; // এর বড় হলে Range chunk parallel
+const PARALLEL_CHUNKS = 4;
+// v3.1.8 cache: একই লিংক আবার এলে ডাউনলোড ছাড়াই
+// পাঠাবে (YouTube-এর cache zkMedia ladder-এর ভেতরে)।
+const DL_CACHE_MAX_FILES = 30;
+const DL_CACHE_MAX_BYTES = 300 * 1024 * 1024;
+const DL_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// Test seam: parallel test files each get their own
+// cache dir via env (production leaves it unset).
+const CACHE_DIR = process.env.ZK_AUTOLINK_CACHE_DIR
+  ? path.resolve(process.env.ZK_AUTOLINK_CACHE_DIR)
+  : path.join(__dirname, "cache", "autolink");
+const DL_CACHE_DIR = path.join(CACHE_DIR, "dlcache");
 const YTDLP = process.env.YTDLP_PATH || "yt-dlp";
 
 // ডাউনলোডার API লিস্ট ({url} এর জায়গায় লিংক বসবে)। কোনো API মরে গেলে পরেরটা চেষ্টা করবে।
@@ -59,7 +91,7 @@ function isVideoLink(u) {
   }
   if (host === "youtu.be") return p.length > 1;
   if (hostIs(host, "youtube.com")) {
-    return /^\/watch(\/|$)/.test(p) || /^\/(shorts|live)\//.test(p);
+    return /^\/watch(\/|$)/.test(p) || /^\/(shorts|live|embed|v)\//.test(p);
   }
   if (host === "vm.tiktok.com" || host === "vt.tiktok.com") return p.length > 1;
   if (hostIs(host, "tiktok.com")) {
@@ -136,35 +168,139 @@ function hasAudioTrack(filepath) {
   } catch (_) { return true; }
 }
 
+// hard deadline: সময় পেরিয়ে গেলে promise reject —
+// পেছনে চলা কাজের ফল raceSteps নিজেই ফেলে দেয়।
+function withDeadline(promise, ms, label) {
+  let timer;
+  const cap = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const e = new Error(`${label} timeout (${ms}ms)`);
+      e.code = "ZK_TIMEOUT";
+      reject(e);
+    }, ms);
+  });
+  return Promise.race([Promise.resolve(promise), cap]).finally(() => clearTimeout(timer));
+}
+
+// stream থেকে ফাইলে লেখে: byte না এলে STALL_MS-এ বাদ,
+// মোট TIMEOUT_MS পেরোলেও বাদ, HARD_LIMIT পেরোলেও বাদ।
+function writeStreamToFile(stream, filepath, maxBytes) {
+  return new Promise((ok, fail) => {
+    let got = 0;
+    let settled = false;
+    const w = fs.createWriteStream(filepath);
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(stallTimer);
+      clearTimeout(totalTimer);
+      if (err) {
+        try { stream.destroy(); } catch (_) {}
+        try { w.destroy(); } catch (_) {}
+        fail(err);
+      } else ok(got);
+    };
+    let stallTimer = setTimeout(() => done(new Error("stream stall")), STALL_MS);
+    const totalTimer = setTimeout(() => done(new Error("stream timeout")), TIMEOUT_MS);
+    stream.on("data", c => {
+      got += c.length;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => done(new Error("stream stall")), STALL_MS);
+      if (maxBytes && got > maxBytes) return done(new Error("ভিডিও খুবই বড়"));
+      if (got / 1024 / 1024 > HARD_LIMIT_MB) return done(new Error("ভিডিও খুবই বড়"));
+    });
+    stream.pipe(w);
+    w.on("finish", () => done(null));
+    w.on("error", done);
+    stream.on("error", done);
+  });
+}
+
+// বড় ফাইল Range chunk-এ parallel নামায় (সার্ভার Range
+// মানলে)। কোনো chunk ব্যর্থ হলে sequential-এ ফিরে যায়।
+async function downloadParallel(videoUrl, filepath, totalBytes) {
+  const chunkSize = Math.ceil(totalBytes / PARALLEL_CHUNKS);
+  const parts = [];
+  try {
+    await Promise.all(Array.from({ length: PARALLEL_CHUNKS }, async (_, i) => {
+      const start = i * chunkSize;
+      const end = Math.min(totalBytes - 1, start + chunkSize - 1);
+      if (start > end) return;
+      const part = `${filepath}.part${i}`;
+      parts.push(part);
+      const res = await axios.get(videoUrl, {
+        responseType: "stream",
+        timeout: TIMEOUT_MS,
+        headers: { "User-Agent": BROWSER_UA, Range: `bytes=${start}-${end}` },
+        ...netAgents()
+      });
+      if (res.status && res.status !== 206) {
+        res.data.destroy();
+        throw new Error(`range rejected (HTTP ${res.status})`);
+      }
+      await writeStreamToFile(res.data, part, end - start + 1 + 1024);
+    }));
+    const w = fs.createWriteStream(filepath);
+    for (let i = 0; i < PARALLEL_CHUNKS; i++) {
+      const part = `${filepath}.part${i}`;
+      if (!fs.existsSync(part)) continue;
+      await new Promise((ok, fail) => {
+        const r = fs.createReadStream(part);
+        r.on("error", fail);
+        r.on("end", ok);
+        r.pipe(w, { end: false });
+      });
+    }
+    await new Promise((ok, fail) => { w.end(ok); w.on("error", fail); });
+  } finally {
+    for (const p of parts) fs.remove(p).catch(() => {});
+  }
+}
+
 // ভিডিও লিংক থেকে ফাইল নামায়
 async function saveStream(videoUrl, id, title) {
   const filepath = path.join(CACHE_DIR, `${id}.mp4`);
+  // প্রথম GET-টাই probe: Range bytes=0-0 চাইলে সার্ভার
+  // 206 দিলে মোট সাইজ জানা যায় (parallel হবে), 200
+  // দিলে ওই stream-টাই sequential নামে — বাড়তি
+  // রিকোয়েস্ট নষ্ট হয় না।
   const res = await axios.get(videoUrl, {
     responseType: "stream",
     timeout: TIMEOUT_MS,
-    headers: { "User-Agent": BROWSER_UA }
+    headers: { "User-Agent": BROWSER_UA, Range: "bytes=0-0" },
+    ...netAgents()
   });
-  const len = Number(res.headers["content-length"] || 0);
+  const rangeTotal = Number(String(res.headers["content-range"] || "").split("/")[1] || 0);
+  const len = rangeTotal || Number(res.headers["content-length"] || 0);
   if (len && len / 1024 / 1024 > HARD_LIMIT_MB) {
     res.data.destroy();
     throw new Error(`ভিডিও খুবই বড় (${(len / 1024 / 1024).toFixed(0)}MB)`);
   }
   try {
-    await new Promise((ok, fail) => {
-      let got = 0;
-      const w = fs.createWriteStream(filepath);
-      res.data.on("data", c => {
-        got += c.length;
-        if (got / 1024 / 1024 > HARD_LIMIT_MB) res.data.destroy(new Error("ভিডিও খুবই বড়"));
-      });
-      res.data.pipe(w);
-      w.on("finish", ok);
-      w.on("error", fail);
-      res.data.on("error", fail);
-    });
+    if (res.status === 206 && len >= PARALLEL_MIN_BYTES) {
+      res.data.destroy();
+      try {
+        await downloadParallel(videoUrl, filepath, len);
+      } catch (_) {
+        const retry = await axios.get(videoUrl, {
+          responseType: "stream",
+          timeout: TIMEOUT_MS,
+          headers: { "User-Agent": BROWSER_UA },
+          ...netAgents()
+        });
+        await writeStreamToFile(retry.data, filepath);
+      }
+    } else {
+      await writeStreamToFile(res.data, filepath);
+    }
   } catch (e) {
     fs.remove(filepath).catch(() => {});
     throw e;
+  }
+  const stat = await fs.stat(filepath).catch(() => null);
+  if (!stat || stat.size === 0) {
+    fs.remove(filepath).catch(() => {});
+    throw new Error("ফাইল খালি এসেছে");
   }
   return { title: title || "", filepath, directUrl: videoUrl, noAudio: !hasAudioTrack(filepath) };
 }
@@ -176,7 +312,8 @@ async function resolveUrl(url) {
       const res = await axios.get(url, {
         maxRedirects: 10, timeout: 15000,
         headers: { "User-Agent": BROWSER_UA },
-        validateStatus: () => true
+        validateStatus: () => true,
+        ...netAgents()
       });
       const finalUrl = res.request && res.request.res && res.request.res.responseUrl;
       if (finalUrl && !/login|checkpoint/i.test(finalUrl)) url = finalUrl;
@@ -192,7 +329,7 @@ async function resolveUrl(url) {
 
 // ---------- পদ্ধতি ১: TikTok ----------
 async function tiktokDownload(url, id) {
-  const { data } = await axios.get("https://www.tikwm.com/api/", { params: { url, hd: 1 }, timeout: 30000 });
+  const { data } = await axios.get("https://www.tikwm.com/api/", { params: { url, hd: 1 }, timeout: 30000, ...netAgents() });
   const d = data && data.data;
   const videoUrl = d && (d.hdplay || d.play);
   if (!videoUrl) throw new Error("TikTok ভিডিও পাওয়া যায়নি");
@@ -268,7 +405,8 @@ async function facebookDownload(url, id) {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Sec-Fetch-Mode": "navigate"
-      }
+      },
+      ...netAgents()
     });
     return fbExtract(String(html));
   };
@@ -320,7 +458,7 @@ async function apiDownload(url, id) {
   let lastErr = "কোনো API থেকে ভিডিও লিংক পাওয়া যায়নি";
   const fetchApi = async tpl => {
     const { data } = await axios.get(tpl.replace("{url}", encodeURIComponent(url)), {
-      timeout: 12000, headers: { "User-Agent": BROWSER_UA }
+      timeout: 12000, headers: { "User-Agent": BROWSER_UA }, ...netAgents()
     });
     const m = findMedia(data, url);
     if (!m.list.length) throw new Error("API খালি উত্তর দিয়েছে");
@@ -361,7 +499,7 @@ function ytdlpDownload(url, id) {
     ];
     const cookieFile = path.join(__dirname, "autolink_cookies.txt");
     if (fs.existsSync(cookieFile)) args.unshift("--cookies", cookieFile);
-    execYtdlp(args, { timeout: LONG_TIMEOUT_MS, maxBuffer: 1024 * 1024 * 10 }, (err, stdout, stderr) => {
+    execYtdlp(args, { timeout: YTDLP_TIMEOUT_MS, maxBuffer: 1024 * 1024 * 10 }, (err, stdout, stderr) => {
       if (err) {
         const e = new Error("yt-dlp");
         e.missing = err.code === "ENOENT" || /No module named/i.test(String(stderr));
@@ -378,7 +516,40 @@ function ytdlpDownload(url, id) {
   });
 }
 
-// ---------- YouTube: ytdl-core (npm) থাকলে ব্যবহার হবে ----------
+// ---------- YouTube ----------
+// v3.1.8 (ZK Zihad, 2026-12-21 21:50 +06: "YouTube
+// short video link dile download Kore nah cross
+// ache"): Shorts/watch সরাসরি ytdl-core দিয়ে নামত —
+// Ohio datacenter IP থেকে YouTube bot-wall
+// (LOGIN_REQUIRED / PO-token) আর googlevideo 403
+// দেয়, তাই Shorts-এ ❌ আসত; তার ওপর getInfo/stream-এ
+// কোনো deadline ছিল না বলে ব্যর্থতাও দেরিতে আসত।
+// এখন _video/_ytb-এর প্রমাণিত zkMedia ladder দিয়ে
+// নামে: video cache → FastVideo (piped cmf proxy-first,
+// ≤720p size discipline, parallel Range, all-403/
+// timeout round-2 fresh re-resolve) → legacy race →
+// sequential fallback (piped→cobalt→invidious→
+// innertube→api→ytdl/yt-dlp)। ytdl-core direct শুধু
+// শেষ fallback হিসেবে থাকে (ladder-এর ভেতরেও আছে)।
+function normalizeYouTubeId(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch (_) { return null; }
+  const host = u.hostname.toLowerCase();
+  const valid = (s) => (/^[\w-]{11}$/.test(s || "") ? s : null);
+  if (host === "youtu.be") return valid(u.pathname.split("/")[1]);
+  if (!hostIs(host, "youtube.com")) return null;
+  const v = valid(u.searchParams.get("v"));
+  if (v) return v;
+  const m = u.pathname.match(/^\/(?:shorts|live|embed|v)\/([\w-]{11})/);
+  return m ? m[1] : null;
+}
+
+let _zkMedia;
+function getZkMedia() {
+  if (_zkMedia !== undefined) return _zkMedia;
+  try { return (_zkMedia = require("./assets/zkMedia.js")); } catch (_) { return (_zkMedia = null); }
+}
+
 let _ytdl;
 function getYtdl() {
   if (_ytdl !== undefined) return _ytdl;
@@ -388,14 +559,15 @@ function getYtdl() {
   return (_ytdl = null);
 }
 
-async function youtubeDownload(url, id) {
+// শেষ fallback: ytdl-core direct (deadline + stall সহ)
+async function youtubeYtdlDirect(url, id) {
   const ytdl = getYtdl();
   if (!ytdl) {
     const e = new Error("ytdl-core নেই");
     e.missing = true; e.tool = "@distube/ytdl-core";
     throw e;
   }
-  const info = await ytdl.getInfo(url);
+  const info = await withDeadline(ytdl.getInfo(url), 20000, "ytdl getInfo");
   // ছবি+শব্দ একসাথে থাকা ফরম্যাট (মার্জ লাগে না)
   let format;
   try {
@@ -405,19 +577,35 @@ async function youtubeDownload(url, id) {
   }
   const filepath = path.join(CACHE_DIR, `${id}.mp4`);
   try {
-    await new Promise((ok, fail) => {
-      const stream = ytdl.downloadFromInfo(info, { format, highWaterMark: 1 << 25 });
-      const w = fs.createWriteStream(filepath);
-      stream.pipe(w);
-      stream.on("error", fail);
-      w.on("finish", ok);
-      w.on("error", fail);
-    });
+    const stream = ytdl.downloadFromInfo(info, { format, highWaterMark: 1 << 25 });
+    await writeStreamToFile(stream, filepath);
   } catch (e) {
     fs.remove(filepath).catch(() => {});
     throw e;
   }
-  return { title: (info.videoDetails && info.videoDetails.title) || "", filepath };
+  return { title: (info.videoDetails && info.videoDetails.title) || "", filepath, winner: "youtube-ytdl-direct" };
+}
+
+async function youtubeDownload(url, id) {
+  const videoId = normalizeYouTubeId(url);
+  const media = getZkMedia();
+  if (!videoId || !media || typeof media.downloadWithSources !== "function") {
+    return youtubeYtdlDirect(url, id);
+  }
+  const dest = path.join(CACHE_DIR, `${id}.mp4`);
+  const r = await media.downloadWithSources(
+    { videoId, type: "video", dest },
+    { videoTotalBudgetMs: 60000 }
+  );
+  const filepath = (r && r.sendPath) || dest;
+  const stat = await fs.stat(filepath).catch(() => null);
+  if (!stat || stat.size === 0) throw new Error("YouTube ফাইল খালি এসেছে");
+  return {
+    title: (r && r.title) || "",
+    filepath,
+    winner: `youtube-${(r && r.source) || "ladder"}`,
+    noAudio: !hasAudioTrack(filepath)
+  };
 }
 
 // ---------- মূল ডাউনলোড: পদ্ধতিগুলো একসাথে (race) ----------
@@ -426,6 +614,10 @@ async function youtubeDownload(url, id) {
 // একটা চলত, তাই ধীর পদ্ধতিটা পুরো সময় খেয়ে ফেলত।
 // API দুটো apiDownload-এর ভেতরে আগেই Promise.any দিয়ে
 // একসাথে চলত; yt-dlp শেষ fallback হিসেবেই থাকে।
+function stepLabel(step) {
+  return step.name.replace("Download", "").toLowerCase();
+}
+
 function raceSteps(steps, url, id) {
   return new Promise((resolve, reject) => {
     const errors = [];
@@ -434,8 +626,8 @@ function raceSteps(steps, url, id) {
     let settled = 0;
     let finished = false;
     const finishOk = (r) => { if (!finished) { finished = true; resolve(r); } };
-    const settleOne = () => {
-      if (++settled < steps.length || finished) return;
+    const settleAll = () => {
+      if (finished) return;
       finished = true;
       const err = new Error("সব পদ্ধতি ব্যর্থ");
       err.autolinkErrors = errors;
@@ -443,32 +635,144 @@ function raceSteps(steps, url, id) {
       err.autolinkSilent = silent;
       reject(err);
     };
+    const settleOne = () => {
+      if (++settled < steps.length || finished) return;
+      settleAll();
+    };
+    // v3.1.8: race-এর hard settle — কোনো পদ্ধতি
+    // deadline পেরিয়েও ঝুলে থাকলে race এখানেই শেষ।
+    const settleTimer = setTimeout(settleAll, RACE_SETTLE_MS);
+    if (settleTimer.unref) settleTimer.unref();
+    const clearSettle = () => clearTimeout(settleTimer);
     steps.forEach((step, i) => {
-      Promise.resolve()
-        .then(() => step(url, `${id}_s${i}`))
+      const label = stepLabel(step);
+      const deadlineMs = STEP_DEADLINE_MS[label] || 45000;
+      withDeadline(Promise.resolve().then(() => step(url, `${id}_s${i}`)), deadlineMs, label)
         .then(r => {
           if (finished) { if (r && r.filepath) fs.remove(r.filepath).catch(() => {}); return; }
+          if (r && !r.winner) r.winner = label;
           if (r && r.noAudio) {
             if (!silent) silent = r; else fs.remove(r.filepath).catch(() => {});
           } else {
             if (silent) fs.remove(silent.filepath).catch(() => {});
+            clearSettle();
             return finishOk(r);
           }
           settleOne();
         })
         .catch(e => {
           if (e && e.missing) missing.push(e.tool || step.name);
-          else errors.push(`${step.name.replace("Download", "")}: ${e && e.message}`);
+          else errors.push(`${label}: ${e && e.message}`);
           console.error(`[autolink] ${step.name} ব্যর্থ:`, e && e.message);
           settleOne();
         });
     });
-    if (!steps.length) settleOne();
+    if (!steps.length) settleAll();
   });
 }
 
+// ---------- v3.1.8 download cache (YouTube ছাড়া) ----------
+// canonical key: প্ল্যাটফর্মের video id, না পেলে
+// tracking-বাদ দেওয়া URL-এর hash। একই ভিডিওর লিংক
+// আবার এলে cache থেকে সাথে সাথে পাঠায়।
+function canonicalCacheKey(url) {
+  let u;
+  try { u = new URL(url); } catch (_) { return null; }
+  const host = u.hostname.toLowerCase();
+  const p = u.pathname;
+  if (hostIs(host, "youtube.com") || host === "youtu.be") return null; // zkMedia ladder-এর নিজের cache আছে
+  if (hostIs(host, "facebook.com") || host === "fb.watch") {
+    const m = p.match(/\/(?:reel|reels|videos?)\/(\d+)/) || p.match(/\/share\/(?:v|r)\/([\w-]+)/) || [null, u.searchParams.get("v")];
+    if (m && m[1]) return `fb:${m[1]}`;
+    if (host === "fb.watch") return `fb:${p.split("/")[1]}`;
+  }
+  if (hostIs(host, "instagram.com")) {
+    const m = p.match(/^\/(?:reel|reels|p|tv)\/([\w-]+)/);
+    if (m) return `ig:${m[1]}`;
+  }
+  if (hostIs(host, "tiktok.com")) {
+    const m = p.match(/\/video\/(\d+)/);
+    if (m) return `tt:${m[1]}`;
+  }
+  if (hostIs(host, "x.com") || hostIs(host, "twitter.com")) {
+    const m = p.match(/\/status\/(\d+)/);
+    if (m) return `x:${m[1]}`;
+  }
+  const clean = new URL(url);
+  [...clean.searchParams.keys()].forEach(k => {
+    if (/^(utm_|fbclid|igshid|si$|feature$|ref)/i.test(k)) clean.searchParams.delete(k);
+  });
+  clean.hash = "";
+  return `url:${crypto.createHash("sha256").update(clean.toString()).digest("hex").slice(0, 32)}`;
+}
+
+function cacheFileFor(key) {
+  const name = crypto.createHash("sha256").update(key).digest("hex").slice(0, 32);
+  return { file: path.join(DL_CACHE_DIR, `${name}.mp4`), meta: path.join(DL_CACHE_DIR, `${name}.json`) };
+}
+
+async function cacheGet(key, id) {
+  if (!key) return null;
+  const { file, meta } = cacheFileFor(key);
+  try {
+    const m = JSON.parse(await fs.readFile(meta, "utf8"));
+    if (!m || Date.now() - (m.at || 0) > DL_CACHE_TTL_MS) return null;
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat || stat.size === 0) return null;
+    const filepath = path.join(CACHE_DIR, `${id}.mp4`);
+    await fs.copy(file, filepath, { overwrite: true });
+    m.at = Date.now(); // LRU touch
+    fs.writeFile(meta, JSON.stringify(m)).catch(() => {});
+    return { title: m.title || "", filepath, winner: "cache", noAudio: Boolean(m.noAudio) };
+  } catch (_) { return null; }
+}
+
+async function cachePut(key, result) {
+  if (!key || !result || !result.filepath || result.noAudio) return;
+  const { file, meta } = cacheFileFor(key);
+  try {
+    await fs.ensureDir(DL_CACHE_DIR);
+    await fs.copy(result.filepath, file, { overwrite: true });
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat || stat.size === 0) return;
+    await fs.writeFile(meta, JSON.stringify({ key, title: result.title || "", at: Date.now(), bytes: stat.size, noAudio: false }));
+    // LRU prune: পুরনোগুলো আগে যাবে
+    const names = (await fs.readdir(DL_CACHE_DIR)).filter(n => n.endsWith(".json"));
+    const entries = [];
+    for (const n of names) {
+      try {
+        const m = JSON.parse(await fs.readFile(path.join(DL_CACHE_DIR, n), "utf8"));
+        entries.push({ name: n.replace(/\.json$/, ""), at: m.at || 0, bytes: m.bytes || 0 });
+      } catch (_) {}
+    }
+    entries.sort((a, b) => a.at - b.at);
+    let total = entries.reduce((s, e) => s + e.bytes, 0);
+    while (entries.length > DL_CACHE_MAX_FILES || total > DL_CACHE_MAX_BYTES) {
+      const old = entries.shift();
+      if (!old) break;
+      total -= old.bytes;
+      fs.remove(path.join(DL_CACHE_DIR, `${old.name}.mp4`)).catch(() => {});
+      fs.remove(path.join(DL_CACHE_DIR, `${old.name}.json`)).catch(() => {});
+    }
+  } catch (_) {}
+}
+
 async function download(rawUrl, id) {
+  const t0 = Date.now();
   const url = await resolveUrl(rawUrl);
+  let host = url;
+  try { host = new URL(url).hostname; } catch (_) {}
+  const logTiming = (winner) => {
+    try { console.log(`[autolink] timing host=${host} totalMs=${Date.now() - t0} winner=${winner}`); } catch (_) {}
+  };
+
+  const cacheKey = canonicalCacheKey(url);
+  const cached = await cacheGet(cacheKey, id);
+  if (cached) {
+    logTiming("cache");
+    return cached;
+  }
+
   const steps = [];
   if (/tiktok\.com/i.test(url)) steps.push(tiktokDownload);
   if (/facebook\.com|fb\.watch|fb\.com/i.test(url)) steps.push(facebookDownload);
@@ -479,7 +783,10 @@ async function download(rawUrl, id) {
   const missing = [];
   let silent = null;
   try {
-    return await raceSteps(steps, url, id);
+    const r = await raceSteps(steps, url, id);
+    logTiming(r.winner || "race");
+    await cachePut(cacheKey, r).catch(() => {});
+    return r;
   } catch (raceErr) {
     errors.push(...(raceErr.autolinkErrors || []));
     missing.push(...(raceErr.autolinkMissing || []));
@@ -488,13 +795,20 @@ async function download(rawUrl, id) {
   try {
     const r = await ytdlpDownload(url, `${id}_s${steps.length}`);
     if (silent) fs.remove(silent.filepath).catch(() => {});
+    r.winner = "ytdlp";
+    logTiming("ytdlp");
+    await cachePut(cacheKey, r).catch(() => {});
     return r;
   } catch (e) {
     if (e.missing) missing.push(e.tool || "yt-dlp");
     else errors.push(`ytdlp: ${e.message}`);
     console.error(`[autolink] ytdlpDownload ব্যর্থ:`, e.message);
   }
-  if (silent) return silent;
+  if (silent) {
+    logTiming(silent.winner || "silent");
+    return silent;
+  }
+  logTiming("none");
   let msg = errors.slice(-2).join(" | ");
   if (missing.length) msg += (msg ? " | " : "") + "ইনস্টল নেই: " + [...new Set(missing)].join(", ");
   throw new Error(msg || "সব পদ্ধতি ব্যর্থ");
@@ -618,7 +932,7 @@ function compressVideo(input, id) {
 module.exports = {
   config: {
     name: "autolink",
-    version: "2.1",
+    version: "2.2",
     author: "Zihad",
     countDown: 3,
     role: 0,
@@ -636,7 +950,8 @@ module.exports = {
         const ok = await axios.get(host, { timeout: 8000, validateStatus: () => true }).then(() => true).catch(() => false);
         lines.push(`${ok ? "✅" : "❌"} ${host}`);
       }
-      lines.push(getYtdl() ? "✅ ytdl-core (YouTube)" : "⚠️ ytdl-core নেই (YouTube এর জন্য: npm i @distube/ytdl-core)");
+      lines.push(getZkMedia() ? "✅ YouTube (piped ladder + cache)" : "⚠️ YouTube ladder নেই");
+      lines.push(getYtdl() ? "✅ ytdl-core (YouTube fallback)" : "⚠️ ytdl-core নেই (YouTube এর জন্য: npm i @distube/ytdl-core)");
       const ytd = await new Promise(r => execYtdlp(["--version"], { timeout: 15000 }, err => r(!err)));
       lines.push(ytd ? "✅ yt-dlp" : "⚠️ yt-dlp নেই (ঐচ্ছিক)");
       const ff = await getFfmpeg();

@@ -44,6 +44,7 @@
 // Success path (his caption/texts) unchanged.
 
 process.env.YTDLP_PATH = "/nonexistent/yt-dlp";
+process.env.ZK_AUTOLINK_CACHE_DIR = require("node:path").join(__dirname, "..", "scripts", "cmds", "cache", "autolink-v2980");
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -58,7 +59,7 @@ axios.get = (url, opts) => { axiosCalls++; return axiosImpl(url, opts); };
 
 const autolink = require("../scripts/cmds/autolink.js");
 
-const CACHE_DIR = path.join(__dirname, "..", "scripts", "cmds", "cache", "autolink");
+const CACHE_DIR = path.join(__dirname, "..", "scripts", "cmds", "cache", "autolink-v2980");
 const SOURCE = fs.readFileSync(path.join(__dirname, "..", "scripts", "cmds", "autolink.js"), "utf8");
 
 function failNet() {
@@ -98,10 +99,10 @@ function cleanup() {
 }
 
 test("loads: ZK Zihad's autolink config, v3.1.2 video-only trigger", () => {
-  assert.equal(require("../package.json").version, "3.1.7"); // v3.1.2 spec change: version bump (autolink video-only)
+  assert.equal(require("../package.json").version, "3.1.8"); // v3.1.2 spec change: version bump (autolink video-only)
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
-  assert.equal(autolink.config.version, "2.1");
+  assert.equal(autolink.config.version, "2.2");
   assert.equal(typeof autolink.onStart, "function");
   assert.equal(typeof autolink.onChat, "function");
   assert.equal(autolink._test, undefined, "no test export added to his file");
