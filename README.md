@@ -9,9 +9,9 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v2.9.99-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.0.0-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
-[![Commands](https://img.shields.io/badge/Commands-99-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Commands](https://img.shields.io/badge/Commands-100-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
 </div>
 
@@ -64,6 +64,7 @@ npm start          # or: bash run.sh
 | `_raw` | Paste link (bot admin only) |
 | `_shell <command>` | Run a server command (bot admin only) |
 | `_effect <love\|gift\|celebration\|fire> <text>` | Native Messenger text effect |
+| `_bump` | Forward a message natively (reply to it) |
 | `_msgcount` | Message counts |
 | `_wl on/off` | Whitelist mode |
 | `_pending` | Approve pending requests (admin) |

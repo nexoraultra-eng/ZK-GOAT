@@ -126,7 +126,16 @@ function createCredentialFallback(options = {}) {
 	 * Callers must check hasCredentials() first.
 	 */
 	async function maybeFallback(errorClass) {
-		if (errorClass !== "auth" && errorClass !== "checkpoint")
+		// v3.0.0: NEVER attempt a credential login on a
+		// checkpoint-classified refusal. A password attempt
+		// against a checkpointed account deepens the block and
+		// is never the recovery path — quiet mode + the
+		// operator clearing the checkpoint is. Pause instead.
+		if (errorClass === "checkpoint") {
+			pause("checkpoint", checkpointPauseMs, "checkpoint-classified refusal");
+			return { attempted: false, success: false, reason: "checkpoint-never", credentialPausedUntil: pausedUntilMs };
+		}
+		if (errorClass !== "auth")
 			return { attempted: false, success: false, reason: "error-class" };
 		checkPauseExpiry();
 		if (isPaused())

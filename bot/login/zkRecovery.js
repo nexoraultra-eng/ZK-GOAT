@@ -55,9 +55,12 @@ const NETWORK_DELAYS_MS = Object.freeze([1, 3, 10].map(m => m * 60 * 1000));
 // v2.8.2: checkpoint = quiet mode, not a retry ladder.
 const { quietMsFromEnv } = require("./zkCheckpointQuiet.js");
 const CHECKPOINT_QUIET_MS = quietMsFromEnv();
-// v2.9.90 login budget: at most 1 full login per rolling 2h.
+// v3.0.0 login budget: at most 1 full login per rolling 6h
+// (was 2h in v2.9.90; tightened after the 2026-12-21 10:34 +06
+// checkpoint). The remote session mirror keeps the history
+// alive across deploys so the window holds there too.
 const LOGIN_BUDGET_MAX = 1;
-const LOGIN_BUDGET_WINDOW_MS = 2 * 60 * 60 * 1000;
+const LOGIN_BUDGET_WINDOW_MS = 6 * 60 * 60 * 1000;
 const MAX_ATTEMPTS_PER_HOUR = LOGIN_BUDGET_MAX; // legacy export name
 const ATTEMPT_WINDOW_MS = LOGIN_BUDGET_WINDOW_MS;
 // v2.8.9: plain re-listen (stop_listen transport failures) also
@@ -72,10 +75,13 @@ const ATTEMPT_WINDOW_MS = LOGIN_BUDGET_WINDOW_MS;
 // MAX_RELISTEN_ATTEMPTS consecutive stops without a healthy
 // listen, escalate to the re-login recovery above instead of
 // re-listening forever.
-const RELISTEN_DELAYS_MS = Object.freeze([5 * 1000, 10 * 1000, 20 * 1000, 40 * 1000, 60 * 1000]);
-const RELISTEN_STORM_WINDOW_MS = 60 * 1000;
-const RELISTEN_STORM_MIN_DELAY_MS = 60 * 1000;
-const RELISTEN_STORM_THRESHOLD = 3;
+// v3.0.0: gentler ladder 10s -> 20s -> 40s -> 80s -> 120s
+// (cap); a storm is now >= 2 stops inside 120s and spaces the
+// next attempt at least 120s out.
+const RELISTEN_DELAYS_MS = Object.freeze([10 * 1000, 20 * 1000, 40 * 1000, 80 * 1000, 120 * 1000]);
+const RELISTEN_STORM_WINDOW_MS = 120 * 1000;
+const RELISTEN_STORM_MIN_DELAY_MS = 120 * 1000;
+const RELISTEN_STORM_THRESHOLD = 2;
 const MAX_RELISTEN_ATTEMPTS = 5;
 
 /**

@@ -211,6 +211,12 @@ const IG_DEFAULT_APP_ID = "567067343352427";
 // (ZK_IG_USER_AGENT) when this one ages out.
 const IG_DEFAULT_USER_AGENT =
   "Instagram 360.0.0.46.88 Android (34/14; 480dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 673519483)";
+// v3.0.0: iOS UA fallback in the mobile UA chain — an
+// auth-class refusal on the Android identity retries the
+// endpoint chain once as iOS before parking (IG's private
+// API scores app identities separately).
+const IG_IOS_USER_AGENT =
+  "Instagram 360.0.0.46.88 (iPhone16,2; iOS 18_2; en_US; en; scale=3.00; 1290x2796; 673519483) AppleWebKit/420+";
 // v2.9.41: 8s -> 2.5s so a hung native ack cannot blow
 // the ~3s audio target; a timeout still skips further
 // native shapes and lands the audio fallback.
@@ -832,9 +838,15 @@ function extractFbTracks(parsed, limit) {
       if (title && (artist || fbId)) {
         const track = normalizeTrack({ ...node, fbMusicId: fbId }, "facebook");
         if (track) {
+          // v3.0.0: dedupe on BOTH the id key and the
+          // title|artist key — a nested audio_track node
+          // (no id of its own) must not double-count the
+          // track its parent already yielded.
           const key = track.fbMusicId || `${track.title}|${track.artist}`;
-          if (!seenKeys.has(key)) {
+          const titleKey = `${track.title}|${track.artist}`;
+          if (!seenKeys.has(key) && !seenKeys.has(titleKey)) {
             seenKeys.add(key);
+            seenKeys.add(titleKey);
             tracks.push(track);
           }
         }
@@ -883,8 +895,11 @@ function buildFbSearchStrategies(query, limit, deps = {}) {
   const queryOverride = deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || "";
   // Extra variables are harmless when a field ignores
   // them, and the MUSIC-typed strategies below read
-  // search_type / type from this same bag.
-  const variables = { query: q, search_query: q, count, first: count, search_type: "MUSIC", type: "MUSIC" };
+  // search_type / type from this same bag. v3.0.0 adds the
+  // Comet music-picker spellings (text / surface) so a
+  // captured Stories/Reels/Messenger music doc_id finds
+  // its variables under whichever name it declares.
+  const variables = { query: q, search_query: q, text: q, count, first: count, search_type: "MUSIC", type: "MUSIC", surface: "MESSENGER" };
   const strategies = [];
   if (docId) {
     strategies.push({ name: "doc", docId: String(docId), friendlyName, variables });
@@ -893,6 +908,19 @@ function buildFbSearchStrategies(query, limit, deps = {}) {
     strategies.push({ name: "env-query", docId: "", friendlyName, variables, query: String(queryOverride) });
     return strategies;
   }
+  // v3.0.0: www /api/graphql/ is persisted-query only — a
+  // raw query text is rejected with "Incorrect Query"
+  // (live 2026-12-21: all six text strategies failed that
+  // way, six wasted Facebook hits per music request on a
+  // checkpoint-prone account). No public music-search
+  // doc_id exists (doc_ids rotate and are captured from a
+  // live session), so the text strategies are now a
+  // discovery opt-in (ZK_MUSIC_FB_TEXT_QUERY=1) and the
+  // default FB route is: configured doc_id, or skip.
+  const textQueryEnabled = deps.musicFbTextQuery === true
+    || String(process.env.ZK_MUSIC_FB_TEXT_QUERY || "") === "1";
+  if (!textQueryEnabled)
+    return strategies;
   strategies.push(
     {
       name: "music_search",
@@ -991,10 +1019,30 @@ function firstGraphqlError(parsed) {
 // is_eligible_for_vinyl_sticker, cover/duration/preview),
 // and the native LS send tries the audio-asset id.
 
+// v3.0.0: parse a full IG cookie string ("sessionid=..;
+// ds_user_id=..; csrftoken=..; mid=..; ig_did=..") from
+// ZK_IG_COOKIES. Live 2026-12-21: sessionid-only auth got
+// HTTP 403 ig=login_required from the datacenter IP — IG's
+// private API increasingly wants the csrftoken + ds_user_id
+// pair (and the X-CSRFToken header) alongside the session.
+// Values are used for headers only, never logged.
+function parseIgCookieString(raw) {
+  const out = {};
+  for (const part of String(raw || "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (key && value) out[key] = value;
+  }
+  return out;
+}
+
 function igMusicConfig(deps = {}) {
-  const sessionId = String(deps.igSessionId || process.env.ZK_IG_SESSIONID || "").trim();
+  const cookies = parseIgCookieString(deps.igCookies || process.env.ZK_IG_COOKIES || "");
+  const sessionId = String(deps.igSessionId || process.env.ZK_IG_SESSIONID || cookies.sessionid || "").trim();
   if (!sessionId) return null;
-  let dsUserId = String(deps.igDsUserId || process.env.ZK_IG_DS_USER_ID || "").trim();
+  let dsUserId = String(deps.igDsUserId || process.env.ZK_IG_DS_USER_ID || cookies.ds_user_id || "").trim();
   if (!dsUserId) {
     // An IG sessionid starts with the ds_user_id
     // ("<id>:<...>:<...>"), URL-encoded on the wire.
@@ -1006,9 +1054,29 @@ function igMusicConfig(deps = {}) {
   return {
     sessionId,
     dsUserId,
+    csrfToken: String(cookies.csrftoken || "").trim(),
+    mid: String(cookies.mid || "").trim(),
+    igDid: String(cookies.ig_did || "").trim(),
+    cookieSource: cookies.sessionid ? "full-cookies" : "sessionid-only",
     appId: String(deps.igAppId || process.env.ZK_IG_APP_ID || IG_DEFAULT_APP_ID),
     userAgent: String(deps.igUserAgent || process.env.ZK_IG_USER_AGENT || IG_DEFAULT_USER_AGENT)
   };
+}
+
+// v3.0.0: classify an IG failure body into a challenge type
+// for the log line (types only — never values):
+// login_required | challenge_required | checkpoint |
+// feedback_required | rate_limited | unknown.
+function igChallengeType(parsed, status) {
+  const message = String((parsed && (parsed.message || parsed.error)) || "");
+  const errorType = String((parsed && parsed.error_type) || "");
+  const blob = `${message} ${errorType}`.toLowerCase();
+  if (blob.includes("login_required")) return "login_required";
+  if (blob.includes("challenge")) return "challenge_required";
+  if (blob.includes("checkpoint")) return "checkpoint";
+  if (blob.includes("feedback")) return "feedback_required";
+  if (status === 429 || blob.includes("rate")) return "rate_limited";
+  return "unknown";
 }
 
 function igUuid() {
@@ -1029,7 +1097,16 @@ function buildIgAuthHeaders(cfg) {
     should_use_header_over_cookies: true
   }), "utf8").toString("base64");
   const deviceId = igUuid();
-  return {
+  // v3.0.0: full cookie set when ZK_IG_COOKIES provided one
+  // (ds_user_id + csrftoken + mid + ig_did ride along, and
+  // csrftoken is mirrored into X-CSRFToken). Falls back to
+  // the sessionid-only pair when only ZK_IG_SESSIONID is set.
+  const cookieParts = [`sessionid=${cfg.sessionId}`];
+  if (cfg.dsUserId) cookieParts.push(`ds_user_id=${cfg.dsUserId}`);
+  if (cfg.csrfToken) cookieParts.push(`csrftoken=${cfg.csrfToken}`);
+  if (cfg.mid) cookieParts.push(`mid=${cfg.mid}`);
+  if (cfg.igDid) cookieParts.push(`ig_did=${cfg.igDid}`);
+  const headers = {
     Authorization: `Bearer IGT:2:${payload}`,
     "X-IG-App-ID": cfg.appId,
     "X-IG-Device-ID": deviceId,
@@ -1037,8 +1114,10 @@ function buildIgAuthHeaders(cfg) {
     "X-IG-Connection-Type": "WIFI",
     "Accept-Language": "en-US",
     "User-Agent": cfg.userAgent,
-    Cookie: `sessionid=${cfg.sessionId}${cfg.dsUserId ? `; ds_user_id=${cfg.dsUserId}` : ""}`
+    Cookie: cookieParts.join("; ")
   };
+  if (cfg.csrfToken) headers["X-CSRFToken"] = cfg.csrfToken;
+  return headers;
 }
 
 function extractIgTracks(parsed, limit) {
@@ -1132,6 +1211,10 @@ function igEndpointPlans(query) {
 // process by design.
 const IG_CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const IG_PARK_MS = 10 * 60 * 1000;
+// v3.0.0: auth-class refusals (login_required / challenge /
+// checkpoint) park longer — the session needs the operator,
+// not more requests.
+const IG_AUTH_PARK_MS = 30 * 60 * 1000;
 const igCatalogState = { cache: new Map(), parkedUntil: 0 };
 
 function igCacheKey(query, limit) {
@@ -1158,9 +1241,11 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
     mlog("ig-search skipped reason=no-fetch");
     return [];
   }
-  const headers = buildIgAuthHeaders(cfg);
+  let headers = buildIgAuthHeaders(cfg);
+  let iosUaTried = false;
   const budgetMs = Number(deps.igSearchBudgetMs) > 0 ? Number(deps.igSearchBudgetMs) : IG_SEARCH_BUDGET_MS;
   const startedAt = Date.now();
+  uaChain: for (;;) {
   for (const plan of igEndpointPlans(query)) {
     const remaining = budgetMs - (Date.now() - startedAt);
     if (remaining <= 0) {
@@ -1186,7 +1271,11 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
       if (!res || !res.ok || !parsed) {
         const status = res ? res.status : "no-response";
         const igMessage = parsed ? String(parsed.message || parsed.error || "") : "";
-        mlog(`ig-search endpoint=${plan.name} FAIL http=${status}${igMessage ? ` ig=${igMessage.slice(0, 60)}` : ""}`);
+        // v3.0.0: log http status + challenge type (never
+        // values) so a 403 reads as login_required vs
+        // challenge vs checkpoint at a glance.
+        const challenge = igChallengeType(parsed, res ? res.status : 0);
+        mlog(`ig-search endpoint=${plan.name} FAIL http=${status} challenge=${challenge}${igMessage ? ` ig=${igMessage.slice(0, 60)}` : ""} auth=${cfg.cookieSource}`);
         if (res && res.status === 429) {
           // v2.9.99: park the IG route — bare 429s carry
           // no reset time, retrying only extends the ban.
@@ -1194,12 +1283,37 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
           mlog(`ig-search parked ms=${IG_PARK_MS}`);
           break;
         }
-        if (igMessage === "login_required" || (parsed && parsed.error_type === "login_required")) break; // stale session: every endpoint would say the same
+        if (challenge === "login_required" || challenge === "challenge_required" || challenge === "checkpoint") {
+          // v3.0.0 mobile UA chain: one retry of the whole
+          // endpoint chain under the iOS identity before
+          // giving up (IG scores app identities separately).
+          if (!iosUaTried) {
+            iosUaTried = true;
+            headers = buildIgAuthHeaders({ ...cfg, userAgent: IG_IOS_USER_AGENT });
+            mlog(`ig-search ua-chain retry ua=ios reason=${challenge}`);
+            continue uaChain;
+          }
+          // Auth-class refusal on both identities — every
+          // endpoint would say the same, and retrying from
+          // a datacenter IP only deepens IG's suspicion.
+          // Park 30 min; stale cache still serves.
+          igCatalogState.parkedUntil = now + IG_AUTH_PARK_MS;
+          mlog(`ig-search parked ms=${IG_AUTH_PARK_MS} reason=${challenge}`);
+          break uaChain;
+        }
         continue;
       }
       if (parsed.message === "login_required" || parsed.error_type === "login_required") {
-        mlog(`ig-search endpoint=${plan.name} FAIL ig=login_required (ZK_IG_SESSIONID stale?)`);
-        break;
+        mlog(`ig-search endpoint=${plan.name} FAIL http=${res.status} challenge=login_required auth=${cfg.cookieSource} (ZK_IG_SESSIONID/ZK_IG_COOKIES stale?)`);
+        if (!iosUaTried) {
+          iosUaTried = true;
+          headers = buildIgAuthHeaders({ ...cfg, userAgent: IG_IOS_USER_AGENT });
+          mlog("ig-search ua-chain retry ua=ios reason=login_required");
+          continue uaChain;
+        }
+        igCatalogState.parkedUntil = now + IG_AUTH_PARK_MS;
+        mlog(`ig-search parked ms=${IG_AUTH_PARK_MS} reason=login_required`);
+        break uaChain;
       }
       const tracks = extractIgTracks(parsed, limit);
       mlog(`ig-search endpoint=${plan.name} tracks=${tracks.length}`);
@@ -1213,6 +1327,8 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+  break uaChain; // endpoint chain exhausted without an auth-class retry
   }
   return [];
 }
@@ -1402,10 +1518,20 @@ function createMusic(session, http, graphql, sender, deps = {}) {
         } catch (err) {
           // 200 chars: GraphQL "Did you mean" field
           // suggestions are the discovery payload.
-          mlog(`fb-search strategy=${strategy.name} FAIL class=${err.zkErrorClass || "unknown"} reason=${errorText(err).slice(0, 200)}`);
+          const reason = errorText(err).slice(0, 200);
+          mlog(`fb-search strategy=${strategy.name} FAIL class=${err.zkErrorClass || "unknown"} reason=${reason}`);
           if (isSessionDead(err)) throw err;
           if (isRateLimited(err)) {
             rateLimited = true;
+            return null;
+          }
+          // v3.0.0: "Incorrect Query" = the persisted doc
+          // was rejected (stale/rotated doc_id or raw text
+          // on a persisted-only surface). Every remaining
+          // strategy would fail the same way — stop burning
+          // Facebook hits and name the fix.
+          if (/incorrect query/i.test(reason)) {
+            mlog("fb-search doc rejected reason=incorrect-query (doc_id stale/rotated — recapture ZK_MUSIC_SEARCH_DOC_ID)");
             return null;
           }
           // otherwise try the next strategy
@@ -1417,6 +1543,10 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     const fbStrategies = graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly
       ? buildFbSearchStrategies(q, limit, deps)
       : [];
+    // v3.0.0: name the skip once per search so a missing
+    // doc_id reads as configuration, not failure.
+    if (graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly && fbStrategies.length === 0)
+      mlog("fb-search skipped reason=no-doc-id (set ZK_MUSIC_SEARCH_DOC_ID from a captured FB music search; www GraphQL is persisted-query only)");
     const docStrategies = fbStrategies.filter((s) => s.name === "doc" || s.name === "env-query");
     const textStrategies = fbStrategies.filter((s) => s.name !== "doc" && s.name !== "env-query");
 
@@ -1831,6 +1961,8 @@ module.exports = {
   describeFbShape,
   igMusicConfig,
   buildIgAuthHeaders,
+  parseIgCookieString,
+  igChallengeType,
   extractIgTracks,
   igEndpointPlans,
   igXmaIdField,

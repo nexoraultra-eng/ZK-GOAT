@@ -1342,6 +1342,15 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		});
 	}
 
+	// v3.0.0: native forward (bump) parity — engines
+	// without their own forwardMessage ride the shared
+	// native core (LS label-46 send_type 5); without an
+	// LS transport it throws ZK_NATIVE_LS_UNAVAILABLE
+	// instead of faking a forward with a re-send.
+	if (typeof api.forwardMessage !== "function" && api.zkNative && typeof api.zkNative.forwardMessage === "function") {
+		api.forwardMessage = api.zkNative.forwardMessage;
+	}
+
 	// v2.9.15 unsend: normalize unsendMessage across engines.
 	// Some engines' unsendMessage(messageID, threadID,
 	// callback) needs threadID (LS label-33 thread_key) —

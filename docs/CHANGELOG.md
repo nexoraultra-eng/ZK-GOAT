@@ -1,5 +1,14 @@
 # ZK Bot Changelog
 
+## v3.0.0 — anti-checkpoint hardening round
+
+- Warm session mirrored to a private GitHub repo (ZK_SESSION_GITHUB_TOKEN; AES-256-GCM when ZK_SESSION_KEY set) and restored on boot before any login — deploys continue the living session instead of cold-logging-in; login history (and the login budget) now survives deploys.
+- Login budget tightened: 1 full login per rolling 6h (was 2h); checkpoint quiet 24h unchanged; credential fallback never attempts on a checkpoint-classified refusal.
+- Send pacing: >=2000ms/thread, <=8 sends/minute, burst 3; typing throttle 8s/thread.
+- MQTT reconnect ladder 10s->120s; storm spacing >=2 stops/120s -> >=120s (both reconnect controllers).
+- Music: FB GraphQL search is persisted-query only — text strategies (always "Incorrect Query") are now opt-in discovery (ZK_MUSIC_FB_TEXT_QUERY=1); configured doc_id route kept with Comet picker variable spellings; "Incorrect Query" stops FB probing. IG: ZK_IG_COOKIES full cookie string (ds_user_id+csrftoken+sessionid, X-CSRFToken header), mobile UA chain (Android -> iOS retry on auth refusal), challenge-type logging, 30min auth park.
+- Native bump restored: FCA ZK `api.forwardMessage` rides the LS label-46 forward wire (send_type 5 FORWARD + `forwarded_msg_id` + `strip_forwarded_msg_caption`, mautrix-meta SendMessageTask shape) with ack + fetch-back verify and `[FCA ZK Native] kind=forward … forwarded=yes|no|unknown` evidence; history formatting now exposes `isForwarded`/`forwardScore`. `_bump` (aliases b/forward/fwd, author ZK Zihad): reply + `_bump` forwards natively to the same thread; `_bump <threadID>` cross-thread is bot-admin only; failure = ❌ reaction only. Live proof pending: forwarded copy shows Messenger's "Forwarded" label.
+
 ## v2.9.99 — US native routes: IG catalog hardening + avatar facts (2026-12-21, built; deploy pending ZK Zihad's go)
 
 - US-route research: no public Polaris/web GraphQL music-search doc_id exists — IG music search is the mobile private REST surface (`i.instagram.com/api/v1/music/...`), which FCA ZK already speaks. Added `music/keyword_search` to the IG chain, 6h IG result cache, 10-minute park on HTTP 429.

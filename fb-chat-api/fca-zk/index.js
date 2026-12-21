@@ -192,6 +192,10 @@ function buildApi(session, deps = {}) {
 		lsTask,
 		fetchHistoryMessage: fetchHistory,
 		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyMusicSent,
+		// v3.0.0: avatar pack fetch rides the documented
+		// sticker-search GraphQL surface (avatarPack.js).
+		postGraphql: (opts) => graphql.postGraphql(opts),
+		getCurrentUserID: () => session.getCurrentUserID(),
 		log: (line) => { try { require("npmlog").info("nativeEffects", line); } catch (_) { /* logging must never break a send */ } }
 	});
 
@@ -438,6 +442,9 @@ function buildApi(session, deps = {}) {
 		sendAvatarEffect: avatar.sendAvatarEffect,
 		listAvatarEffects: avatar.listAvatarEffects,
 		zkNative,
+		// v3.0.0: native forward (bump) — LS label-46
+		// send_type 5 + forwarded_msg_id (nativeEffects).
+		forwardMessage: zkNative.forwardMessage,
 		// ZK v2.9.37: native Lightspeed surface (adapter parity
 		// with the nx api.lsTask) + fetch-back verifiers.
 		lsTask,

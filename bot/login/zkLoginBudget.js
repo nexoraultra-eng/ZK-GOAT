@@ -39,7 +39,12 @@
  * Pure helpers — clock and randomness are injectable.
  */
 
-const LOGIN_BUDGET_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
+// v3.0.0: tightened to 6 hours after the 2026-12-21 10:34 +06
+// checkpoint (three same-day deploys on a day-old account).
+// With the remote session mirror (zkRemoteSession) the
+// persisted history now counts across deploys, so this window
+// is enforceable on ephemeral-disk hosts too.
+const LOGIN_BUDGET_WINDOW_MS = 6 * 60 * 60 * 1000; // 6 hours
 const LOGIN_BUDGET_MAX = 1;
 const BOOT_JITTER_MIN_MS = 5000;
 const BOOT_JITTER_MAX_MS = 20000;

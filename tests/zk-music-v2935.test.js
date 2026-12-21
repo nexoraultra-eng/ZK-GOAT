@@ -206,7 +206,7 @@ test("searchMusicInstagram: empty first endpoint falls to audio_global_search PO
   assert.match(calls[1].init.body, /serp_session_id=/);
 });
 
-test("searchMusicInstagram: login_required stops the chain and returns no tracks", async () => {
+test("searchMusicInstagram: login_required retries as iOS, then parks with no tracks (v3.0.0)", async () => {
   resetIgState();
   let calls = 0;
   const fetchImpl = async () => {
@@ -219,7 +219,8 @@ test("searchMusicInstagram: login_required stops the chain and returns no tracks
     deps: { igSessionId: IG_SESSION }
   });
   assert.deepEqual(tracks, []);
-  assert.equal(calls, 1);
+  // v3.0.0: one iOS-UA retry of the chain, then the auth park.
+  assert.equal(calls, 2);
 });
 
 test("searchMusicInstagram: not configured -> null and no request", async () => {
@@ -268,7 +269,8 @@ test("searchMusic: IG login_required falls through to the FB probe", async () =>
   };
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, {
     fetchImpl,
-    igSessionId: IG_SESSION
+    igSessionId: IG_SESSION,
+    musicSearchDocId: "1234567890" // v3.0.0: FB probe is doc_id-gated
   });
   const result = await music.searchMusic("saiyara", { limit: 5 });
   assert.equal(result.source, "facebook");
@@ -300,8 +302,9 @@ test("searchMusic: IG track sends natively with the audio-asset id", async () =>
 
 // ---------- FB probe discovery (v2.9.35) ----------
 
-test("buildFbSearchStrategies: discovery round 2 strategies + MUSIC variables", () => {
-  const strategies = musicEngine.buildFbSearchStrategies("saiyara", 5, {});
+test("buildFbSearchStrategies: discovery round 2 strategies + MUSIC variables (opt-in, v3.0.0)", () => {
+  assert.deepEqual(musicEngine.buildFbSearchStrategies("saiyara", 5, {}), [], "no doc_id + no opt-in = no FB hits");
+  const strategies = musicEngine.buildFbSearchStrategies("saiyara", 5, { musicFbTextQuery: true });
   assert.deepEqual(
     strategies.map((s) => s.name),
     ["music_search", "viewer-music", "audio-search", "search-music", "viewer-audio", "typeahead-music"]
@@ -330,6 +333,7 @@ test("searchMusic: zero-track FB answers log their shape, then iTunes", async ()
   const fetchImpl = async () => itunesResponse();
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, {
     fetchImpl,
+    musicFbTextQuery: true, // v3.0.0 discovery opt-in
     log: (line) => logs.push(line)
   });
   const result = await music.searchMusic("saiyara", { limit: 3 });
@@ -347,6 +351,7 @@ test("searchMusic: GraphQL field suggestions reach the FAIL log", async () => {
   const fetchImpl = async () => itunesResponse();
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, {
     fetchImpl,
+    musicFbTextQuery: true, // v3.0.0 discovery opt-in
     log: (line) => logs.push(line)
   });
   const result = await music.searchMusic("saiyara", { limit: 3 });

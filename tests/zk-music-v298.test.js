@@ -350,7 +350,7 @@ test("FCA ZK adapter: FB music search via httpPost shim yields facebook tracks",
       }
     });
   };
-  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("x", "image/jpeg") }, "zk");
+  zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("x", "image/jpeg"), musicSearchDocId: "12345" }, "zk"); // v3.0.0 doc-gated FB probe
   const result = await api.searchMusic("asset", { limit: 3 });
   assert.equal(result.source, "facebook");
   assert.equal(result.tracks[0].fbMusicId, "555001");

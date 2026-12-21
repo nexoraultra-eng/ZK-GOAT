@@ -272,6 +272,31 @@ function formatHistoryExtensible(att) {
 	return { type: "share", ID: legacyId, url: att.url || null };
 }
 
+// v3.0.0: forwarded-marker readers for history messages.
+// true/false only when a field actually says so; null =
+// the surface did not expose it.
+function forwardedFlagOf(d) {
+	if (!d || typeof d !== "object") return null;
+	for (const key of ["is_forwarded", "isForwarded", "forwarded"]) {
+		if (typeof d[key] === "boolean") return d[key];
+		if (d[key] === 1 || d[key] === "1" || d[key] === "true") return true;
+		if (d[key] === 0 || d[key] === "0" || d[key] === "false") return false;
+	}
+	for (const key of ["forwarded_message", "forwardedMessage", "message_forwarding", "forward_info", "forwarded_from"]) {
+		if (d[key] != null && d[key] !== false && d[key] !== "") return true;
+	}
+	return null;
+}
+
+function forwardScoreOf(d) {
+	if (!d || typeof d !== "object") return null;
+	for (const key of ["forward_score", "forwardScore", "forward_count", "forwardCount"]) {
+		const n = Number(d[key]);
+		if (Number.isFinite(n)) return n;
+	}
+	return null;
+}
+
 function formatHistoryMessage(d, threadID, isGroup) {
 	if (!d || typeof d !== "object") return null;
 	const messageID = d.message_id != null ? String(d.message_id) : null;
@@ -315,7 +340,15 @@ function formatHistoryMessage(d, threadID, isGroup) {
 			mentions,
 			timestamp,
 			isGroup,
-			isUnread: Boolean(d.unread)
+			isUnread: Boolean(d.unread),
+			// v3.0.0 native forward evidence: forwarded
+			// copies carry a forwarded marker server-side
+			// (LS IsForwarded / ForwardScore). GraphQL
+			// history field names vary by surface, so read
+			// tolerantly; absent everywhere = null (unknown),
+			// never a fabricated false.
+			isForwarded: forwardedFlagOf(d),
+			forwardScore: forwardScoreOf(d)
 		};
 	}
 	const base = { type: "event", messageID, threadID, senderID, timestamp, isGroup };

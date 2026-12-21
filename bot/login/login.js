@@ -55,6 +55,7 @@ const zkFingerprint = require("./zkFingerprint.js");
 const { effectiveMqttRestartMs } = require("./zkAntiSuspend.js");
 const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
 const zkLoginBudget = require("./zkLoginBudget.js");
+const zkRemoteSession = require("./zkRemoteSession.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
@@ -380,6 +381,17 @@ function persistFbstate(appState) {
 		appState,
 		filterFn: filterKeysAppState
 	});
+	// v3.0.0: mirror the warm session to the private session
+	// repo so the next deploy restores it instead of
+	// cold-logging-in (fire-and-forget; values never logged).
+	if (result.sessionWritten) {
+		zkRemoteSession.pushRemoteSession()
+			.then((push) => {
+				if (push.pushed)
+					log.info("LOGIN FACEBOOK", `[ZK Session] Warm session mirrored to private session repo (${push.reason}) — next deploy restores it instead of a cold login. (ZK Bot)`);
+			})
+			.catch(() => { /* mirror must never disturb the session */ });
+	}
 	setTimeout(() => changeFbStateByCode = false, 1000);
 	try {
 		latestChangeContentAccount = fs.statSync(dirAccount).mtimeMs;
@@ -606,6 +618,17 @@ async function getAppStateToLogin(loginWithEmail) {
 	let appState = [];
 	if (loginWithEmail)
 		return await getAppStateFromEmail(undefined, facebookAccount);
+	// v3.0.0: restore the mirrored warm session BEFORE any
+	// source choice or login attempt. On ephemeral-disk hosts
+	// this is what makes a deploy continue the living session
+	// (probe-validated, budget-bypassing) instead of a cold
+	// full login. Best-effort: no token / GitHub down = local
+	// behaviour unchanged. Values are never logged.
+	try {
+		const restore = await zkRemoteSession.restoreRemoteSession();
+		if (restore.restored)
+			log.info("LOGIN FACEBOOK", `[ZK Session] Warm session restored from private session repo (enc=${restore.enc || "none"}) — deploy continues the living session. (ZK Bot)`);
+	} catch (_) { /* restore must never block login */ }
 	// ZK Bot v2.4.0: reuse the freshest saved session. When the
 	// session backup (database/zk-session-backups/latest.json)
 	// is valid and account.txt is missing/invalid or older, boot
@@ -972,7 +995,7 @@ function stopSessionPersister() {
 function getSessionRecovery() {
 	if (!sessionRecovery) {
 		// v2.9.28: seed the login budget from persisted login
-		// history so restarts cannot reset it (v2.9.90: 1 per 2h).
+		// history so restarts cannot reset it (v3.0.0: 1 per 6h).
 		let initialAttemptTimestamps = [];
 		try {
 			initialAttemptTimestamps = zkSessionStore.getLoginHistory().map(entry => entry.at);
@@ -1057,14 +1080,14 @@ async function tryCredentialFallback(errorClass) {
 		return false;
 	}
 	// v2.9.90: credential logins are full logins — at most one
-	// per 2h budget window (a success yields a fresh cookie
+	// per 6h budget window (a success yields a fresh cookie
 	// fingerprint, which then passes the cookie budget).
 	const credentialBudget = zkLoginBudget.evaluateLoginBudget(
 		zkSessionStore.getLoginHistory(),
 		{ fingerprint: currentAppStateFingerprint, kinds: ["credential"] }
 	);
 	if (!credentialBudget.allowed) {
-		log.warn("LOGIN FACEBOOK", `Credential login budget exhausted (1 per 2h) — next credential attempt in ${Math.round(credentialBudget.waitMs / 60000)} minutes. (ZK Bot)`);
+		log.warn("LOGIN FACEBOOK", `Credential login budget exhausted (1 per 6h) — next credential attempt in ${Math.round(credentialBudget.waitMs / 60000)} minutes. (ZK Bot)`);
 		return false;
 	}
 	if (!hasCredentials(facebookAccount))
@@ -1250,7 +1273,7 @@ async function startBot(loginWithEmail) {
 			{ fingerprint: currentAppStateFingerprint, warmSessionValid }
 		);
 		if (!budget.allowed) {
-			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 2h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);
+			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 6h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);
 			global.responseUptimeCurrent = responseUptimeError;
 			zkSessionStatus.setRecovery({ sessionState: "re-login", errorClass: "auth", nextRetryAtMs: Date.now() + budget.waitMs });
 			await ensureDashboardOrStatusServer(null);
@@ -1274,7 +1297,8 @@ async function startBot(loginWithEmail) {
 	// v2.9.28 login-frequency guard: record this full login in
 	// the persisted history (account.session.json) and log the
 	// counts, so login churn is visible and the v2.9.90 budget
-	// (1 per 2h) survives restarts. Session reuse is the norm —
+	// (1 per 6h) survives restarts and deploys (v3.0.0 remote
+	// session mirror). Session reuse is the norm —
 	// a boot that reuses the warm session still performs one
 	// login handshake, counted here.
 	(function recordLoginAttemptForBoot() {
@@ -1282,7 +1306,7 @@ async function startBot(loginWithEmail) {
 			const kind = pendingLoginKind || (loginWithEmail ? "credential" : "boot");
 			pendingLoginKind = null;
 			const rec = zkSessionStore.recordLoginAttempt({ kind, fingerprint: currentAppStateFingerprint });
-			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last 2h: ${rec.lastBudgetWindow} (budget 1 per 2h). Session reuse keeps this number low. (ZK Bot)`);
+			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last 6h: ${rec.lastBudgetWindow} (budget 1 per 6h). Session reuse keeps this number low. (ZK Bot)`);
 		} catch (_) { /* counting must never block login */ }
 	})();
 	(function loginBot(appState) {
@@ -1316,7 +1340,7 @@ async function startBot(loginWithEmail) {
 							return;
 						}
 						// v2.9.90: the periodic refresh is a full login —
-						// it obeys the same credential budget (1 per 2h)
+						// it obeys the same credential budget (1 per 6h)
 						// and checkpoint quiet mode as the fallback path.
 						const refreshQuiet = zkCheckpointQuiet.evaluateQuietState(
 							zkCheckpointQuiet.readQuietState(),

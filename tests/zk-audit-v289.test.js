@@ -29,21 +29,21 @@ const { createGuard } = require(path.join(FORK, "scripts/events/zkSession.js")).
 
 // ---------- 1. Re-listen backoff ----------
 
-test("re-listen ladder is 30s -> 2m -> 5m -> 15m cap", () => {
-	// v2.9.90 spec change: exponential 5s -> 60s cap ladder.
-	assert.deepEqual([...RELISTEN_DELAYS_MS], [5000, 10000, 20000, 40000, 60000]);
+test("re-listen ladder is 10s -> 120s cap (v3.0.0)", () => {
+	// v3.0.0 spec change: exponential 10s -> 120s cap ladder.
+	assert.deepEqual([...RELISTEN_DELAYS_MS], [10000, 20000, 40000, 80000, 120000]);
 	// v2.9.28: ±20% jitter on the ladder; () => 0.5 = exact base.
 	const exact = () => 0.5;
-	assert.equal(nextRelistenDelayMs(0, exact), 5000);
-	assert.equal(nextRelistenDelayMs(1, exact), 10000);
-	assert.equal(nextRelistenDelayMs(2, exact), 20000);
-	assert.equal(nextRelistenDelayMs(3, exact), 40000);
-	assert.equal(nextRelistenDelayMs(4, exact), 60000);
-	assert.equal(nextRelistenDelayMs(40, exact), 60000, "60s cap holds for large counts");
-	assert.equal(nextRelistenDelayMs(-1, exact), 5000);
-	assert.equal(nextRelistenDelayMs(NaN, exact), 5000);
-	assert.equal(nextRelistenDelayMs(0, () => 0), 4000, "jitter floor -20%");
-	assert.equal(nextRelistenDelayMs(0, () => 1), 6000, "jitter ceiling +20%");
+	assert.equal(nextRelistenDelayMs(0, exact), 10000);
+	assert.equal(nextRelistenDelayMs(1, exact), 20000);
+	assert.equal(nextRelistenDelayMs(2, exact), 40000);
+	assert.equal(nextRelistenDelayMs(3, exact), 80000);
+	assert.equal(nextRelistenDelayMs(4, exact), 120000);
+	assert.equal(nextRelistenDelayMs(40, exact), 120000, "120s cap holds for large counts");
+	assert.equal(nextRelistenDelayMs(-1, exact), 10000);
+	assert.equal(nextRelistenDelayMs(NaN, exact), 10000);
+	assert.equal(nextRelistenDelayMs(0, () => 0), 8000, "jitter floor -20%");
+	assert.equal(nextRelistenDelayMs(0, () => 1), 12000, "jitter ceiling +20%");
 });
 
 test("re-listen escalates to re-login recovery only after the cap", () => {

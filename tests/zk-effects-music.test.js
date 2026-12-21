@@ -294,7 +294,7 @@ test("searchMusic falls back to iTunes and maps FB rate limit", async () => {
     }
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" });
   const result = await music.searchMusic("tumi", { limit: 3 });
   assert.equal(result.source, "itunes");
   assert.equal(result.rateLimited, true);
@@ -313,7 +313,7 @@ test("searchMusic extracts Facebook tracks when GraphQL answers", async () => {
       }
     })
   };
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, {});
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { musicSearchDocId: "12345" });
   const result = await music.searchMusic("fb", { limit: 5 });
   assert.equal(result.source, "facebook");
   assert.equal(result.tracks[0].fbMusicId, "fb9");

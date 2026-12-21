@@ -389,6 +389,37 @@ function normalizeAttachment(att) {
   }
   if (type === "sticker" || type === "selfie_sticker") {
     out.stickerID = id;
+    // v3.0.0: keep pack + label + SelfieSticker
+    // presentation fields so the avatar capture catalog
+    // can identify the account's avatar pack and map
+    // stickers to emotions. Before this, normalization
+    // dropped them and captures recorded null data.
+    const pack = att.pack && typeof att.pack === "object" ? att.pack : {};
+    const packID = firstString(pack.id, pack.pack_id, pack.packId, att.packID, att.pack_id, att.packId);
+    if (packID) out.packID = packID;
+    const packName = firstString(pack.name, pack.title, att.packName);
+    if (packName) out.packName = packName;
+    const label = firstString(
+      att.label,
+      att.description,
+      att.caption,
+      att.accessibilitySummaryText,
+      att.accessibility_summary_text
+    );
+    if (label) out.label = label;
+    const sprite = att.sprite_image && typeof att.sprite_image === "object"
+      ? att.sprite_image
+      : (att.spriteImage && typeof att.spriteImage === "object" ? att.spriteImage : {});
+    const spriteUrl = firstString(att.spriteUrl, att.sprite_url, sprite.uri, sprite.url);
+    if (spriteUrl) out.spriteUrl = spriteUrl;
+    if (att.avatarViewSize != null) out.avatarViewSize = att.avatarViewSize;
+    else if (att.avatar_view_size != null) out.avatarViewSize = att.avatar_view_size;
+    if (att.avatarCount != null) out.avatarCount = att.avatarCount;
+    else if (att.avatar_count != null) out.avatarCount = att.avatar_count;
+    const targetId = firstString(att.targetId, att.target_id);
+    if (targetId) out.targetId = targetId;
+    const mustacheText = firstString(att.mustacheText, att.mustache_text);
+    if (mustacheText) out.mustacheText = mustacheText;
   }
   // v2.9.96: preserve the raw typename so native-kind
   // detection (SelfieSticker, music XMA) survives

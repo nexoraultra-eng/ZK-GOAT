@@ -85,7 +85,7 @@ test("search: iTunes wins at the 250ms grace when the native probe is slow", asy
     postGraphql: () => new Promise((resolve) => setTimeout(() => resolve({ data: {} }), 2000))
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" });
   const started = Date.now();
   const result = await music.searchMusic("saiyara", { limit: 3 });
   const elapsed = Date.now() - started;

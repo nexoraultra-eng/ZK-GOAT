@@ -32,12 +32,15 @@
  * Clock and timers are injectable for tests.
  */
 
-const DEFAULT_PER_THREAD_MS = 1200;
-const DEFAULT_PER_MINUTE = 12;
-const DEFAULT_BURST = 5;
-// v2.9.90: typing indicators are Facebook-visible signals too —
-// at most one typing-on per thread per 5s.
-const TYPING_MIN_GAP_MS = 5000;
+// v3.0.0: slower, more human pacing after the 2026-12-21
+// checkpoint — >= 2000ms between sends in a thread, <= 8
+// sends/minute globally, burst 3.
+const DEFAULT_PER_THREAD_MS = 2000;
+const DEFAULT_PER_MINUTE = 8;
+const DEFAULT_BURST = 3;
+// v3.0.0: typing indicators are Facebook-visible signals too —
+// at most one typing-on per thread per 8s (was 5s).
+const TYPING_MIN_GAP_MS = 8000;
 
 function pacingConfig(config) {
 	const anti = config && typeof config === "object" && config.antiSuspend && typeof config.antiSuspend === "object"

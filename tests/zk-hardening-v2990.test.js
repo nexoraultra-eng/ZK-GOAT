@@ -40,20 +40,20 @@ const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "2.9.99");
-	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 2 * HOUR);
+	assert.equal(require("../package.json").version, "3.0.0");
+	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 6 * HOUR); // v3.0.0: 6h window
 	assert.equal(budget.LOGIN_BUDGET_MAX, 1);
 	assert.equal(CHECKPOINT_QUIET_MS, 24 * HOUR, "quiet default 24h");
-	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 1200);
-	assert.equal(pacing.DEFAULT_PER_MINUTE, 12);
-	assert.equal(pacing.TYPING_MIN_GAP_MS, 5000);
+	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 2000); // v3.0.0
+	assert.equal(pacing.DEFAULT_PER_MINUTE, 8); // v3.0.0
+	assert.equal(pacing.TYPING_MIN_GAP_MS, 8000); // v3.0.0
 	assert.equal(INFO_CACHE_TTL_MS, 30 * 60000);
 	assert.equal(THREAD_LIST_REFRESH_MS, 10 * 60000);
 });
 
 // ---------- 1. login budget ----------
 
-test("budget: first login allowed, second inside 2h deferred to the boundary", () => {
+test("budget: first login allowed, second inside 6h deferred to the boundary (v3.0.0)", () => {
 	const now = 1700000000000;
 	assert.deepEqual(
 		budget.evaluateLoginBudget([], { nowMs: now, fingerprint: FP_A }),
@@ -63,10 +63,10 @@ test("budget: first login allowed, second inside 2h deferred to the boundary", (
 	const verdict = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A });
 	assert.equal(verdict.allowed, false);
 	assert.equal(verdict.reason, "budget-exhausted");
-	assert.equal(verdict.waitMs, 90 * 60000, "waits until the blocking login leaves the 2h window");
+	assert.equal(verdict.waitMs, 330 * 60000, "waits until the blocking login leaves the 6h window");
 	assert.equal(verdict.countInWindow, 1);
 	// After the window passes the same cookie may log in again.
-	const later = budget.evaluateLoginBudget(history, { nowMs: now + 90 * 60000, fingerprint: FP_A });
+	const later = budget.evaluateLoginBudget(history, { nowMs: now + 330 * 60000, fingerprint: FP_A });
 	assert.equal(later.allowed, true);
 });
 
@@ -98,7 +98,7 @@ test("budget: credential attempts budgeted separately by kind", () => {
 	assert.equal(budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A }).allowed, false);
 	const cred = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A, kinds: ["credential"] });
 	assert.equal(cred.allowed, false);
-	assert.equal(cred.waitMs, 2 * HOUR - 30000);
+	assert.equal(cred.waitMs, 6 * HOUR - 30000); // v3.0.0
 	// A boot-only history leaves the credential budget open (the
 	// dead-cookie remedy), and its success yields a fresh
 	// fingerprint that then passes the cookie budget.
@@ -132,7 +132,7 @@ test("budget: fingerprint persists through the session store round-trip", () => 
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("recovery defaults enforce the 1-per-2h budget and 24h quiet", () => {
+test("recovery defaults enforce the 1-per-6h budget and 24h quiet (v3.0.0)", () => {
 	const timers = [];
 	let nowMs = 1700000000000;
 	const recovery = createSessionRecovery({
@@ -143,7 +143,7 @@ test("recovery defaults enforce the 1-per-2h budget and 24h quiet", () => {
 	});
 	const state = recovery.getState();
 	assert.equal(state.maxAttemptsPerHour, 1);
-	assert.equal(state.budgetWindowMs, 2 * HOUR);
+	assert.equal(state.budgetWindowMs, 6 * HOUR);
 	assert.equal(state.checkpointQuietMs, 24 * HOUR);
 });
 
@@ -160,20 +160,20 @@ test("boot jitter stays within 5-20s", () => {
 
 // ---------- 3. reconnect backoff + storm spacing ----------
 
-test("relisten storm spacing: >=3 stops inside 60s force >=60s delay", () => {
+test("relisten storm spacing: >=2 stops inside 120s force >=120s delay (v3.0.0)", () => {
 	const exact = () => 0.5;
 	const now = 1700000000000;
-	// Two recent stops: plain ladder (stop #3 -> 20s).
-	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000, now - 2000]), 20000);
-	// Three recent stops: storm spacing wins over the ladder.
-	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000, now - 2000, now - 3000]), 60000);
-	// Stops older than the storm window do not count.
-	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 61000, now - 62000, now - 63000]), 5000);
+	// One recent stop: plain ladder (stop #3 -> 40s).
+	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000]), 40000);
+	// Two recent stops: storm spacing wins over the ladder.
+	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000, now - 2000]), 120000);
+	// Stops older than the storm window do not count (ladder base 10s).
+	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 121000, now - 122000]), 10000);
 });
 
-test("legacy reconnect controller: 5s->60s ladder with storm spacing", () => {
-	assert.equal(RECONNECT_DEFAULTS.baseDelayMs, 5000);
-	assert.equal(RECONNECT_DEFAULTS.maxDelayMs, 60000);
+test("legacy reconnect controller: 10s->120s ladder with storm spacing (v3.0.0)", () => {
+	assert.equal(RECONNECT_DEFAULTS.baseDelayMs, 10000);
+	assert.equal(RECONNECT_DEFAULTS.maxDelayMs, 120000);
 	let nowMs = 1700000000000;
 	const timers = [];
 	const controller = createReconnectController({
@@ -182,37 +182,34 @@ test("legacy reconnect controller: 5s->60s ladder with storm spacing", () => {
 		random: () => 0.5, // zero jitter offset
 		now: () => nowMs
 	});
-	assert.equal(controller.computeDelay(0), 5000);
-	assert.equal(controller.computeDelay(1), 10000);
-	assert.equal(controller.computeDelay(4), 60000, "60s cap");
+	assert.equal(controller.computeDelay(0), 10000);
+	assert.equal(controller.computeDelay(1), 20000);
+	assert.equal(controller.computeDelay(4), 120000, "120s cap");
 
 	const noop = () => {};
-	assert.equal(controller.schedule(noop).delayMs, 5000);
-	timers.pop(); controller.cancel();
-	// Two more schedules inside the same minute: the third is a
-	// storm and must wait at least 60s.
-	nowMs += 1000;
 	assert.equal(controller.schedule(noop).delayMs, 10000);
 	timers.pop(); controller.cancel();
+	// A second schedule inside 120s is already a storm (v3.0.0)
+	// and must wait at least 120s.
 	nowMs += 1000;
 	const storm = controller.schedule(noop);
-	assert.ok(storm.delayMs >= 60000, `storm spacing holds (${storm.delayMs}ms)`);
+	assert.ok(storm.delayMs >= 120000, `storm spacing holds (${storm.delayMs}ms)`);
 	controller.reset();
-	assert.equal(controller.schedule(noop).delayMs, 5000, "reset clears storm history");
+	assert.equal(controller.schedule(noop).delayMs, 10000, "reset clears storm history");
 });
 
 // ---------- 4. typing throttle ----------
 
-test("typing throttler: one typing-on per thread per 5s", () => {
+test("typing throttler: one typing-on per thread per 8s (v3.0.0)", () => {
 	let nowMs = 1700000000000;
 	const throttler = pacing.createTypingThrottler({ now: () => nowMs });
 	assert.equal(throttler.tryAcquire("t1"), true);
-	assert.equal(throttler.tryAcquire("t1"), false, "second typing-on inside 5s skipped");
+	assert.equal(throttler.tryAcquire("t1"), false, "second typing-on inside 8s skipped");
 	assert.equal(throttler.tryAcquire("t2"), true, "other threads unaffected");
-	nowMs += 4999;
+	nowMs += 7999;
 	assert.equal(throttler.tryAcquire("t1"), false);
 	nowMs += 1;
-	assert.equal(throttler.tryAcquire("t1"), true, "allowed again at 5s");
+	assert.equal(throttler.tryAcquire("t1"), true, "allowed again at 8s");
 	assert.equal(throttler.tryAcquire(""), false);
 });
 
@@ -237,10 +234,10 @@ test("zkEngine typing contract honours the throttle", async () => {
 	const end1 = adapted.sendTypingIndicator("t1", () => {});
 	assert.equal(typingCalls, 1);
 	const end2 = adapted.sendTypingIndicator("t1", () => {});
-	assert.equal(typingCalls, 1, "second typing-on inside 5s never reaches Facebook");
+	assert.equal(typingCalls, 1, "second typing-on inside 8s never reaches Facebook");
 	end1(() => {});
 	assert.equal(typingCalls, 2, "typing-off is never throttled");
-	nowMs += 5000;
+	nowMs += 8000;
 	adapted.sendTypingIndicator("t1", () => {});
 	assert.equal(typingCalls, 3, "typing allowed again after the gap");
 	end2(() => {});
@@ -328,10 +325,10 @@ test("login.js wires boot jitter, budget gate and credential gating", () => {
 	assert.match(src, /zkLoginBudget\.js/);
 	assert.match(src, /Boot jitter: first login attempt/);
 	assert.match(src, /zkLoginBudget\.bootJitterMs\(\)/);
-	assert.match(src, /Login budget exhausted \(1 full login per 2h/);
+	assert.match(src, /Login budget exhausted \(1 full login per 6h/);
 	assert.match(src, /warmSessionValid/);
 	assert.match(src, /recordLoginAttempt\(\{ kind, fingerprint: currentAppStateFingerprint \}\)/);
-	assert.match(src, /budget 1 per 2h/);
+	assert.match(src, /budget 1 per 6h/);
 	// Credential fallback: auth-dead only, never in quiet mode,
 	// credential-kind budget.
 	assert.match(src, /cookie path class is/);

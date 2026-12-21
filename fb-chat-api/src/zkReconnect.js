@@ -29,12 +29,14 @@
  */
 
 const DEFAULTS = Object.freeze({
-  baseDelayMs: 5000,
+  // v3.0.0: gentler ladder 10s -> 120s cap; storm = >= 2
+  // schedules inside 120s, spaced at least 120s out.
+  baseDelayMs: 10000,
   factor: 2,
-  maxDelayMs: 60000, // 60s cap (v2.9.90)
-  stormWindowMs: 60000,
-  stormMinDelayMs: 60000,
-  stormThreshold: 3,
+  maxDelayMs: 120000, // 120s cap (v3.0.0)
+  stormWindowMs: 120000,
+  stormMinDelayMs: 120000,
+  stormThreshold: 2,
   jitterRatio: 0.3,
   maxAttempts: 8,
   deadDelayMs: 30 * 60 * 1000 // 30 minutes between session-dead probes

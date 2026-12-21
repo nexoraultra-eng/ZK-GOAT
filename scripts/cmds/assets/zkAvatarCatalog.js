@@ -65,6 +65,50 @@ function catalogPath() {
   return path.join(process.cwd(), "database", "zk-avatar-catalog.json");
 }
 
+// ---------- emotion mapping (v3.0.0) ----------
+// No structured emotion field exists in any public
+// sticker shape; emotion comes from label text. This
+// matcher mirrors fb-chat-api/fca-zk/avatarPack.js
+// (the engine copy); a unit test asserts both agree on
+// fixture labels so the vocabularies cannot drift.
+const EMOTION_PHRASES = {
+  love: ["in love", "love you", "miss you", "thinking of you"],
+  anger: ["so mad", "very angry"],
+  laugh: ["ha ha", "can't stop laughing", "cant stop laughing"],
+  cry: ["so sad", "miss you so much"]
+};
+const EMOTION_WORDS = {
+  love: ["love", "heart", "hearts", "kiss", "hug", "hugs", "adore", "crush", "romantic", "sweetheart", "blush", "xoxo"],
+  anger: ["angry", "anger", "mad", "rage", "furious", "annoyed", "grr", "fuming"],
+  laugh: ["laugh", "laughing", "haha", "hahaha", "lol", "funny", "joy", "happy", "hilarious", "giggle", "rofl", "lmao", "cheerful", "excited", "yay"],
+  cry: ["cry", "crying", "sad", "tears", "tear", "sob", "sobbing", "unhappy", "depressed", "heartbroken", "weep", "wail"]
+};
+const AVATAR_EMOTIONS = ["love", "anger", "laugh", "cry"];
+
+function emotionOfLabel(label) {
+  const text = String(label == null ? "" : label)
+    .toLowerCase()
+    .replace(/[^a-z0-9' ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return null;
+  for (const emotion of AVATAR_EMOTIONS) {
+    for (const phrase of EMOTION_PHRASES[emotion]) {
+      if (text.includes(phrase)) return emotion;
+    }
+  }
+  const words = new Set(text.split(" "));
+  for (const emotion of AVATAR_EMOTIONS) {
+    if (words.has(emotion)) return emotion;
+  }
+  for (const emotion of AVATAR_EMOTIONS) {
+    for (const word of EMOTION_WORDS[emotion]) {
+      if (words.has(word)) return emotion;
+    }
+  }
+  return null;
+}
+
 function firstString(raw, keys) {
   for (const key of keys) {
     const value = raw && raw[key];
@@ -127,6 +171,21 @@ function entryFromNode(node, attachment) {
   const avatarCount = firstString(merged, ["avatarCount", "avatar_count", "AvatarCount"]) || null;
   const targetId = firstString(merged, ["targetId", "target_id", "TargetId"]) || null;
   const mustacheText = firstString(merged, ["mustacheText", "mustache_text", "MustacheText"]) || null;
+  // v3.0.0: pack + label capture. The pack id from one
+  // captured SelfieSticker identifies the account's
+  // avatar pack for the GraphQL pack fetch (strongest
+  // identification); the label text drives the emotion
+  // map (no structured emotion field exists publicly).
+  const packNode = merged.pack && typeof merged.pack === "object" ? merged.pack : {};
+  const packId = firstString(merged, ["packID", "packId", "pack_id"])
+    || firstString(packNode, ["id", "pack_id", "packId"]) || null;
+  const packName = firstString(merged, ["packName", "pack_name"])
+    || firstString(packNode, ["name", "title"]) || null;
+  const label = firstString(merged, [
+    "label", "description", "caption",
+    "accessibilitySummaryText", "accessibility_summary_text"
+  ]) || null;
+  const emotion = emotionOfLabel(label || effectHint || mustacheText);
   return {
     stickerId,
     attachmentFbid: attachmentFbid && attachmentFbid !== stickerId ? attachmentFbid : attachmentFbid,
@@ -135,6 +194,10 @@ function entryFromNode(node, attachment) {
     avatarCount,
     targetId,
     mustacheText,
+    packId,
+    packName,
+    label,
+    emotion,
     shapeKeys: shapeKeysOf(attachment && typeof attachment === "object" ? attachment : node)
   };
 }
@@ -234,6 +297,13 @@ function recordEntry(entry, meta = {}) {
     avatarCount: entry.avatarCount || (existing && existing.avatarCount) || null,
     targetId: entry.targetId || (existing && existing.targetId) || null,
     mustacheText: entry.mustacheText || (existing && existing.mustacheText) || null,
+    packId: entry.packId || (existing && existing.packId) || null,
+    packName: entry.packName || (existing && existing.packName) || null,
+    label: entry.label || (existing && existing.label) || null,
+    emotion: entry.emotion
+      || (existing && existing.emotion)
+      || emotionOfLabel(entry.label || (existing && existing.label) || entry.effectHint || (existing && existing.effectHint))
+      || null,
     shapeKeys: entry.shapeKeys && entry.shapeKeys.length
       ? entry.shapeKeys
       : (existing && existing.shapeKeys) || [],
@@ -263,6 +333,38 @@ function listEntries() {
 function latestEntry() {
   const entries = listEntries();
   return entries.length ? entries[0] : null;
+}
+
+/** Newest captured entry matching an emotion (label-derived). */
+function entryByEmotion(emotion) {
+  const wanted = String(emotion || "").toLowerCase();
+  if (!AVATAR_EMOTIONS.includes(wanted)) return null;
+  for (const entry of listEntries()) {
+    const entryEmotion = entry.emotion || emotionOfLabel(entry.label || entry.effectHint || entry.mustacheText);
+    if (entryEmotion === wanted) return entry;
+  }
+  return null;
+}
+
+/**
+ * The avatar pack id captured from received
+ * SelfieStickers (most frequent packId wins). This is
+ * the strongest identification for the GraphQL pack
+ * fetch: one avatar sticker sent from the bot account
+ * reveals its pack id directly.
+ */
+function knownAvatarPackId() {
+  const counts = new Map();
+  for (const entry of listEntries()) {
+    if (!entry.packId) continue;
+    counts.set(String(entry.packId), (counts.get(String(entry.packId)) || 0) + 1);
+  }
+  let best = null;
+  let bestCount = 0;
+  for (const [packId, count] of counts) {
+    if (count > bestCount) { best = packId; bestCount = count; }
+  }
+  return best;
 }
 
 function seenRecently(messageID, now = Date.now()) {
@@ -317,6 +419,7 @@ function captureFromEvent(event, opts = {}) {
       `[ZK AvatarCap] cataloged stickerId=${record.stickerId ? "yes" : "no"} ` +
         `attachmentFbid=${record.attachmentFbid ? "yes" : "no"} ` +
         `effectHint=${record.effectHint || "none"} ` +
+        `pack=${record.packId ? "yes" : "no"} emotion=${record.emotion || "none"} ` +
         `view=${record.avatarViewSize || "none"} count=${record.avatarCount || "none"} ` +
         `seen=${record.seenCount}`
     );
@@ -334,6 +437,10 @@ module.exports = {
   recordEntry,
   listEntries,
   latestEntry,
+  entryByEmotion,
+  knownAvatarPackId,
+  emotionOfLabel,
+  AVATAR_EMOTIONS,
   loadCatalog,
   catalogPath,
   entryKey

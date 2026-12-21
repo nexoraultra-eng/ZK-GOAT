@@ -400,8 +400,8 @@ function recordLoginAttempt(options = {}) {
 		loginHistory,
 		last24h: loginHistory.length,
 		lastHour: loginsInWindow(loginHistory, 60 * 60 * 1000, nowMs).length,
-		// v2.9.90: attempts inside the 2h login-budget window.
-		lastBudgetWindow: loginsInWindow(loginHistory, 2 * 60 * 60 * 1000, nowMs).length
+		// v3.0.0: attempts inside the 6h login-budget window.
+		lastBudgetWindow: loginsInWindow(loginHistory, 6 * 60 * 60 * 1000, nowMs).length
 	};
 }
 
@@ -424,6 +424,7 @@ module.exports = {
 	readSessionFile,
 	parseSessionFile,
 	writeFileAtomicSync,
+	writeSessionFileAtomicSync,
 	isStructurallyValidAppState,
 	normalizeAppState,
 	parseJsonAppState,

@@ -136,7 +136,12 @@ async function runAvatar(ctx, args) {
   }
   const native = nativeApi(api);
   if (!native) return message.reply("Native API unavailable on this engine (needs FCA ZK LS transport).");
-  const entry = avatarCatalog.latestEntry();
+  // v3.0.0: prefer the captured sticker whose label
+  // matches the asked emotion; fall back to the newest
+  // capture (label-less captures carry no emotion).
+  const entry = (typeof avatarCatalog.entryByEmotion === "function"
+    ? avatarCatalog.entryByEmotion(effect)
+    : null) || avatarCatalog.latestEntry();
   if (!entry) {
     nlog("kind=avatar route=ls ack=none reason=needs-capture");
     react(ctx, "❌");
@@ -151,15 +156,157 @@ async function runAvatar(ctx, args) {
     const result = await native.sendAvatarNative(entry, event.threadID, {
       replyToMessage: event.messageID
     });
-    nlog(`kind=avatar route=${result.route} ack=${result.messageID} shape=${result.shape} verify=${result.verified ? "ok" : "skip"}`);
+    nlog(`kind=avatar route=${result.route} ack=${result.messageID} shape=${result.shape} verify=${result.verified ? "ok" : "skip"} emotion=${entry.emotion || "none"} pack=${entry.packId ? "yes" : "no"}`);
     react(ctx, "✅");
     return message.reply(
-      `${resultLine("avatar", result)} shape=${result.shape} (effect label: ${effect}; captured sticker re-share)`
+      `${resultLine("avatar", result)} shape=${result.shape} (effect label: ${effect}; captured sticker re-share${entry.emotion ? `; sticker emotion: ${entry.emotion}` : ""})`
     );
   } catch (err) {
     nlog(`kind=avatar route=ls ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
     react(ctx, "❌");
     return message.reply(`Native avatar failed: ${String((err && err.message) || err).slice(0, 160)}`);
+  }
+}
+
+// v3.0.0: avatar pack fetch + send by emotion.
+// Lists the bot account's own avatar stickers (fetched
+// via the documented sticker-search GraphQL surface;
+// pack identified by captured pack id, else pack name)
+// and, when an emotion is given, sends that sticker
+// natively via the LS sticker task. Needs the avatar
+// asset on the bot account (FB app > Menu > Avatars) —
+// without it the server has no avatar pack to fetch.
+async function runAvatarPack(ctx, args) {
+  const { api, event, message } = ctx;
+  const emotion = String(args[0] || "").toLowerCase();
+  if (emotion && !AVATAR_EFFECT_NAMES.includes(emotion)) {
+    return message.reply(`Usage: _nativetest avatarpack [${AVATAR_EFFECT_NAMES.join("|")}]`);
+  }
+  const native = nativeApi(api);
+  if (!native || typeof native.fetchAvatarPack !== "function" || typeof native.sendAvatarSticker !== "function") {
+    return message.reply("Native avatar pack API unavailable on this engine (needs FCA ZK LS + GraphQL transport).");
+  }
+  react(ctx, "⏳");
+  let packResult;
+  try {
+    const knownPackId = typeof avatarCatalog.knownAvatarPackId === "function"
+      ? avatarCatalog.knownAvatarPackId()
+      : null;
+    packResult = await native.fetchAvatarPack({ knownPackId });
+  } catch (err) {
+    nlog(`kind=avatarpack route=graphql ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+    react(ctx, "❌");
+    return message.reply(`Avatar pack fetch failed: ${String((err && err.message) || err).slice(0, 220)}`);
+  }
+  const counts = AVATAR_EFFECT_NAMES
+    .map((name) => `${name}=${(packResult.byEmotion[name] || []).length}`)
+    .join(" ");
+  nlog(
+    `kind=avatarpack route=graphql pack=${packResult.pack.id} basis=${packResult.basis} ` +
+      `stickers=${packResult.stickers.length} ${counts} other=${(packResult.byEmotion.other || []).length}`
+  );
+  if (!emotion) {
+    react(ctx, "✅");
+    const sample = packResult.stickers
+      .slice(0, 8)
+      .map((s) => `${s.label || "(no label)"}${s.emotion ? ` [${s.emotion}]` : ""}`)
+      .join(", ");
+    return message.reply(
+      `Avatar pack "${packResult.pack.name || packResult.pack.id}" (${packResult.basis}): ` +
+        `${packResult.stickers.length} sticker(s) — ${counts} other=${(packResult.byEmotion.other || []).length}\n` +
+        `Sample: ${sample || "none"}\n` +
+        `Send one: _nativetest avatarpack <${AVATAR_EFFECT_NAMES.join("|")}>`
+    );
+  }
+  const sticker = (packResult.byEmotion[emotion] || [])[0] || null;
+  if (!sticker) {
+    react(ctx, "❌");
+    return message.reply(
+      `Avatar pack found (${packResult.stickers.length} sticker(s)) but none labeled "${emotion}" — ` +
+        `${counts} other=${(packResult.byEmotion.other || []).length}. Emotion comes from sticker labels; ` +
+        "try _nativetest avatarpack to see the labels."
+    );
+  }
+  try {
+    const result = await native.sendAvatarSticker(sticker, event.threadID, {
+      replyToMessage: event.messageID
+    });
+    nlog(`kind=avatarsticker route=${result.route} ack=${result.messageID} sticker=${result.stickerId} emotion=${emotion} selfie=${result.selfie ? "yes" : "no"} verify=${result.verified ? "ok" : "skip"}`);
+    react(ctx, "✅");
+    return message.reply(
+      `${resultLine("avatarpack", result)} emotion=${emotion} sticker="${sticker.label || sticker.id}" ` +
+        `selfie=${result.selfie ? "yes" : "no"} — check the render`
+    );
+  } catch (err) {
+    nlog(`kind=avatarsticker route=ls ack=none emotion=${emotion} reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+    react(ctx, "❌");
+    return message.reply(`Native avatar sticker failed: ${String((err && err.message) || err).slice(0, 160)}`);
+  }
+}
+
+// v3.0.0: create the bot account's avatar
+// programmatically (the BD FB app has no Avatars
+// option). Probes first — an existing avatar is
+// reported, never re-saved. After creation, lists the
+// minted pack and sends one sticker (default laugh)
+// so the render proof lands in the same test.
+async function runAvatarCreate(ctx, args) {
+  const { api, event, message } = ctx;
+  const emotion = String(args[0] || "laugh").toLowerCase();
+  if (!AVATAR_EFFECT_NAMES.includes(emotion)) {
+    return message.reply(`Usage: _nativetest avatarcreate [${AVATAR_EFFECT_NAMES.join("|")}]`);
+  }
+  const native = nativeApi(api);
+  if (!native || typeof native.createAvatarDefault !== "function") {
+    return message.reply("Native avatar-create API unavailable on this engine (needs FCA ZK GraphQL transport).");
+  }
+  react(ctx, "⏳");
+  let result;
+  try {
+    const knownPackId = typeof avatarCatalog.knownAvatarPackId === "function"
+      ? avatarCatalog.knownAvatarPackId()
+      : null;
+    result = await native.createAvatarDefault({ knownPackId });
+  } catch (err) {
+    nlog(`kind=avatarcreate route=graphql ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+    react(ctx, "❌");
+    return message.reply(`Avatar create failed: ${String((err && err.message) || err).slice(0, 240)}`);
+  }
+  nlog(
+    `kind=avatarcreate route=graphql created=${result.created ? "yes" : "no"} existed=${result.alreadyExisted ? "yes" : "no"} ` +
+      `verified=${result.verified ? "ok" : "skip"} stickers=${result.stickers.length}`
+  );
+  const head = result.alreadyExisted
+    ? "Avatar already exists on the bot account"
+    : `Avatar created (style=${result.save ? result.save.style : "?"}, entries=${result.entries.length})`;
+  if (!result.verified) {
+    react(ctx, "✅");
+    return message.reply(
+      `${head} — save acked but avatar stickers not visible yet. ` +
+        "Run _nativetest avatarpack in a minute to verify the pack."
+    );
+  }
+  // Verified: send one sticker now for the render proof.
+  try {
+    const packResult = await native.fetchAvatarPack({
+      knownPackId: typeof avatarCatalog.knownAvatarPackId === "function" ? avatarCatalog.knownAvatarPackId() : null
+    });
+    const sticker = (packResult.byEmotion[emotion] || [])[0] || packResult.stickers[0];
+    if (!sticker) {
+      react(ctx, "✅");
+      return message.reply(`${head} — pack verified (${result.stickers.length} sticker(s)) but no sendable sticker picked. Run _nativetest avatarpack ${emotion}.`);
+    }
+    const sent = await native.sendAvatarSticker(sticker, event.threadID, { replyToMessage: event.messageID });
+    nlog(`kind=avatarsticker route=${sent.route} ack=${sent.messageID} sticker=${sent.stickerId} emotion=${emotion} selfie=${sent.selfie ? "yes" : "no"} verify=${sent.verified ? "ok" : "skip"}`);
+    react(ctx, "✅");
+    return message.reply(
+      `${head} — pack verified (${packResult.stickers.length} sticker(s)). ` +
+        `${resultLine("avatarcreate", sent)} emotion=${emotion} sticker="${sticker.label || sticker.id}" selfie=${sent.selfie ? "yes" : "no"} — check the render`
+    );
+  } catch (err) {
+    nlog(`kind=avatarcreate route=graphql ack=none reason=post-create:${String((err && (err.code || err.message)) || err).slice(0, 60)}`);
+    react(ctx, "✅");
+    return message.reply(`${head} — verified. Post-create send failed: ${String((err && err.message) || err).slice(0, 160)}. Run _nativetest avatarpack ${emotion}.`);
   }
 }
 
@@ -217,9 +364,9 @@ async function runList(ctx) {
       `Text effects (verified): ${verified || "none"}`,
       `Candidates (unverified): ${candidates || "none"}`,
       `Avatar power-ups (live-render FAILED 2026-12-21, needs avatar asset): ${avatarPowers}`,
-      `Avatar: ${entries.length} captured SelfieSticker(s)`,
+      `Avatar: ${entries.length} captured SelfieSticker(s)${typeof avatarCatalog.knownAvatarPackId === "function" && avatarCatalog.knownAvatarPackId() ? " (avatar pack id captured)" : ""}`,
       `Music: IG catalog ${process.env.ZK_IG_SESSIONID ? "configured" : "not configured (set ZK_IG_SESSIONID in Render env)"} / capture catalog`,
-      "Usage: _nativetest effect love <text> | avatarpower laugh <text> | avatar laugh | music <song>"
+      "Usage: _nativetest effect love <text> | avatarpower laugh <text> | avatar laugh | avatarpack [laugh] | avatarcreate [laugh] | music <song>"
     ].join("\n")
   );
 }
@@ -240,6 +387,8 @@ module.exports = {
       en: "{pn} effect <love|gift_wrap|celebration|fire> <text>\n"
         + "{pn} avatarpower <love|anger|laugh|cry|random> [text]\n"
         + "{pn} avatar <love|anger|laugh|cry>\n"
+        + "{pn} avatarpack [love|anger|laugh|cry]\n"
+        + "{pn} avatarcreate [love|anger|laugh|cry]\n"
         + "{pn} music <song>\n"
         + "{pn} list"
     }
@@ -256,6 +405,8 @@ module.exports = {
     if (sub === "effect") return runEffect(ctx, rest);
     if (sub === "avatarpower") return runAvatarPower(ctx, rest);
     if (sub === "avatar") return runAvatar(ctx, rest);
+    if (sub === "avatarpack") return runAvatarPack(ctx, rest);
+    if (sub === "avatarcreate") return runAvatarCreate(ctx, rest);
     if (sub === "music") return runMusic(ctx, rest);
     return runList(ctx);
   },
@@ -277,5 +428,5 @@ module.exports = {
     }
   },
 
-  _test: { runEffect, runAvatar, runAvatarPower, runMusic, runList, AVATAR_EFFECT_NAMES }
+  _test: { runEffect, runAvatar, runAvatarPower, runAvatarPack, runAvatarCreate, runMusic, runList, AVATAR_EFFECT_NAMES }
 };

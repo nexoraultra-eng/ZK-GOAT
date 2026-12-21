@@ -4,7 +4,7 @@
  * ZK Bot v2.9.28 — anti-suspension hardening tests (by ZK Zihad).
  *
  * Covers: warm-session preference (account.session.json),
- * persisted login history + 24h counting, the 1-per-2h login budget (v2.9.90)
+ * persisted login history + 24h counting, the 1-per-6h login budget (v2.9.90)
  * cap (incl. restart seeding), send pacing (per-thread gap +
  * global token bucket), and one consistent desktop
  * fingerprint across every Facebook-facing path.
@@ -165,7 +165,7 @@ test("login history prunes entries older than 24h", () => {
 	assert.equal(store.loginsInWindow(rec.loginHistory, 3600000, now).length, 1);
 });
 
-// ---------- login budget: 1 per 2h, restart-proof (v2.9.90) ----------
+// ---------- login budget: 1 per 6h, restart-proof (v2.9.90) ----------
 
 function fakeRecoveryDeps() {
 	const timers = [];
@@ -179,11 +179,11 @@ function fakeRecoveryDeps() {
 	};
 }
 
-test("recovery budgets full logins at 1 per rolling 2 hours", async () => {
+test("recovery budgets full logins at 1 per rolling 6 hours", async () => {
 	const { createSessionRecovery, MAX_ATTEMPTS_PER_HOUR, LOGIN_BUDGET_WINDOW_MS } = require(path.join(FORK, "bot/login/zkRecovery.js"));
-	// v2.9.90 spec change: budget tightened from 2/hour to 1 per 2h.
+	// v2.9.90 spec change: budget tightened from 2/hour to 1 per 6h.
 	assert.equal(MAX_ATTEMPTS_PER_HOUR, 1, "v2.9.90 login budget");
-	assert.equal(LOGIN_BUDGET_WINDOW_MS, 2 * 3600000);
+	assert.equal(LOGIN_BUDGET_WINDOW_MS, 6 * 3600000);
 	const deps = fakeRecoveryDeps();
 	let relogins = 0;
 	const recovery = createSessionRecovery({
@@ -196,13 +196,13 @@ test("recovery budgets full logins at 1 per rolling 2 hours", async () => {
 	await deps.timers[deps.timers.length - 1].fn();
 	assert.equal(relogins, 1);
 
-	// One login executed: the budget (1 per 2h) defers the next
-	// attempt until the executed login leaves the 2h window —
+	// One login executed: the budget (1 per 6h) defers the next
+	// attempt until the executed login leaves the 6h window —
 	// the 15m ladder step alone would breach the budget.
 	r = recovery.reportSessionDead("auth");
-	assert.equal(r.delayMs, 2 * 3600000, "budget defers second login to the 2h boundary");
+	assert.equal(r.delayMs, 6 * 3600000, "budget defers second login to the 6h boundary");
 	assert.equal(recovery.getState().attemptsInWindow, 1);
-	assert.equal(recovery.getState().budgetWindowMs, 2 * 3600000);
+	assert.equal(recovery.getState().budgetWindowMs, 6 * 3600000);
 });
 
 test("recovery budget is seeded from persisted login history (restart-proof)", () => {
@@ -215,10 +215,10 @@ test("recovery budget is seeded from persisted login history (restart-proof)", (
 		...deps
 	});
 	const r = recovery.reportSessionDead("auth");
-	// v2.9.90: budget 1 per 2h — the seeded login leaves the
-	// window at t0-600000+7200000; the 5m ladder step must be
+	// v2.9.90: budget 1 per 6h — the seeded login leaves the
+	// window at t0-600000+21600000; the 5m ladder step must be
 	// deferred to that boundary.
-	assert.equal(r.delayMs, 6600000, `seeded budget defers first post-restart login (${r.delayMs}ms)`);
+	assert.equal(r.delayMs, 21000000, `seeded budget defers first post-restart login (${r.delayMs}ms)`);
 	assert.equal(recovery.getState().attemptsInWindow, 1);
 });
 
@@ -247,8 +247,8 @@ function fakeClock() {
 	};
 }
 
-test("pacer: lone send is immediate, same-thread burst waits 1200ms", async () => {
-	// v2.9.90 spec change: per-thread gap 800ms -> 1200ms.
+test("pacer: lone send is immediate, same-thread burst waits 2000ms", async () => {
+	// v3.0.0 spec change: per-thread gap 1200ms -> 2000ms.
 	const { createSendPacer } = require(path.join(FORK, "bot/login/zkSendPacing.js"));
 	const clock = fakeClock();
 	const pacer = createSendPacer({ now: clock.now, setTimeoutFn: clock.setTimeoutFn });
@@ -261,31 +261,31 @@ test("pacer: lone send is immediate, same-thread burst waits 1200ms", async () =
 	assert.equal(first, true, "first send immediate (fast commands stay fast)");
 
 	const p2 = pacer.acquire("t1").then(() => { second = true; });
-	await clock.advance(1199);
-	assert.equal(second, false, "second send in same thread held by 1200ms gap");
+	await clock.advance(1999);
+	assert.equal(second, false, "second send in same thread held by 2000ms gap");
 	await clock.advance(1);
 	await p2;
-	assert.equal(second, true, "second send released at 1200ms");
+	assert.equal(second, true, "second send released at 2000ms");
 });
 
-test("pacer: global bucket allows burst of 5, then queues at 12/minute", async () => {
-	// v2.9.90 spec change: global rate 20/min -> 12/min.
+test("pacer: global bucket allows burst of 3, then queues at 8/minute", async () => {
+	// v3.0.0 spec change: global rate 12/min -> 8/min, burst 5 -> 3.
 	const { createSendPacer } = require(path.join(FORK, "bot/login/zkSendPacing.js"));
 	const clock = fakeClock();
 	const pacer = createSendPacer({ now: clock.now, setTimeoutFn: clock.setTimeoutFn });
 
 	const done = [];
 	const pending = [];
-	for (let i = 0; i < 6; i++) {
+	for (let i = 0; i < 4; i++) {
 		pending.push(pacer.acquire(`thread-${i}`).then(() => done.push(i)));
 	}
 	await clock.advance(0);
-	assert.equal(done.length, 5, "burst capacity sends immediately");
-	await clock.advance(4999);
-	assert.equal(done.length, 5, "6th send waits for token refill (12/min = 1 per 5s)");
+	assert.equal(done.length, 3, "burst capacity sends immediately");
+	await clock.advance(7499);
+	assert.equal(done.length, 3, "4th send waits for token refill (8/min = 1 per 7.5s)");
 	await clock.advance(1);
 	await Promise.all(pending);
-	assert.equal(done.length, 6, "6th send released after refill");
+	assert.equal(done.length, 4, "4th send released after refill");
 });
 
 test("pacer: disabled pacing never delays", async () => {

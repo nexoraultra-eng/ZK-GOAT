@@ -74,6 +74,8 @@ const {
   EFFECT_CATALOG
 } = require("../src/zkTextEffects");
 const musicCore = require("./music");
+const avatarPackCore = require("./avatarPack");
+const avatarCreateCore = require("./avatarCreate");
 
 const LS_SEND_LABEL = "46";
 const LS_SEND_TASK_ID = 400;
@@ -83,6 +85,16 @@ const LS_TASK_TIMEOUT_MS = 8000;
 const SEND_TYPE_TEXT = 1;
 const SEND_TYPE_STICKER = 2;
 const SEND_TYPE_MEDIA = 3;
+// v3.0.0: native forward ("bump"). Messenger forwarding
+// is a label-46 SendMessageTask variant: send_type 5
+// (FORWARD) + forwarded_msg_id naming the original
+// message, thread_id = destination thread (mautrix-meta
+// SendMessageTask fields ForwardedMsgId /
+// StripForwardedMsgCaption; table SendType FORWARD=5).
+// The server copies the original content and stamps the
+// forwarded marker (LSInsertMessage IsForwarded /
+// ForwardScore) — no re-upload, no lookalike re-send.
+const SEND_TYPE_FORWARD = 5;
 
 function nativeError(code, message) {
   const err = new Error(message);
@@ -406,6 +418,72 @@ function buildSelfieReshareTasks(entry, threadID, opts = {}) {
   return tasks;
 }
 
+/**
+ * LS task for sending one avatar-pack sticker by id
+ * (v3.0.0). Avatar stickers are ordinary pack stickers
+ * once the server mints the pack: the native send is
+ * send_type 2 + sticker_id (mautrix-meta SendType
+ * STICKER=2; legacy Mercury sends the same sticker_id).
+ * A received avatar sticker lands as a SelfieSticker
+ * attachment, so verify accepts sticker OR selfie
+ * history evidence and logs selfie=yes/no — the render
+ * proof stays a human looking at the chat.
+ */
+function buildAvatarStickerLsTask(stickerId, threadID, opts = {}) {
+  const id = stickerId != null ? String(stickerId).trim() : "";
+  if (!id) throw nativeError("ZK_NATIVE_NO_STICKER_ID", "Avatar sticker send needs a sticker id");
+  if (threadID == null || String(threadID).trim() === "")
+    throw nativeError("ZK_NATIVE_NO_THREAD", "Please pass a threadID");
+  const tid = String(threadID);
+  const otid = String(opts.otid || generateOtid());
+  const payload = {
+    thread_id: tid,
+    otid,
+    source: LS_SEND_SOURCE,
+    send_type: SEND_TYPE_STICKER,
+    sync_group: 1,
+    text: null,
+    initiating_source: 0,
+    skip_url_preview_gen: 1,
+    text_has_links: 0,
+    multitab_env: 0,
+    sticker_id: id,
+    metadata_dataclass: JSON.stringify({ media_accessibility_metadata: { alt_text: null } })
+  };
+  if (opts.replyToMessage) {
+    payload.reply_metadata = {
+      reply_source_id: String(opts.replyToMessage),
+      reply_source_type: 1,
+      reply_type: 0
+    };
+  }
+  return {
+    otid,
+    stickerId: id,
+    lsTaskOpts: {
+      taskType: "send_message_mqtt",
+      versionId: LS_SEND_VERSION_ID,
+      tasks: [{
+        label: LS_SEND_LABEL,
+        payload: JSON.stringify(payload),
+        queue_name: tid,
+        task_id: LS_SEND_TASK_ID,
+        failure_count: null
+      }]
+    }
+  };
+}
+
+/** True when a history attachment is any sticker (plain or selfie). */
+function isStickerAttachment(a) {
+  if (!a || typeof a !== "object") return false;
+  if (isSelfieStickerAttachment(a)) return true;
+  const type = String(a.type || "");
+  if (type === "sticker") return true;
+  if (/sticker/i.test(String(a.typename || a.__typename || ""))) return true;
+  return false;
+}
+
 /** True when a history attachment is a native SelfieSticker. */
 function isSelfieStickerAttachment(a) {
   if (!a || typeof a !== "object") return false;
@@ -417,6 +495,62 @@ function isSelfieStickerAttachment(a) {
 }
 
 // ---------- engine core ----------
+
+// ---------- native forward / bump (v3.0.0) ----------
+
+/**
+ * Label-46 payload for a native forward. The original
+ * message is referenced by forwarded_msg_id exactly as
+ * received (full "mid.$..." id); the server copies its
+ * content into thread_id and marks it forwarded.
+ * strip_forwarded_msg_caption: 0 keeps the original
+ * caption/text, 1 strips it (opts.stripCaption).
+ * No text/attachment fields ride along — the content
+ * comes from the source message server-side.
+ */
+function buildForwardLsPayload(messageID, threadID, opts = {}) {
+  const src = messageID == null ? "" : String(messageID).trim();
+  if (!src) throw nativeError("ZK_NATIVE_NO_MESSAGE", "Forward needs the original messageID");
+  if (threadID == null || String(threadID).trim() === "")
+    throw nativeError("ZK_NATIVE_NO_THREAD", "Please pass a destination threadID");
+  const otid = String(opts.otid || generateOtid());
+  const metadata = { media_accessibility_metadata: { alt_text: null } };
+  const payload = {
+    thread_id: String(threadID),
+    otid,
+    source: LS_SEND_SOURCE,
+    send_type: SEND_TYPE_FORWARD,
+    sync_group: 1,
+    text: null,
+    initiating_source: 0,
+    skip_url_preview_gen: 1,
+    text_has_links: 0,
+    multitab_env: 0,
+    forwarded_msg_id: src,
+    strip_forwarded_msg_caption: opts.stripCaption === true ? 1 : 0,
+    metadata_dataclass: JSON.stringify(metadata)
+  };
+  return { payload, otid, sourceMessageID: src };
+}
+
+function buildForwardLsTask(messageID, threadID, opts = {}) {
+  const { payload, otid, sourceMessageID } = buildForwardLsPayload(messageID, threadID, opts);
+  return {
+    otid,
+    sourceMessageID,
+    lsTaskOpts: {
+      taskType: "send_message_mqtt",
+      versionId: LS_SEND_VERSION_ID,
+      tasks: [{
+        label: LS_SEND_LABEL,
+        payload: JSON.stringify(payload),
+        queue_name: String(threadID),
+        task_id: LS_SEND_TASK_ID,
+        failure_count: null
+      }]
+    }
+  };
+}
 
 function createNativeEffects(deps = {}) {
   const lsTask = typeof deps.lsTask === "function" ? deps.lsTask : null;
@@ -471,8 +605,8 @@ function createNativeEffects(deps = {}) {
         if (mine == null) return { verdict: null, attachments: [] };
         if (mine === false) continue;
         const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
-        if (!expectSelfie) return { verdict: true, attachments };
-        return { verdict: attachments.some(isSelfieStickerAttachment), attachments };
+        if (!expectSelfie) return { verdict: true, attachments, message: mine };
+        return { verdict: attachments.some(isSelfieStickerAttachment), attachments, message: mine };
       }
       if (verifySent) {
         let verdict;
@@ -548,6 +682,50 @@ function createNativeEffects(deps = {}) {
       effect: info.name,
       effectId: info.id,
       candidate,
+      verified: verdict === true,
+      native: true
+    };
+  }
+
+  async function forwardMessageImpl(messageID, threadID, opts = {}) {
+    const { lsTaskOpts, otid, sourceMessageID } = buildForwardLsTask(messageID, threadID, opts);
+    let ack;
+    try {
+      ack = await runLsTask(lsTaskOpts, "Native forward LS task");
+    } catch (err) {
+      nlog(`kind=forward route=ls ack=none src=${sourceMessageID} verify=skip reason=${errorText(err).slice(0, 80)}`);
+      throw classifiedError(err);
+    }
+    const newMessageID = ackMessageID(ack, otid);
+    const { verdict, message } = await verifyNative(threadID, newMessageID);
+    // Forwarded-marker evidence from history: the server
+    // stamps forwarded copies (LS IsForwarded). History
+    // formatting exposes isForwarded when the field is
+    // present; absent field = unknown, never a pass/fail
+    // gate on its own — visibility is the gate, the
+    // marker (and the "Forwarded" label in chat) is the
+    // native proof.
+    const forwarded = message && message.isForwarded === true
+      ? "yes"
+      : message && message.isForwarded === false ? "no" : "unknown";
+    nlog(
+      `kind=forward route=ls ack=${newMessageID} src=${sourceMessageID} ` +
+        `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"} forwarded=${forwarded}`
+    );
+    if (verdict === false) {
+      const err = new Error(`Native forward acked but not visible in thread (src=${sourceMessageID})`);
+      err.zkErrorClass = "network";
+      err.code = "ZK_NATIVE_NOT_VISIBLE";
+      throw err;
+    }
+    return {
+      threadID: String(threadID),
+      messageID: newMessageID,
+      sourceMessageID,
+      timestamp: Date.now(),
+      kind: "forward",
+      route: "ls",
+      forwarded: forwarded === "yes" ? true : forwarded === "no" ? false : null,
       verified: verdict === true,
       native: true
     };
@@ -653,6 +831,103 @@ function createNativeEffects(deps = {}) {
     throw classifiedError(lastErr || nativeError("ZK_NATIVE_NOT_VISIBLE", "Avatar re-share not visible"));
   }
 
+  // v3.0.0: avatar pack fetch + by-id avatar sticker
+  // send. The pack fetcher rides the documented
+  // sticker-search GraphQL surface (avatarPack.js);
+  // the send is the native LS sticker task.
+  const avatarPack = avatarPackCore.createAvatarPack({
+    postGraphql: typeof deps.postGraphql === "function" ? deps.postGraphql : null,
+    getCurrentUserID: typeof deps.getCurrentUserID === "function" ? deps.getCurrentUserID : null,
+    log: (line) => { try { log(line); } catch (_) { /* logging must never break a fetch */ } }
+  });
+
+  async function fetchAvatarPackImpl(opts = {}) {
+    let result;
+    try {
+      result = await avatarPack.fetchAvatarPack(opts);
+    } catch (err) {
+      nlog(`kind=avatarpack route=graphql ack=none verify=skip reason=${errorText(err).slice(0, 80)}`);
+      throw classifiedError(err);
+    }
+    nlog(
+      `kind=avatarpack route=${result.route || "graphql"} pack=${result.pack.id} basis=${result.basis} ` +
+        `stickers=${result.stickers.length} love=${result.byEmotion.love.length} ` +
+        `anger=${result.byEmotion.anger.length} laugh=${result.byEmotion.laugh.length} ` +
+        `cry=${result.byEmotion.cry.length} other=${result.byEmotion.other.length}`
+    );
+    return result;
+  }
+
+  async function sendAvatarStickerImpl(sticker, threadID, opts = {}) {
+    const stickerId = sticker && typeof sticker === "object"
+      ? (sticker.id != null ? sticker.id : sticker.stickerId)
+      : sticker;
+    const { lsTaskOpts, otid } = buildAvatarStickerLsTask(stickerId, threadID, opts);
+    let ack;
+    try {
+      ack = await runLsTask(lsTaskOpts, "Native avatar sticker LS task");
+    } catch (err) {
+      nlog(`kind=avatarsticker route=ls ack=none sticker=${String(stickerId)} verify=skip reason=${errorText(err).slice(0, 80)}`);
+      throw classifiedError(err);
+    }
+    const messageID = ackMessageID(ack, otid);
+    const { verdict, attachments } = await verifyNative(threadID, messageID);
+    const selfie = attachments.some(isSelfieStickerAttachment)
+      ? "yes"
+      : attachments.some(isStickerAttachment) ? "no" : attachments.length ? "no" : "unknown";
+    const stickerVisible = attachments.some(isStickerAttachment);
+    nlog(
+      `kind=avatarsticker route=ls ack=${messageID} sticker=${String(stickerId)} ` +
+        `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"} selfie=${selfie} stickerVisible=${stickerVisible ? "yes" : "no"}`
+    );
+    if (verdict === false) {
+      const err = new Error("Avatar sticker acked but not visible in thread");
+      err.zkErrorClass = "network";
+      err.code = "ZK_NATIVE_NOT_VISIBLE";
+      throw err;
+    }
+    return {
+      threadID: String(threadID),
+      messageID,
+      timestamp: Date.now(),
+      kind: "avatarsticker",
+      route: "ls",
+      stickerId: String(stickerId),
+      selfie: selfie === "yes",
+      stickerVisible,
+      verified: verdict === true,
+      native: true
+    };
+  }
+
+  // v3.0.0: programmatic avatar creation for accounts
+  // whose FB app has no Avatars option (BD app). The
+  // creator probes first (idempotent), harvests editor
+  // default config entries, saves once per candidate
+  // shape, and verifies via the avatar pack fetch.
+  const avatarCreator = avatarCreateCore.createAvatarCreator({
+    postGraphql: typeof deps.postGraphql === "function" ? deps.postGraphql : null,
+    getCurrentUserID: typeof deps.getCurrentUserID === "function" ? deps.getCurrentUserID : null,
+    fetchAvatarPack: (opts) => avatarPack.fetchAvatarPack(opts),
+    log: (line) => { try { log(line); } catch (_) { /* logging must never break creation */ } }
+  });
+
+  async function createAvatarDefaultImpl(opts = {}) {
+    let result;
+    try {
+      result = await avatarCreator.createAvatarDefault(opts);
+    } catch (err) {
+      nlog(`kind=avatarcreate route=graphql ack=none verify=skip reason=${errorText(err).slice(0, 80)}`);
+      throw classifiedError(err);
+    }
+    nlog(
+      `kind=avatarcreate route=graphql created=${result.created ? "yes" : "no"} existed=${result.alreadyExisted ? "yes" : "no"} ` +
+        `verified=${result.verified ? "ok" : "skip"} stickers=${result.stickers.length} entries=${result.entries.length}` +
+        `${result.save ? ` style=${result.save.style} shape=${result.save.shape}` : ""}`
+    );
+    return result;
+  }
+
   async function sendMusicNativeImpl(track, threadID, opts = {}) {
     const t = musicCore.normalizeTrack(track, track && track.source) || {};
     if (!musicCore.hasNativeMusicIds(t)) {
@@ -733,6 +1008,22 @@ function createNativeEffects(deps = {}) {
       if (typeof opts === "function") { callback = opts; opts = {}; }
       return dual(sendMusicNativeImpl(track, threadID, opts || {}), callback);
     },
+    sendAvatarSticker: (sticker, threadID, opts, callback) => {
+      if (typeof opts === "function") { callback = opts; opts = {}; }
+      return dual(sendAvatarStickerImpl(sticker, threadID, opts || {}), callback);
+    },
+    forwardMessage: (messageID, threadID, opts, callback) => {
+      if (typeof opts === "function") { callback = opts; opts = {}; }
+      return dual(forwardMessageImpl(messageID, threadID, opts || {}), callback);
+    },
+    fetchAvatarPack: (opts, callback) => {
+      if (typeof opts === "function") { callback = opts; opts = {}; }
+      return dual(fetchAvatarPackImpl(opts || {}), callback);
+    },
+    createAvatarDefault: (opts, callback) => {
+      if (typeof opts === "function") { callback = opts; opts = {}; }
+      return dual(createAvatarDefaultImpl(opts || {}), callback);
+    },
     listTextEffects,
     listAvatarPowerUps
   };
@@ -745,11 +1036,16 @@ module.exports = {
   buildAvatarPowerUpLsPayload,
   buildAvatarPowerUpLsTask,
   buildSelfieReshareTasks,
+  buildAvatarStickerLsTask,
+  buildForwardLsPayload,
+  buildForwardLsTask,
   isSelfieStickerAttachment,
+  isStickerAttachment,
   listTextEffects,
   listAvatarPowerUps,
   LS_SEND_LABEL,
   SEND_TYPE_TEXT,
   SEND_TYPE_STICKER,
-  SEND_TYPE_MEDIA
+  SEND_TYPE_MEDIA,
+  SEND_TYPE_FORWARD
 };

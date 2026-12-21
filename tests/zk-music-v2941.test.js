@@ -100,7 +100,7 @@ test("search: iTunes wins after the grace window when FB probe is slow and empty
     postGraphql: () => new Promise((resolve) => setTimeout(() => resolve({ data: {} }), 300))
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" });
   const started = Date.now();
   const result = await music.searchMusic("saiyara", { limit: 3 });
   const elapsed = Date.now() - started;
@@ -113,7 +113,7 @@ test("search: native hit inside the grace window beats iTunes", async () => {
     postGraphql: () => new Promise((resolve) => setTimeout(() => resolve(fbCatalogPayload), 150))
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" });
   const result = await music.searchMusic("saiyara", { limit: 3 });
   assert.equal(result.source, "facebook");
   assert.equal(result.tracks[0].mediaContentFbid, "99001");

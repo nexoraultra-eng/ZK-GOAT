@@ -40,8 +40,8 @@ const fbCatalogPayload = {
 
 // ---------- strategy construction ----------
 
-test("buildFbSearchStrategies: doc first when configured, then text strategies", () => {
-  const strategies = musicEngine.buildFbSearchStrategies("saiyara", 5, { musicSearchDocId: "12345" });
+test("buildFbSearchStrategies: doc only by default; text strategies behind discovery opt-in (v3.0.0)", () => {
+  const strategies = musicEngine.buildFbSearchStrategies("saiyara", 5, { musicSearchDocId: "12345", musicFbTextQuery: true });
   assert.equal(strategies[0].name, "doc");
   assert.equal(strategies[0].docId, "12345");
   assert.equal(strategies[0].variables.query, "saiyara");
@@ -63,8 +63,9 @@ test("buildFbSearchStrategies: env query override replaces text strategies", () 
   assert.match(strategies[1].query, /real_field/);
 });
 
-test("buildFbSearchStrategies: no doc configured -> text strategies only", () => {
-  const strategies = musicEngine.buildFbSearchStrategies("saiyara", 3, {});
+test("buildFbSearchStrategies: no doc configured -> no strategies by default; text only with opt-in (v3.0.0)", () => {
+  assert.deepEqual(musicEngine.buildFbSearchStrategies("saiyara", 3, {}), []);
+  const strategies = musicEngine.buildFbSearchStrategies("saiyara", 3, { musicFbTextQuery: true });
   assert.deepEqual(strategies.map((s) => s.name), ["music_search", "viewer-music", "audio-search", "search-music", "viewer-audio", "typeahead-music"]);
   assert.equal(strategies[0].variables.count, 3);
 });
@@ -118,7 +119,7 @@ test("searchMusic walks strategies until one returns tracks", async () => {
       };
     }
   };
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, {});
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { musicFbTextQuery: true }); // v3.0.0 discovery walk
   const result = await music.searchMusic("nested", { limit: 5 });
   assert.equal(result.source, "facebook");
   assert.equal(calls.length, 3);
@@ -139,7 +140,7 @@ test("searchMusic: FB rate limit stops strategies and falls to iTunes", async ()
     }
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" }); // v3.0.0 doc-gated FB probe
   const result = await music.searchMusic("saiyara", { limit: 3 });
   assert.equal(calls, 1, "rate limit stops further FB strategies");
   assert.equal(result.source, "itunes");
@@ -155,7 +156,7 @@ test("searchMusic: session-dead FB verdict propagates (no iTunes mask)", async (
     }
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" }); // v3.0.0 doc-gated FB probe
   await assert.rejects(music.searchMusic("saiyara"), /checkpoint required/);
 });
 
@@ -168,7 +169,7 @@ test("searchMusic: all FB strategies empty -> iTunes fallback", async () => {
     }
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicFbTextQuery: true }); // v3.0.0 discovery walk
   const result = await music.searchMusic("saiyara", { limit: 3 });
   assert.equal(calls, 6);
   assert.equal(result.source, "itunes");

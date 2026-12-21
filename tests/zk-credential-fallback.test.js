@@ -82,11 +82,12 @@ test("fallback triggers on auth and returns fresh appState", async () => {
 	assert.ok(!logs.join("\n").includes("fake-xs-value"));
 });
 
-test("fallback triggers on checkpoint class", async () => {
+test("fallback never triggers on checkpoint class (v3.0.0)", async () => {
 	const { fallback } = makeFallback();
 	const r = await fallback.maybeFallback("checkpoint");
-	assert.equal(r.attempted, true);
-	assert.equal(r.success, true);
+	assert.equal(r.attempted, false, "password login against a checkpointed account deepens the block");
+	assert.equal(r.reason, "checkpoint-never");
+	assert.equal(r.success, false);
 });
 
 test("at most one credential attempt per recovery cycle", async () => {

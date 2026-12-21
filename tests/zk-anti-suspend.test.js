@@ -7,7 +7,7 @@
  * mid-run (login_blocked, checkpoint on the credential path)
  * after several deploys/logins in one evening from a datacenter
  * IP. These tests pin the gentler policy: slower auth backoff,
- * a login budget (v2.9.90: 1 per 2h), a 6h credential pause on checkpoint,
+ * a login budget (v2.9.90: 1 per 6h), a 6h credential pause on checkpoint,
  * atomic session persistence with backup preference, honest
  * /uptime session states, and human-like reply jitter.
  * No real Facebook connection; no real credentials.
@@ -67,14 +67,14 @@ test("network failures keep the faster 1m/3m/10m ladder under the login budget",
 	let r = recovery.reportSessionDead("network");
 	assert.deepEqual([r.delayMs, r.attempt], [60000, 1]);
 	await ft.timers[0].fn();
-	// v2.9.90: one login executed — the 1-per-2h budget defers
-	// the next attempt to the 2h boundary, above the 3m ladder.
+	// v2.9.90: one login executed — the 1-per-6h budget defers
+	// the next attempt to the 6h boundary, above the 3m ladder.
 	r = recovery.reportSessionDead("network");
-	assert.deepEqual([r.delayMs, r.attempt], [7200000, 2], "budget defers 2nd network login");
+	assert.deepEqual([r.delayMs, r.attempt], [21600000, 2], "budget defers 2nd network login");
 	await ft.timers[1].fn();
 	r = recovery.reportSessionDead("network");
 	assert.equal(r.attempt, 3);
-	assert.equal(r.delayMs, 7200000, "budget still defers 3rd network login");
+	assert.equal(r.delayMs, 21600000, "budget still defers 3rd network login");
 });
 
 test("auth and network backoff counters are independent", async () => {
@@ -87,20 +87,20 @@ test("auth and network backoff counters are independent", async () => {
 	await ft.timers[0].fn();
 	r = recovery.reportSessionDead("network");
 	// Network counter starts at its own first step (attempt 1),
-	// but the v2.9.90 budget (1 login per 2h, shared across
+	// but the v3.0.0 budget (1 login per 6h, shared across
 	// classes) defers execution past the 1m ladder step.
-	assert.deepEqual([r.delayMs, r.attempt], [7200000, 1], "network counter independent, budget shared");
+	assert.deepEqual([r.delayMs, r.attempt], [21600000, 1], "network counter independent, budget shared");
 	await ft.timers[1].fn();
 	r = recovery.reportSessionDead("auth");
 	assert.equal(r.attempt, 2, "auth counter resumes at its second step");
-	assert.equal(r.delayMs, 7200000, "budget defers");
+	assert.equal(r.delayMs, 21600000, "budget defers");
 	const state = recovery.getState();
 	assert.equal(state.authAttempt, 2);
 	assert.equal(state.networkAttempt, 1);
 });
 
-test("at most 1 re-login per rolling 2 hours; the 2nd is deferred", async () => {
-	// v2.9.90 spec change: budget tightened from 2/hour to 1 per 2h.
+test("at most 1 re-login per rolling 6 hours; the 2nd is deferred", async () => {
+	// v2.9.90 spec change: budget tightened from 2/hour to 1 per 6h.
 	const ft = fakeTimers();
 	const logs = [];
 	let t = 1000000;
@@ -116,18 +116,18 @@ test("at most 1 re-login per rolling 2 hours; the 2nd is deferred", async () => 
 	await ft.timers[ft.timers.length - 1].fn();
 	assert.equal(recovery.getState().attemptsInWindow, 1);
 
-	// 2nd: ladder says 3m, but the budget pushes execution to t+2h.
+	// 2nd: ladder says 3m, but the budget pushes execution to t+6h.
 	const r = recovery.reportSessionDead("network");
-	assert.equal(r.delayMs, 7200000, "deferred until the executed login leaves the 2h window");
-	assert.equal(r.nextRetryAt, t + 7200000);
-	assert.ok(logs.some(l => l.includes("Login budget reached (1 per 2h)")));
-	assert.equal(recovery.getState().nextRetryAt, t + 7200000);
+	assert.equal(r.delayMs, 21600000, "deferred until the executed login leaves the 6h window");
+	assert.equal(r.nextRetryAt, t + 21600000);
+	assert.ok(logs.some(l => l.includes("Login budget reached (1 per 6h)")));
+	assert.equal(recovery.getState().nextRetryAt, t + 21600000);
 
 	// The deferred login executes at the boundary; once it too
 	// ages out of the window, the ladder delay applies again.
-	t += 7200001;
+	t += 21600001;
 	await ft.timers[ft.timers.length - 1].fn();
-	t += 7200001;
+	t += 2 * 21600001; // v3.0.0: clear both logins from the 6h window
 	const r2 = recovery.reportSessionDead("network");
 	assert.equal(r2.delayMs, 600000, "ladder applies once the budget window is clear");
 });
