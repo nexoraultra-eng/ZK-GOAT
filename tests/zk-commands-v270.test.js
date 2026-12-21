@@ -126,7 +126,7 @@ test("configs: all v2.7.0 commands are ZK Zihad originals with categories", () =
       aliases.add(alias);
     }
   }
-  assert.equal(noprefix.config.role, 1);
+  assert.equal(noprefix.config.role, 2); // v3.1.7: bot-admin only
   assert.equal(tiktok.config.category, "download");
   assert.equal(pinterest.config.category, "image");
 });
@@ -184,55 +184,58 @@ test("noprefix: parseToggle accepts on/off words only", () => {
   assert.equal(noprefix._test.parseToggle("maybe"), null);
 });
 
-test("noprefix: on saves previous prefix; off restores custom prefix", async () => {
-  const threadsData = fakeThreadsData({ prefix: "!" });
+// v3.1.7: no-prefix is a GLOBAL admin-only mode persisted
+// in the globalData store (zkNoPrefix), not per-thread data.
+function fakeGlobalData() {
+  const store = new Map();
+  return {
+    store,
+    get: async (key, _path, fallback) => {
+      if (!store.has(key)) store.set(key, { ...(fallback || {}) });
+      return store.get(key);
+    },
+    set: async (key, value) => { store.set(key, value); return value; }
+  };
+}
+
+test("noprefix: on/off toggles the global admin mode", async () => {
+  const globalData = fakeGlobalData();
   const message = fakeMessage();
 
-  await noprefix._test.run({ event: EVENT, args: ["on"], message, threadsData, prefix: "!" });
-  assert.match(replyText(message), /No Prefix ON/);
-  assert.equal(threadsData.state.data.noPrefix, true);
-  assert.equal(threadsData.state.data.prefix, "");
-  assert.equal(threadsData.state.data.prefixBeforeNoPrefix, "!");
+  await noprefix._test.run({ event: EVENT, args: ["on"], message, globalData, prefix: "_" });
+  assert.equal(replyText(message), "✅ No Prefix ON (admin)");
+  assert.equal(globalData.store.get("zkNoPrefix").enabled, true);
+  assert.equal(globalData.store.get("zkNoPrefix").updatedBy, "999");
 
-  await noprefix._test.run({ event: EVENT, args: ["off"], message, threadsData, prefix: "" });
+  await noprefix._test.run({ event: EVENT, args: ["off"], message, globalData, prefix: "_" });
   assert.equal(replyText(message, 1), "✅ No Prefix OFF");
-  assert.equal(threadsData.state.data.noPrefix, false);
-  assert.equal(threadsData.state.data.prefix, "!");
-  assert.equal(threadsData.state.data.prefixBeforeNoPrefix, null);
-});
-
-test("noprefix: off with default previous prefix resets to global default", async () => {
-  const threadsData = fakeThreadsData({});
-  const message = fakeMessage();
-  await noprefix._test.run({ event: EVENT, args: ["on"], message, threadsData, prefix: "_" });
-  assert.equal(threadsData.state.data.prefixBeforeNoPrefix, "_");
-  await noprefix._test.run({ event: EVENT, args: ["off"], message, threadsData, prefix: "" });
-  assert.equal(threadsData.state.data.prefix, null);
-  assert.equal(replyText(message, 1), "✅ No Prefix OFF");
+  assert.equal(globalData.store.get("zkNoPrefix").enabled, false);
 });
 
 test("noprefix: status and invalid args are one short line", async () => {
-  const threadsData = fakeThreadsData({ noPrefix: true, prefix: "", prefixBeforeNoPrefix: "_" });
+  const globalData = fakeGlobalData();
+  await globalData.set("zkNoPrefix", { enabled: true });
   const message = fakeMessage();
-  await noprefix._test.run({ event: EVENT, args: [], message, threadsData, prefix: "" });
-  assert.equal(replyText(message), "✅ No Prefix ON");
-  await noprefix._test.run({ event: EVENT, args: ["maybe"], message, threadsData, prefix: "" });
-  assert.equal(replyText(message, 1), "❌ noprefix on/off");
+  await noprefix._test.run({ event: EVENT, args: [], message, globalData, prefix: "_" });
+  assert.equal(replyText(message), "✅ No Prefix ON (admin)");
+  await noprefix._test.run({ event: EVENT, args: ["maybe"], message, globalData, prefix: "_" });
+  assert.equal(replyText(message, 1), "❌ _noprefix on/off");
   assert.ok(!replyText(message).includes("\n"), "status reply is a single line");
 });
 
-test("utils.getPrefix returns empty string for no-prefix threads", () => {
+test("utils.getPrefix always returns a real prefix (v3.1.7)", () => {
   global.db.allThreadData = [
+    // legacy per-thread no-prefix data is ignored now
     { threadID: "123", data: { noPrefix: true, prefix: "", prefixBeforeNoPrefix: "_" } },
     { threadID: "456", data: { prefix: "!" } },
     { threadID: "789", data: {} }
   ];
-  assert.equal(utils.getPrefix("123"), "");
+  assert.equal(utils.getPrefix("123"), "_");
   assert.equal(utils.getPrefix("456"), "!");
   assert.equal(utils.getPrefix("789"), "_");
 });
 
-test("help: no-prefix thread list uses tree box with bare command names", async () => {
+test("help: list uses tree box; details show the real prefix (v3.1.7)", async () => {
   global.GoatBot.commands.clear();
   global.GoatBot.commands.set("ping", {
     config: { name: "ping", category: "info", author: "ZK Zihad", role: 0, description: { en: "Ping" }, guide: { en: "{pn} — usage" } }
@@ -248,14 +251,14 @@ test("help: no-prefix thread list uses tree box with bare command names", async 
   assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇/); // v2.9.40: full list for role 0 too
   assert.match(text, /Prefix: .* • Commands: 2\n/);
 
-  // Details on a no-prefix thread show the bare command name.
+  // Details show the real prefix (thread prefix is always
+  // real since v3.1.7; legacy noPrefix data is ignored).
   const detail = fakeMessage();
   await help.onStart({ message: detail, args: ["ping"], event: EVENT, role: 0 });
-  assert.match(replyText(detail), /│ ✍️ Usage: ping — usage/);
-  assert.doesNotMatch(replyText(detail), /_ping/);
+  assert.match(replyText(detail), /│ ✍️ Usage: _ping — usage/);
 });
 
-test("dispatcher: no-prefix thread dispatches bare + prefixed commands, ignores chat", async () => {
+test("dispatcher: global admin no-prefix — admin bare works, member bare ignored (v3.1.7)", async () => {
   const calls = [];
   const ping = {
     config: { name: "ping", role: 0, countDown: 0 },
@@ -265,6 +268,7 @@ test("dispatcher: no-prefix thread dispatches bare + prefixed commands, ignores 
   };
   global.GoatBot.commands = new Map([["ping", ping]]);
   global.GoatBot.aliases = new Map([["p", "ping"]]);
+  global.GoatBot.config.adminBot = ["999"]; // sender 999 = bot admin
   global.utils = {
     ...utils,
     removeHomeDir: (x) => x,
@@ -277,11 +281,16 @@ test("dispatcher: no-prefix thread dispatches bare + prefixed commands, ignores 
     threadID: "123",
     adminIDs: [],
     settings: {},
-    data: { noPrefix: true, prefix: "", prefixBeforeNoPrefix: "_" },
+    data: {},
     banned: { status: false }
   }];
-  global.db.allUserData = [{ userID: "999", name: "Test User", banned: { status: false } }];
+  global.db.allUserData = [
+    { userID: "999", name: "Admin User", banned: { status: false } },
+    { userID: "555", name: "Member User", banned: { status: false } }
+  ];
   global.db.receivedTheFirstMessage = { 123: true };
+  // global no-prefix mode ON
+  global.db.allGlobalData = [{ key: "zkNoPrefix", data: { enabled: true } }];
 
   const factory = require(path.join(FORK, "bot/handler/handlerEvents.js"));
   const handler = factory({}, {}, {}, {}, {}, {}, {}, {}, { get: async () => ({}), set: async () => {} });
@@ -292,6 +301,14 @@ test("dispatcher: no-prefix thread dispatches bare + prefixed commands, ignores 
   assert.equal(calls.length, 0);
   assert.equal(chatMessage.replies.length, 0);
 
+  // member bare command: ignored (prefix required)
+  const memberBare = fakeMessage();
+  handlers = await handler({ body: "ping hi there", threadID: "123", senderID: "555", isGroup: true, messageID: "m1b" }, memberBare);
+  await handlers.onStart();
+  assert.equal(calls.length, 0);
+  assert.equal(memberBare.replies.length, 0);
+
+  // bot admin bare command: dispatched
   const bareMessage = fakeMessage();
   handlers = await handler({ body: "ping hi there", threadID: "123", senderID: "999", isGroup: true, messageID: "m2" }, bareMessage);
   await handlers.onStart();

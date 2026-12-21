@@ -64,9 +64,11 @@ test("'-' still replies on a '!' prefix thread (with '!')", async () => {
   assert.deepEqual(replies, ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ !ʜᴇʟᴘ"]);
 });
 
-test("no-prefix thread: only '-' replies (no prefix in help hint)", async () => {
-  assert.deepEqual(await runChat({ body: "-", messageID: "np1", threadID: "tnp1" }, ""), ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ ʜᴇʟᴘ"]);
-  assert.deepEqual(await runChat({ body: "_", messageID: "np2", threadID: "tnp2" }, ""), []);
+test("v3.1.7: thread prefix is always real — '-' and prefix-alone both reply", async () => {
+  // No-prefix is a global admin mode now; getPrefix never
+  // returns "", so the alive hint always carries the prefix.
+  assert.deepEqual(await runChat({ body: "-", messageID: "np1", threadID: "tnp1" }, "_"), ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
+  assert.deepEqual(await runChat({ body: "_", messageID: "np2", threadID: "tnp2" }, "_"), ["ʜᴇʏ, ᴛʜᴀᴛ's ᴍʏ ᴘʀᴇғɪx! ᴛʏᴘᴇ _ʜᴇʟᴘ"]);
 });
 
 test("without a prefix param, falls back to utils/global prefix", async () => {

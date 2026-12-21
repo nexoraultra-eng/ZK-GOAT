@@ -10,14 +10,19 @@
  *   _prefix <new> -g     → global prefix change (bot admin only)
  *   _prefix reset        → group prefix default e fire
  *
- * Prefix set/reset korle oi thread er no-prefix mode off
- * hoye jay (noprefix command er sathe conflict na hote).
+ * No-prefix mode global + admin-only (v3.1.7): card e
+ * group prefix sobsomoy real prefix dekhay, mode ON thakle
+ * pase "(admin noprefix)" marker thake.
  */
 
 const fs = require("fs-extra");
 // Card replies ride the native text-effect wire with a rotating
 // effect (love -> fire -> gift -> celebration, per thread).
 const { sendEffectReply } = require("./assets/zkEffectReply.js");
+let zkNoPrefix = { isEnabled: () => false };
+try {
+  zkNoPrefix = require("../../bot/handler/zkNoPrefix.js");
+} catch (_) { /* marker only; card must not depend on it */ }
 
 const ONCE_GUARD_MS = 30 * 1000;
 const seenBarePrefix = new Map(); // messageID -> timestamp
@@ -34,17 +39,28 @@ function threadPrefix(threadID, utilsImpl) {
   } catch (_) {
     prefix = globalPrefix();
   }
-  return prefix === "" ? "(no prefix)" : prefix;
+  // v3.1.7: always the effective prefix (thread, else
+  // global) — never "(no prefix)".
+  return prefix || globalPrefix();
+}
+
+function noPrefixMarker(noPrefixImpl) {
+  const impl = noPrefixImpl || zkNoPrefix;
+  try {
+    return impl.isEnabled() ? " (admin noprefix)" : "";
+  } catch (_) {
+    return "";
+  }
 }
 
 // Compact card (no box borders): Messenger does not render the
 // native text-effect background on the long boxed card, so keep
 // the same header + info lines without the border lines.
-function prefixCard(threadID, utilsImpl) {
+function prefixCard(threadID, utilsImpl, noPrefixImpl) {
   return [
     "「 ᴘʀᴇғɪx ɪɴғᴏ 」♨︎",
     `🪩 ɢʟᴏʙᴀʟ ᴘʀᴇғɪx : ${globalPrefix()}`,
-    `🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : ${threadPrefix(threadID, utilsImpl)}`
+    `🪄 ɢʀᴏᴜᴘ ᴘʀᴇғɪx  : ${threadPrefix(threadID, utilsImpl)}${noPrefixMarker(noPrefixImpl)}`
   ].join("\n");
 }
 
@@ -61,11 +77,6 @@ function seenRecently(messageID, now = Date.now()) {
   return false;
 }
 
-async function clearNoPrefix(threadsData, threadID) {
-  await threadsData.set(threadID, false, "data.noPrefix");
-  await threadsData.set(threadID, null, "data.prefixBeforeNoPrefix");
-}
-
 async function onStart({ api, message, role, args = [], commandName, event, threadsData }) {
   if (!args[0]) {
     return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
@@ -73,7 +84,6 @@ async function onStart({ api, message, role, args = [], commandName, event, thre
 
   if (String(args[0]).toLowerCase() === "reset") {
     await threadsData.set(event.threadID, null, "data.prefix");
-    await clearNoPrefix(threadsData, event.threadID);
     return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
   }
 
@@ -106,7 +116,6 @@ async function onReaction({ api, message, threadsData, event, Reaction }) {
   const { author, newPrefix } = Reaction;
   if (String(event.userID) !== String(author)) return;
   await threadsData.set(event.threadID, newPrefix, "data.prefix");
-  await clearNoPrefix(threadsData, event.threadID);
   return sendEffectReply({ api, event, message }, prefixCard(event.threadID));
 }
 
@@ -119,7 +128,7 @@ async function onChat({ api, event, message }) {
 module.exports = {
   config: {
     name: "prefix",
-    version: "2.3",
+    version: "2.4",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
@@ -136,5 +145,5 @@ module.exports = {
   onReaction,
   onChat,
 
-  _test: { prefixCard, threadPrefix, seenRecently, onStart, onReaction, onChat, seenBarePrefix, ONCE_GUARD_MS }
+  _test: { prefixCard, threadPrefix, noPrefixMarker, seenRecently, onStart, onReaction, onChat, seenBarePrefix, ONCE_GUARD_MS }
 };

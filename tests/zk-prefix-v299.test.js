@@ -84,14 +84,14 @@ test("bare \"prefix\" in chat triggers the card once per messageID (30s guard)",
   assert.equal(other, undefined, "non-prefix chat ignored");
 });
 
-test("reset clears group prefix + no-prefix mode and replies card", async () => {
+test("reset clears group prefix and replies card", async () => {
   const message = fakeMessage();
   const threadsData = fakeThreadsData();
   await _test.onStart({ message, role: 0, args: ["reset"], commandName: "prefix", event: EVENT, threadsData });
+  // v3.1.7: no-prefix is global admin mode — prefix set/reset
+  // no longer touches per-thread noPrefix fields.
   assert.deepEqual(threadsData.sets, [
-    ["data.prefix", null],
-    ["data.noPrefix", false],
-    ["data.prefixBeforeNoPrefix", null]
+    ["data.prefix", null]
   ]);
   assert.match(message.replies[0], /ᴘʀᴇғɪx ɪɴғᴏ/);
 });
@@ -123,9 +123,7 @@ test("group set: reaction by the same author applies prefix + card", async () =>
     Reaction: reaction
   });
   assert.deepEqual(threadsData.sets, [
-    ["data.prefix", "#"],
-    ["data.noPrefix", false],
-    ["data.prefixBeforeNoPrefix", null]
+    ["data.prefix", "#"]
   ]);
   assert.match(message.replies.at(-1), /ᴘʀᴇғɪx ɪɴғᴏ/);
 });

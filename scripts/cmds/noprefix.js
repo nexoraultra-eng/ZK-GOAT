@@ -2,23 +2,24 @@
 
 /**
  * NoPrefix — ZK Bot (by ZK Zihad)
- * Turn prefix-less command use on/off for this thread.
+ * Global admin no-prefix mode on/off.
  *
- * Usage:
- *   _noprefix on    -> commands work without prefix (help, ping...)
- *   _noprefix off   -> restore the previous/default prefix
+ * Usage (bot admin only):
+ *   _noprefix on    -> bot admins can run commands without
+ *                      prefix, in every group
+ *   _noprefix off   -> prefix required for everyone
  *   _noprefix       -> show current mode
  *
- * Implementation: thread data keeps `data.noPrefix=true`,
- * `data.prefix=""`, and `data.prefixBeforeNoPrefix` (the
- * prefix to restore). utils.getPrefix() returns "" for such
- * threads, and the dispatcher only treats a message as a
- * command when its first word resolves to a real command,
- * so normal chat stays silent. The old/global prefix still
- * works as a convenience while no-prefix is on.
+ * Implementation: the mode is GLOBAL (one switch for the
+ * whole bot, persisted in the globalData store under
+ * "zkNoPrefix" — see bot/handler/zkNoPrefix.js). While ON,
+ * only bot admins (config.adminBot, role 2) may skip the
+ * prefix; members still use it. Thread prefixes are never
+ * touched, so the prefix card always shows the real prefix.
  */
 
 const { errorBox } = require("./assets/zkBox.js");
+const zkNoPrefix = require("../../bot/handler/zkNoPrefix.js");
 
 const ON_WORDS = new Set(["on", "enable", "enabled", "true", "1", "yes"]);
 const OFF_WORDS = new Set(["off", "disable", "disabled", "false", "0", "no", "reset"]);
@@ -34,86 +35,28 @@ function globalPrefix() {
   return global.GoatBot?.config?.prefix || global.config?.prefix || "_";
 }
 
-async function readThreadData(threadsData, threadID) {
-  if (threadsData && typeof threadsData.get === "function") {
-    try {
-      const data = await threadsData.get(threadID, "data");
-      if (data && typeof data === "object") return data;
-    } catch (_) {}
-  }
-  const found = global.db?.allThreadData?.find((t) => t.threadID == threadID);
-  return found?.data || {};
+// v2.9.9: replies are one short line only (user request).
+function statusText(enabled) {
+  return enabled ? "✅ No Prefix ON (admin)" : "✅ No Prefix OFF";
 }
 
-function isNoPrefixData(data) {
-  return data?.noPrefix === true || data?.prefix === "";
-}
-
-function effectivePrefix(data) {
-  if (isNoPrefixData(data)) return "";
-  return data?.prefix || globalPrefix();
-}
-
-// v2.9.9: replies are one short line only (user request) —
-// no examples, no usage block, no big box.
-function statusBox(data) {
-  return isNoPrefixData(data) ? "✅ No Prefix ON" : "✅ No Prefix OFF";
-}
-
-async function setNoPrefix(threadsData, threadID, data) {
-  const previous = isNoPrefixData(data)
-    ? data.prefixBeforeNoPrefix || globalPrefix()
-    : data.prefix || globalPrefix();
-  await threadsData.set(threadID, previous, "data.prefixBeforeNoPrefix");
-  await threadsData.set(threadID, "", "data.prefix");
-  await threadsData.set(threadID, true, "data.noPrefix");
-  return previous;
-}
-
-async function clearNoPrefix(threadsData, threadID, data) {
-  const restore = data.prefixBeforeNoPrefix || null;
-  const restoreValue = restore && restore !== globalPrefix() ? restore : null;
-  await threadsData.set(threadID, restoreValue, "data.prefix");
-  await threadsData.set(threadID, false, "data.noPrefix");
-  await threadsData.set(threadID, null, "data.prefixBeforeNoPrefix");
-  return restore || globalPrefix();
-}
-
-async function run({ event, args = [], message, threadsData, prefix }) {
-  const threadID = event?.threadID;
-  if (!threadID) return message.reply(errorBox("No Prefix", "Thread ID not found."));
-  if (!threadsData || typeof threadsData.set !== "function") {
-    return message.reply(errorBox("No Prefix", "Thread database is not ready, try again later."));
-  }
-
-  const usagePrefix = typeof prefix === "string" ? prefix : globalPrefix();
+async function run({ event, args = [], message, globalData, prefix }) {
+  const usagePrefix = typeof prefix === "string" && prefix ? prefix : globalPrefix();
 
   try {
-    const data = await readThreadData(threadsData, threadID);
     const choice = parseToggle(args[0]);
 
     if (!args[0] || String(args[0]).toLowerCase() === "status") {
-      return message.reply(statusBox(data));
+      const state = await zkNoPrefix.getState(globalData);
+      return message.reply(statusText(state.enabled));
     }
 
     if (choice === null) {
       return message.reply(`❌ ${usagePrefix}noprefix on/off`);
     }
 
-    if (choice === true) {
-      if (isNoPrefixData(data)) {
-        return message.reply("✅ No Prefix ON");
-      }
-      await setNoPrefix(threadsData, threadID, data);
-      return message.reply("✅ No Prefix ON");
-    }
-
-    if (!isNoPrefixData(data)) {
-      return message.reply("✅ No Prefix OFF");
-    }
-
-    await clearNoPrefix(threadsData, threadID, data);
-    return message.reply("✅ No Prefix OFF");
+    const state = await zkNoPrefix.setEnabled(globalData, choice, event?.senderID || event?.userID);
+    return message.reply(statusText(state.enabled));
   } catch (err) {
     return message.reply(errorBox("No Prefix", `Could not save setting: ${err.message || err}`));
   }
@@ -123,19 +66,19 @@ module.exports = {
   config: {
     name: "noprefix",
     aliases: ["nopfx", "prefixless"],
-    version: "1.0",
+    version: "2.0",
     author: "ZK Zihad",
     countDown: 5,
-    role: 1,
+    role: 2,
     description: {
-      en: "Turn prefix-less command use on/off for this thread (group admin)"
+      en: "Global admin no-prefix mode on/off (bot admin)"
     },
-    shortDescription: "Commands without prefix on/off",
+    shortDescription: "Admin commands without prefix on/off",
     longDescription:
-      "Enable or disable prefix-less commands for this thread. When on, commands work by name only (help, ping, uptime); normal chat messages that are not command names stay silent. Turning it off restores the previous prefix.",
+      "Turn the global admin no-prefix mode on or off. When on, bot admins can run commands by name only (help, ping, uptime) in every group; members still need the prefix. When off, the prefix is required for everyone.",
     category: "config",
     guide: {
-      en: "{pn} on — commands without prefix on\n{pn} off — restore previous prefix\n{pn} status — current mode"
+      en: "{pn} on — admin no-prefix on (every group)\n{pn} off — prefix required for everyone\n{pn} status — current mode"
     }
   },
 
@@ -143,5 +86,5 @@ module.exports = {
     return run(ctx);
   },
 
-  _test: { parseToggle, isNoPrefixData, effectivePrefix, statusBox, setNoPrefix, clearNoPrefix, run }
+  _test: { parseToggle, statusText, run }
 };

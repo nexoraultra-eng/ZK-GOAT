@@ -37,6 +37,14 @@ try {
 	zkWhitelist = require("./zkWhitelist.js");
 } catch (_) { /* whitelist unavailable -> gate stays open */ }
 
+// v3.1.7: global admin no-prefix mode (bot admins may run
+// bare commands everywhere while ON). If the module ever
+// fails to load, dispatch keeps prefix-only behaviour.
+let zkNoPrefix = { isEnabled: () => false, canUseBare: () => false };
+try {
+	zkNoPrefix = require("./zkNoPrefix.js");
+} catch (_) { /* no-prefix unavailable -> prefix required */ }
+
 let zkAngryUnsend = { trackMessage: () => {}, handleAngryUnsend: async () => false };
 try {
 	zkAngryUnsend = require("./zkAngryUnsend.js");
@@ -224,12 +232,15 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			hideNotiMessage = threadData.settings.hideNotiMessage;
 
 		const prefix = getPrefix(threadID);
-		const isNoPrefix = prefix === "";
-		const noPrefixFallback = threadData.data?.prefixBeforeNoPrefix || config.prefix || "";
+		// v3.1.7: no-prefix is a GLOBAL admin-only mode, not a
+		// per-thread empty prefix. The thread prefix always
+		// stays real; bare command words route only for bot
+		// admins (role 2) while the mode is ON.
+		const isNoPrefix = zkNoPrefix.isEnabled();
 		const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		const stripCommandPrefix = (bodyText, commandNameText, primaryPrefix) => {
 			const candidates = [primaryPrefix];
-			if (primaryPrefix === "" && noPrefixFallback) candidates.push(noPrefixFallback);
+			if (primaryPrefix === "" && prefix) candidates.push(prefix);
 			const names = (Array.isArray(commandNameText) ? commandNameText : [commandNameText]).filter(Boolean);
 			for (const candidate of candidates) {
 				for (const name of names) {
@@ -240,6 +251,40 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			return bodyText.replace(new RegExp(`^${escapeRegExp(primaryPrefix)}(\\s+|)${escapeRegExp(names[0] || "")}`, "i"), "").trim();
 		};
 		const role = getRole(threadData, senderID);
+
+		// Resolve a typed word to a command (name, global
+		// alias, or group alias). Shared by the bare-route
+		// precompute below and onStart dispatch.
+		function resolveCommand(word) {
+			if (!word) return null;
+			let command = GoatBot.commands.get(word) || GoatBot.commands.get(GoatBot.aliases.get(word));
+			if (!command) {
+				const aliasesData = threadData.data.aliases || {};
+				for (const cmdName in aliasesData) {
+					if (aliasesData[cmdName].includes(word)) {
+						command = GoatBot.commands.get(cmdName);
+						break;
+					}
+				}
+			}
+			return command || null;
+		}
+
+		// v3.1.7 double-reply guard: handlerAction fires
+		// onChat() and onStart() for the same message. When
+		// no-prefix routing will dispatch this message as a
+		// bare command, the SAME command's onChat bare-word
+		// handler (e.g. prefix.js answering "prefix") must
+		// not reply a second time. The route is decided
+		// once, here, before either handler runs.
+		let bareRoute = null; // resolved command name or null
+		if (typeof body == "string" && body && prefix && !body.startsWith(prefix) && zkNoPrefix.canUseBare(role)) {
+			const firstWord = body.trim().split(/ +/).filter(Boolean)[0]?.toLowerCase();
+			const bareCommand = resolveCommand(firstWord);
+			if (bareCommand)
+				bareRoute = bareCommand.config.name;
+		}
+
 		const parameters = {
 			api, usersData, threadsData, message, event,
 			userModel, threadModel, prefix, dashBoardModel,
@@ -278,16 +323,15 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// —————————————— CHECK USE BOT —————————————— //
 			if (!body)
 				return;
+			// Prefixed path for everyone; bare path only when
+			// the precomputed no-prefix route matched (global
+			// mode ON + bot admin + first word is a command).
 			let usedPrefix = prefix;
-			if (isNoPrefix) {
-				// No-prefix threads still accept the old/global prefix
-				// (e.g. "_help") as a convenience, but plain command
-				// words are the normal path.
-				if (noPrefixFallback && body.startsWith(noPrefixFallback))
-					usedPrefix = noPrefixFallback;
+			if (!body.startsWith(prefix)) {
+				if (!bareRoute)
+					return;
+				usedPrefix = "";
 			}
-			else if (!body.startsWith(prefix))
-				return;
 			const dateNow = Date.now();
 			const args = body.slice(usedPrefix.length).trim().split(/ +/).filter(Boolean);
 			if (!args.length)
@@ -295,15 +339,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// ————————————  CHECK HAS COMMAND ——————————— //
 			let commandName = args.shift().toLowerCase();
 			const typedCommandName = commandName;
-			let command = GoatBot.commands.get(commandName) || GoatBot.commands.get(GoatBot.aliases.get(commandName));
-			// ———————— CHECK ALIASES SET BY GROUP ———————— //
-			const aliasesData = threadData.data.aliases || {};
-			for (const cmdName in aliasesData) {
-				if (aliasesData[cmdName].includes(commandName)) {
-					command = GoatBot.commands.get(cmdName);
-					break;
-				}
-			}
+			let command = resolveCommand(commandName);
 			// ————————————— SET COMMAND NAME ————————————— //
 			if (command)
 				commandName = command.config.name;
@@ -331,10 +367,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			}
 			// —————  CHECK BANNED OR ONLY ADMIN BOX  ————— //
 			if (!command) {
-				// In a no-prefix thread most messages are ordinary
-				// chat, not failed commands — stay silent unless the
-				// first word actually resolves to a command.
-				if (isNoPrefix && usedPrefix === "")
+				// Bare-routed messages always resolved above, so
+				// an unknown command here came through the
+				// prefixed path — keep the not-found notice.
+				if (usedPrefix === "")
 					return;
 				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode))
 					return;
@@ -433,6 +469,12 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					continue;
 				const commandName = command.config.name;
 
+				// v3.1.7: this message is already dispatched as
+				// a bare no-prefix command — its own onChat
+				// bare-word handler must not reply twice.
+				if (bareRoute && commandName === bareRoute)
+					continue;
+
 				// —————————————— CHECK PERMISSION —————————————— //
 				const roleConfig = getRoleConfig(utils, command, isGroup, threadData, commandName);
 				const needRole = roleConfig.onChat;
@@ -486,7 +528,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		async function onAnyEvent() {
 			const allOnAnyEvent = GoatBot.onAnyEvent || [];
 			let args = [];
-			if (typeof event.body == "string" && (isNoPrefix ? (noPrefixFallback && event.body.startsWith(noPrefixFallback)) : event.body.startsWith(prefix)))
+			if (typeof event.body == "string" && (event.body.startsWith(prefix) || bareRoute))
 				args = event.body.split(/ +/);
 
 			for (const key of allOnAnyEvent) {
