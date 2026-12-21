@@ -40,16 +40,29 @@
  *      stickers present = the server minted the
  *      avatar + pack.
  *
- * Honesty rules: the save mutation's exact variables
- * are not publicly documented, so shapes here are
- * candidates built from the documented config format
- * — every attempt logs its shape + server verdict,
- * session-dead errors propagate immediately, and a
- * failed save reports ZK_AVATAR_CREATE_FAILED with
- * the server reason instead of retrying blindly.
- * Doc candidates + env overrides
- * (ZK_AVATAR_SAVE_DOC_ID, ZK_AVATAR_EDITOR_DOC_ID,
- * ZK_AVATAR_CHOICES_DOC_ID) absorb doc_id rotation.
+ * Honesty rules: every attempt logs its shape +
+ * server verdict, session-dead errors propagate
+ * immediately, and a failed save reports
+ * ZK_AVATAR_CREATE_FAILED with the server reason
+ * instead of retrying blindly. Doc candidates + env
+ * overrides (ZK_AVATAR_SAVE_DOC_ID,
+ * ZK_AVATAR_EDITOR_DOC_ID, ZK_AVATAR_CHOICES_DOC_ID)
+ * absorb doc_id rotation.
+ *
+ * v3.0.4 harvested save shape (FB web btarchive rev
+ * 1051761901, verified snippets 2026-12-21): the
+ * Style2 save (doc 9099431110162141) takes
+ * { input: { is_new_avatar_catalog: true,
+ * is_style_2_assets: true, offer_ids: [],
+ * save_mutation_input: { config_entries,
+ * flow_type?, is_public: true, raw_logging_data:
+ * { avatar_session_id, referrer_mechanism: "",
+ * referrer_surface: "WEB", surface_type: "WEB" },
+ * should_render_with_legacy_assets: false,
+ * client_mutation_id: "" } } }. flow_type rides
+ * only when harvested (editor response / opts /
+ * ZK_AVATAR_FLOW_TYPE); the older candidate shapes
+ * stay as fallbacks after the harvested lead.
  */
 
 const avatarPackCore = require("./avatarPack");
@@ -147,21 +160,78 @@ function detectExistingAvatar(parsed) {
   return { hasAvatar: signal };
 }
 
+function avatarSessionUuid() {
+  try {
+    return require("node:crypto").randomUUID();
+  } catch (_) {
+    return `zk-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+  }
+}
+
 /**
- * Candidate variable shapes for the save mutations,
- * built from the documented dynamic-config format.
- * Ordered most-likely first; the creator tries each
- * shape once per doc candidate and logs the verdict.
- * Shapes are pure builders so research findings can
- * replace them without touching the flow.
+ * Harvest a flow_type from an editor response (the
+ * save input's flow_type is editor-flow-scoped; the
+ * harvested shape omits it when no value is known).
+ * Returns "" when the response carries none.
  */
-function buildSaveVariableShapes(entries, viewerId) {
+function harvestFlowType(parsed) {
+  let found = "";
+  const seen = new WeakSet();
+  (function walk(node, depth) {
+    if (found || !node || typeof node !== "object" || depth > 10) return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (!Array.isArray(node)) {
+      const value = firstString(node, ["flow_type", "flowType"]);
+      if (value) { found = value; return; }
+    }
+    const children = Array.isArray(node) ? node : Object.values(node);
+    for (const child of children) walk(child, depth + 1);
+  })(parsed, 0);
+  return found;
+}
+
+/**
+ * Save variable shapes. The harvested Style2 shape
+ * (v3.0.4, btarchive rev 1051761901) leads; the
+ * older documented-format candidates stay as
+ * fallbacks. opts: { flowType, avatarSessionId } —
+ * flow_type is included only when a value is known
+ * (harvested from an editor response, opts, or
+ * ZK_AVATAR_FLOW_TYPE).
+ */
+function buildSaveVariableShapes(entries, viewerId, opts = {}) {
   const configEntries = (Array.isArray(entries) ? entries : []).map((e) => ({
     entry_key: e.entry_key,
     serialized_entry_value: e.serialized_entry_value
   }));
   const mutationId = String(Date.now());
+  const flowType = String(opts.flowType || process.env.ZK_AVATAR_FLOW_TYPE || "").trim();
+  const saveMutationInput = {
+    config_entries: configEntries,
+    ...(flowType ? { flow_type: flowType } : {}),
+    is_public: true,
+    raw_logging_data: {
+      avatar_session_id: String(opts.avatarSessionId || avatarSessionUuid()),
+      referrer_mechanism: "",
+      referrer_surface: "WEB",
+      surface_type: "WEB"
+    },
+    should_render_with_legacy_assets: false,
+    client_mutation_id: ""
+  };
   return [
+    {
+      name: "harvested.save_mutation_input",
+      variables: {
+        input: {
+          is_new_avatar_catalog: true,
+          is_style_2_assets: true,
+          offer_ids: [],
+          save_mutation_input: saveMutationInput
+        }
+      }
+    },
     {
       name: "input.config_entries",
       variables: {
@@ -313,6 +383,7 @@ function createAvatarCreator(deps = {}) {
   async function fetchEditorDefaults(opts = {}) {
     const byKey = new Map();
     const sources = [];
+    let flowType = "";
     const queries = [
       { friendlyName: EDITOR_ROOT_FRIENDLY_NAME, docIds: docCandidates("ZK_AVATAR_EDITOR_DOC_ID", EDITOR_ROOT_DOC_IDS, opts.editorDocId), label: "Editor root" },
       ...CHOICES_QUERIES.map((q) => ({
@@ -325,6 +396,7 @@ function createAvatarCreator(deps = {}) {
       try {
         const parsed = await runQuery({ ...query, variables: {} });
         const entries = harvestConfigEntries(parsed);
+        if (!flowType) flowType = harvestFlowType(parsed);
         for (const entry of entries) byKey.set(entry.entry_key, entry);
         sources.push({ name: query.friendlyName, entries: entries.length });
         plog(`defaults query=${query.friendlyName} entries=${entries.length} total=${byKey.size}`);
@@ -333,21 +405,19 @@ function createAvatarCreator(deps = {}) {
         sources.push({ name: query.friendlyName, entries: 0, error: String((err && (err.code || err.message)) || err).slice(0, 80) });
       }
     }
-    return { entries: [...byKey.values()], sources };
+    if (flowType) plog(`defaults flow_type=${flowType}`);
+    return { entries: [...byKey.values()], sources, flowType };
   }
 
   /**
    * Ordered save-attempt plan, capped at 8 attempts:
    * the bot account is young and checkpoint-prone, so
    * creation must never become a mutation storm. The
-   * documented www pattern (sibling avatar mutation
-   * AST) is a single `input` variable carrying
-   * client_mutation_id + payload fields, so shape A
-   * (input.config_entries — config_entries is the
-   * documented read field name) leads.
+   * harvested Style2 shape (v3.0.4) leads; the older
+   * documented-format shapes follow as fallbacks.
    */
   function buildSaveAttemptPlan(entries, opts = {}) {
-    const shapes = buildSaveVariableShapes(entries, viewerId());
+    const shapes = buildSaveVariableShapes(entries, viewerId(), opts);
     const byName = new Map(shapes.map((s) => [s.name, s]));
     const style2Docs = docCandidates("ZK_AVATAR_SAVE_DOC_ID", SAVE_STYLE2_DOC_IDS, opts.saveDocId);
     const style1Docs = docCandidates("ZK_AVATAR_SAVE_DOC_ID", SAVE_DOC_IDS, opts.saveDocId);
@@ -356,14 +426,19 @@ function createAvatarCreator(deps = {}) {
       if (!docId || !byName.has(shapeName)) return;
       plan.push({ style, friendlyName, docId, shape: byName.get(shapeName) });
     };
+    // v3.0.4: the harvested Style2 shape leads (doc
+    // 9099431110162141); older shapes stay as
+    // fallbacks. The harvested input is Style2-scoped
+    // (is_style_2_assets), so style1 attempts keep
+    // the documented-format shapes.
+    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "harvested.save_mutation_input");
     add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "input.config_entries");
+    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], "harvested.save_mutation_input");
     add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "input.dynamic_config_entries");
-    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], "input.config_entries");
     add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "config_entries-top");
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.config_entries");
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[1], "input.config_entries");
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.dynamic_config_entries");
-    add("style1", SAVE_FRIENDLY_NAME, style1Docs[2], "input.config_entries");
     return plan.slice(0, 8);
   }
 
@@ -425,7 +500,7 @@ function createAvatarCreator(deps = {}) {
         save: null
       };
     }
-    const { entries, sources } = await fetchEditorDefaults(opts);
+    const { entries, sources, flowType } = await fetchEditorDefaults(opts);
     if (!entries.length) {
       throw createError(
         "ZK_AVATAR_CREATE_NO_DEFAULTS",
@@ -434,7 +509,7 @@ function createAvatarCreator(deps = {}) {
       );
     }
     plog(`defaults entries=${entries.length} — attempting save`);
-    const save = await saveAvatar(entries, opts);
+    const save = await saveAvatar(entries, { ...opts, flowType: opts.flowType || flowType || undefined });
     let verified = save.hasAvatar === true;
     let stickers = [];
     if (fetchAvatarPack) {
@@ -457,6 +532,7 @@ function createAvatarCreator(deps = {}) {
 module.exports = {
   createAvatarCreator,
   harvestConfigEntries,
+  harvestFlowType,
   detectExistingAvatar,
   buildSaveVariableShapes,
   saveResponseHasAvatar,

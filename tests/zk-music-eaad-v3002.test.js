@@ -274,10 +274,44 @@ test("searchMusicEaad: not configured returns null (silent skip)", async () => {
 
 // ---------- searchMusic integration ----------
 
-test("searchMusic: EAAD route wins first over the FB doc route", async () => {
+test("searchMusic: env doc capture outranks reel + EAAD (v3.0.4 order)", async () => {
   resetEaadState();
   let graphqlCalls = 0;
   const graphql = { postGraphql: async () => { graphqlCalls += 1; return fbCatalogPayload; } };
+  const fetchImpl = async (url) => {
+    if (String(url).includes("graph.facebook.com")) return jsonResponse(igAudioPayload);
+    return jsonResponse(itunesPayload);
+  };
+  const music = musicEngine.createMusic({ userID: "1" }, null, graphql, null, {
+    fetchImpl,
+    fbAccessToken: TOKEN,
+    igUserId: "17841400008460056",
+    musicSearchDocId: "424242",
+    log: () => {},
+    searchGraceMs: 500
+  });
+  const result = await music.searchMusic("mood off", { limit: 5 });
+  assert.equal(result.source, "facebook");
+  assert.equal(result.tracks[0].audioAssetId, "88001");
+  assert.ok(graphqlCalls >= 1);
+});
+
+test("searchMusic: reel empty, then EAAD wins over discovered docs", async () => {
+  resetEaadState();
+  musicEngine.fbDocState.candidates = [];
+  musicEngine.fbDocState.at = 0;
+  musicEngine.fbDocState.parkedUntil = 0;
+  musicEngine.fbDocState.inFlight = null;
+  const seen = [];
+  const graphql = {
+    postGraphql: async (opts) => {
+      seen.push(opts);
+      // Reel docs answer empty; the discovered doc
+      // would answer tracks — EAAD must win first.
+      if (opts.docId === "28390145833987158" || opts.docId === "29428851906717346") return { data: {} };
+      return fbCatalogPayload;
+    }
+  };
   const fetchImpl = async (url) => {
     if (String(url).includes("graph.facebook.com")) return jsonResponse(igAudioPayload);
     return jsonResponse(itunesPayload);
@@ -287,20 +321,32 @@ test("searchMusic: EAAD route wins first over the FB doc route", async () => {
     fetchImpl,
     fbAccessToken: TOKEN,
     igUserId: "17841400008460056",
-    musicSearchDocId: "424242",
+    httpGet: async () => ({ text: `{"name":"CometMusicSearchQuery","id":"1234567890123"}` }),
     log: (l) => logs.push(l),
     searchGraceMs: 500
   });
   const result = await music.searchMusic("mood off", { limit: 5 });
   assert.equal(result.source, "eaad");
   assert.equal(result.tracks[0].audioAssetId, "587784541076604");
-  assert.equal(graphqlCalls, 0);
-  assert.ok(logs.some((l) => l.includes("[ZK Music] eaad-search endpoint=ig_audio tracks=1")));
+  assert.equal(seen[0].docId, "28390145833987158");
+  assert.ok(!seen.some((s) => s.docId === "1234567890123"));
+  const reelAt = logs.findIndex((l) => l.includes("fb-reel-search tracks=0"));
+  const eaadAt = logs.findIndex((l) => l.includes("[ZK Music] eaad-search endpoint=ig_audio tracks=1"));
+  assert.ok(reelAt >= 0 && eaadAt > reelAt);
 });
 
-test("searchMusic: EAAD failure falls through to the FB doc route", async () => {
+test("searchMusic: reel + EAAD failure falls through to the discovered FB doc", async () => {
   resetEaadState();
-  const graphql = { postGraphql: async () => fbCatalogPayload };
+  musicEngine.fbDocState.candidates = [];
+  musicEngine.fbDocState.at = 0;
+  musicEngine.fbDocState.parkedUntil = 0;
+  musicEngine.fbDocState.inFlight = null;
+  const graphql = {
+    postGraphql: async (opts) => {
+      if (opts.docId === "28390145833987158" || opts.docId === "29428851906717346") return { data: {} };
+      return fbCatalogPayload;
+    }
+  };
   const fetchImpl = async (url) => {
     if (String(url).includes("graph.facebook.com")) return jsonResponse(expiredPayload, 400);
     return jsonResponse(itunesPayload);
@@ -309,7 +355,7 @@ test("searchMusic: EAAD failure falls through to the FB doc route", async () => 
     fetchImpl,
     fbAccessToken: TOKEN,
     igUserId: "17841400008460056",
-    musicSearchDocId: "424242",
+    httpGet: async () => ({ text: `{"name":"CometMusicSearchQuery","id":"1234567890123"}` }),
     log: () => {},
     searchGraceMs: 500
   });

@@ -166,30 +166,48 @@ test("searchMusic: discovered FB doc yields facebook tracks with cluster ids, no
     fetchImpl: async () => itunesResponse(),
     httpGet,
     log: () => {},
-    searchGraceMs: 0
+    searchGraceMs: 500
   });
   const result = await music.searchMusic("saiyaara", { limit: 5 });
   assert.equal(result.source, "facebook");
   assert.equal(result.tracks[0].audioAssetId, "88001");
   assert.equal(result.tracks[0].audioClusterId, "77001");
   assert.equal(result.tracks[0].musicCanonicalId, "66001");
-  assert.equal(seen[0].docId, "1234567890123");
-  assert.equal(seen[0].friendlyName, "CometMusicSearchQuery");
+  // v3.0.4: the harvested reel route runs before
+  // discovered docs; the reel extractor finds no
+  // picker container in this payload, then the
+  // discovered doc answers.
+  assert.equal(seen[0].docId, "28390145833987158");
+  assert.equal(seen[0].friendlyName, "ReelComposerAudioSearchResultsContainerFBQuery");
+  const discovered = seen.find((s) => s.docId === "1234567890123");
+  assert.ok(discovered);
+  assert.equal(discovered.friendlyName, "CometMusicSearchQuery");
 });
 
-test("searchMusic: discovery empty + no env doc falls through to iTunes", async () => {
+test("searchMusic: reel empty + discovery empty + no env doc falls through to iTunes", async () => {
   resetDocState();
   const logs = [];
-  const graphql = { postGraphql: async () => { throw new Error("must not be called"); } };
+  const seen = [];
+  const graphql = {
+    postGraphql: async (opts) => {
+      seen.push(opts);
+      return { data: {} };
+    }
+  };
   const music = musicEngine.createMusic({ userID: "1" }, null, graphql, null, {
     fetchImpl: async () => itunesResponse(),
     httpGet: async () => ({ text: "<html>nothing</html>" }),
     log: (l) => logs.push(l),
-    searchGraceMs: 0
+    searchGraceMs: 500
   });
   const result = await music.searchMusic("saiyaara", { limit: 5 });
   assert.equal(result.source, "itunes");
-  assert.ok(logs.some((l) => l.includes("fb-search skipped reason=no-doc-id")));
+  // v3.0.4: the built-in reel docs are always tried
+  // (no discovery needed); both answer empty here.
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].docId, "28390145833987158");
+  assert.equal(seen[1].docId, "29428851906717346");
+  assert.ok(logs.some((l) => l.includes("fb-reel-search tracks=0")));
 });
 
 test("searchMusic: env doc_id skips discovery entirely", async () => {

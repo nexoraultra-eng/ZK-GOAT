@@ -15,7 +15,7 @@ const nativeEffects = require("../fb-chat-api/fca-zk/nativeEffects");
 const events = require("../fb-chat-api/fca-zk/events");
 
 test("v3.0.0 version", () => {
-  assert.equal(require("../package.json").version, "3.0.2");
+  assert.equal(require("../package.json").version, "3.0.4");
 });
 
 test("sticker search variables match the documented query shape", () => {
@@ -490,10 +490,14 @@ test("buildSaveVariableShapes carries the harvested entries", () => {
     [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
     "61597770214321"
   );
-  assert.equal(shapes.length, 3);
-  assert.equal(shapes[0].name, "input.config_entries");
-  assert.equal(shapes[0].variables.input.config_entries[0].entry_key, "skin_tone");
-  assert.ok(shapes[0].variables.input.client_mutation_id);
+  assert.equal(shapes.length, 4);
+  // v3.0.4: the harvested Style2 shape leads.
+  assert.equal(shapes[0].name, "harvested.save_mutation_input");
+  assert.equal(shapes[0].variables.input.save_mutation_input.config_entries[0].entry_key, "skin_tone");
+  assert.equal(shapes[0].variables.input.is_style_2_assets, true);
+  assert.equal(shapes[1].name, "input.config_entries");
+  assert.equal(shapes[1].variables.input.config_entries[0].entry_key, "skin_tone");
+  assert.ok(shapes[1].variables.input.client_mutation_id);
 });
 
 test("createAvatarDefault: probe miss → defaults → save → flyout verify", async () => {
@@ -527,7 +531,7 @@ test("createAvatarDefault: probe miss → defaults → save → flyout verify", 
   assert.equal(result.stickers.length, 1);
   assert.equal(result.save.style, "style2");
   const saveCall = calls.find((c) => c.friendlyName === "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation");
-  assert.equal(saveCall.variables.input.config_entries.length, 2);
+  assert.equal(saveCall.variables.input.save_mutation_input.config_entries.length, 2);
 });
 
 test("createAvatarDefault is idempotent when the avatar exists", async () => {
@@ -630,8 +634,8 @@ test("save attempt plan is capped and Style2/doc-fresh first", () => {
   assert.ok(plan.length <= 8);
   assert.equal(plan[0].style, "style2");
   assert.equal(plan[0].docId, "9099431110162141");
-  assert.equal(plan[0].shape.name, "input.config_entries");
-  assert.equal(plan[0].shape.variables.input.config_entries[0].entry_key, "a/parameter");
+  assert.equal(plan[0].shape.name, "harvested.save_mutation_input");
+  assert.equal(plan[0].shape.variables.input.save_mutation_input.config_entries[0].entry_key, "a/parameter");
   assert.ok(plan.some((s) => s.style === "style1" && s.docId === "24018944091044518"));
 });
 

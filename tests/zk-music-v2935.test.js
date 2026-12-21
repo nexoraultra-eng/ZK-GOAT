@@ -237,7 +237,7 @@ test("searchMusicInstagram: not configured -> null and no request", async () => 
 
 // ---------- searchMusic integration ----------
 
-test("searchMusic: IG hit wins before the FB text probe", async () => {
+test("searchMusic: IG hit wins after a reel miss, before the FB text probe", async () => {
   resetIgState();
   let graphqlCalls = 0;
   const graphql = {
@@ -257,7 +257,10 @@ test("searchMusic: IG hit wins before the FB text probe", async () => {
   const result = await music.searchMusic("saiyara", { limit: 5 });
   assert.equal(result.source, "instagram");
   assert.equal(result.tracks[0].audioAssetId, "88001");
-  assert.equal(graphqlCalls, 0, "IG hit skips the FB text probe");
+  // v3.0.4: the 2 harvested reel docs run before IG
+  // (both miss on this payload); the FB text probe
+  // still never runs after an IG hit.
+  assert.equal(graphqlCalls, 2, "only the reel docs ran before the IG hit");
 });
 
 test("searchMusic: IG login_required falls through to the FB probe", async () => {

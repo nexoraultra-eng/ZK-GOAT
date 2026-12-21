@@ -173,7 +173,7 @@ test("searchMusic: all FB strategies empty -> iTunes fallback", async () => {
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicFbTextQuery: true }); // v3.0.0 discovery walk
   const result = await music.searchMusic("saiyara", { limit: 3 });
-  assert.equal(calls, 6);
+  assert.equal(calls, 8); // v3.0.4: 2 harvested reel docs + 6 text strategies
   assert.equal(result.source, "itunes");
   assert.equal(result.tracks[0].fbMusicId, null);
 });
