@@ -10,7 +10,7 @@ const avatarCreate = require(path.join(FORK, "fb-chat-api/fca-zk/avatarCreate.js
 const music = require(path.join(FORK, "fb-chat-api/fca-zk/music.js"));
 
 test("version 3.0.7", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.8");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.9");
 });
 
 test("avatar: entryPoint enum variants, never null; npcID variant last", () => {
@@ -59,8 +59,9 @@ test("avatar: save shapes carry entry_value:null config entries", () => {
     "61597770214321",
     { avatarSessionId: "s1" }
   );
+  // v3.0.9: minimal.mux leads the shape list.
   const harvested = shapes[0];
-  assert.equal(harvested.name, "harvested.flow_style_2_nux");
+  assert.equal(harvested.name, "minimal.mux");
   assert.deepEqual(harvested.variables.input.save_mutation_input.config_entries, [
     { entry_key: "hair_style", entry_value: null, serialized_entry_value: "hair:asset:id:1" }
   ]);

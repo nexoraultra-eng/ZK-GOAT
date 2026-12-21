@@ -19,7 +19,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.4 version", () => {
-  assert.equal(require("../package.json").version, "3.0.8");
+  assert.equal(require("../package.json").version, "3.0.9");
 });
 
 // ---------- reel music: variables + extraction ----------
@@ -307,10 +307,11 @@ test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
   const shapes = avatarCreate.buildSaveVariableShapes(ENTRIES, "61597770214321", {
     avatarSessionId: "session-uuid-1"
   });
-  // v3.0.7: the harvested flow variants lead
-  // (STYLE_2_NUX for a fresh creation).
+  // v3.0.9: the minimal bisection variants lead
+  // (every full harvested shape answered 1675012
+  // live); the harvested flow shapes follow.
   const harvested = shapes[0];
-  assert.equal(harvested.name, "harvested.flow_style_2_nux");
+  assert.equal(harvested.name, "minimal.mux");
   assert.deepEqual(harvested.variables, {
     input: {
       is_new_avatar_catalog: true,
@@ -318,7 +319,7 @@ test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
       offer_ids: [],
       save_mutation_input: {
         config_entries: WIRE_ENTRIES,
-        flow_type: "STYLE_2_NUX",
+        flow_type: "MUX",
         is_public: true,
         raw_logging_data: {
           avatar_session_id: "session-uuid-1",
@@ -326,12 +327,14 @@ test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
           referrer_surface: "WEB_NEWS_FEED",
           surface_type: "WEB"
         },
-        should_only_assign_avatar: null,
-        should_render_with_legacy_assets: false,
-        client_mutation_id: ""
+        should_render_with_legacy_assets: false
       }
     }
   });
+  const flowShape = shapes.find((s) => s.name === "harvested.flow_style_2_nux");
+  assert.equal(flowShape.variables.input.save_mutation_input.flow_type, "STYLE_2_NUX");
+  assert.equal(flowShape.variables.input.save_mutation_input.should_only_assign_avatar, null);
+  assert.equal(flowShape.variables.input.save_mutation_input.client_mutation_id, "");
   // The no-flow harvested shape stays as a fallback.
   const noFlow = shapes.find((s) => s.name === "harvested.save_mutation_input");
   assert.ok(noFlow);
@@ -343,8 +346,13 @@ test("buildSaveVariableShapes: known flow_type leads", () => {
     flowType: "MUX",
     avatarSessionId: "s-2"
   });
-  assert.equal(shapes[0].name, "harvested.flow_mux");
-  assert.equal(shapes[0].variables.input.save_mutation_input.flow_type, "MUX");
+  // v3.0.9: minimal.mux leads; the harvested flow
+  // shape for the known flow_type follows.
+  assert.equal(shapes[0].name, "minimal.mux");
+  const flowMux = shapes.find((s) => s.name === "harvested.flow_mux");
+  assert.equal(flowMux.variables.input.save_mutation_input.flow_type, "MUX");
+  const firstFlow = shapes.find((s) => s.name.startsWith("harvested.flow_"));
+  assert.equal(firstFlow.name, "harvested.flow_mux");
   const minted = avatarCreate.buildSaveVariableShapes(ENTRIES, "1", {});
   assert.ok(minted[0].variables.input.save_mutation_input.raw_logging_data.avatar_session_id.length > 0);
 });
@@ -359,12 +367,17 @@ test("harvestFlowType reads flow_type at any depth, empty when absent", () => {
 test("save plan: harvested shape on the Style2 doc first, fallbacks kept, capped", () => {
   const creator = avatarCreate.createAvatarCreator({ postGraphql: async () => ({}), log: () => {} });
   const plan = creator.buildSaveAttemptPlan(ENTRIES, { flowType: "MUX", avatarSessionId: "s-3" });
-  assert.ok(plan.length <= 8);
+  assert.ok(plan.length <= 10);
   assert.equal(plan[0].style, "style2");
   assert.equal(plan[0].docId, "9099431110162141");
   assert.equal(plan[0].friendlyName, "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation");
-  assert.equal(plan[0].shape.name, "harvested.flow_mux");
+  // v3.0.9: minimal.mux leads; the known-flow
+  // harvested shape is in the plan with flow MUX.
+  assert.equal(plan[0].shape.name, "minimal.mux");
   assert.equal(plan[0].shape.variables.input.save_mutation_input.flow_type, "MUX");
+  const flowStep = plan.find((s) => s.shape.name === "harvested.flow_mux");
+  assert.ok(flowStep);
+  assert.equal(flowStep.shape.variables.input.save_mutation_input.flow_type, "MUX");
   assert.ok(plan.some((s) => s.shape.name === "input.config_entries"));
   assert.ok(plan.some((s) => s.style === "style1" && s.docId === "24018944091044518"));
   // Style1 attempts never carry the Style2-scoped input.
@@ -414,7 +427,9 @@ test("createAvatarDefault: editor flow_type flows into the harvested save", asyn
   assert.equal(result.created, true);
   assert.equal(result.verified, true);
   assert.equal(result.save.style, "style2");
-  assert.equal(result.save.shape, "harvested.flow_mux");
+  // v3.0.9: minimal.mux leads the save; the
+  // harvested editor flow_type (MUX) matches it.
+  assert.equal(result.save.shape, "minimal.mux");
   const saveCall = calls.find((c) => c.friendlyName === "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation");
   assert.equal(saveCall.docId, "9099431110162141");
   assert.deepEqual(saveCall.variables.input, {
@@ -431,9 +446,7 @@ test("createAvatarDefault: editor flow_type flows into the harvested save", asyn
         referrer_surface: "WEB_NEWS_FEED",
         surface_type: "WEB"
       },
-      should_only_assign_avatar: null,
-      should_render_with_legacy_assets: false,
-      client_mutation_id: ""
+      should_render_with_legacy_assets: false
     }
   });
 });

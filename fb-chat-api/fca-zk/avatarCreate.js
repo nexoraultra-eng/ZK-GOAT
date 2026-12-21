@@ -80,6 +80,29 @@
  * error text. An existing avatar with no sticker
  * pack no longer short-circuits creation: the
  * Style2 save runs as a migration.
+ *
+ * v3.0.9 (live 2026-12-21: every Style2 save —
+ * all flow shapes — still answered 1675012
+ * noncoercible_variable_value; the toDynamicConfig
+ * entry shape {entry_key, entry_value: null,
+ * serialized_entry_value} is confirmed, so the
+ * rejected member is one of the harvested input's
+ * extra fields): the save now leads with minimal
+ * bisection variants — the smallest harvested
+ * input ({config_entries, flow_type: "MUX",
+ * is_public: true, raw_logging_data,
+ * should_render_with_legacy_assets: false}, no
+ * avatar_id / should_only_assign_avatar /
+ * convergence key / client_mutation_id) — then
+ * one-suspect-at-a-time variants (+avatar_id,
+ * +should_only_assign_avatar: null, flow
+ * STYLE_2_NUX, referrer_surface: "", is_public
+ * omitted). Each attempt logs its variant name +
+ * fbCode + server error, so the first accepted
+ * variant names the bad member. The harvested
+ * flow shapes, the no-flow shape and the style1
+ * fallback stay after the minimals; the whole
+ * plan is capped at 10 attempts.
  */
 
 const avatarPackCore = require("./avatarPack");
@@ -132,6 +155,18 @@ const AVATAR_EDITOR_USER_FLOWS = Object.freeze([
 ]);
 const FLOW_TYPE_VARIANTS = Object.freeze(["STYLE_2_NUX", "MUX", "STYLE_2_RUX", "STYLE_2_MAX_SWITCHING"]);
 const FLOW_TYPE_VARIANTS_WITH_AVATAR = Object.freeze(["MUX", "STYLE_2_MAX_SWITCHING", "STYLE_2_NUX", "STYLE_2_RUX"]);
+// v3.0.9: minimal save bisection variants, in
+// attempt order. minimal.mux_avatar_id is built
+// only when an avatar_id is known (migration).
+const MINIMAL_SAVE_SHAPE_NAMES = Object.freeze([
+  "minimal.mux",
+  "minimal.mux_avatar_id",
+  "minimal.mux_assign_null",
+  "minimal.style_2_nux",
+  "minimal.mux_ref_empty",
+  "minimal.mux_no_public"
+]);
+const SAVE_ATTEMPT_CAP = 10;
 const CHOICES_QUERIES = Object.freeze([
   { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["33917002814612662", "9698871773539492", "7827735430646616"], kind: "style2" },
   { friendlyName: "UseAvatarCategoryChoicesQueriesRootQuery", docIds: ["26761160003495598", "7627932380621143"], kind: "category" },
@@ -492,6 +527,13 @@ function flowTypeCandidates(opts = {}) {
  * client_mutation_id: "" }. One shape per flow
  * candidate leads, then the no-flow harvested
  * shape, then the documented-format fallbacks.
+ *
+ * v3.0.9: the minimal bisection variants (see
+ * MINIMAL_SAVE_SHAPE_NAMES) lead the shape list —
+ * live, every full harvested shape answered 1675012
+ * noncoercible_variable_value, so the smallest
+ * input goes first and each variant re-adds or
+ * alters exactly one suspect member.
  */
 function buildSaveVariableShapes(entries, viewerId, opts = {}) {
   // v3.0.6: save config_entries ride in the same
@@ -529,7 +571,57 @@ function buildSaveVariableShapes(entries, viewerId, opts = {}) {
       }
     }
   });
+  // v3.0.9 minimal bisection variants: the
+  // smallest harvested save input, then one
+  // suspect field changed at a time. Live, every
+  // full harvested shape answered 1675012
+  // noncoercible_variable_value while the
+  // toDynamicConfig entry shape is confirmed — so
+  // the rejected member is among avatar_id,
+  // should_only_assign_avatar,
+  // avatar_convergence2_max_push_profiles,
+  // is_public, referrer_surface format, or
+  // client_mutation_id. The minimal input carries
+  // none of the optional members; each variant
+  // re-adds or alters exactly one.
+  const minimalRawLogging = (referrerSurface) => ({
+    avatar_session_id: sessionId,
+    referrer_mechanism: "",
+    referrer_surface: referrerSurface,
+    surface_type: "WEB"
+  });
+  const minimalInput = (mutate) => {
+    const input = {
+      config_entries: configEntries,
+      flow_type: "MUX",
+      is_public: true,
+      raw_logging_data: minimalRawLogging(`WEB_${entryPoint}`),
+      should_render_with_legacy_assets: false
+    };
+    if (typeof mutate === "function") mutate(input);
+    return input;
+  };
+  const minimalShape = (name, mutate) => ({
+    name,
+    variables: {
+      input: {
+        is_new_avatar_catalog: true,
+        is_style_2_assets: true,
+        offer_ids: [],
+        save_mutation_input: minimalInput(mutate)
+      }
+    }
+  });
+  const minimalShapes = [
+    minimalShape("minimal.mux"),
+    ...(avatarId ? [minimalShape("minimal.mux_avatar_id", (input) => { input.avatar_id = avatarId; })] : []),
+    minimalShape("minimal.mux_assign_null", (input) => { input.should_only_assign_avatar = null; }),
+    minimalShape("minimal.style_2_nux", (input) => { input.flow_type = "STYLE_2_NUX"; }),
+    minimalShape("minimal.mux_ref_empty", (input) => { input.raw_logging_data = minimalRawLogging(""); }),
+    minimalShape("minimal.mux_no_public", (input) => { delete input.is_public; })
+  ];
   return [
+    ...minimalShapes,
     ...flowTypeCandidates(opts).map((flow) => style2Shape(`harvested.flow_${flow.toLowerCase()}`, flow)),
     style2Shape("harvested.save_mutation_input", ""),
     {
@@ -795,11 +887,23 @@ function createAvatarCreator(deps = {}) {
   }
 
   /**
-   * Ordered save-attempt plan, capped at 8 attempts:
-   * the bot account is young and checkpoint-prone, so
-   * creation must never become a mutation storm. The
-   * harvested Style2 shape (v3.0.4) leads; the older
-   * documented-format shapes follow as fallbacks.
+   * Ordered save-attempt plan, capped at 10
+   * attempts: the bot account is young and
+   * checkpoint-prone, so creation must never become
+   * a mutation storm.
+   *
+   * v3.0.9 order: the minimal bisection variants
+   * lead on the Style2 doc (live: every full
+   * harvested shape answered 1675012
+   * noncoercible_variable_value); then the lead
+   * harvested flow shape on both Style2 docs
+   * (doc rotation), the no-flow harvested shape,
+   * and the style1 documented-format fallback
+   * (the one save that acked ok=yes live). Any
+   * remaining harvested flow shapes fill the cap.
+   * The harvested input is Style2-scoped
+   * (is_style_2_assets), so style1 attempts keep
+   * the documented-format shapes.
    */
   function buildSaveAttemptPlan(entries, opts = {}) {
     const shapes = buildSaveVariableShapes(entries, viewerId(), opts);
@@ -811,25 +915,29 @@ function createAvatarCreator(deps = {}) {
       if (!docId || !byName.has(shapeName)) return;
       plan.push({ style, friendlyName, docId, shape: byName.get(shapeName) });
     };
-    // v3.0.7: the harvested flow variants lead on
-    // the Style2 doc (live: every no-flow shape
-    // answered 1675012); the no-flow harvested shape
-    // and the style1 documented-format shapes stay
-    // as fallbacks. The harvested input is
-    // Style2-scoped (is_style_2_assets), so style1
-    // attempts keep the documented-format shapes.
+    const minimalShapes = shapes.filter((s) => s.name.startsWith("minimal.")).map((s) => s.name);
     const flowShapes = shapes.filter((s) => s.name.startsWith("harvested.flow_")).map((s) => s.name);
-    for (const name of flowShapes.slice(0, 4)) add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], name);
-    if (flowShapes.length) add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], flowShapes[0]);
+    for (const name of minimalShapes) add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], name);
+    if (flowShapes.length) {
+      add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], flowShapes[0]);
+      add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], flowShapes[0]);
+    }
     add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "harvested.save_mutation_input");
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.config_entries");
+    for (const name of flowShapes.slice(1)) add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], name);
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[1], "input.config_entries");
-    return plan.slice(0, 8);
+    return plan.slice(0, SAVE_ATTEMPT_CAP);
   }
 
   /** Execute the capped save plan; returns the winning attempt or throws. */
   async function saveAvatar(entries, opts = {}) {
     const plan = buildSaveAttemptPlan(entries, opts);
+    // v3.0.9: name the whole variant ladder up
+    // front; each attempt below logs its variant
+    // name + fbCode + server error, so the live
+    // log shows exactly which variant the server
+    // accepted (or rejected last).
+    plog(`save plan attempts=${plan.length} variants=${plan.map((s) => s.shape.name).join("|")}`);
     const attempts = [];
     for (const step of plan) {
       try {
@@ -952,6 +1060,8 @@ module.exports = {
   AVATAR_EDITOR_USER_FLOWS,
   FLOW_TYPE_VARIANTS,
   FLOW_TYPE_VARIANTS_WITH_AVATAR,
+  MINIMAL_SAVE_SHAPE_NAMES,
+  SAVE_ATTEMPT_CAP,
   FALLBACK_ENTRY_PATHS,
   SAVE_STYLE2_FRIENDLY_NAME,
   SAVE_STYLE2_DOC_IDS,

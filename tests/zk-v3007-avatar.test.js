@@ -30,7 +30,7 @@ const ENTRIES = [
 ];
 
 test("version 3.0.7", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.8");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.9");
 });
 
 test("avatar: flow candidates — fresh creation leads STYLE_2_NUX, migration leads MUX", () => {
@@ -50,26 +50,34 @@ test("avatar: flow candidates — fresh creation leads STYLE_2_NUX, migration le
 });
 
 test("avatar: save shapes carry flow_type, WEB_<entryPoint> referrer, avatar_id migration fields", () => {
+  // v3.0.9: the minimal bisection variants lead;
+  // the harvested flow shapes follow.
   const fresh = avatarCreate.buildSaveVariableShapes(ENTRIES, "61597770214321", { avatarSessionId: "s1" });
   const lead = fresh[0].variables.input.save_mutation_input;
-  assert.equal(fresh[0].name, "harvested.flow_style_2_nux");
-  assert.equal(lead.flow_type, "STYLE_2_NUX");
+  assert.equal(fresh[0].name, "minimal.mux");
+  assert.equal(lead.flow_type, "MUX");
   assert.equal(lead.raw_logging_data.referrer_surface, "WEB_NEWS_FEED");
   assert.equal(lead.raw_logging_data.referrer_mechanism, "");
   assert.equal(lead.raw_logging_data.surface_type, "WEB");
   assert.equal(lead.is_public, true);
   assert.equal(lead.should_render_with_legacy_assets, false);
-  assert.equal(lead.should_only_assign_avatar, null);
+  assert.ok(!("should_only_assign_avatar" in lead));
   assert.ok(!("avatar_id" in lead));
-  assert.equal(lead.client_mutation_id, "");
+  assert.ok(!("client_mutation_id" in lead));
+  const freshFlow = fresh.find((s) => s.name === "harvested.flow_style_2_nux");
+  assert.equal(freshFlow.variables.input.save_mutation_input.flow_type, "STYLE_2_NUX");
+  assert.equal(freshFlow.variables.input.save_mutation_input.should_only_assign_avatar, null);
+  assert.equal(freshFlow.variables.input.save_mutation_input.client_mutation_id, "");
 
   const migration = avatarCreate.buildSaveVariableShapes(ENTRIES, "61597770214321", {
     avatarSessionId: "s1",
     avatarId: "avatar-legacy-7",
     entryPoint: "SELF_PROFILE"
   });
-  assert.equal(migration[0].name, "harvested.flow_mux");
-  const mux = migration[0].variables.input.save_mutation_input;
+  assert.equal(migration[0].name, "minimal.mux");
+  assert.equal(migration[1].name, "minimal.mux_avatar_id");
+  assert.equal(migration[1].variables.input.save_mutation_input.avatar_id, "avatar-legacy-7");
+  const mux = migration.find((s) => s.name === "harvested.flow_mux").variables.input.save_mutation_input;
   assert.equal(mux.avatar_id, "avatar-legacy-7");
   assert.equal(mux.should_only_assign_avatar, true);
   assert.equal(mux.raw_logging_data.referrer_surface, "WEB_SELF_PROFILE");
@@ -82,23 +90,28 @@ test("avatar: save shapes carry flow_type, WEB_<entryPoint> referrer, avatar_id 
   assert.ok(migration.some((s) => s.name === "input.config_entries"));
 });
 
-test("avatar: save plan leads with flow variants on the Style2 doc, capped at 8", () => {
+test("avatar: save plan leads with minimal variants on the Style2 doc, capped at 10", () => {
+  // v3.0.9: minimal bisection variants lead, then
+  // the harvested flow shapes; cap raised 8 -> 10.
   const creator = avatarCreate.createAvatarCreator({ postGraphql: async () => ({}), log: () => {} });
   const plan = creator.buildSaveAttemptPlan(ENTRIES, { avatarSessionId: "s1" });
-  assert.equal(plan.length, 8);
+  assert.equal(plan.length, 10);
   assert.deepEqual(
-    plan.slice(0, 4).map((s) => s.shape.name),
-    ["harvested.flow_style_2_nux", "harvested.flow_mux", "harvested.flow_style_2_rux", "harvested.flow_style_2_max_switching"]
+    plan.slice(0, 5).map((s) => s.shape.name),
+    ["minimal.mux", "minimal.mux_assign_null", "minimal.style_2_nux", "minimal.mux_ref_empty", "minimal.mux_no_public"]
   );
-  assert.ok(plan.slice(0, 4).every((s) => s.style === "style2" && s.docId === "9099431110162141"));
-  assert.equal(plan[4].docId, "7552814304811983");
-  assert.equal(plan[4].shape.name, "harvested.flow_style_2_nux");
-  assert.equal(plan[5].shape.name, "harvested.save_mutation_input");
-  assert.ok(plan.slice(6).every((s) => s.style === "style1"));
-  // Migration ordering: MUX first when avatar_id known.
+  assert.ok(plan.slice(0, 5).every((s) => s.style === "style2" && s.docId === "9099431110162141"));
+  assert.equal(plan[5].shape.name, "harvested.flow_style_2_nux");
+  assert.equal(plan[6].docId, "7552814304811983");
+  assert.equal(plan[6].shape.name, "harvested.flow_style_2_nux");
+  assert.equal(plan[7].shape.name, "harvested.save_mutation_input");
+  assert.equal(plan[8].style, "style1");
+  // Migration ordering: avatar_id variant second.
   const migPlan = creator.buildSaveAttemptPlan(ENTRIES, { avatarSessionId: "s1", avatarId: "av-9" });
-  assert.equal(migPlan[0].shape.name, "harvested.flow_mux");
-  assert.equal(migPlan[0].shape.variables.input.save_mutation_input.avatar_id, "av-9");
+  assert.equal(migPlan[0].shape.name, "minimal.mux");
+  assert.equal(migPlan[1].shape.name, "minimal.mux_avatar_id");
+  assert.equal(migPlan[1].shape.variables.input.save_mutation_input.avatar_id, "av-9");
+  assert.equal(migPlan[6].shape.name, "harvested.flow_mux");
 });
 
 test("avatar: save failures log fbCode + GraphQL error text", async () => {
@@ -117,9 +130,9 @@ test("avatar: save failures log fbCode + GraphQL error text", async () => {
   });
   await assert.rejects(() => creator.saveAvatar(ENTRIES, { avatarSessionId: "s1" }), /ZK_AVATAR_CREATE_FAILED|Avatar save failed/);
   const saveLines = logs.filter((l) => l.includes("save style="));
-  assert.equal(saveLines.length, 8);
-  assert.match(saveLines[0], /shape=harvested\.flow_style_2_nux ok=no fbCode=1675012 error=.*noncoercible_variable_value/);
-  assert.match(saveLines[saveLines.length - 1], /style=style1 .*fbCode=1675012 error=missing_required_variable_value/);
+  assert.equal(saveLines.length, 10);
+  assert.match(saveLines[0], /shape=minimal\.mux ok=no fbCode=1675012 error=.*noncoercible_variable_value/);
+  assert.ok(saveLines.some((l) => /style=style1 .*fbCode=1675012 error=missing_required_variable_value/.test(l)));
 });
 
 test("avatar: existing legacy avatar without a pack runs the migration save", async () => {
@@ -167,9 +180,11 @@ test("avatar: existing legacy avatar without a pack runs the migration save", as
   assert.equal(result.migrated, true);
   assert.equal(result.avatarId, "avatar-legacy-7");
   assert.equal(result.verified, true);
-  assert.equal(result.save.shape, "harvested.flow_mux");
+  // v3.0.9: the minimal.mux variant leads the
+  // migration save (no avatar_id member).
+  assert.equal(result.save.shape, "minimal.mux");
   const saveCall = calls.find((c) => c.friendlyName === "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation");
-  assert.equal(saveCall.variables.input.save_mutation_input.avatar_id, "avatar-legacy-7");
+  assert.ok(!("avatar_id" in saveCall.variables.input.save_mutation_input));
   assert.equal(saveCall.variables.input.save_mutation_input.flow_type, "MUX");
   assert.ok(logs.some((l) => l.includes("Style2 migration save")));
 });
