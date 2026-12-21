@@ -7,7 +7,7 @@
 //  the animation. Gift + fire are live-proven
 //  (2026-12-21 09:32 +06); love + celebration use
 //  the same wire. Only verified native effects are
-//  offered here; candidates stay in _nativetest.
+//  offered here; candidate ids stay internal.
 //  Failure = ❌ reaction only, no error text.
 // ============================================
 

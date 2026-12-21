@@ -110,23 +110,43 @@ function buildUptimeReport(event, now = Date.now(), stats = {}) {
   });
 }
 
-// Count records via the data controller's getAll() (the
-// pattern used by backupdata/rank/dashboard), falling back
-// to the global.db backing arrays getAll() clones from.
+// v3.2.2: count from the global.db backing arrays FIRST
+// (O(1) length). The old path called getAll(), which
+// _.cloneDeep()s every user/thread record synchronously —
+// on the shared-CPU host that blocked the event loop for
+// seconds (WATCHDOG 2.1–2.4s blocks, live 2026-12-22).
+// getAll() stays as the fallback when no backing array
+// exists. Counts are cached 15s so repeat calls are free.
 // Any failure yields 0 — the uptime reply must never crash.
+const COUNT_CACHE_MS = 15000;
+const countCache = new Map(); // dbKey -> { at, value, ref }
 async function countRecords(data, dbKey) {
+  let arr = null;
   try {
-    if (data && typeof data.getAll === "function") {
-      const all = await data.getAll();
-      if (Array.isArray(all)) return all.length;
-      if (all && typeof all === "object") return Object.keys(all).length;
-    }
+    const candidate = global.db?.[dbKey];
+    if (Array.isArray(candidate)) arr = candidate;
   } catch (_) {}
-  try {
-    const arr = global.db?.[dbKey];
-    if (Array.isArray(arr)) return arr.length;
-  } catch (_) {}
-  return 0;
+  const cached = countCache.get(dbKey);
+  // Cache only serves the backing-array path; the getAll
+  // fallback always runs fresh (its source can differ).
+  if (arr && cached && cached.ref === arr && Date.now() - cached.at < COUNT_CACHE_MS) return cached.value;
+  let value = 0;
+  let found = false;
+  if (arr) {
+    value = arr.length;
+    found = true;
+  }
+  if (!found) {
+    try {
+      if (data && typeof data.getAll === "function") {
+        const all = await data.getAll();
+        if (Array.isArray(all)) value = all.length;
+        else if (all && typeof all === "object") value = Object.keys(all).length;
+      }
+    } catch (_) {}
+  }
+  countCache.set(dbKey, { at: Date.now(), value, ref: arr });
+  return value;
 }
 
 async function collectStats(usersData, threadsData) {
@@ -184,5 +204,8 @@ module.exports = {
   },
 
   // Exported for tests
-  _test: { formatDuration, durationParts, formatGB, buildUptimeReport, collectStats, countRecords }
+  _test: {
+    formatDuration, durationParts, formatGB, buildUptimeReport, collectStats, countRecords,
+    resetCountCache: () => countCache.clear()
+  }
 };

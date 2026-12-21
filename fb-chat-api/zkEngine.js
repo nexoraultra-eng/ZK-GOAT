@@ -493,6 +493,9 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		});
 	}
 
+	// v3.2.2: per-send timing breakdown rides on effectMeta
+	// (per-send object): queueMs = pacing wait before the
+	// send started, ackMs = wire time after it.
 	function logSendResult(via, startedAt, effectName, cls, effectMeta) {
 		// v2.9.2: always log the requested effect and the exact
 		// numeric wire id sent, so a non-animating effect is
@@ -502,7 +505,10 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		const wireId = effectMeta && effectMeta.wireId != null ? effectMeta.wireId : null;
 		const wire = effectMeta && effectMeta.wire ? effectMeta.wire : null;
 		const degraded = requested && effectName && requested.toLowerCase() !== String(effectName).toLowerCase();
-		log.info("sendMessage", `[ZK Send] via=${via} ms=${Date.now() - startedAt} effect=${effectName || "none"}${wire ? ` wire=${wire}` : ""}${wireId != null ? ` wireId=${wireId}` : ""}${degraded ? ` requested=${requested}` : ""}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
+		const totalMs = Date.now() - startedAt;
+		const queueMs = effectMeta && Number.isFinite(effectMeta.queueMs) ? effectMeta.queueMs : 0;
+		const ackMs = effectMeta && effectMeta.attemptStartAt ? Math.max(0, Date.now() - effectMeta.attemptStartAt) : totalMs;
+		log.info("sendMessage", `[ZK Send] via=${via} ms=${totalMs} queueMs=${queueMs} ackMs=${ackMs} effect=${effectName || "none"}${wire ? ` wire=${wire}` : ""}${wireId != null ? ` wireId=${wireId}` : ""}${degraded ? ` requested=${requested}` : ""}${cls ? ` class=${cls}` : ""} (ZK Bot)`);
 	}
 
 	function finishResult(result, threadID) {
@@ -571,6 +577,12 @@ function adaptApi(api, deps = {}, engine = "zk") {
 			const pacer = getSendPacer();
 			if (pacer) await pacer.acquire(threadID);
 		} catch (_) { /* pacing must never break a send */ }
+		// v3.2.2: pacing wait vs wire time, for the [ZK Send]
+		// breakdown. The send STARTS here — a slow ack on a
+		// previous send never delays this start (pacing gates
+		// starts only; acks run in parallel).
+		effectMeta.queueMs = Date.now() - startedAt;
+		effectMeta.attemptStartAt = Date.now();
 		return await doSendAttempts(attemptOut, out, effectName, startedAt, threadID, replyToMessage, isSingleUser, effectMeta, attachInfo);
 	}
 

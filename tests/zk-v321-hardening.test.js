@@ -368,6 +368,10 @@ test("instance lock: no mirror = warning path, login proceeds unlocked", async (
 // ---------- 6. pacing coverage ----------
 
 test("pacing: reactions/edits/unsends consume one global token each", async () => {
+	// v3.2.2 spec change: actions draw from their own bucket
+	// (30/min burst 10) — the shared bucket starved sends
+	// live (8s→15s→30s escalation). Message tokens must be
+	// untouched by reactions.
 	let nowMs = 1700000000000;
 	const pacer = pacing.createSendPacer({
 		perThreadMs: 2000, perMinute: 8, burst: 3,
@@ -375,19 +379,22 @@ test("pacing: reactions/edits/unsends consume one global token each", async () =
 		setTimeoutFn: (fn) => { fn(); return { unref() {} }; }
 	});
 	assert.equal(pacer.getState().tokens, 3);
+	assert.equal(pacer.getState().actionTokens, 10);
 	await pacer.acquireGlobal();
-	assert.equal(pacer.getState().tokens, 2, "one global token consumed");
+	assert.equal(pacer.getState().actionTokens, 9, "one action token consumed");
+	assert.equal(pacer.getState().tokens, 3, "message bucket untouched by reactions");
 	await pacer.acquireGlobal();
-	assert.equal(pacer.getState().tokens, 1);
+	assert.equal(pacer.getState().actionTokens, 8);
 	// Global actions do not touch per-thread message spacing:
 	// a message send right after still acquires on its own
-	// thread chain (token shared, spacing not shared).
+	// thread chain.
 	await pacer.acquire("thread-1");
-	assert.equal(pacer.getState().tokens, 0);
+	assert.equal(pacer.getState().tokens, 2, "message send consumed a message token");
 	assert.equal(pacer.getState().threadsTracked, 1, "only the message send tracked a thread");
-	// Bucket refills over time for global actions too.
+	// Buckets refill over time.
 	nowMs += 60000;
-	assert.ok(pacer.getState().tokens >= 3, "bucket refilled to burst cap");
+	assert.ok(pacer.getState().tokens >= 3, "message bucket refilled to burst cap");
+	assert.ok(pacer.getState().actionTokens >= 10, "action bucket refilled to burst cap");
 });
 
 test("pacing: zkEngine routes reaction/edit/unsend through the global bucket", () => {
@@ -403,9 +410,9 @@ test("pacing: zkEngine routes reaction/edit/unsend through the global bucket", (
 // ---------- version pins ----------
 
 test("v3.2.1: version pins", () => {
-	assert.equal(require("../package.json").version, "3.2.1");
+	assert.equal(require("../package.json").version, "3.2.2");
 	const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-	assert.match(readme, /Bot-v3\.2\.1/);
+	assert.match(readme, /Bot-v3\.2\.2/);
 	const changelog = fs.readFileSync(path.join(FORK, "docs/CHANGELOG.md"), "utf8");
 	assert.match(changelog, /## v3\.2\.1/);
 });

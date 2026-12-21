@@ -1,5 +1,16 @@
 # ZK Bot Changelog
 
+## v3.2.2 — Speed: reaction bucket split, no sync blocks on the command path
+
+- Live root cause (2026-12-22 00:04–00:06 +06, ZK Zihad: "sob command gula slow kno"): sends escalated 419ms → 8.1s → 15.4s → 29.7s. v3.2.1 put reactions/edits/unsends in the same 8/min burst-3 message token bucket — every feedback command (⏳ react + send + ✅ react) ate 3 tokens, the bucket emptied, and successive sends queued 7.5s apart. WATCHDOG also flagged 2.1–2.4s event-loop blocks.
+- **Separate action bucket:** reactions/edits/unsends now draw from their own 30/min burst-10 bucket (`acquireGlobal`); they stay burst-bounded but can never starve message sends. Message pacing is unchanged (≥2000ms/thread, ≤8/min, burst 3) — speed comes from removing blockage, not pacing.
+- **No sync blocks:** `_uptime` counts from the `global.db` backing arrays (O(1), 15s cache) instead of `getAll()`'s synchronous `_.cloneDeep` of every record; the GoatStore catalog snapshot persists async + debounced + compact (was a sync pretty-JSON write of the full catalog on the command path).
+- **Timing breakdown:** `[ZK Send]` now logs `queueMs=` (pacing wait) and `ackMs=` (wire time) so future slowness is attributable from logs alone. A slow ack never blocks the next send's start (pacing gates starts; acks run in parallel) — pinned by test.
+- **Boot prewarm:** after commands load, the GoatStore raw catalog and uptime stats warm in the background (`[ZK Prewarm]`), so first commands are fast.
+- **Live test (after deploy):** `_uptime` ×3 in a row → each reply ~1s, log `[ZK Send] via=mqtt ms=<~1s> queueMs=<small> ackMs=<small>`; `_goatstore` then `_uptime` → no escalation; WATCHDOG shows no event-loop block warnings.
+- **Cleanup (his 2026-12-22 00:17 +06 orders):** `_nativetest` removed entirely (the public `_effect` stays); `newcommand.eg.js` (unloaded example file) and `getfbstate` (exported the session cookie into chat — dangerous, unused) removed. Commands 99 → 97.
+- **Error safety net (his 2026-12-22 00:18 +06: "jate error na ache"):** command failures no longer reply with error text + stack traces — the handler's 8 error-reply sites now log server-side and degrade to exactly one ❌ reaction (deduped per message; non-user-invoked paths log only). Pinned by test: a throwing command yields one ❌, zero replies, zero unhandled rejections.
+
 ## v3.2.1 — Hardening: mirror safety, quiet persistence, single-instance lock, pacing coverage
 
 - Pre-10-day-run audit fixes (2026-12-21 22:40 +06), after the 22:33 +06 checkpoint from two deploys three minutes apart:

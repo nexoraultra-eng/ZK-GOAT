@@ -135,27 +135,62 @@ function createSendPacer(options = {}) {
 	}
 
 	/**
-	 * v3.2.1: acquire ONE global token without per-thread
-	 * spacing — for Facebook-visible actions that are not
-	 * message sends (reactions, edits, unsends). They count
-	 * against the same global bucket (1 token each) so a
-	 * reaction/edit burst cannot outrun the send pacing,
-	 * while per-thread message spacing stays message-only.
+	 * v3.2.2: reactions/edits/unsends draw from their OWN
+	 * lightweight bucket (30/min, burst 10), NOT the message
+	 * bucket. v3.2.1 shared the 8/min burst-3 message bucket:
+	 * every feedback command (⏳ react + send + ✅ react) ate
+	 * 3 tokens, the bucket emptied, and successive sends queued
+	 * 7.5s apart (live 8s→15s→30s escalation). Actions stay
+	 * burst-bounded, but they can never starve message sends.
 	 * Never rejects.
 	 */
+	const actionPerMinute = Number.isFinite(options.actionPerMinute) && options.actionPerMinute > 0 ? options.actionPerMinute : 30;
+	const actionBurst = Number.isFinite(options.actionBurst) && options.actionBurst >= 1 ? Math.floor(options.actionBurst) : 10;
+	const actionRefillPerMs = actionPerMinute / 60000;
+	let actionTokens = actionBurst;
+	let actionLastRefillAt = now();
+	let actionChain = Promise.resolve();
+	function takeActionToken() {
+		const take = actionChain.then(async () => {
+			for (;;) {
+				const t = now();
+				const elapsed = t - actionLastRefillAt;
+				if (elapsed > 0) {
+					actionTokens = Math.min(actionBurst, actionTokens + elapsed * actionRefillPerMs);
+					actionLastRefillAt = t;
+				}
+				if (actionTokens >= 1) {
+					actionTokens -= 1;
+					return;
+				}
+				await wait(Math.max(1, Math.ceil((1 - actionTokens) / actionRefillPerMs)));
+			}
+		});
+		actionChain = take.catch(() => {});
+		return take;
+	}
 	function acquireGlobal() {
 		if (!enabled) return Promise.resolve();
-		return takeToken().catch(() => {});
+		return takeActionToken().catch(() => {});
 	}
 
 	function getState() {
 		refill();
+		const t = now();
+		const actionElapsed = t - actionLastRefillAt;
+		if (actionElapsed > 0) {
+			actionTokens = Math.min(actionBurst, actionTokens + actionElapsed * actionRefillPerMs);
+			actionLastRefillAt = t;
+		}
 		return {
 			enabled,
 			perThreadMs,
 			perMinute,
 			burst,
 			tokens: Math.floor(tokens * 100) / 100,
+			actionPerMinute,
+			actionBurst,
+			actionTokens: Math.floor(actionTokens * 100) / 100,
 			threadsTracked: threadChains.size
 		};
 	}

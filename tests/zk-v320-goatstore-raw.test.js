@@ -126,7 +126,7 @@ function fakeCtx(overrides = {}) {
 }
 
 test("v3.2.0: version pins + raw defaults", () => {
-  assert.equal(require("../package.json").version, "3.2.1");
+  assert.equal(require("../package.json").version, "3.2.2");
   assert.equal(goatCmd.config.version, "2.5");
   assert.equal(core.DEFAULT_STORE_RAW_BASE, RAW_BASE);
   assert.equal(core.storeRawBase({}), RAW_BASE, "zero-env fork gets static reads");
@@ -210,6 +210,7 @@ test("raw + API both down: stale snapshot catalog serves, source=stale", async (
   assert.equal(fresh.source, "raw");
 
   // Snapshot on disk carries the raw catalog.
+  await core.flushCatalogSnapshot();
   const snapshot = JSON.parse(fs.readFileSync(path.join(deps.rootDir, "database", "zk-goatstore-snapshot.json"), "utf8"));
   assert.equal(snapshot.entries["raw:catalog"].value.entries.length, 3);
 

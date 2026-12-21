@@ -56,32 +56,3 @@ test("candidate text effects carry numeric power_up_style only via allowCandidat
   assert.equal(metadata.power_up, undefined);
 });
 
-test("nativetest routes effect with the admin candidate flag", async () => {
-  const cmd = require("../scripts/cmds/nativetest");
-  const sent = [];
-  const replies = [];
-  const api = {
-    zkNative: {
-      listTextEffects: () => listTextEffects(),
-      sendTextEffect: async (name, text, threadID, opts) => {
-        sent.push({ name, text, threadID, opts });
-        return {
-          route: "ls", messageID: "m-fx", verified: true,
-          effect: "love", effectId: 1, candidate: false
-        };
-      }
-    }
-  };
-  const ctx = (args) => ({
-    args,
-    api,
-    event: { threadID: "T1", messageID: "m1" },
-    message: { reply: async (t) => { replies.push(t); return {}; } }
-  });
-  await cmd.onStart(ctx(["effect", "love", "hi", "there"]));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].name, "love");
-  assert.equal(sent[0].text, "hi there");
-  assert.equal(sent[0].opts.allowCandidate, true);
-  assert.match(replies[0], /Native effect sent/);
-});

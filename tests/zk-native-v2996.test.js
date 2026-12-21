@@ -90,30 +90,3 @@ test("zkNative surface is text effects only (music XMA removed v3.1.1)", () => {
   assert.equal(native.sendMusicNative, undefined);
 });
 
-test("nativetest command is bot-admin only and routes subcommands", async () => {
-  const cmd = require("../scripts/cmds/nativetest.js");
-  assert.equal(cmd.config.name, "nativetest");
-  assert.equal(cmd.config.role, 2);
-  const replies = [];
-  const sent = [];
-  const ctx = {
-    args: ["effect", "love", "hello", "world"],
-    event: { threadID: "55", messageID: "mid.cmd1", senderID: "1001" },
-    message: {
-      reply: async (text) => { replies.push(text); },
-      reaction: async () => {}
-    },
-    api: {
-      zkNative: {
-        sendTextEffect: async (effect, text, threadID) => {
-          sent.push({ effect, text, threadID });
-          return { messageID: "mid.5", route: "ls", effect, verified: true };
-        },
-        listTextEffects: () => []
-      }
-    }
-  };
-  await cmd.onStart(ctx);
-  assert.deepEqual(sent, [{ effect: "love", text: "hello world", threadID: "55" }]);
-  assert.ok(replies.some((r) => r.includes("Native effect sent")));
-});

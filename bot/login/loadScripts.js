@@ -257,6 +257,12 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 		console.log("\r");
 		if (!process.stdout.isTTY)
 			log.info("LOADED", `${commandLoadSuccess} ${text} loaded${commandError.length ? `, ${commandError.length} failed` : ""} (ZK Bot)`);
+		// v3.2.2: background prewarm (GoatStore catalog +
+		// uptime stats) so first commands are fast. Never
+		// blocks boot.
+		if (text === "command" && commandLoadSuccess > 0) {
+			try { require("./zkPrewarm.js").prewarm({ log }); } catch (_) { /* best-effort */ }
+		}
 		if (commandError.length > 0) {
 			log.err("LOADED", getText('loadScripts', 'loadScriptsError', colors.yellow(text)));
 			for (const item of commandError)

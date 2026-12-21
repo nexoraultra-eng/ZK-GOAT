@@ -17,6 +17,25 @@ function runCommandPaced(commandName, fn) {
 	return fn();
 }
 
+
+// v3.2.2: command failures degrade to a ❌ reaction only
+// (ZK Zihad's rule) — never an error text/stack in chat.
+// The full error stays in the server log.
+const failureReacted = new Map(); // messageID -> at ms (dedupe: onStart+onChat can both fail on one message)
+function fireFailureReaction(message, event) {
+	try {
+		if (message && typeof message.reaction === "function" && event && event.messageID) {
+			const now = Date.now();
+			for (const [id, at] of failureReacted) if (now - at > 60000) failureReacted.delete(id);
+			if (failureReacted.has(event.messageID)) return;
+			failureReacted.set(event.messageID, now);
+			const p = message.reaction("❌", event.messageID);
+			if (p && typeof p.catch === "function")
+				p.catch(() => {});
+		}
+	} catch (_) { /* cosmetic only */ }
+}
+
 function fireProgressReaction(message, event, commandName) {
 	try {
 		if (!zkAntiSuspend || !zkAntiSuspend.isSlowCommand(commandName))
@@ -445,7 +464,8 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			}
 			catch (err) {
 				log.err("CALL COMMAND", `An error occurred when calling the command ${commandName}`, err);
-				return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+				fireFailureReaction(message, event);
+				return;
 			}
 		}
 
@@ -509,7 +529,8 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 								log.info("onChat", `${commandName} | ${userData.name} | ${senderID} | ${threadID} | ${args.join(" ")}`);
 							}
 							catch (err) {
-								await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred2", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+								log.err("onChat", `An error occurred when calling the command onChat ${commandName}`, err);
+								fireFailureReaction(message, event);
 							}
 						}
 					})
@@ -564,7 +585,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 								log.info("onAnyEvent", `${commandName} | ${senderID} | ${userData.name} | ${threadID}`);
 							}
 							catch (err) {
-								message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred7", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+								/* v3.2.2: log-only — onAnyEvent is not user-invoked, no ❌ spam */
 								log.err("onAnyEvent", `An error occurred when calling the command onAnyEvent ${commandName}`, err);
 							}
 						}
@@ -623,7 +644,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 								log.info("onFirstChat", `${commandName} | ${userData.name} | ${senderID} | ${threadID} | ${args.join(" ")}`);
 							}
 							catch (err) {
-								await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred2", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+								log.err("onFirstChat", `An error occurred when calling the command onFirstChat ${commandName}`, err);
 							}
 						}
 					})
@@ -706,7 +727,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			}
 			catch (err) {
 				log.err("onReply", `An error occurred when calling the command onReply ${commandName}`, err);
-				await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred3", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+				fireFailureReaction(message, event);
 			}
 		}
 
@@ -803,7 +824,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			}
 			catch (err) {
 				log.err("onReaction", `An error occurred when calling the command onReaction ${commandName}`, err);
-				await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred4", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+				fireFailureReaction(message, event);
 			}
 		}
 
@@ -836,7 +857,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				}
 				catch (err) {
 					log.err("EVENT COMMAND", `An error occurred when calling the command event ${commandName}`, err);
-					await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred5", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+					fireFailureReaction(message, event);
 				}
 			}
 		}
@@ -884,7 +905,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 								log.info("onEvent", `${commandName} | ${author} | ${userData.name} | ${threadID}`);
 							}
 							catch (err) {
-								message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "errorOccurred6", time, commandName, removeHomeDir(err.stack ? err.stack.split("\n").slice(0, 5).join("\n") : JSON.stringify(err, null, 2))));
+								/* v3.2.2: log-only — group events are not user-invoked commands */
 								log.err("onEvent", `An error occurred when calling the command onEvent ${commandName}`, err);
 							}
 						}

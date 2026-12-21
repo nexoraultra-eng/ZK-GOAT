@@ -153,7 +153,7 @@ function captureLogs(fn) {
 }
 
 test("v3.2.0: version pins", () => {
-  assert.equal(require("../package.json").version, "3.2.1");
+  assert.equal(require("../package.json").version, "3.2.2");
   assert.equal(goatCmd.config.version, "2.5");
   assert.equal(core.CATALOG_WAKE_BUDGET_MS, 75000);
   assert.equal(core.CATALOG_WAKE_MAX_ATTEMPTS, 8);
@@ -219,6 +219,7 @@ test("snapshot persists across restart: fresh apiState serves the real total sta
   assert.equal(search.total, TOTAL);
 
   // Snapshot hit the disk under the fixture root.
+  await core.flushCatalogSnapshot();
   const snapshotFile = path.join(deps.rootDir, "database", "zk-goatstore-snapshot.json");
   assert.ok(fs.existsSync(snapshotFile), "snapshot file written");
   const snapshot = JSON.parse(fs.readFileSync(snapshotFile, "utf8"));
@@ -363,6 +364,9 @@ test("v3.2.0 raw: raw + API down after restart serves the snapshot catalog stale
   };
   const first = await core.searchStore("hellostore", { kind: "command" }, rawDeps(deps, okFetch));
   assert.equal(first.source, "raw");
+  // v3.2.2: snapshot persist is async/debounced — flush it
+  // to disk before simulating the restart.
+  await core.flushCatalogSnapshot();
 
   // Restart: fresh apiState; raw CDN down, API hanging.
   const downFetch = async (url, opts = {}) => {

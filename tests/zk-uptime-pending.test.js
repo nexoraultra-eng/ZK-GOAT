@@ -157,6 +157,12 @@ test("uptime: live report has runtime, system and bot sections (regex for dynami
 
 test("uptime: missing data sources fall back to 0 counts, never crash", async () => {
 	// No usersData/threadsData, no global.GoatBot registry.
+	// v3.2.2: counts read global.db backing arrays (cached
+	// 15s) — clear both so "missing" really means missing.
+	uptime._test.resetCountCache();
+	const prevDb = global.db;
+	global.db = {};
+	try {
 	const message = fakeMessage();
 	await uptime.onStart({ event: { senderID: "1" }, message });
 	const reply = message.replies[0];
@@ -178,6 +184,10 @@ test("uptime: missing data sources fall back to 0 counts, never crash", async ()
 	assert.match(report, /^┌───── ⏱️ UPTIME ⬤/);
 	assert.match(report, /│ RAM: \d+\.\d GB \/ \d+\.\d GB \(\d+\.\d%\)/);
 	assert.match(report, /└──────────⬤$/);
+	} finally {
+		global.db = prevDb;
+		uptime._test.resetCountCache();
+	}
 });
 
 // ---------- pending ----------

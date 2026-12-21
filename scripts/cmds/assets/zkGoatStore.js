@@ -596,22 +596,59 @@ function loadCatalogSnapshot(deps, cache) {
   }
 }
 
+// v3.2.2: snapshot persist is ASYNC + debounced + compact.
+// The old sync pretty-JSON write of the full catalog
+// blocked the event loop on the command path. The payload
+// is built in slices with setImmediate yields so even the
+// stringify never stalls a reply; the write itself is
+// fs.promises. Best-effort: the memory cache still serves.
+let snapshotSaveTimer = null;
+let snapshotSaveInFlight = null;
+let snapshotPendingDeps = null;
+function runSnapshotSave(deps) {
+    snapshotSaveInFlight = (async () => {
+      try {
+        const cache = catalogCache(deps);
+        const rows = [...cache.entries()]
+          .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+          .slice(0, SNAPSHOT_MAX_KEYS);
+        const entries = {};
+        for (const [key, hit] of rows) entries[key] = { at: hit.at, value: stripSnapshotValue(hit.value) };
+        await new Promise((resolve) => setImmediate(resolve));
+        const payload = JSON.stringify({ version: 1, savedAt: nowMs(deps), entries }) + "\n";
+        const target = snapshotPath(deps);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        const tmp = `${target}.tmp-${process.pid}`;
+        await fs.promises.writeFile(tmp, payload, "utf8");
+        await fs.promises.rename(tmp, target);
+      } catch {
+        // Snapshot is best-effort; the memory cache still serves.
+      } finally {
+        snapshotSaveInFlight = null;
+      }
+    })();
+    return snapshotSaveInFlight;
+}
 function saveCatalogSnapshot(deps) {
-  try {
-    const cache = catalogCache(deps);
-    const rows = [...cache.entries()]
-      .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
-      .slice(0, SNAPSHOT_MAX_KEYS);
-    const entries = {};
-    for (const [key, hit] of rows) entries[key] = { at: hit.at, value: stripSnapshotValue(hit.value) };
-    const target = snapshotPath(deps);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const tmp = `${target}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, savedAt: nowMs(deps), entries }, null, 2) + "\n", "utf8");
-    fs.renameSync(tmp, target);
-  } catch {
-    // Snapshot is best-effort; the memory cache still serves.
+  snapshotPendingDeps = deps;
+  if (snapshotSaveTimer) return;
+  snapshotSaveTimer = setTimeout(() => {
+    snapshotSaveTimer = null;
+    const pending = snapshotPendingDeps;
+    snapshotPendingDeps = null;
+    if (pending) runSnapshotSave(pending);
+  }, 250);
+  if (typeof snapshotSaveTimer.unref === "function") snapshotSaveTimer.unref();
+}
+function flushCatalogSnapshot() {
+  if (snapshotSaveTimer) {
+    clearTimeout(snapshotSaveTimer);
+    snapshotSaveTimer = null;
+    const pending = snapshotPendingDeps;
+    snapshotPendingDeps = null;
+    if (pending) return runSnapshotSave(pending);
   }
+  return snapshotSaveInFlight || Promise.resolve();
 }
 
 function catalogCacheSet(deps, key, value) {
@@ -1991,6 +2028,7 @@ module.exports = {
   CATALOG_WAKE_MAX_ATTEMPTS,
   isStoreUnreachable,
   snapshotPath,
+  flushCatalogSnapshot,
   // Cloud store API client
   DEFAULT_STORE_API_BASE,
   storeApiBase,

@@ -15,7 +15,7 @@ const path = require("node:path");
 const FORK = path.join(__dirname, "..");
 
 test("version pin (3.1.1)", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.2.1");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.2.2");
 });
 
 test("removed files are gone", () => {
@@ -98,28 +98,14 @@ test("SelfieSticker attachments normalize as plain stickers", () => {
   assert.equal(out.mustacheText, undefined);
 });
 
-test("nativetest routes effect/list; avatar+music subcommands fall to list", async () => {
-  const cmd = require("../scripts/cmds/nativetest");
-  assert.equal(cmd.config.role, 2);
-  assert.deepEqual(Object.keys(cmd._test).sort(), ["runEffect", "runList"]);
-  const replies = [];
-  const ctx = (args) => ({
-    args,
-    api: { zkNative: { sendTextEffect: async () => ({}), listTextEffects: () => [{ name: "love", id: "1", verified: true }] } },
-    event: { threadID: "T1", messageID: "m1" },
-    message: { reply: async (t) => { replies.push(t); return {}; } }
-  });
-  await cmd.onStart(ctx(["avatar", "laugh"]));
-  assert.match(replies[0], /Text effects \(verified\): love \(1\)/);
-  await cmd.onStart(ctx(["music", "saiyara"]));
-  assert.match(replies[1], /Native test \(admin only\)/);
-  assert.doesNotMatch(replies[1], /IG catalog/);
-});
-
-test("command files: 100 files, bump gone, 99 loaded commands", () => {
+test("command files: 97 files, bump/nativetest/getfbstate gone, 97 loaded commands", () => {
+  // v3.2.2: nativetest (his order), newcommand.eg.js
+  // (unloaded example) and getfbstate (session export)
+  // removed — 100 files → 97, all loaded.
   const files = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
-  assert.equal(files.length, 100);
+  assert.equal(files.length, 97);
   assert.equal(files.includes("bump.js"), false);
-  // newcommand.eg.js is the unloaded example file.
-  assert.equal(files.filter((f) => f !== "newcommand.eg.js").length, 99);
+  assert.equal(files.includes("nativetest.js"), false);
+  assert.equal(files.includes("getfbstate.js"), false);
+  assert.equal(files.includes("newcommand.eg.js"), false);
 });
