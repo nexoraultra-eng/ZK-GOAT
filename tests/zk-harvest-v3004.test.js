@@ -19,7 +19,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.4 version", () => {
-  assert.equal(require("../package.json").version, "3.0.7");
+  assert.equal(require("../package.json").version, "3.0.8");
 });
 
 // ---------- reel music: variables + extraction ----------

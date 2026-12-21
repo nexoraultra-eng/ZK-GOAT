@@ -30,7 +30,7 @@ const ENTRIES = [
 ];
 
 test("version 3.0.7", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.7");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.8");
 });
 
 test("avatar: flow candidates — fresh creation leads STYLE_2_NUX, migration leads MUX", () => {

@@ -10,7 +10,7 @@ const avatarCreate = require(path.join(FORK, "fb-chat-api/fca-zk/avatarCreate.js
 const music = require(path.join(FORK, "fb-chat-api/fca-zk/music.js"));
 
 test("version 3.0.7", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.7");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.8");
 });
 
 test("avatar: entryPoint enum variants, never null; npcID variant last", () => {

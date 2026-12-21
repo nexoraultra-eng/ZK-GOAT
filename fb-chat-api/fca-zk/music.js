@@ -1436,20 +1436,177 @@ function firstGraphqlError(parsed) {
 // private API increasingly wants the csrftoken + ds_user_id
 // pair (and the X-CSRFToken header) alongside the session.
 // Values are used for headers only, never logged.
-function parseIgCookieString(raw) {
+//
+// v3.0.8: ZK_IG_COOKIES also accepts what the operator can
+// actually export from a phone browser — a Cookie Editor
+// JSON export (array of {name, value, domain, ...}, often
+// every domain mixed in one cookies.json) and a Netscape
+// cookies.txt. JSON/Netscape entries filter to
+// instagram.com domains, expired entries drop, and the
+// survivors rebuild into one header string. Logs carry
+// only the auth class + cookie count, never values.
+function sanitizeIgCookieName(name) {
+  const clean = String(name == null ? "" : name).trim().replace(/^["']|["']$/g, "");
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(clean) ? clean : "";
+}
+
+function sanitizeIgCookieValue(value) {
+  let clean = String(value == null ? "" : value).trim();
+  if (clean.length >= 2 && clean.startsWith('"') && clean.endsWith('"')) {
+    clean = clean.slice(1, -1).trim();
+  }
+  // A cookie value must never break out of its header
+  // slot: drop separators and control characters.
+  return clean.replace(/[;\u0000-\u001f\u007f]/g, "");
+}
+
+// Domain score for duplicate names: the apex domain wins
+// over a subdomain copy, a subdomain copy wins over an
+// entry with no domain at all.
+function igCookieDomainScore(domain) {
+  const host = String(domain == null ? "" : domain)
+    .trim()
+    .toLowerCase()
+    .replace(/^#httponly_/, "")
+    .replace(/^\./, "");
+  if (!host) return 0;
+  if (host === "instagram.com") return 2;
+  if (host.endsWith(".instagram.com")) return 1;
+  return -1; // some other site's cookie — filtered out
+}
+
+function igCookieExpired(expiry) {
+  if (expiry == null || expiry === "") return false;
+  let ms = NaN;
+  if (typeof expiry === "number" || /^\d+(\.\d+)?$/.test(String(expiry).trim())) {
+    const n = Number(expiry);
+    if (Number.isFinite(n) && n > 0) ms = n > 1e12 ? n : n * 1000; // seconds or ms
+  } else {
+    ms = Date.parse(String(expiry));
+  }
+  return Number.isFinite(ms) && ms > 0 && ms <= Date.now();
+}
+
+function addIgCookie(out, scores, name, value, domain, expiry) {
+  const key = sanitizeIgCookieName(name);
+  const cleanValue = sanitizeIgCookieValue(value);
+  if (!key || !cleanValue) return;
+  const score = igCookieDomainScore(domain);
+  if (score < 0) return;
+  if (igCookieExpired(expiry)) return;
+  if (scores[key] != null && score < scores[key]) return;
+  scores[key] = score;
+  out[key] = cleanValue;
+}
+
+function parseIgCookieJson(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (_) {
+    return null;
+  }
+  let entries = null;
+  if (Array.isArray(parsed)) {
+    entries = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    if (Array.isArray(parsed.cookies)) entries = parsed.cookies;
+    else if (Array.isArray(parsed.data)) entries = parsed.data;
+    else if (parsed.name != null || parsed.Name != null) entries = [parsed];
+    else {
+      // Plain name -> value map export.
+      entries = Object.entries(parsed).map(([name, value]) => (
+        value && typeof value === "object"
+          ? { name, value: value.value, domain: value.domain }
+          : { name, value }
+      ));
+    }
+  }
+  if (!entries) return null;
   const out = {};
-  for (const part of String(raw || "").split(";")) {
-    const eq = part.indexOf("=");
-    if (eq < 0) continue;
-    const key = part.slice(0, eq).trim();
-    const value = part.slice(eq + 1).trim();
-    if (key && value) out[key] = value;
+  const scores = {};
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    addIgCookie(
+      out,
+      scores,
+      entry.name != null ? entry.name : (entry.Name != null ? entry.Name : entry.key),
+      entry.value != null ? entry.value : entry.Value,
+      entry.domain != null ? entry.domain : (entry.Domain != null ? entry.Domain : (entry.host != null ? entry.host : entry.hostname)),
+      entry.expirationDate != null ? entry.expirationDate : (entry.expires != null ? entry.expires : entry.expiry)
+    );
   }
   return out;
 }
 
+function parseIgCookieNetscape(text) {
+  const out = {};
+  const scores = {};
+  let matched = 0;
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("#") && !/^#httponly_/i.test(line)) continue;
+    const fields = line.replace(/^#httponly_/i, "").split("\t");
+    const parts = fields.length >= 7 ? fields : line.replace(/^#httponly_/i, "").split(/\s+/);
+    if (parts.length < 7) continue;
+    const domain = parts[0];
+    if (igCookieDomainScore(domain) < 0 && !/\./.test(domain)) continue;
+    matched += 1;
+    addIgCookie(out, scores, parts[5], parts.slice(6).join("\t"), domain, parts[4]);
+  }
+  return matched ? out : null;
+}
+
+function parseIgCookieHeader(text) {
+  const out = {};
+  const scores = {};
+  const body = String(text || "").replace(/^\s*cookie\s*:/i, "");
+  for (const part of body.split(/[;\n]+/)) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    addIgCookie(out, scores, part.slice(0, eq), part.slice(eq + 1), "", null);
+  }
+  return out;
+}
+
+function parseIgCookies(raw) {
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text) return { cookies: {}, format: "none", count: 0 };
+  if (text.startsWith("[") || text.startsWith("{")) {
+    const cookies = parseIgCookieJson(text);
+    if (cookies) return { cookies, format: "json", count: Object.keys(cookies).length };
+  }
+  const netscape = parseIgCookieNetscape(text);
+  if (netscape) return { cookies: netscape, format: "netscape", count: Object.keys(netscape).length };
+  const cookies = parseIgCookieHeader(text);
+  return { cookies, format: "header", count: Object.keys(cookies).length };
+}
+
+function parseIgCookieString(raw) {
+  return parseIgCookies(raw).cookies;
+}
+
+const IG_COOKIE_ORDER = ["sessionid", "ds_user_id", "csrftoken", "mid", "ig_did"];
+
+function buildIgCookieHeader(cookies) {
+  const source = cookies && typeof cookies === "object" ? cookies : {};
+  const names = [
+    ...IG_COOKIE_ORDER.filter((name) => source[name]),
+    ...Object.keys(source).filter((name) => !IG_COOKIE_ORDER.includes(name))
+  ];
+  const parts = [];
+  for (const name of names) {
+    const key = sanitizeIgCookieName(name);
+    const value = sanitizeIgCookieValue(source[name]);
+    if (key && value) parts.push(`${key}=${value}`);
+  }
+  return parts.join("; ");
+}
+
 function igMusicConfig(deps = {}) {
-  const cookies = parseIgCookieString(deps.igCookies || process.env.ZK_IG_COOKIES || "");
+  const parsed = parseIgCookies(deps.igCookies || process.env.ZK_IG_COOKIES || "");
+  const cookies = parsed.cookies;
   const sessionId = String(deps.igSessionId || process.env.ZK_IG_SESSIONID || cookies.sessionid || "").trim();
   if (!sessionId) return null;
   let dsUserId = String(deps.igDsUserId || process.env.ZK_IG_DS_USER_ID || cookies.ds_user_id || "").trim();
@@ -1461,16 +1618,29 @@ function igMusicConfig(deps = {}) {
       if (/^\d+$/.test(head)) dsUserId = head;
     } catch (_) { /* malformed sessionid — auth will fail closed below */ }
   }
+  const finalCookies = { ...cookies, sessionid: sessionId };
+  if (dsUserId) finalCookies.ds_user_id = dsUserId;
   return {
     sessionId,
     dsUserId,
     csrfToken: String(cookies.csrftoken || "").trim(),
     mid: String(cookies.mid || "").trim(),
     igDid: String(cookies.ig_did || "").trim(),
-    cookieSource: cookies.sessionid ? "full-cookies" : "sessionid-only",
+    cookieSource: parsed.count > 0 ? "full-cookies" : "sessionid-only",
+    cookieCount: parsed.count,
+    cookieFormat: parsed.format,
+    cookies: finalCookies,
+    cookieHeader: buildIgCookieHeader(finalCookies),
     appId: String(deps.igAppId || process.env.ZK_IG_APP_ID || IG_DEFAULT_APP_ID),
     userAgent: String(deps.igUserAgent || process.env.ZK_IG_USER_AGENT || IG_DEFAULT_USER_AGENT)
   };
+}
+
+// v3.0.8: one log-safe auth summary (class + count +
+// format — never a cookie value).
+function igAuthSummary(cfg) {
+  if (!cfg) return "auth=none count=0";
+  return `auth=${cfg.cookieSource} count=${cfg.cookieCount || 0} format=${cfg.cookieFormat || "none"}`;
 }
 
 // v3.0.0: classify an IG failure body into a challenge type
@@ -1511,11 +1681,18 @@ function buildIgAuthHeaders(cfg) {
   // (ds_user_id + csrftoken + mid + ig_did ride along, and
   // csrftoken is mirrored into X-CSRFToken). Falls back to
   // the sessionid-only pair when only ZK_IG_SESSIONID is set.
-  const cookieParts = [`sessionid=${cfg.sessionId}`];
-  if (cfg.dsUserId) cookieParts.push(`ds_user_id=${cfg.dsUserId}`);
-  if (cfg.csrfToken) cookieParts.push(`csrftoken=${cfg.csrfToken}`);
-  if (cfg.mid) cookieParts.push(`mid=${cfg.mid}`);
-  if (cfg.igDid) cookieParts.push(`ig_did=${cfg.igDid}`);
+  // v3.0.8: the whole parsed IG set rides (datr, rur, ps_l,
+  // ...) — the header igMusicConfig rebuilt from the
+  // header/JSON/Netscape export.
+  const cookieParts = cfg.cookieHeader
+    ? [cfg.cookieHeader]
+    : [`sessionid=${cfg.sessionId}`];
+  if (!cfg.cookieHeader) {
+    if (cfg.dsUserId) cookieParts.push(`ds_user_id=${cfg.dsUserId}`);
+    if (cfg.csrfToken) cookieParts.push(`csrftoken=${cfg.csrfToken}`);
+    if (cfg.mid) cookieParts.push(`mid=${cfg.mid}`);
+    if (cfg.igDid) cookieParts.push(`ig_did=${cfg.igDid}`);
+  }
   const headers = {
     Authorization: `Bearer IGT:2:${payload}`,
     "X-IG-App-ID": cfg.appId,
@@ -1652,6 +1829,10 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
     return [];
   }
   let headers = buildIgAuthHeaders(cfg);
+  // v3.0.8: name the auth class + cookie count once per
+  // search (full-cookies vs sessionid-only is the first
+  // thing a login_required diagnosis needs).
+  mlog(`ig-search ${igAuthSummary(cfg)}`);
   let iosUaTried = false;
   const budgetMs = Number(deps.igSearchBudgetMs) > 0 ? Number(deps.igSearchBudgetMs) : IG_SEARCH_BUDGET_MS;
   const startedAt = Date.now();
@@ -1685,7 +1866,7 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
         // values) so a 403 reads as login_required vs
         // challenge vs checkpoint at a glance.
         const challenge = igChallengeType(parsed, res ? res.status : 0);
-        mlog(`ig-search endpoint=${plan.name} FAIL http=${status} challenge=${challenge}${igMessage ? ` ig=${igMessage.slice(0, 60)}` : ""} auth=${cfg.cookieSource}`);
+        mlog(`ig-search endpoint=${plan.name} FAIL http=${status} challenge=${challenge}${igMessage ? ` ig=${igMessage.slice(0, 60)}` : ""} ${igAuthSummary(cfg)}`);
         if (res && res.status === 429) {
           // v2.9.99: park the IG route — bare 429s carry
           // no reset time, retrying only extends the ban.
@@ -1714,7 +1895,7 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
         continue;
       }
       if (parsed.message === "login_required" || parsed.error_type === "login_required") {
-        mlog(`ig-search endpoint=${plan.name} FAIL http=${res.status} challenge=login_required auth=${cfg.cookieSource} (ZK_IG_SESSIONID/ZK_IG_COOKIES stale?)`);
+        mlog(`ig-search endpoint=${plan.name} FAIL http=${res.status} challenge=login_required ${igAuthSummary(cfg)} (ZK_IG_SESSIONID/ZK_IG_COOKIES stale?)`);
         if (!iosUaTried) {
           iosUaTried = true;
           headers = buildIgAuthHeaders({ ...cfg, userAgent: IG_IOS_USER_AGENT });
@@ -3108,6 +3289,9 @@ module.exports = {
   igMusicConfig,
   buildIgAuthHeaders,
   parseIgCookieString,
+  parseIgCookies,
+  buildIgCookieHeader,
+  igAuthSummary,
   igChallengeType,
   extractIgTracks,
   igEndpointPlans,

@@ -22,7 +22,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.5 version", () => {
-  assert.equal(require("../package.json").version, "3.0.7");
+  assert.equal(require("../package.json").version, "3.0.8");
 });
 
 // ---------- music: harvested route shapes ----------

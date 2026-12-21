@@ -365,7 +365,7 @@ async function runList(ctx) {
       `Candidates (unverified): ${candidates || "none"}`,
       `Avatar power-ups (live-render FAILED 2026-12-21, needs avatar asset): ${avatarPowers}`,
       `Avatar: ${entries.length} captured SelfieSticker(s)${typeof avatarCatalog.knownAvatarPackId === "function" && avatarCatalog.knownAvatarPackId() ? " (avatar pack id captured)" : ""}`,
-      `Music: IG catalog ${process.env.ZK_IG_SESSIONID ? "configured" : "not configured (set ZK_IG_SESSIONID in Render env)"} / capture catalog`,
+      `Music: IG catalog ${(process.env.ZK_IG_SESSIONID || process.env.ZK_IG_COOKIES) ? "configured" : "not configured (set ZK_IG_SESSIONID or ZK_IG_COOKIES in Render env)"} / capture catalog`,
       "Usage: _nativetest effect love <text> | avatarpower laugh <text> | avatar laugh | avatarpack [laugh] | avatarcreate [laugh] | music <song>"
     ].join("\n")
   );
