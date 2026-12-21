@@ -1320,6 +1320,16 @@ function createMqttListener(session, graphql, deps = {}) {
         diag(
           `reaction emoji=${event.reaction || "none"} reactionID=${event.reactionID != null ? event.reactionID : "none"} sender=${str(event.senderID) || "none"} user=${str(event.userID) || "none"} thread=${thread || "EMPTY"} messageID=${str(event.messageID) || "none"}`
         );
+      } else if (event.type === "message_reply") {
+        // ZK v3.0.1: replies drive bump + every number-reply
+        // flow; log the resolved target so a live miss (empty
+        // target) is visible in one line.
+        const replyTarget = str(
+          (event.messageReply && event.messageReply.messageID) || event.replyToMessageId
+        );
+        diag(
+          `reply target=${replyTarget || "EMPTY"} sender=${str(event.senderID) || "none"} thread=${thread || "EMPTY"} messageID=${str(event.messageID) || "none"}`
+        );
       } else if (event.type === "event") {
         diag(
           `log type=${event.logMessageType || "none"} author=${str(event.author || event.senderID) || "none"} thread=${thread || "EMPTY"}`

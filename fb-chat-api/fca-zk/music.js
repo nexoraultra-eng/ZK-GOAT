@@ -149,6 +149,50 @@
  *     send renders AND plays. IG pacing: results cache
  *     6h, HTTP 429 parks the IG route 10 minutes.
  *
+ * v3.0.1 Messenger-native route research (2026-12-21,
+ * public sources; ZK Zihad asked for FB Messenger's own
+ * music code so Instagram is not needed):
+ *   - Lightspeed has NO music/catalog search task:
+ *     mautrix-meta's TaskLabels (v0.2611.0, read
+ *     2026-12-21) lists 33 tasks; the only searches are
+ *     SearchUserTask (30) / SearchUserSecondaryTask
+ *     (31). LS is a sync database — catalog search is
+ *     GraphQL, so no LS route is derivable.
+ *   - No public FB/Messenger music-search doc_id
+ *     exists (mautrix-meta GraphQL package, every FCA
+ *     fork incl. @dongdev/@anbuinfosec — they publish
+ *     searchStickers, not music search — and public
+ *     doc_id catalogs all come up empty; www GraphQL
+ *     is persisted-query only, live-confirmed by the
+ *     "Incorrect Query" answers). Meta's Graph API
+ *     /audio/recommendations returns title/artist/
+ *     artwork only (no search, no ids) and /ig_audio
+ *     is Instagram again. FB web music-adding is
+ *     mobile-only per Meta Help, but the Nov 2026 web
+ *     Creator Dashboard composer claims in-line audio
+ *     search — a web surface may now embed the doc.
+ *   - The derivable Messenger-native route is
+ *     therefore doc_id AUTO-REDISCOVERY from FB web
+ *     JS (the technique facebook-gql-scraper proves:
+ *     Relay persisted operations embed operation name
+ *     + doc_id in page JS, and doc_ids rotate every
+ *     few weeks). discoverFbMusicDocIds below fetches
+ *     music-bearing FB web surfaces with the bot
+ *     session (once/day, cached, parked on failure),
+ *     harvests Music/Audio search operation doc_ids,
+ *     and feeds them to the FB strategies — so the
+ *     Messenger catalog route self-heals rotation
+ *     with no Instagram and no manual capture. Env
+ *     candidates (ZK_MUSIC_SEARCH_DOC_ID, comma list)
+ *     still outrank discovery. If discovery finds no
+ *     music doc on those surfaces, the manual capture
+ *     is: messenger.com or facebook.com reel composer
+ *     in a desktop browser > DevTools > Network >
+ *     filter "graphql" > search a song in the music
+ *     picker > copy doc_id + fb_api_req_friendly_name
+ *     into ZK_MUSIC_SEARCH_DOC_ID /
+ *     ZK_MUSIC_SEARCH_FRIENDLY_NAME.
+ *
  * v2.9.41 speed round: searchMusic races the native-id
  * sources against iTunes concurrently (2.6s budget,
  * 600ms native grace, 10-minute per-query cache) and
@@ -882,28 +926,94 @@ function withTimeout(promise, ms, label) {
 // media_content_fbid / audio_track). Every strategy is
 // logged with its outcome; the first with tracks wins.
 const FB_TRACK_FIELDS =
-  "id audio_asset_id audio_id music_id media_content_fbid title display_artist artist " +
+  "id audio_asset_id audio_cluster_id music_canonical_id audio_id music_id media_content_fbid " +
+  "title display_artist artist " +
   "duration_in_ms duration_ms cover_artwork_thumbnail_uri cover_artwork_uri cover_url " +
   "web_30s_preview_download_url preview_url download_url is_eligible_for_vinyl_sticker " +
   "audio_track { title display_artist web_30s_preview_download_url }";
 
+// v3.0.1: doc_id candidates. ZK_MUSIC_SEARCH_DOC_ID may
+// hold a comma-separated candidate list (a fresh capture
+// plus the previous one while rotation settles);
+// ZK_MUSIC_SEARCH_FRIENDLY_NAME is comma-parallel, a
+// single name applying to every candidate.
+function fbDocCandidates(deps = {}) {
+  const docRaw = deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "";
+  const nameRaw = deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || "";
+  const docs = String(docRaw).split(",").map((s) => s.trim()).filter(Boolean);
+  const names = String(nameRaw).split(",").map((s) => s.trim()).filter(Boolean);
+  return docs.map((docId, i) => ({
+    docId,
+    friendlyName: names[i] || names[0] || MUSIC_FRIENDLY_NAME
+  }));
+}
+
+// v3.0.1: Comet variables for a captured music doc. The
+// flat bag covers the spellings FB music/search docs
+// declare (query/search_query/text/q/keyword, count/
+// first, surface); the params shape covers Comet search
+// docs that declare a single $params (JSON string).
+// Extra variables are ignored by docs that do not
+// declare them; a missing required one is the only
+// failure mode, and the two shapes cover both families.
+function fbMusicVariables(query, limit) {
+  const q = String(query || "");
+  const count = Math.min(Math.max(Number(limit) || 5, 1), 25);
+  return {
+    query: q, search_query: q, text: q, q, keyword: q,
+    count, first: count,
+    search_type: "MUSIC", type: "MUSIC", surface: "MESSENGER"
+  };
+}
+
+function fbMusicParamsVariables(query, limit) {
+  const q = String(query || "");
+  const count = Math.min(Math.max(Number(limit) || 5, 1), 25);
+  return {
+    params: JSON.stringify({ query: q, search_type: "MUSIC", surface: "MESSENGER", count }),
+    query: q, count
+  };
+}
+
+function buildFbDocStrategies(query, limit, candidates) {
+  const strategies = [];
+  (candidates || []).forEach((candidate, i) => {
+    const suffix = i === 0 ? "" : `-${i + 1}`;
+    strategies.push({
+      name: `doc${suffix}`,
+      docId: String(candidate.docId),
+      friendlyName: candidate.friendlyName || MUSIC_FRIENDLY_NAME,
+      variables: fbMusicVariables(query, limit)
+    });
+    strategies.push({
+      name: `doc${suffix}-params`,
+      docId: String(candidate.docId),
+      friendlyName: candidate.friendlyName || MUSIC_FRIENDLY_NAME,
+      variables: fbMusicParamsVariables(query, limit)
+    });
+  });
+  return strategies;
+}
+
 function buildFbSearchStrategies(query, limit, deps = {}) {
   const q = String(query || "");
   const count = Math.min(Math.max(Number(limit) || 5, 1), 25);
-  const docId = deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "";
   const friendlyName = deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || MUSIC_FRIENDLY_NAME;
   const queryOverride = deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || "";
   // Extra variables are harmless when a field ignores
   // them, and the MUSIC-typed strategies below read
-  // search_type / type from this same bag. v3.0.0 adds the
-  // Comet music-picker spellings (text / surface) so a
-  // captured Stories/Reels/Messenger music doc_id finds
-  // its variables under whichever name it declares.
-  const variables = { query: q, search_query: q, text: q, count, first: count, search_type: "MUSIC", type: "MUSIC", surface: "MESSENGER" };
+  // search_type / type from this same bag. v3.0.1 widens
+  // the Comet spellings (q / keyword) and adds the
+  // $params shape per doc candidate.
+  const variables = fbMusicVariables(q, count);
   const strategies = [];
-  if (docId) {
-    strategies.push({ name: "doc", docId: String(docId), friendlyName, variables });
-  }
+  // Env candidates outrank auto-discovered ones; both
+  // ride the same two variable shapes.
+  const candidates = [
+    ...fbDocCandidates(deps),
+    ...(Array.isArray(deps.musicDiscoveredDocs) ? deps.musicDiscoveredDocs : [])
+  ];
+  strategies.push(...buildFbDocStrategies(q, count, candidates));
   if (queryOverride) {
     strategies.push({ name: "env-query", docId: "", friendlyName, variables, query: String(queryOverride) });
     return strategies;
@@ -972,6 +1082,149 @@ function buildFbSearchStrategies(query, limit, deps = {}) {
     }
   );
   return strategies;
+}
+
+// ---------- FB music doc_id auto-rediscovery (v3.0.1) ----------
+//
+// Relay persisted operations embed their operation name
+// and doc_id in the page JS (facebook-gql-scraper's
+// rediscovery technique). FB web surfaces that carry a
+// music/audio picker therefore carry the music-search
+// doc_id in their HTML/JS. The harvester fetches a
+// small candidate surface list with the bot session,
+// extracts Music/Audio search operation doc_ids, and
+// caches them for a day — rotation self-heals without
+// Instagram and without a manual capture. Bounded:
+// at most 3 page fetches + 3 bundle fetches per round,
+// one round per day, 6h park after a failed round.
+
+const FB_DOC_DISCOVER_TTL_MS = 24 * 60 * 60 * 1000;
+const FB_DOC_DISCOVER_PARK_MS = 6 * 60 * 60 * 1000;
+const FB_DOC_DISCOVER_TIMEOUT_MS = 4000;
+const FB_DOC_DEFAULT_URLS = Object.freeze([
+  "https://www.facebook.com/reels/create/",
+  "https://www.facebook.com/stories/create/",
+  "https://www.facebook.com/search/music/?q=music"
+]);
+const fbDocState = { candidates: [], at: 0, parkedUntil: 0, inFlight: null };
+
+function isMusicDocName(name) {
+  const n = String(name || "");
+  if (!/music|audio/i.test(n)) return false;
+  return /search|picker|library|catalog|browse|typeahead/i.test(n);
+}
+
+/**
+ * Extract { friendlyName, docId } pairs for music/audio
+ * search operations from FB HTML/JS text. Relay embeds
+ * them as {"name":"X","operationKind":"query",...,
+ * "id":"<docid>"} (either key order) and in __d module
+ * bodies; both shapes are matched. Non-music operations
+ * are ignored.
+ */
+function extractFbMusicDocIds(text) {
+  const src = String(text || "");
+  const found = new Map();
+  const patterns = [
+    /"name"\s*:\s*"([A-Za-z0-9_]+)"[^}]{0,300}?"id"\s*:\s*"(\d{8,})"/g,
+    /"id"\s*:\s*"(\d{8,})"[^}]{0,300}?"name"\s*:\s*"([A-Za-z0-9_]+)"/g
+  ];
+  for (const [pi, re] of patterns.entries()) {
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const name = pi === 0 ? m[1] : m[2];
+      const docId = pi === 0 ? m[2] : m[1];
+      if (isMusicDocName(name) && !found.has(docId))
+        found.set(docId, { docId, friendlyName: name });
+    }
+  }
+  return [...found.values()];
+}
+
+function extractBundleUrls(html) {
+  const urls = [];
+  const re = /https:\/\/static\.xx\.fbcdn\.net\/rsrc\.php\/[^\s"'\\]+\.js[^\s"'\\]*/g;
+  let m;
+  while ((m = re.exec(String(html || ""))) !== null) {
+    if (!urls.includes(m[0])) urls.push(m[0]);
+    if (urls.length >= 12) break;
+  }
+  return urls;
+}
+
+async function fetchTextBounded(httpGet, url, timeoutMs) {
+  const res = await withTimeout(
+    httpGet(url, {}),
+    timeoutMs,
+    "FB doc discovery fetch"
+  );
+  if (!res) return "";
+  if (typeof res.text === "string") return res.text;
+  if (typeof res.text === "function") return res.text();
+  return "";
+}
+
+/**
+ * One discovery round. httpGet(url) must resolve a
+ * session-authenticated response ({ text } or
+ * { text() }). Returns candidate doc list (possibly
+ * empty). Never throws — discovery failure must never
+ * break a music search.
+ */
+async function discoverFbMusicDocIds(httpGet, { urls, log, timeoutMs = FB_DOC_DISCOVER_TIMEOUT_MS, now } = {}) {
+  const mlog = typeof log === "function" ? log : (() => {});
+  const at = typeof now === "function" ? now() : Date.now();
+  if (typeof httpGet !== "function") return [];
+  if (fbDocState.candidates.length && at - fbDocState.at < FB_DOC_DISCOVER_TTL_MS)
+    return fbDocState.candidates;
+  if (at < fbDocState.parkedUntil) return fbDocState.candidates;
+  if (fbDocState.inFlight) return fbDocState.inFlight;
+  const round = (async () => {
+    const surfaces = (Array.isArray(urls) && urls.length ? urls : FB_DOC_DEFAULT_URLS).slice(0, 3);
+    const found = new Map();
+    let bundlesFetched = 0;
+    for (const url of surfaces) {
+      try {
+        const html = await fetchTextBounded(httpGet, url, timeoutMs);
+        for (const c of extractFbMusicDocIds(html)) found.set(c.docId, c);
+        if (!found.size && bundlesFetched < 3) {
+          for (const bundleUrl of extractBundleUrls(html)) {
+            if (bundlesFetched >= 3 || found.size) break;
+            bundlesFetched += 1;
+            try {
+              const js = await fetchTextBounded(httpGet, bundleUrl, timeoutMs);
+              for (const c of extractFbMusicDocIds(js)) found.set(c.docId, c);
+            } catch (_) { /* one dead bundle never ends the round */ }
+          }
+        }
+        mlog(`fb-doc-discover surface=${url} candidates=${found.size}`);
+        if (found.size) break;
+      } catch (err) {
+        mlog(`fb-doc-discover surface=${url} FAIL reason=${errorText(err).slice(0, 80)}`);
+        if (isSessionDead(err)) throw err;
+      }
+    }
+    const candidates = [...found.values()].slice(0, 4);
+    if (candidates.length) {
+      fbDocState.candidates = candidates;
+      fbDocState.at = at;
+      for (const c of candidates)
+        mlog(`fb-doc-discover found name=${c.friendlyName} doc=...${String(c.docId).slice(-4)}`);
+    } else {
+      fbDocState.parkedUntil = at + FB_DOC_DISCOVER_PARK_MS;
+      mlog(`fb-doc-discover none parked ms=${FB_DOC_DISCOVER_PARK_MS} (no music doc on FB web surfaces — manual capture: reel composer DevTools > graphql doc_id)`);
+    }
+    return candidates;
+  })();
+  fbDocState.inFlight = round;
+  try {
+    return await round;
+  } catch (err) {
+    if (isSessionDead(err)) throw err;
+    return fbDocState.candidates;
+  } finally {
+    fbDocState.inFlight = null;
+  }
 }
 
 /**
@@ -1335,7 +1588,12 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
 
 function createMusic(session, http, graphql, sender, deps = {}) {
   void session;
-  void http;
+  // v3.0.1: session-authenticated GET for FB music
+  // doc_id auto-rediscovery (deps.httpGet wins in
+  // tests; the FCA ZK http client otherwise).
+  const httpGet = typeof deps.httpGet === "function"
+    ? deps.httpGet
+    : (http && typeof http.get === "function" ? (url, opts) => http.get(url, opts) : null);
   const fetchImpl = deps.fetchImpl || null;
   const lsTask = typeof deps.lsTask === "function" ? deps.lsTask : null;
   // v2.9.30: fetch-back verification. verifySent(threadID,
@@ -1540,15 +1798,42 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       return null;
     };
 
+    // v3.0.1: Messenger-native doc_id auto-rediscovery.
+    // Runs only when no env candidate is configured;
+    // the search waits at most 800ms for it (the round
+    // continues in the background and the next search
+    // rides the 24h cache).
+    let discoveredDocs = [];
+    const discoveryEnabled = deps.musicDocDiscover !== false
+      && String(process.env.ZK_MUSIC_DOC_DISCOVER || "") !== "0";
+    if (graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly
+      && discoveryEnabled && httpGet && fbDocCandidates(deps).length === 0) {
+      try {
+        discoveredDocs = await Promise.race([
+          discoverFbMusicDocIds(httpGet, {
+            urls: deps.musicDiscoverUrls
+              || (process.env.ZK_MUSIC_DISCOVER_URLS
+                ? String(process.env.ZK_MUSIC_DISCOVER_URLS).split(",").map((s) => s.trim()).filter(Boolean)
+                : undefined),
+            log: mlog,
+            now: deps.fbDocNow
+          }),
+          new Promise((resolve) => setTimeout(() => resolve([]), 800))
+        ]);
+      } catch (err) {
+        if (isSessionDead(err)) throw err;
+        discoveredDocs = [];
+      }
+    }
     const fbStrategies = graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly
-      ? buildFbSearchStrategies(q, limit, deps)
+      ? buildFbSearchStrategies(q, limit, { ...deps, musicDiscoveredDocs: discoveredDocs })
       : [];
     // v3.0.0: name the skip once per search so a missing
     // doc_id reads as configuration, not failure.
     if (graphql && typeof graphql.postGraphql === "function" && !opts.itunesOnly && fbStrategies.length === 0)
-      mlog("fb-search skipped reason=no-doc-id (set ZK_MUSIC_SEARCH_DOC_ID from a captured FB music search; www GraphQL is persisted-query only)");
-    const docStrategies = fbStrategies.filter((s) => s.name === "doc" || s.name === "env-query");
-    const textStrategies = fbStrategies.filter((s) => s.name !== "doc" && s.name !== "env-query");
+      mlog("fb-search skipped reason=no-doc-id (discovery found no music doc; set ZK_MUSIC_SEARCH_DOC_ID from a captured FB music search)");
+    const docStrategies = fbStrategies.filter((s) => s.name.startsWith("doc") || s.name === "env-query");
+    const textStrategies = fbStrategies.filter((s) => !s.name.startsWith("doc") && s.name !== "env-query");
 
     // Native-id sources, in priority order. Resolves
     // { tracks, source } or null; session-dead throws.
@@ -1952,6 +2237,18 @@ module.exports = {
   MUSIC_CATALOG_CATEGORIES,
   readXmaFields,
   buildFbSearchStrategies,
+  buildFbDocStrategies,
+  fbDocCandidates,
+  fbMusicVariables,
+  fbMusicParamsVariables,
+  extractFbMusicDocIds,
+  extractBundleUrls,
+  isMusicDocName,
+  discoverFbMusicDocIds,
+  fbDocState,
+  FB_DOC_DEFAULT_URLS,
+  FB_DOC_DISCOVER_TTL_MS,
+  FB_DOC_DISCOVER_PARK_MS,
   audioAssetIdOf,
   mediaContentFbidOf,
   attachmentFbidOf,

@@ -46,8 +46,9 @@ test("buildFbSearchStrategies: doc only by default; text strategies behind disco
   assert.equal(strategies[0].docId, "12345");
   assert.equal(strategies[0].variables.query, "saiyara");
   assert.equal(strategies[0].variables.search_query, "saiyara");
-  assert.deepEqual(strategies.slice(1).map((s) => s.name), ["music_search", "viewer-music", "audio-search", "search-music", "viewer-audio", "typeahead-music"]);
-  for (const s of strategies.slice(1)) {
+  // v3.0.1: doc candidate contributes doc + doc-params before the text probe.
+  assert.deepEqual(strategies.slice(1).map((s) => s.name), ["doc-params", "music_search", "viewer-music", "audio-search", "search-music", "viewer-audio", "typeahead-music"]);
+  for (const s of strategies.slice(2)) {
     assert.match(s.query, /audio_asset_id/);
     assert.match(s.query, /media_content_fbid/);
     assert.match(s.query, /audio_track \{ title display_artist web_30s_preview_download_url \}/);
@@ -59,8 +60,9 @@ test("buildFbSearchStrategies: env query override replaces text strategies", () 
     musicSearchDocId: "12345",
     musicSearchQuery: "query Captured($query: String) { real_field }"
   });
-  assert.deepEqual(strategies.map((s) => s.name), ["doc", "env-query"]);
-  assert.match(strategies[1].query, /real_field/);
+  // v3.0.1: each doc candidate also gets a $params-shape strategy.
+  assert.deepEqual(strategies.map((s) => s.name), ["doc", "doc-params", "env-query"]);
+  assert.match(strategies[2].query, /real_field/);
 });
 
 test("buildFbSearchStrategies: no doc configured -> no strategies by default; text only with opt-in (v3.0.0)", () => {

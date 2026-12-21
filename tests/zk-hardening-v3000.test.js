@@ -252,7 +252,9 @@ test("fb search: no doc_id and no opt-in = no strategies (no Incorrect Query bur
 
 test("fb search: configured doc_id carries Comet picker variable spellings", () => {
 	const strategies = music.buildFbSearchStrategies("mood off", 5, { musicSearchDocId: "1234567890" });
-	assert.equal(strategies.length, 1);
+	// v3.0.1: flat bag + $params shape per doc candidate.
+	assert.equal(strategies.length, 2);
+	assert.equal(strategies[1].name, "doc-params");
 	assert.equal(strategies[0].name, "doc");
 	assert.equal(strategies[0].docId, "1234567890");
 	assert.equal(strategies[0].variables.query, "mood off");
@@ -362,5 +364,5 @@ test("login.js wires remote restore before source choice and mirror on persist",
 });
 
 test("version is 3.0.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.0.0");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.0.1");
 });

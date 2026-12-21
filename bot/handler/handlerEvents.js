@@ -598,10 +598,16 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function onReply() {
-			if (!event.messageReply)
+			// v3.0.1: number-reply routing reads the same
+			// normalized target bump uses — nested
+			// messageReply first, flat accessor as fallback,
+			// so a spelling miss cannot strand sing/tiktok/
+			// ytb number replies.
+			const replyTargetID = event.messageReply?.messageID || event.replyToMessageId;
+			if (!replyTargetID)
 				return;
 			const { onReply } = GoatBot;
-			const Reply = onReply.get(event.messageReply.messageID);
+			const Reply = onReply.get(replyTargetID);
 			if (!Reply)
 				return;
 			// v2.9.13 whitelist: reply-choose flows are command

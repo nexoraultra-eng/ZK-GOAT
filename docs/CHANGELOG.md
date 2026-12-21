@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v3.0.1 — reply detection fix (bump + number replies)
+
+- Live failure 2026-12-21 11:23 +06: reply + `_bump` answered the usage text — the reply relation never reached the command. FCA ZK reply normalization now reads every known Mercury/LS spelling (ClientPayload `deltaMessageReply` incl. case variants and wrap-level fields, NewMessage-carried `replySourceId`/`repliedToMessageId`/`replied_to_message`/`quotedMessage`, string-form targets, `{id|messageId|mid}` id objects) and sets a flat `event.replyToMessageId` beside `event.messageReply`.
+- One reply message arriving as two deltas in a frame (plain NewMessage + deltaMessageReply) now merges into ONE `message_reply` event instead of running the command twice, once reply-less.
+- `_bump` and the handler's number-reply routing (sing/tiktok/ytb `-c` lists) read the same normalized target (`messageReply.messageID` → `replyToMessageId` fallback). Mercury `data.prng` mentions now parse on messages and quoted messages. Log evidence: `[FCA ZK] reply target=<id> …` per reply event.
+- **Live test (after deploy):** reply to any message → `_bump` → judge `[FCA ZK] reply target=mid.$…` + `[ZK Bump] … verify=ok forwarded=yes` and the "Forwarded" label; `!sing -c 3 saiyara` → reply `1` → song arrives.
+- Music Messenger-native route (no Instagram): research found no LS music-search task (mautrix-meta TaskLabels: only SearchUser 30/31) and no public FB music-search doc_id anywhere (www is persisted-query only). FCA ZK now auto-rediscovers the FB music-search doc_id from FB web JS with the bot session (Relay ops embed name+doc_id; once/day, 24h cache, 6h park on failure; `ZK_MUSIC_DOC_DISCOVER=0` disables, `ZK_MUSIC_DISCOVER_URLS` overrides surfaces), tries env candidates first (`ZK_MUSIC_SEARCH_DOC_ID` comma list + parallel friendly names), and sends both Comet variable shapes (flat bag incl. q/keyword/surface, and `$params` JSON). FB track fields now include `audio_cluster_id`/`music_canonical_id`. Log evidence: `[ZK Music] fb-doc-discover found name=…` then `fb-search strategy=doc tracks=N`. If discovery finds no music doc on FB web, manual capture: reel composer DevTools > Network > graphql > copy doc_id + friendly name into env.
+
 ## v3.0.0 — anti-checkpoint hardening round
 
 - Warm session mirrored to a private GitHub repo (ZK_SESSION_GITHUB_TOKEN; AES-256-GCM when ZK_SESSION_KEY set) and restored on boot before any login — deploys continue the living session instead of cold-logging-in; login history (and the login budget) now survives deploys.

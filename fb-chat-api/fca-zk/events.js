@@ -470,7 +470,21 @@ function normalizeMentions(delta, body) {
   const threadID = extractThreadID(delta);
   const out = {};
   const meta = delta.messageMetadata || {};
-  const sources = [delta.mentions, meta.mentions, delta.mentionsData, delta.mentionData];
+  // ZK v3.0.1: Mercury carries mentions as data.prng JSON
+  // ([{i,o,l}]) on NewMessage and quoted messages alike —
+  // the legacy formatter parses it, FCA ZK never did, so
+  // mention-bearing replies normalized with empty mentions.
+  let prngList = null;
+  const prngRaw = delta.data && typeof delta.data === "object" ? delta.data.prng : null;
+  if (typeof prngRaw === "string" && prngRaw) {
+    try {
+      const parsed = JSON.parse(prngRaw);
+      if (Array.isArray(parsed)) prngList = parsed;
+    } catch (_) { prngList = null; }
+  } else if (Array.isArray(prngRaw)) {
+    prngList = prngRaw;
+  }
+  const sources = [delta.mentions, meta.mentions, delta.mentionsData, delta.mentionData, prngList];
   for (const src of sources) {
     if (!src) continue;
     if (Array.isArray(src)) {
@@ -512,48 +526,117 @@ function replyBodyOf(reply) {
   if (typeof reply.body === "string") return reply.body;
   if (typeof reply.text === "string") return reply.text;
   if (reply.message && typeof reply.message.text === "string") return reply.message.text;
+  if (reply.message && typeof reply.message.body === "string") return reply.message.body;
   return "";
+}
+
+// ZK v3.0.1: a reply target id arrives in many spellings —
+// a bare string, { id }, { messageId }, { mid }, or nested
+// under a full message object. One extractor for all of them
+// so no spelling can silently produce an empty messageID
+// (the live _bump failure: reply present, id unread, usage
+// text answered).
+function replyIdOf(value) {
+  if (value == null) return "";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (typeof value === "object") {
+    return firstString(
+      value.id,
+      value.messageId,
+      value.messageID,
+      value.message_id,
+      value.mid,
+      value.messageMetadata && value.messageMetadata.messageId,
+      value.messageMetadata && value.messageMetadata.message_id,
+      value.message && replyIdOf(value.message)
+    );
+  }
+  return "";
+}
+
+function replyWrapOf(delta) {
+  if (!delta || typeof delta !== "object") return {};
+  const wrap =
+    delta.deltaMessageReply ||
+    delta.DeltaMessageReply ||
+    delta.delta_message_reply ||
+    delta.messageReplyWrap ||
+    null;
+  return wrap && typeof wrap === "object" ? wrap : {};
 }
 
 function normalizeMessageReply(delta) {
   const meta = delta.messageMetadata || {};
+  const innerMsg = delta.message && typeof delta.message === "object" ? delta.message : {};
   // ZK v2.9.86: ClientPayload replies nest the quoted message
   // at deltaMessageReply.repliedToMessage (a full message
   // object with its own messageMetadata) or carry only
   // deltaMessageReply.replyToMessageId ({ id } or a string).
-  const replyWrap = delta.deltaMessageReply || {};
+  // ZK v3.0.1: LS-originated replies bridged to Mercury can
+  // instead ride a plain NewMessage delta with the reply
+  // relation in replySourceId / replied_to_message / quoted
+  // spellings. Read every known container; a string
+  // candidate counts as the id itself.
+  const replyWrap = replyWrapOf(delta);
   const candidates = [
     delta.messageReply,
     delta.replyToMessage,
     delta.repliedToMessage,
     delta.replyMessage,
+    delta.quotedMessage,
+    delta.quoted_message,
+    delta.reply,
+    delta.replied_to_message,
     meta.replyToMessage,
     meta.repliedToMessage,
-    replyWrap.repliedToMessage
+    meta.quotedMessage,
+    innerMsg.repliedToMessage,
+    innerMsg.replyToMessage,
+    innerMsg.quotedMessage,
+    replyWrap.repliedToMessage,
+    replyWrap.replyToMessage,
+    replyWrap.quotedMessage,
+    replyWrap.replied_to_message
   ];
   let reply = null;
+  let stringReplyId = "";
   for (const c of candidates) {
     if (c && typeof c === "object") {
-      reply = c;
+      // GraphQL history shape: replied_to_message wraps the
+      // quoted message under .message.
+      reply = c.message && typeof c.message === "object" && (c.message.messageMetadata || c.message.body != null || c.message.mid || c.message.message_id)
+        ? c.message
+        : c;
       break;
     }
+    if (typeof c === "string" && c && !stringReplyId) stringReplyId = c;
   }
   const replyMetaEarly = (reply && reply.messageMetadata) || {};
-  const wrapReplyId =
-    replyWrap.replyToMessageId && typeof replyWrap.replyToMessageId === "object"
-      ? replyWrap.replyToMessageId.id
-      : replyWrap.replyToMessageId;
   const replyId = firstString(
-    reply && (reply.messageId || reply.messageID || reply.message_id || reply.id),
+    reply && replyIdOf(reply),
     replyMetaEarly.messageId,
     replyMetaEarly.message_id,
-    wrapReplyId,
-    delta.repliedToMessageId,
-    delta.replyToMessageId,
-    delta.reply_to_message_id,
-    delta.replied_to_message_id,
-    meta.repliedToMessageId,
-    meta.replyToMessageId
+    replyIdOf(replyWrap.replyToMessageId),
+    replyIdOf(replyWrap.repliedToMessageId),
+    replyIdOf(replyWrap.replyMessageId),
+    replyIdOf(replyWrap.replySourceId),
+    stringReplyId,
+    replyIdOf(delta.repliedToMessageId),
+    replyIdOf(delta.replyToMessageId),
+    replyIdOf(delta.reply_to_message_id),
+    replyIdOf(delta.replied_to_message_id),
+    replyIdOf(delta.replySourceId),
+    replyIdOf(delta.reply_source_id),
+    replyIdOf(delta.replySourceID),
+    replyIdOf(delta.quotedMessageId),
+    replyIdOf(delta.quoted_message_id),
+    replyIdOf(meta.repliedToMessageId),
+    replyIdOf(meta.replyToMessageId),
+    replyIdOf(meta.replySourceId),
+    replyIdOf(meta.reply_source_id),
+    replyIdOf(innerMsg.repliedToMessageId),
+    replyIdOf(innerMsg.replyToMessageId),
+    replyIdOf(innerMsg.replySourceId)
   );
   if (!reply && !replyId) return null;
   const replyMeta = (reply && reply.messageMetadata) || {};
@@ -561,24 +644,36 @@ function normalizeMessageReply(delta) {
   if (reply) {
     const rawList = Array.isArray(reply.attachments)
       ? reply.attachments
-      : reply.attachment && typeof reply.attachment === "object"
-        ? [reply.attachment]
-        : [];
+      : reply.message && Array.isArray(reply.message.attachments)
+        ? reply.message.attachments
+        : reply.attachment && typeof reply.attachment === "object"
+          ? [reply.attachment]
+          : [];
     attachments = rawList.map(normalizeAttachment).filter(Boolean);
   }
+  const replyThreadID = firstString(
+    reply && extractThreadID(reply),
+    extractThreadID(delta)
+  );
+  const body = replyBodyOf(reply);
   return {
     messageID: replyId,
-    threadID: firstString(
-      reply && extractThreadID(reply),
-      extractThreadID(delta)
-    ),
+    threadID: replyThreadID,
     senderID: firstString(
-      reply && (reply.senderId || reply.senderID || reply.sender_fbid || reply.actorFbId),
+      reply && (reply.senderId || reply.senderID || reply.sender_id || reply.sender_fbid || reply.actorFbId || reply.actor_fbid),
       replyMeta.actorFbId,
+      replyMeta.actor_fbid,
+      reply && reply.from && reply.from.id,
+      reply && reply.sender && reply.sender.id,
+      reply && reply.message_sender && reply.message_sender.id,
       reply && reply.author
     ),
-    body: replyBodyOf(reply),
+    body,
     attachments,
+    mentions: reply
+      ? normalizeMentions({ mentions: reply.mentions, data: reply.data, threadKey: replyMeta.threadKey }, body)
+      : {},
+    isGroup: reply ? computeIsGroup(reply, replyThreadID, "", []) : computeIsGroup(delta, replyThreadID, "", []),
     timestamp: toMsTimestamp(
       reply && reply.timestamp != null ? reply.timestamp : replyMeta.timestamp
     )
@@ -614,7 +709,12 @@ function messageEvent(delta, base) {
   };
   const offlineId = extractOfflineThreadingId(delta);
   if (offlineId) event.offlineThreadingId = offlineId;
-  if (messageReply) event.messageReply = messageReply;
+  if (messageReply) {
+    event.messageReply = messageReply;
+    // ZK v3.0.1: flat accessor so consumers (bump, onReply
+    // routing) never depend on one nested spelling.
+    if (messageReply.messageID) event.replyToMessageId = messageReply.messageID;
+  }
   return event;
 }
 
@@ -991,6 +1091,8 @@ function parseDelta(delta, session) {
   // threadKey/messageMetadata shapes normalize correctly.
   if (
     delta.deltaMessageReply ||
+    delta.DeltaMessageReply ||
+    delta.delta_message_reply ||
     delta.deltaMessageReaction ||
     delta.deltaRecallMessageData ||
     delta.deltaRemoveMessage ||
@@ -1138,27 +1240,51 @@ function decodeClientPayload(payload) {
 function parseClientDelta(d) {
   if (!d || typeof d !== "object") return null;
 
-  if (d.deltaMessageReply && typeof d.deltaMessageReply === "object") {
-    const wrap = d.deltaMessageReply;
-    const msg = wrap.message;
-    if (!msg || typeof msg !== "object") return null;
+  const replyWrap = replyWrapOf(d);
+  if (Object.keys(replyWrap).length) {
+    const wrap = replyWrap;
+    // ZK v3.0.1: wrap.message is the classic container, but
+    // a wrap carrying body/messageMetadata at its own level
+    // must still produce the reply event instead of being
+    // dropped (a dropped reply delta leaves only the plain
+    // NewMessage twin, which reads as "no reply").
+    const msg = wrap.message && typeof wrap.message === "object"
+      ? wrap.message
+      : {
+          body: wrap.body,
+          attachments: wrap.attachments,
+          participants: wrap.participants,
+          data: wrap.data,
+          messageMetadata: wrap.messageMetadata
+        };
     const delta = { ...msg, deltaMessageReply: wrap };
     const base = baseFields(delta);
     const event = messageEvent(delta, base);
     event.type = "message_reply";
-    if (!event.messageReply) {
-      const rid =
-        wrap.replyToMessageId && typeof wrap.replyToMessageId === "object"
-          ? wrap.replyToMessageId.id
-          : wrap.replyToMessageId;
-      event.messageReply = {
-        messageID: firstString(rid),
-        threadID: base.threadID,
-        senderID: "",
-        body: "",
-        attachments: [],
-        timestamp: base.timestamp
-      };
+    if (!event.messageReply || !event.messageReply.messageID) {
+      const rid = firstString(
+        replyIdOf(wrap.replyToMessageId),
+        replyIdOf(wrap.repliedToMessageId),
+        replyIdOf(wrap.replyMessageId),
+        replyIdOf(wrap.replySourceId),
+        replyIdOf(wrap.repliedToMessage),
+        replyIdOf(wrap.replyToMessage)
+      );
+      if (!event.messageReply) {
+        event.messageReply = {
+          messageID: rid,
+          threadID: base.threadID,
+          senderID: "",
+          body: "",
+          attachments: [],
+          mentions: {},
+          isGroup: base.isGroup,
+          timestamp: base.timestamp
+        };
+      } else if (rid) {
+        event.messageReply.messageID = rid;
+      }
+      if (event.messageReply.messageID) event.replyToMessageId = event.messageReply.messageID;
     }
     return event;
   }
@@ -1324,6 +1450,54 @@ function presenceEvents(data) {
   return out;
 }
 
+// ZK v3.0.1: one reply message can reach the sync queue as
+// TWO deltas in one frame — a plain NewMessage (the message
+// itself) plus a ClientPayload deltaMessageReply (its reply
+// relation). Delivering both makes handlers run the command
+// twice, once with no messageReply (the live _bump usage
+// answer). Merge same-messageID message events within a
+// batch into ONE event, keeping the reply relation and the
+// richer fields.
+function mergeMessageEvents(events) {
+  const out = [];
+  const byMessageID = new Map();
+  for (const event of events) {
+    if (!event || (event.type !== "message" && event.type !== "message_reply") || !event.messageID) {
+      out.push(event);
+      continue;
+    }
+    const existing = byMessageID.get(event.messageID);
+    if (!existing) {
+      byMessageID.set(event.messageID, event);
+      out.push(event);
+      continue;
+    }
+    const richer = event.messageReply && event.messageReply.messageID
+      ? event
+      : existing.messageReply && existing.messageReply.messageID
+        ? existing
+        : event;
+    const other = richer === event ? existing : event;
+    if (!richer.body && other.body) richer.body = other.body;
+    if ((!richer.attachments || !richer.attachments.length) && other.attachments && other.attachments.length) {
+      richer.attachments = other.attachments;
+    }
+    if ((!richer.participantIDs || !richer.participantIDs.length) && other.participantIDs && other.participantIDs.length) {
+      richer.participantIDs = other.participantIDs;
+    }
+    if (richer.messageReply && richer.messageReply.messageID) {
+      richer.type = "message_reply";
+      richer.replyToMessageId = richer.messageReply.messageID;
+    }
+    if (richer !== existing) {
+      const idx = out.indexOf(existing);
+      if (idx >= 0) out[idx] = richer;
+      byMessageID.set(event.messageID, richer);
+    }
+  }
+  return out;
+}
+
 function parseMqttPayload(topic, payload, session) {
   const data = parseJsonPayload(payload);
   if (data == null) return [];
@@ -1331,12 +1505,12 @@ function parseMqttPayload(topic, payload, session) {
   if (t === "/t_typ" || t === "/thread_typing") return typingEvents(data);
   if (t === "/orca_presence" || t === "/t_p") return presenceEvents(data);
   if (t === "/t_ms" || t === "/t_sr") {
-    return deltasOf(data).flatMap((delta) => parseDeltaEvents(delta, session));
+    return mergeMessageEvents(deltasOf(data).flatMap((delta) => parseDeltaEvents(delta, session)));
   }
   // Unknown topic: still surface deltas if the payload carries them.
   const deltas = deltasOf(data);
   if (deltas.length) {
-    return deltas.flatMap((delta) => parseDeltaEvents(delta, session));
+    return mergeMessageEvents(deltas.flatMap((delta) => parseDeltaEvents(delta, session)));
   }
   return [];
 }
@@ -1351,5 +1525,7 @@ module.exports = {
   normalizeAttachment,
   normalizeMentions,
   normalizeMessageReply,
+  replyIdOf,
+  mergeMessageEvents,
   REACTION_BY_ID
 };

@@ -63,8 +63,13 @@ module.exports = {
 
   onStart: async function (ctx) {
     const { api, event, args, message, getLang, role } = ctx;
+    // v3.0.1: read the reply target from every normalized
+    // spelling — nested messageReply first, then the flat
+    // accessors FCA ZK sets alongside it.
     const replied = event && event.messageReply;
-    const sourceID = replied && (replied.messageID || replied.messageId);
+    const sourceID =
+      (replied && (replied.messageID || replied.messageId || replied.message_id || replied.mid)) ||
+      (event && (event.replyToMessageId || event.repliedToMessageId || event.replySourceId));
     if (!sourceID) return message.reply(getLang("usage"));
 
     const destArg = String(args[0] || "").trim();
