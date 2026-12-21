@@ -4,6 +4,8 @@
 // ============================================
 
 const { simpleBox } = require("./assets/zkBox.js");
+// Alive-check replies ride the native text-effect wire with a
+// rotating effect (love -> fire -> gift -> celebration, per thread).
 const { sendEffectReply } = require("./assets/zkEffectReply.js");
 
 // "-"/prefix alive check: exact "-" or the thread's current
@@ -78,7 +80,7 @@ module.exports = {
   config: {
     name: "ping",
     aliases: ["speed"],
-    version: "2.1",
+    version: "2.2",
     author: "ZK Zihad",
     countDown: 3,
     role: 0,

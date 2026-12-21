@@ -15,6 +15,8 @@
  */
 
 const fs = require("fs-extra");
+// Card replies ride the native text-effect wire with a rotating
+// effect (love -> fire -> gift -> celebration, per thread).
 const { sendEffectReply } = require("./assets/zkEffectReply.js");
 
 const ONCE_GUARD_MS = 30 * 1000;
@@ -115,7 +117,7 @@ async function onChat({ api, event, message }) {
 module.exports = {
   config: {
     name: "prefix",
-    version: "2.1",
+    version: "2.2",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,

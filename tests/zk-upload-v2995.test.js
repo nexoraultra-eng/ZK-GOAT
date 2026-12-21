@@ -236,5 +236,5 @@ test("upload: checkpoint wording without a code classifies as checkpoint", async
 
 test("v2.9.95 version pin", () => {
   const pkg = require(path.join(FORK, "package.json"));
-  assert.equal(pkg.version, "3.1.4");
+  assert.equal(pkg.version, "3.1.5");
 });
