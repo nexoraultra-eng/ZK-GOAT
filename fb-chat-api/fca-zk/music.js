@@ -524,6 +524,99 @@ function buildMusicLsPayload(track, threadID, { sendType, otid, replyToMessage, 
   return payload;
 }
 
+// ---------- XMA field map (v2.9.97) ----------
+//
+// A music sticker reaches clients as a server-built XMA
+// attachment (mautrix-meta AttachmentType XMA=7;
+// SelfieSticker=10; PowerUp=13). The LSInsertXmaAttachment
+// field indices below are from mautrix-meta's public
+// table package (pkg.go.dev/go.mau.fi/mautrix-meta/pkg/
+// messagix/table, researched 2026-12-21). FCA ZK sends
+// music by re-sharing the server XMA (sticker_id /
+// attachment_fbids above); these constants let captures
+// and verifies record WHICH XMA the server built
+// (layout/template/content ids) as native evidence.
+const ATTACHMENT_TYPE = Object.freeze({
+  NONE: 0, STICKER: 1, IMAGE: 2, ANIMATED_IMAGE: 3, VIDEO: 4,
+  AUDIO: 5, FILE: 6, XMA: 7, EPHEMERAL_IMAGE: 8,
+  EPHEMERAL_VIDEO: 9, SELFIE_STICKER: 10, SOUND_BITE: 11,
+  CATALOG_ITEM: 12, POWER_UP: 13, THIRD_PARTY_STICKER: 14
+});
+
+const XMA_FIELD_INDEX = Object.freeze({
+  filename: 1, filesize: 2, isSharable: 3, playableUrl: 4,
+  playableUrlFallback: 5, previewUrl: 8, previewWidth: 13,
+  previewHeight: 14, attributionAppId: 15, attachmentIndex: 20,
+  threadKey: 25, attachmentType: 27, timestampMs: 29,
+  messageId: 30, offlineAttachmentId: 31, attachmentFbid: 32,
+  xmaLayoutType: 33, xmasTemplateType: 34, collapsibleId: 35,
+  imageUrl: 54, actionUrl: 57, titleText: 58, subtitleText: 59,
+  descriptionText: 63, sourceText: 64, targetId: 109,
+  xmaTypeOne: 110, xmaTypeTwo: 111, attachmentLoggingType: 112,
+  bodyText: 115,
+  // LSInsertAttachment extras:
+  playableAudioUrl: 127, stickerType: 128,
+  loggingGenericXmaContentType: 129, loggingGenericXmaContentIdV2: 130
+});
+
+function xmaPick(raw, keys) {
+  for (const key of keys) {
+    const value = raw && raw[key];
+    if (value != null && String(value).trim() !== "") return value;
+  }
+  return null;
+}
+
+function xmaNum(raw, keys) {
+  const value = xmaPick(raw, keys);
+  if (value == null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Read server-XMA evidence fields from a history-shaped
+ * attachment (snake_case Mercury, camelCase LS, or
+ * typename forms). Returns null when the attachment
+ * carries no XMA signal at all. Values are evidence for
+ * logs/captures only — never sent back to Facebook.
+ */
+function readXmaFields(attachment) {
+  if (!attachment || typeof attachment !== "object") return null;
+  const a = attachment;
+  const nested = a.xma && typeof a.xma === "object" ? a.xma : {};
+  const src = { ...nested, ...a };
+  const fields = {
+    attachmentType: xmaNum(src, ["attachment_type", "attachmentType", "attach_type"]),
+    xmaLayoutType: xmaNum(src, ["xma_layout_type", "xmaLayoutType", "layout_type", "layoutType"]),
+    xmasTemplateType: xmaNum(src, ["xmas_template_type", "xmasTemplateType", "template_type", "templateType"]),
+    titleText: xmaPick(src, ["title_text", "titleText", "title"]),
+    subtitleText: xmaPick(src, ["subtitle_text", "subtitleText", "subtitle"]),
+    playableUrl: xmaPick(src, ["playable_url", "playableUrl", "playable_audio_url", "playableAudioUrl"]),
+    loggingContentType: xmaPick(src, [
+      "logging_generic_xma_content_type", "loggingGenericXmaContentType",
+      "loggingGenericXMAContentType", "xma_content_type", "content_type"
+    ]),
+    loggingContentId: xmaPick(src, [
+      "logging_generic_xma_content_id_v2", "loggingGenericXmaContentIdV2",
+      "loggingGenericXMAContentIDV2", "xma_content_id"
+    ]),
+    attachmentFbid: xmaPick(src, ["attachment_fbid", "attachmentFbid", "fbid", "id"])
+  };
+  const hasSignal =
+    fields.attachmentType === ATTACHMENT_TYPE.XMA ||
+    fields.xmaLayoutType != null ||
+    fields.xmasTemplateType != null ||
+    fields.loggingContentType != null ||
+    /xma/i.test(String(a.type || a.__typename || a.typename || ""));
+  if (!hasSignal) return null;
+  for (const key of Object.keys(fields)) {
+    if (fields[key] != null && typeof fields[key] !== "number")
+      fields[key] = String(fields[key]).slice(0, 300);
+  }
+  return fields;
+}
+
 /** Native LS attempts, in order, as lsTask option bags. */
 function buildNativeMusicTasks(track, threadID, opts = {}) {
   const t = normalizeTrack(track, track && track.source) || {};
@@ -1597,6 +1690,9 @@ module.exports = {
   hasNativeMusicIds,
   buildMusicLsPayload,
   buildNativeMusicTasks,
+  ATTACHMENT_TYPE,
+  XMA_FIELD_INDEX,
+  readXmaFields,
   buildFbSearchStrategies,
   audioAssetIdOf,
   mediaContentFbidOf,

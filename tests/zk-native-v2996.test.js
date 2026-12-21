@@ -59,7 +59,9 @@ test("strict mode rejects unverified candidates; allowCandidate sends id only", 
   const { payload, candidate } = buildTextEffectLsPayload("magic", "x", "9", { allowCandidate: true });
   assert.equal(candidate, true);
   assert.equal(payload.text_effect_id, 5);
-  assert.equal(payload.power_up_style, undefined);
+  // v2.9.97: candidate sends also carry the documented
+  // numeric power_up_style wire field (nativetest-only).
+  assert.equal(payload.power_up_style, 5);
 });
 
 test("sendTextEffect is LS-only: no LS transport throws, never degrades", async () => {

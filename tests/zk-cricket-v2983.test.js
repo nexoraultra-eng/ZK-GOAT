@@ -122,7 +122,7 @@ function makeCtx() {
 }
 
 test("v2.9.83: package version + cricket config untouched (his)", () => {
-  assert.equal(require("../package.json").version, "2.9.96"); // v2.9.92 spec change: version bump (attachment delivery)
+  assert.equal(require("../package.json").version, "2.9.97"); // v2.9.92 spec change: version bump (attachment delivery)
   assert.equal(cricket.config.name, "cricket");
   assert.deepEqual(cricket.config.aliases, ["cric", "score"]);
   assert.equal(cricket.config.author, "Zihad");

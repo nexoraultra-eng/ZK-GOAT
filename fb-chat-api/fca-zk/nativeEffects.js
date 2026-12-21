@@ -42,10 +42,37 @@
  * Native proof is the ack + fetch-back history (for avatar:
  * a SelfieSticker-typed attachment in history). The final
  * render proof is always a human looking at the chat.
+ *
+ * v2.9.97 (US-region native IDs research, 2026-12-21):
+ *   - Avatar power-ups AVATAR_LOVE/ANGER/LAUGH/CRY =
+ *     1000-1003 (unverified, ghowk-fca 7.8.0 docs) ride
+ *     payload.power_up_style on a label-46 text send —
+ *     sendAvatarPowerUp, candidate-only, admin
+ *     _nativetest avatarpower. This is the create-from-
+ *     scratch avatar candidate; the SelfieSticker
+ *     capture/re-share path above remains the other.
+ *   - Candidate text effects (magic/seasonal) now carry
+ *     the numeric power_up_style wire field on
+ *     allowCandidate sends, so the proof tests the real
+ *     client shape.
+ *   - Music verify logs server XMA evidence
+ *     (xmaLayout/xmaTemplate/xmaContent) read from
+ *     history attachments via music.readXmaFields.
+ *   - Geo-gating caveat: music/avatar features roll out
+ *     by region/account; an ack does not prove render.
+ *     Everything new stays verified=false until a live
+ *     render is proven on ZK Zihad's account.
  */
 
 const zkErrors = require("../src/zkErrors");
-const { resolveEffectInfo, getPowerUpFields, EFFECT_CATALOG } = require("../src/zkTextEffects");
+const {
+  resolveEffectInfo,
+  getPowerUpFields,
+  getCandidatePowerUpFields,
+  resolveAvatarPowerUp,
+  listAvatarPowerUps,
+  EFFECT_CATALOG
+} = require("../src/zkTextEffects");
 const musicCore = require("./music");
 
 const LS_SEND_LABEL = "46";
@@ -132,7 +159,8 @@ function listTextEffects() {
       emoji: e.emoji,
       label: e.label,
       verified: e.verified === true,
-      powerUpName: e.powerUpName || null
+      powerUpName: e.powerUpName || null,
+      source: e.source || null
     }));
 }
 
@@ -141,9 +169,10 @@ function listTextEffects() {
  * (default) only sends verified power-up effects (1-4);
  * unverified candidates (magic/seasonal) throw
  * ZK_NATIVE_UNVERIFIED_EFFECT so a test can never pass on
- * a guessed id. opts.allowCandidate sends the candidate
- * id with text_effect_id only (no invented power-up
- * fields) and marks the result candidate=true.
+ * a guessed id. opts.allowCandidate (admin _nativetest
+ * only) sends the candidate id with text_effect_id plus
+ * the documented numeric power_up_style wire field
+ * (v2.9.97) and marks the result candidate=true.
  */
 function buildTextEffectLsPayload(effectInput, text, threadID, opts = {}) {
   const info = resolveEffectInfo(effectInput);
@@ -186,6 +215,19 @@ function buildTextEffectLsPayload(effectInput, text, threadID, opts = {}) {
     payload.power_up_style = powerUp.power_up_style;
     metadata.power_up = powerUp.metadata_dataclass.power_up;
     payload.metadata_dataclass = JSON.stringify(metadata);
+  } else if (candidate) {
+    // v2.9.97: candidate sends (nativetest-only,
+    // allowCandidate) also carry the documented numeric
+    // power_up_style wire field so the live proof tests
+    // the real client shape, not text_effect_id alone.
+    const candidateFields = getCandidatePowerUpFields(info);
+    if (candidateFields) {
+      payload.power_up_style = candidateFields.power_up_style;
+      if (candidateFields.metadata_dataclass) {
+        metadata.power_up = candidateFields.metadata_dataclass.power_up;
+        payload.metadata_dataclass = JSON.stringify(metadata);
+      }
+    }
   }
   if (opts.replyToMessage) {
     payload.reply_metadata = {
@@ -199,6 +241,83 @@ function buildTextEffectLsPayload(effectInput, text, threadID, opts = {}) {
 
 function buildTextEffectLsTask(effectInput, text, threadID, opts = {}) {
   const { payload, otid, info, candidate } = buildTextEffectLsPayload(effectInput, text, threadID, opts);
+  return {
+    otid,
+    info,
+    candidate,
+    lsTaskOpts: {
+      taskType: "send_message_mqtt",
+      versionId: LS_SEND_VERSION_ID,
+      tasks: [{
+        label: LS_SEND_LABEL,
+        payload: JSON.stringify(payload),
+        queue_name: String(threadID),
+        task_id: LS_SEND_TASK_ID,
+        failure_count: null
+      }]
+    }
+  };
+}
+
+// ---------- avatar power-ups (candidate ids 1000-1003) ----------
+
+/**
+ * Label-46 payload for an avatar power-up send
+ * (v2.9.97). AVATAR_LOVE/ANGER/LAUGH/CRY = 1000-1003
+ * ride payload.power_up_style on a plain-text send
+ * (ghowk-fca 7.8.0 docs table, unverified there too).
+ * Always a candidate: reachable only through
+ * api.zkNative.sendAvatarPowerUp (admin _nativetest),
+ * never through public send paths — the catalog lives
+ * outside EFFECT_CATALOG for exactly that reason.
+ * Text defaults to a single space (the documented
+ * avatar-effect usage sends a blank body and the
+ * engine attaches the animation).
+ */
+function buildAvatarPowerUpLsPayload(nameInput, text, threadID, opts = {}) {
+  const info = resolveAvatarPowerUp(nameInput);
+  if (!info) {
+    throw nativeError(
+      "ZK_NATIVE_UNKNOWN_AVATAR_POWERUP",
+      `Unknown avatar power-up. Use one of: ${listAvatarPowerUps().map((e) => e.short).join(", ")}`
+    );
+  }
+  if (threadID == null || String(threadID).trim() === "")
+    throw nativeError("ZK_NATIVE_NO_THREAD", "Please pass a threadID");
+  const body = text == null || String(text).trim() === "" ? " " : String(text);
+  const otid = String(opts.otid || generateOtid());
+  const metadata = { media_accessibility_metadata: { alt_text: null } };
+  const fields = getCandidatePowerUpFields(info);
+  if (fields && fields.metadata_dataclass) {
+    metadata.power_up = fields.metadata_dataclass.power_up;
+  }
+  const payload = {
+    thread_id: String(threadID),
+    otid,
+    source: LS_SEND_SOURCE,
+    send_type: SEND_TYPE_TEXT,
+    sync_group: 1,
+    text: body,
+    initiating_source: 0,
+    skip_url_preview_gen: 1,
+    text_has_links: /(https?:\/\/|www\.)/i.test(body) ? 1 : 0,
+    multitab_env: 0,
+    text_effect_id: Number(info.id),
+    power_up_style: Number(info.id),
+    metadata_dataclass: JSON.stringify(metadata)
+  };
+  if (opts.replyToMessage) {
+    payload.reply_metadata = {
+      reply_source_id: String(opts.replyToMessage),
+      reply_source_type: 1,
+      reply_type: 0
+    };
+  }
+  return { payload, otid, info, candidate: true };
+}
+
+function buildAvatarPowerUpLsTask(nameInput, text, threadID, opts = {}) {
+  const { payload, otid, info, candidate } = buildAvatarPowerUpLsPayload(nameInput, text, threadID, opts);
   return {
     otid,
     info,
@@ -329,9 +448,12 @@ function createNativeEffects(deps = {}) {
   // Fetch-back verdict: true = message in history (and,
   // when expectSelfie, carries a SelfieSticker attachment),
   // false = confirmed missing/wrong kind, null = history
-  // unavailable (ack trusted, verdict unknown).
+  // unavailable (ack trusted, verdict unknown). Returns
+  // { verdict, attachments } — attachments (when history
+  // provided them) let callers log XMA/selfie evidence
+  // (v2.9.97).
   async function verifyNative(threadID, messageID, { expectSelfie = false } = {}) {
-    if (!messageID) return null;
+    if (!messageID) return { verdict: null, attachments: [] };
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0 && verifyDelayMs > 0)
         await new Promise((resolve) => setTimeout(resolve, verifyDelayMs));
@@ -344,13 +466,13 @@ function createNativeEffects(deps = {}) {
             "Native send verify"
           );
         } catch (_) {
-          return null;
+          return { verdict: null, attachments: [] };
         }
-        if (mine == null) return null;
+        if (mine == null) return { verdict: null, attachments: [] };
         if (mine === false) continue;
-        if (!expectSelfie) return true;
         const attachments = Array.isArray(mine.attachments) ? mine.attachments : [];
-        return attachments.some(isSelfieStickerAttachment) ? true : false;
+        if (!expectSelfie) return { verdict: true, attachments };
+        return { verdict: attachments.some(isSelfieStickerAttachment), attachments };
       }
       if (verifySent) {
         let verdict;
@@ -361,15 +483,34 @@ function createNativeEffects(deps = {}) {
             "Native send verify"
           );
         } catch (_) {
-          return null;
+          return { verdict: null, attachments: [] };
         }
-        if (verdict === true) return true;
-        if (verdict === null) return null;
+        if (verdict === true) return { verdict: true, attachments: [] };
+        if (verdict === null) return { verdict: null, attachments: [] };
         continue;
       }
-      return null;
+      return { verdict: null, attachments: [] };
     }
-    return false;
+    return { verdict: false, attachments: [] };
+  }
+
+  // Compact XMA evidence from history attachments
+  // (music stickers are server-built XMAs; the layout/
+  // template/content ids prove what the server built).
+  function xmaLogFields(attachments) {
+    if (!Array.isArray(attachments) || !attachments.length) return "";
+    if (typeof musicCore.readXmaFields !== "function") return "";
+    for (const a of attachments) {
+      const x = musicCore.readXmaFields(a);
+      if (x && (x.xmaLayoutType != null || x.xmasTemplateType != null || x.loggingContentType)) {
+        const parts = [];
+        if (x.xmaLayoutType != null) parts.push(`xmaLayout=${x.xmaLayoutType}`);
+        if (x.xmasTemplateType != null) parts.push(`xmaTemplate=${x.xmasTemplateType}`);
+        if (x.loggingContentType) parts.push(`xmaContent=${String(x.loggingContentType).slice(0, 40)}`);
+        return parts.length ? ` ${parts.join(" ")}` : "";
+      }
+    }
+    return "";
   }
 
   function ackMessageID(ack, otid) {
@@ -387,7 +528,7 @@ function createNativeEffects(deps = {}) {
       throw classifiedError(err);
     }
     const messageID = ackMessageID(ack, otid);
-    const verdict = await verifyNative(threadID, messageID);
+    const { verdict } = await verifyNative(threadID, messageID);
     nlog(
       `kind=effect route=ls ack=${messageID} effect=${info.name} id=${info.id}` +
         `${candidate ? " candidate=yes" : ""} verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}`
@@ -407,6 +548,45 @@ function createNativeEffects(deps = {}) {
       effect: info.name,
       effectId: info.id,
       candidate,
+      verified: verdict === true,
+      native: true
+    };
+  }
+
+  async function sendAvatarPowerUpImpl(nameInput, text, threadID, opts = {}) {
+    const { lsTaskOpts, otid, info } = buildAvatarPowerUpLsTask(nameInput, text, threadID, opts);
+    let ack;
+    try {
+      ack = await runLsTask(lsTaskOpts, "Native avatar power-up LS task");
+    } catch (err) {
+      nlog(`kind=avatarpower route=ls ack=none effect=${info.name} id=${info.id} candidate=yes verify=skip reason=${errorText(err).slice(0, 80)}`);
+      throw classifiedError(err);
+    }
+    const messageID = ackMessageID(ack, otid);
+    const { verdict, attachments } = await verifyNative(threadID, messageID);
+    const selfie = attachments.some(isSelfieStickerAttachment)
+      ? "yes"
+      : attachments.length ? "no" : "unknown";
+    nlog(
+      `kind=avatarpower route=ls ack=${messageID} effect=${info.name} id=${info.id} candidate=yes ` +
+        `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"} selfie=${selfie}`
+    );
+    if (verdict === false) {
+      const err = new Error(`Avatar power-up acked but not visible in thread (effect=${info.name})`);
+      err.zkErrorClass = "network";
+      err.code = "ZK_NATIVE_NOT_VISIBLE";
+      throw err;
+    }
+    return {
+      threadID: String(threadID),
+      messageID,
+      timestamp: Date.now(),
+      kind: "avatarpower",
+      route: "ls",
+      effect: info.name,
+      effectId: info.id,
+      candidate: true,
+      selfie: selfie === "yes",
       verified: verdict === true,
       native: true
     };
@@ -435,7 +615,7 @@ function createNativeEffects(deps = {}) {
         continue;
       }
       const messageID = ackMessageID(ack, task.otid);
-      const verdict = await verifyNative(threadID, messageID, { expectSelfie: true });
+      const { verdict } = await verifyNative(threadID, messageID, { expectSelfie: true });
       nlog(
         `kind=avatar route=ls ack=${messageID} shape=${task.shape} ` +
           `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}`
@@ -499,10 +679,10 @@ function createNativeEffects(deps = {}) {
         continue;
       }
       const messageID = ackMessageID(ack, attempt.otid);
-      const verdict = await verifyNative(threadID, messageID);
+      const { verdict, attachments } = await verifyNative(threadID, messageID);
       nlog(
         `kind=music route=xma ack=${messageID} shape=${attempt.kind} ` +
-          `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}`
+          `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}${xmaLogFields(attachments)}`
       );
       if (verdict === false) {
         lastErr = new Error(`Native music (${attempt.kind}) acked but not visible in thread`);
@@ -535,11 +715,16 @@ function createNativeEffects(deps = {}) {
       if (typeof opts === "function") { callback = opts; opts = {}; }
       return dual(sendAvatarNativeImpl(entry, threadID, opts || {}), callback);
     },
+    sendAvatarPowerUp: (name, text, threadID, opts, callback) => {
+      if (typeof opts === "function") { callback = opts; opts = {}; }
+      return dual(sendAvatarPowerUpImpl(name, text, threadID, opts || {}), callback);
+    },
     sendMusicNative: (track, threadID, opts, callback) => {
       if (typeof opts === "function") { callback = opts; opts = {}; }
       return dual(sendMusicNativeImpl(track, threadID, opts || {}), callback);
     },
-    listTextEffects
+    listTextEffects,
+    listAvatarPowerUps
   };
 }
 
@@ -547,9 +732,12 @@ module.exports = {
   createNativeEffects,
   buildTextEffectLsPayload,
   buildTextEffectLsTask,
+  buildAvatarPowerUpLsPayload,
+  buildAvatarPowerUpLsTask,
   buildSelfieReshareTasks,
   isSelfieStickerAttachment,
   listTextEffects,
+  listAvatarPowerUps,
   LS_SEND_LABEL,
   SEND_TYPE_TEXT,
   SEND_TYPE_STICKER,

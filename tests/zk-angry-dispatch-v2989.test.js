@@ -35,7 +35,7 @@ const GROUP = "4752447851652499";
 const NEWBIE = "61590000000001";
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "2.9.96");
+	assert.equal(require("../package.json").version, "2.9.97");
 });
 
 // ---------------- delivery policy ----------------

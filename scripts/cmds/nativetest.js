@@ -17,6 +17,16 @@
 //  catalog / IG session); no audio fallback here,
 //  so a pass can never be a lookalike. Every send
 //  logs [FCA ZK Native] kind=.. route=.. ack=...
+//  v2.9.97: US-region native IDs research wired in —
+//  avatar power-ups AVATAR_LOVE/ANGER/LAUGH/CRY =
+//  1000-1003 (unverified) via
+//  `_nativetest avatarpower laugh <text>`, and
+//  candidate text effects (magic/seasonal) may be
+//  proof-sent here with allowCandidate (admin-only;
+//  public paths stay strict). Every candidate send
+//  logs candidate=yes; a pass still needs ZK
+//  Zihad's eyes on the render (geo-gating can ack
+//  without rendering).
 // ============================================
 
 "use strict";
@@ -59,22 +69,56 @@ async function runEffect(ctx, args) {
   const effect = String(args[0] || "").toLowerCase();
   const text = args.slice(1).join(" ").trim();
   if (!effect || !text) {
-    return message.reply("Usage: _nativetest effect <love|gift_wrap|celebration|fire> <text>");
+    return message.reply(
+      "Usage: _nativetest effect <love|gift_wrap|celebration|fire> <text>\n" +
+      "Candidates (unverified, proof-only): magic, halloween, nom_nom_dash, new_years, valentines_day, anti_valentines"
+    );
   }
   const native = nativeApi(api);
   if (!native) return message.reply("Native API unavailable on this engine (needs FCA ZK LS transport).");
   react(ctx, "⏳");
   try {
+    // Admin proof path: candidates allowed here only;
+    // the engine marks them candidate=yes in the log.
     const result = await native.sendTextEffect(effect, text, event.threadID, {
-      replyToMessage: event.messageID
+      replyToMessage: event.messageID,
+      allowCandidate: true
     });
-    nlog(`kind=effect route=${result.route} ack=${result.messageID} effect=${result.effect} verify=${result.verified ? "ok" : "skip"}`);
+    nlog(`kind=effect route=${result.route} ack=${result.messageID} effect=${result.effect}${result.candidate ? " candidate=yes" : ""} verify=${result.verified ? "ok" : "skip"}`);
     react(ctx, "✅");
-    return message.reply(resultLine("effect", result));
+    return message.reply(resultLine("effect", result) + (result.candidate ? " candidate=yes (unverified id — check the render)" : ""));
   } catch (err) {
     nlog(`kind=effect route=ls ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
     react(ctx, "❌");
     return message.reply(`Native effect failed: ${String((err && err.message) || err).slice(0, 160)}`);
+  }
+}
+
+async function runAvatarPower(ctx, args) {
+  const { api, event, message } = ctx;
+  const effect = String(args[0] || "").toLowerCase();
+  const text = args.slice(1).join(" ").trim();
+  if (!AVATAR_EFFECT_NAMES.includes(effect)) {
+    return message.reply(`Usage: _nativetest avatarpower <${AVATAR_EFFECT_NAMES.join("|")}> [text]`);
+  }
+  const native = nativeApi(api);
+  if (!native || typeof native.sendAvatarPowerUp !== "function") {
+    return message.reply("Avatar power-up API unavailable on this engine (needs FCA ZK v2.9.97 LS transport).");
+  }
+  react(ctx, "⏳");
+  try {
+    const result = await native.sendAvatarPowerUp(effect, text, event.threadID, {
+      replyToMessage: event.messageID
+    });
+    nlog(`kind=avatarpower route=${result.route} ack=${result.messageID} effect=${result.effect} id=${result.effectId} candidate=yes selfie=${result.selfie ? "yes" : "no"} verify=${result.verified ? "ok" : "skip"}`);
+    react(ctx, "✅");
+    return message.reply(
+      `${resultLine("avatarpower", result)} effect=${result.effect} id=${result.effectId} candidate=yes selfie=${result.selfie ? "yes" : "no"} — check the render`
+    );
+  } catch (err) {
+    nlog(`kind=avatarpower route=ls ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+    react(ctx, "❌");
+    return message.reply(`Native avatar power-up failed: ${String((err && err.message) || err).slice(0, 160)}`);
   }
 }
 
@@ -153,15 +197,19 @@ async function runList(ctx) {
     : [];
   const verified = effects.filter((e) => e.verified).map((e) => `${e.name} (${e.id})`).join(", ");
   const candidates = effects.filter((e) => !e.verified).map((e) => e.name).join(", ");
+  const avatarPowers = native && typeof native.listAvatarPowerUps === "function"
+    ? native.listAvatarPowerUps().map((e) => `${e.short} (${e.id})`).join(", ")
+    : "love (1000), anger (1001), laugh (1002), cry (1003)";
   const entries = avatarCatalog.listEntries();
   return message.reply(
     [
       "Native test (admin only)",
       `Text effects (verified): ${verified || "none"}`,
       `Candidates (unverified): ${candidates || "none"}`,
+      `Avatar power-ups (unverified): ${avatarPowers}`,
       `Avatar: ${entries.length} captured SelfieSticker(s)`,
       "Music: native ids via capture catalog / IG session",
-      "Usage: _nativetest effect love <text> | avatar laugh | music <song>"
+      "Usage: _nativetest effect love <text> | avatarpower laugh <text> | avatar laugh | music <song>"
     ].join("\n")
   );
 }
@@ -170,16 +218,17 @@ module.exports = {
   config: {
     name: "nativetest",
     aliases: ["nt"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
     description: {
-      en: "Admin-only true-native effects test (text effect / avatar / music sticker)"
+      en: "Admin-only true-native effects test (text effect / avatar power-up / avatar / music sticker)"
     },
     category: "admin",
     guide: {
       en: "{pn} effect <love|gift_wrap|celebration|fire> <text>\n"
+        + "{pn} avatarpower <love|anger|laugh|cry> [text]\n"
         + "{pn} avatar <love|anger|laugh|cry>\n"
         + "{pn} music <song>\n"
         + "{pn} list"
@@ -195,6 +244,7 @@ module.exports = {
     const sub = String(args[0] || "list").toLowerCase();
     const rest = args.slice(1);
     if (sub === "effect") return runEffect(ctx, rest);
+    if (sub === "avatarpower") return runAvatarPower(ctx, rest);
     if (sub === "avatar") return runAvatar(ctx, rest);
     if (sub === "music") return runMusic(ctx, rest);
     return runList(ctx);
@@ -217,5 +267,5 @@ module.exports = {
     }
   },
 
-  _test: { runEffect, runAvatar, runMusic, runList, AVATAR_EFFECT_NAMES }
+  _test: { runEffect, runAvatar, runAvatarPower, runMusic, runList, AVATAR_EFFECT_NAMES }
 };

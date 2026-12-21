@@ -1,5 +1,14 @@
 # ZK Bot Changelog
 
+## v2.9.97 — US native IDs + ZK shell command (2026-12-21, built; deploy pending ZK Zihad's go)
+
+- FCA ZK: US-region native IDs wired in (avatar power-ups 1000–1003 unverified, candidate text effects proof-only via `_nativetest`); public paths stay strict until live native proof.
+- New `_shell` command (author ZK Zihad, bot-admin only): run a server command from chat with 30s timeout kill, 3500-char output cap, secret redaction, and refusal for cookie/session/.env-printing commands. Aliases: `sh`, `exec`, `run`.
+
+## v2.9.96 — True-native effects + upload diagnostics (2026-12-21)
+
+- FCA ZK true-native round: LS text effects, SelfieSticker capture/re-share avatar path, native music XMA gating, admin `_nativetest` bundle; upload deep-parse diagnostics from v2.9.95 included. Recovery deploy on the new bot account.
+
 ## v2.9.95 — Upload deep-parse + diagnostics (2026-12-20, built; deploys with next account)
 
 - FCA ZK upload: deep payload error/id parse (`payloadError=<code>:<msg>` in logs), legacy query-string defaults + field order alignment, checkpoint/auth upload errors classified as hard stops.
