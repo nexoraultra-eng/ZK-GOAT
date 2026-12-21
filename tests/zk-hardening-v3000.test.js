@@ -84,11 +84,14 @@ test("remote session: encrypted envelope round-trips and hides values", () => {
 	assert.equal(remote.decodeRemoteSession(encoded, ""), null, "encrypted payload without key fails closed");
 });
 
-test("remote session: plain envelope when no key is set", () => {
+test("remote session: encoding without a key is refused (v3.2.1, no plaintext pushes)", () => {
 	const sessionObject = { savedAt: 5, appState: VALID_STATE, loginHistory: [] };
-	const encoded = remote.encodeRemoteSession(sessionObject, "");
-	assert.equal(JSON.parse(encoded).enc, "none");
-	assert.deepEqual(remote.decodeRemoteSession(encoded, ""), sessionObject);
+	assert.throws(() => remote.encodeRemoteSession(sessionObject, ""), /ZK_SESSION_KEY required/);
+	assert.throws(() => remote.encodeRemoteSession(sessionObject, undefined), /ZK_SESSION_KEY required/);
+	// Legacy enc:"none" envelopes stay decodable read-only
+	// for migration, but are never produced anymore.
+	const legacy = JSON.stringify({ v: 1, enc: "none", savedAt: 5, data: sessionObject });
+	assert.deepEqual(remote.decodeRemoteSession(legacy, ""), sessionObject);
 });
 
 test("remote session: restore writes a newer remote session locally and merges history", async () => {
@@ -127,10 +130,10 @@ test("remote session: older remote does not overwrite a newer local session", as
 		sessionFile, accountFile: path.join(dir, "account.txt"), backupFile: path.join(dir, "latest.json"),
 		appState: VALID_STATE, nowMs: 9000
 	});
-	const gh = fakeGithub(remote.encodeRemoteSession({ savedAt: 100, appState: VALID_STATE, loginHistory: [] }, ""));
+	const gh = fakeGithub(remote.encodeRemoteSession({ savedAt: 100, appState: VALID_STATE, loginHistory: [] }, "k"));
 	const result = await remote.restoreRemoteSession({
 		sessionFile, fetchFn: gh.fetchFn,
-		config: { token: "t", repo: "o/r", remotePath: "session/account.session.json", branch: "main", keyMaterial: "" }
+		config: { token: "t", repo: "o/r", remotePath: "session/account.session.json", branch: "main", keyMaterial: "k" }
 	});
 	assert.equal(result.restored, false);
 	assert.equal(result.reason, "local-newer");
@@ -264,5 +267,5 @@ test("login.js wires remote restore before source choice and mirror on persist",
 });
 
 test("version is 3.0.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.0");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.1");
 });

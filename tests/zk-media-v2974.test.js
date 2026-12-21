@@ -31,7 +31,7 @@ function meta(over = {}) {
 }
 
 test("constants: v2.9.74 caps", () => {
-  assert.equal(require("../package.json").version, "3.2.0"); // v2.9.92 spec change: version bump (attachment delivery)
+  assert.equal(require("../package.json").version, "3.2.1"); // v2.9.92 spec change: version bump (attachment delivery)
   assert.equal(gate.MEDIA_QUEUE_WAIT_MS, 60000);
   assert.equal(gate.BUSY_TEXT, "Wait, previous request is running.");
   assert.equal(zkMedia.SING_TARGET_BITRATE_KBPS, 64);

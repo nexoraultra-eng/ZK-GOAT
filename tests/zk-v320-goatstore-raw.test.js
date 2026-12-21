@@ -126,7 +126,7 @@ function fakeCtx(overrides = {}) {
 }
 
 test("v3.2.0: version pins + raw defaults", () => {
-  assert.equal(require("../package.json").version, "3.2.0");
+  assert.equal(require("../package.json").version, "3.2.1");
   assert.equal(goatCmd.config.version, "2.5");
   assert.equal(core.DEFAULT_STORE_RAW_BASE, RAW_BASE);
   assert.equal(core.storeRawBase({}), RAW_BASE, "zero-env fork gets static reads");

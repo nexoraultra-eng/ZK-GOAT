@@ -1130,6 +1130,40 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		});
 	}
 
+	// v3.2.1 pacing coverage: reactions, edits and unsends
+	// are Facebook-visible actions too — route them through
+	// the same global send bucket (1 token each, no
+	// per-thread spacing) so a react/edit burst cannot
+	// outrun the message pacing. Pacing must never break
+	// the action: any pacer failure proceeds immediately.
+	async function paceGlobalAction() {
+		try {
+			const pacer = getSendPacer();
+			if (pacer && typeof pacer.acquireGlobal === "function")
+				await pacer.acquireGlobal();
+		} catch (_) { /* pacing must never break an action */ }
+	}
+
+	const rawSetMessageReaction = typeof api.setMessageReaction === "function" ? api.setMessageReaction : null;
+	if (rawSetMessageReaction) {
+		api.setMessageReaction = function (...args) {
+			return (async () => {
+				await paceGlobalAction();
+				return rawSetMessageReaction.apply(api, args);
+			})();
+		};
+	}
+
+	const rawEditMessage = typeof api.editMessage === "function" ? api.editMessage : null;
+	if (rawEditMessage) {
+		api.editMessage = function (...args) {
+			return (async () => {
+				await paceGlobalAction();
+				return rawEditMessage.apply(api, args);
+			})();
+		};
+	}
+
 	// v2.9.15 unsend: normalize unsendMessage across engines.
 	// Some engines' unsendMessage(messageID, threadID,
 	// callback) needs threadID (LS label-33 thread_key) —
@@ -1151,6 +1185,8 @@ function adaptApi(api, deps = {}, engine = "zk") {
 				threadID = undefined;
 			}
 			const promise = (async () => {
+				// v3.2.1: unsends consume one global pacing token.
+				await paceGlobalAction();
 				// Raw functions invoke a callback themselves;
 				// call without one and invoke it once here.
 				if (rawNeedsThread) return rawUnsendMessage.call(api, messageID, threadID);

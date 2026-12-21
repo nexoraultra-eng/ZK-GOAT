@@ -33,7 +33,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const netTimeout = () => new Error("Download timeout");
 
 test("constants: v2.9.85", () => {
-  assert.equal(require("../package.json").version, "3.2.0"); // v2.9.92 spec change: version bump (attachment delivery)
+  assert.equal(require("../package.json").version, "3.2.1"); // v2.9.92 spec change: version bump (attachment delivery)
 });
 
 function fastDeps(over = {}) {

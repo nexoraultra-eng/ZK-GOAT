@@ -21,7 +21,7 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), "utf8");
 const exists = (p) => fs.existsSync(path.join(ROOT, p));
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "3.2.0");
+	assert.equal(require("../package.json").version, "3.2.1");
 	assert.equal(require("../package.json").main, "index.js");
 	assert.ok(exists("index.js"), "npm start entry index.js exists");
 });

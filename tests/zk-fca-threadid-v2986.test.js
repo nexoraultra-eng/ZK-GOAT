@@ -29,7 +29,7 @@ const BOT = "61597621354473";
 const GROUP = "4752447851652499";
 
 test("constants: v2.9.86", () => {
-	assert.equal(require("../package.json").version, "3.2.0"); // v2.9.92 spec change: version bump (attachment delivery)
+	assert.equal(require("../package.json").version, "3.2.1"); // v2.9.92 spec change: version bump (attachment delivery)
 });
 
 // ---------------- LS / delta fixtures ----------------

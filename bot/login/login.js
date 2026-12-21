@@ -48,7 +48,7 @@ const handlerWhenListenHasError = require("./handlerWhenListenHasError.js");
 const checkLiveCookie = require("./checkLiveCookie.js");
 const zkErrors = require("../../fb-chat-api/src/zkErrors.js");
 const { createSessionRecovery, nextRelistenDelayMs, shouldEscalateRelisten, MAX_RELISTEN_ATTEMPTS } = require("./zkRecovery.js");
-const { createCredentialFallback, hasCredentials } = require("./zkCredentialFallback.js");
+const { createCredentialFallback, hasCredentials, shouldTryWwwAfterMbasic } = require("./zkCredentialFallback.js");
 const { createSessionStatusTracker } = require("./zkSessionStatus.js");
 const zkSessionStore = require("./zkSessionStore.js");
 const zkFingerprint = require("./zkFingerprint.js");
@@ -56,6 +56,8 @@ const { effectiveMqttRestartMs } = require("./zkAntiSuspend.js");
 const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
 const zkLoginBudget = require("./zkLoginBudget.js");
 const zkRemoteSession = require("./zkRemoteSession.js");
+const zkInstanceLock = require("./zkInstanceLock.js");
+const { pendingAppState } = require("./zkPendingAppState.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
 const { log, logColor, getPrefix, createOraDots, jsonStringifyColor, getText, convertTime, colors, randomString } = global.utils;
@@ -94,17 +96,69 @@ let lastLoginChoice = { source: "account", probeStatus: "unknown" };
 // v2.9.90: boot jitter applies once per process (first
 // non-interactive startBot), never to recovery re-logins.
 let bootJitterDone = false;
+// v3.2.1 single-instance lock: acquired once per process
+// before the first login attempt (deploy-overlap guard),
+// heartbeated while running, released on shutdown.
+let instanceLockState = { acquired: false, instanceId: null, stopHeartbeat: null, shutdownHooked: false };
+
+async function acquireInstanceLockOnce() {
+	if (instanceLockState.acquired || instanceLockState.instanceId)
+		return;
+	try {
+		const lock = await zkInstanceLock.acquireInstanceLock({});
+		instanceLockState.instanceId = lock.instanceId;
+		if (lock.reason === "no-mirror") {
+			log.warn("LOGIN FACEBOOK", "[ZK Lock] Session mirror not configured (ZK_SESSION_GITHUB_TOKEN + ZK_SESSION_KEY) — single-instance guard inactive; avoid overlapping deploys/restarts with the same cookie. (ZK Bot)");
+			return;
+		}
+		if (lock.acquired) {
+			instanceLockState.acquired = true;
+			log.info("LOGIN FACEBOOK", lock.tookOver
+				? `[ZK Lock] Instance lock taken over after ${Math.round(lock.waitedMs / 1000)}s wait — previous instance is gone, this instance owns the session. (ZK Bot)`
+				: "[ZK Lock] Instance lock acquired — this instance owns the session. (ZK Bot)");
+			instanceLockState.stopHeartbeat = zkInstanceLock.startLockHeartbeat({
+				instanceId: lock.instanceId,
+				onLost: () => log.warn("LOGIN FACEBOOK", "[ZK Lock] Instance lock heartbeat lost (another instance took over or the session repo is unreachable) — check for a second running instance. (ZK Bot)")
+			});
+			if (!instanceLockState.shutdownHooked) {
+				instanceLockState.shutdownHooked = true;
+				const release = () => {
+					zkInstanceLock.releaseInstanceLock({ instanceId: instanceLockState.instanceId }).catch(() => { /* best-effort */ });
+				};
+				process.once("SIGTERM", release);
+				process.once("SIGINT", release);
+			}
+		} else {
+			log.warn("LOGIN FACEBOOK", `[ZK Lock] Instance lock unavailable (${lock.reason}) — continuing without the overlap guard this boot. (ZK Bot)`);
+		}
+	} catch (_) { /* the lock must never block login */ }
+}
 
 function enterCheckpointQuiet() {
 	if (!currentAppStateFingerprint)
 		return null;
-	const untilMs = Date.now() + CHECKPOINT_QUIET_MS;
+	const nowMs = Date.now();
+	const untilMs = nowMs + CHECKPOINT_QUIET_MS;
 	zkCheckpointQuiet.writeQuietState({
+		enteredAtMs: nowMs,
 		untilMs,
-		fingerprint: currentAppStateFingerprint,
-		setAtMs: Date.now()
+		reason: "checkpoint",
+		fingerprint: currentAppStateFingerprint
 	});
+	// v3.2.1: mirror the quiet state immediately (forced
+	// push) so a deploy during quiet mode restores it
+	// instead of re-attempting login with the flagged
+	// cookie. Best-effort; values never logged.
+	zkRemoteSession.pushRemoteSession({ force: true }).catch(() => { /* mirror must never disturb quiet mode */ });
 	return untilMs;
+}
+
+// v3.2.1: clearing quiet mode (fresh cookie / healthy
+// session) also mirrors, so the next deploy does not
+// restore a quiet state this instance already ended.
+function clearCheckpointQuiet() {
+	zkCheckpointQuiet.clearQuietState();
+	zkRemoteSession.pushRemoteSession({ force: true }).catch(() => { /* mirror must never disturb login */ });
 }
 
 function isCheckpointError(err) {
@@ -542,13 +596,15 @@ async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { }
 		catch (mbasicErr) {
 			logDiagnostics(mbasicErr);
 			const mbasicClass = mbasicErr && mbasicErr.zkClass;
-			// v2.3.5: a generic 400 rejection / missing-field outcome
-			// on mbasic may be flow-specific (stale hidden fields), so
-			// the www flow still gets its one attempt. Wrong-password,
-			// 2FA and rate-limit outcomes would only repeat — or make
-			// throttling worse — on www, so they stop here.
-			const tryWww = ["unknown", "checkpoint", "login-rejected", "missing-field"].includes(mbasicClass)
-				|| mbasicErr.name === "LOGIN_FAILED";
+			// v3.2.1 surface discipline: a checkpoint
+			// classification on mbasic stops the chain — www
+			// after a checkpoint is a second password attempt
+			// against a flagged account. Flow-specific
+			// failures (unknown / login-rejected /
+			// missing-field / LOGIN_FAILED) still get their
+			// one www attempt; wrong-password, 2FA and
+			// rate-limit stop here too.
+			const tryWww = shouldTryWwwAfterMbasic(mbasicClass, mbasicErr && mbasicErr.name, isCheckpointError(mbasicErr));
 			if (!tryWww)
 				throw mbasicErr;
 			log.warn("LOGIN FACEBOOK", "mbasic credential login did not complete — trying the www.facebook.com login flow. (ZK Bot)");
@@ -616,6 +672,17 @@ function pushI_user(appState, value) {
 let spin;
 async function getAppStateToLogin(loginWithEmail) {
 	let appState = [];
+	// v3.2.1: a credential login that already ran this
+	// cycle (scheduled cookie refresh) hands its appState
+	// over through the one-shot slot — consuming it here
+	// keeps the cycle at exactly ONE credential login
+	// instead of re-running getAppStateFromEmail.
+	const pendingState = pendingAppState.consume();
+	if (pendingState) {
+		lastLoginChoice = { source: "credential-refresh", probeStatus: "unknown" };
+		log.info("LOGIN FACEBOOK", "Session source: credential-refresh — reusing the appState from this cycle's single credential login. (ZK Bot)");
+		return pendingState;
+	}
 	if (loginWithEmail)
 		return await getAppStateFromEmail(undefined, facebookAccount);
 	// v3.0.0: restore the mirrored warm session BEFORE any
@@ -625,9 +692,14 @@ async function getAppStateToLogin(loginWithEmail) {
 	// full login. Best-effort: no token / GitHub down = local
 	// behaviour unchanged. Values are never logged.
 	try {
+		const mirror = zkRemoteSession.mirrorStatus();
+		if (mirror.reason === "no-key")
+			log.warn("LOGIN FACEBOOK", "[ZK Session] ZK_SESSION_GITHUB_TOKEN is set but ZK_SESSION_KEY is missing — the warm-session mirror stays OFF (session material is never pushed unencrypted). Set ZK_SESSION_KEY to enable it. (ZK Bot)");
 		const restore = await zkRemoteSession.restoreRemoteSession();
 		if (restore.restored)
 			log.info("LOGIN FACEBOOK", `[ZK Session] Warm session restored from private session repo (enc=${restore.enc || "none"}) — deploy continues the living session. (ZK Bot)`);
+		if (restore.quietRestored)
+			log.info("LOGIN FACEBOOK", "[ZK Session] Checkpoint quiet state restored from the session mirror — the quiet period survives this deploy. (ZK Bot)");
 	} catch (_) { /* restore must never block login */ }
 	// ZK Bot v2.4.0: reuse the freshest saved session. When the
 	// session backup (database/zk-session-backups/latest.json)
@@ -1186,6 +1258,15 @@ async function startBot(loginWithEmail) {
 		await sleep(jitterMs);
 	}
 
+	// v3.2.1: single-instance lock before the first login
+	// attempt — a deploy overlap must not present two
+	// logins at once (2026-12-21 22:33 +06 checkpoint).
+	// Waits out a fresh lock from the previous instance
+	// (<=120s), then takes over. No mirror = warning +
+	// old behaviour.
+	if (!IS_INTERACTIVE)
+		await acquireInstanceLockOnce();
+
 	let appState;
 	try {
 		appState = await getAppStateToLogin(loginWithEmail);
@@ -1239,7 +1320,7 @@ async function startBot(loginWithEmail) {
 			if (!loginRetryTimer) {
 				loginRetryTimer = setTimeout(() => {
 					loginRetryTimer = null;
-					zkCheckpointQuiet.clearQuietState();
+					clearCheckpointQuiet();
 					getCredentialFallback().resetCycle();
 					zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
 					startBot();
@@ -1250,7 +1331,7 @@ async function startBot(loginWithEmail) {
 			return;
 		}
 		if (quietDecision.action === "clear") {
-			zkCheckpointQuiet.clearQuietState();
+			clearCheckpointQuiet();
 			log.info("LOGIN FACEBOOK", quietDecision.reason === "fresh-cookie"
 				? "Checkpoint quiet mode cleared — fresh cookie detected, attempting login. (ZK Bot)"
 				: "Checkpoint quiet mode expired — attempting login. (ZK Bot)");
@@ -1362,8 +1443,15 @@ async function startBot(loginWithEmail) {
 								pushI_user(appState, facebookAccount.i_user);
 							persistFbstate(appState);
 							log.info("REFRESH COOKIE", getText('login', 'refreshCookieSuccess'));
+							// v3.2.1: hand the appState over through the
+							// one-shot slot and re-enter startBot with
+							// NO argument. The old startBot(appState)
+							// passed the array as the loginWithEmail
+							// flag and ran a SECOND credential login
+							// in the same refresh cycle.
+							pendingAppState.set(appState);
 							pendingLoginKind = "credential";
-							return startBot(appState);
+							return startBot();
 						}
 						catch (err) {
 							log.err("REFRESH COOKIE", getText('login', 'refreshCookieError'), safeErrorMessage(err));
@@ -1449,7 +1537,7 @@ async function startBot(loginWithEmail) {
 					await api.zkVerifyMessagingSession();
 					log.info("LOGIN FACEBOOK", "Session verified for messaging (probe OK). (ZK Bot)");
 					// v2.8.2: a verified session ends any quiet mode.
-					zkCheckpointQuiet.clearQuietState();
+					clearCheckpointQuiet();
 					getCredentialFallback().reportHealthy();
 					setSessionOnline();
 				}

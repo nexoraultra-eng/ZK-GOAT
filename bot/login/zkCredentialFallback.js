@@ -40,6 +40,30 @@ const CHECKPOINT_PAUSE_MS = 6 * 60 * 60 * 1000;
 const WRONG_PASSWORD_PAUSE_MS = 6 * 60 * 60 * 1000;
 const RATE_LIMIT_PAUSE_MS = 60 * 60 * 1000;
 
+/**
+ * v3.2.1 credential surface discipline: decide whether the
+ * www login flow may run after the mbasic flow failed.
+ *
+ * A checkpoint classification on ANY surface stops the
+ * chain — trying www after mbasic answered checkpoint is
+ * just a second password attempt against a flagged
+ * account (the old chain included "checkpoint" in the
+ * try-www list). Flow-specific failures (unknown,
+ * login-rejected, missing-field, generic LOGIN_FAILED)
+ * still get their one www attempt; wrong-password, 2FA
+ * and rate-limit outcomes would only repeat — or make
+ * throttling worse — on www, so they stop too.
+ *
+ * checkpointLike: caller-side text classification
+ * (isCheckpointError) for errors mbasic did not class.
+ */
+function shouldTryWwwAfterMbasic(mbasicClass, errName, checkpointLike) {
+	if (mbasicClass === "checkpoint" || checkpointLike === true)
+		return false;
+	return ["unknown", "login-rejected", "missing-field"].includes(mbasicClass)
+		|| errName === "LOGIN_FAILED";
+}
+
 function hasCredentials(facebookAccount) {
 	if (!facebookAccount || typeof facebookAccount !== "object")
 		return false;
@@ -239,6 +263,7 @@ function createCredentialFallback(options = {}) {
 module.exports = {
 	createCredentialFallback,
 	hasCredentials,
+	shouldTryWwwAfterMbasic,
 	CREDENTIAL_TIMEOUT_MS: DEFAULT_TIMEOUT_MS,
 	CHECKPOINT_PAUSE_MS,
 	WRONG_PASSWORD_PAUSE_MS,

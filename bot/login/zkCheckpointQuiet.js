@@ -80,16 +80,42 @@ function appStateFingerprint(appState) {
 	return crypto.createHash("sha256").update(pairs.join(";")).digest("hex");
 }
 
+/**
+ * v3.2.1: normalize a quiet state from any source (local
+ * file, mirror payload) into the canonical shape
+ * { enteredAtMs, untilMs, reason, fingerprint }.
+ * enteredAtMs accepts the legacy setAtMs field; reason is
+ * a short operator-facing label (never cookie material).
+ * Returns null when the state is unusable.
+ */
+function sanitizeQuietState(state) {
+	if (!state || typeof state !== "object")
+		return null;
+	const untilMs = Number(state.untilMs);
+	if (!Number.isFinite(untilMs) || untilMs <= 0)
+		return null;
+	const fingerprint = typeof state.fingerprint === "string" && /^[0-9a-f]{16,128}$/i.test(state.fingerprint)
+		? state.fingerprint
+		: null;
+	if (!fingerprint)
+		return null;
+	const enteredRaw = Number(state.enteredAtMs !== undefined ? state.enteredAtMs : state.setAtMs);
+	const enteredAtMs = Number.isFinite(enteredRaw) && enteredRaw > 0 ? enteredRaw : null;
+	const reason = typeof state.reason === "string" && state.reason
+		? state.reason.slice(0, 80)
+		: "checkpoint";
+	return { enteredAtMs, untilMs, reason, fingerprint };
+}
+
 /** Read persisted quiet state; null when absent/corrupt. */
 function readQuietState(file = DEFAULT_QUIET_FILE, fsImpl = fs) {
 	try {
 		const parsed = JSON.parse(fsImpl.readFileSync(file, "utf8"));
-		if (!parsed || typeof parsed !== "object")
+		const state = sanitizeQuietState(parsed);
+		if (!state)
 			return null;
-		const untilMs = Number(parsed.untilMs);
-		if (!Number.isFinite(untilMs) || !parsed.fingerprint)
-			return null;
-		return { untilMs, fingerprint: String(parsed.fingerprint), setAtMs: Number(parsed.setAtMs) || null };
+		// setAtMs kept as a legacy alias of enteredAtMs.
+		return { ...state, setAtMs: state.enteredAtMs };
 	} catch (_) {
 		return null;
 	}
@@ -98,9 +124,10 @@ function readQuietState(file = DEFAULT_QUIET_FILE, fsImpl = fs) {
 /** Persist quiet state atomically (temp file + rename). */
 function writeQuietState(state, file = DEFAULT_QUIET_FILE, fsImpl = fs) {
 	try {
+		const canonical = sanitizeQuietState(state) || state;
 		fsImpl.mkdirSync(path.dirname(file), { recursive: true });
 		const tmp = `${file}.tmp-${process.pid}`;
-		fsImpl.writeFileSync(tmp, JSON.stringify(state), "utf8");
+		fsImpl.writeFileSync(tmp, JSON.stringify(canonical), "utf8");
 		fsImpl.renameSync(tmp, file);
 		return true;
 	} catch (_) {
@@ -143,6 +170,7 @@ module.exports = {
 	DEFAULT_QUIET_FILE,
 	quietMsFromEnv,
 	appStateFingerprint,
+	sanitizeQuietState,
 	readQuietState,
 	writeQuietState,
 	clearQuietState,

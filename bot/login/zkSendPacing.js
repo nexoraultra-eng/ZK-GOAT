@@ -134,6 +134,20 @@ function createSendPacer(options = {}) {
 		return turn.catch(() => {});
 	}
 
+	/**
+	 * v3.2.1: acquire ONE global token without per-thread
+	 * spacing — for Facebook-visible actions that are not
+	 * message sends (reactions, edits, unsends). They count
+	 * against the same global bucket (1 token each) so a
+	 * reaction/edit burst cannot outrun the send pacing,
+	 * while per-thread message spacing stays message-only.
+	 * Never rejects.
+	 */
+	function acquireGlobal() {
+		if (!enabled) return Promise.resolve();
+		return takeToken().catch(() => {});
+	}
+
 	function getState() {
 		refill();
 		return {
@@ -146,7 +160,7 @@ function createSendPacer(options = {}) {
 		};
 	}
 
-	return { acquire, getState };
+	return { acquire, acquireGlobal, getState };
 }
 
 /**
