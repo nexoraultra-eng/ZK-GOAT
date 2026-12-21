@@ -1,71 +1,56 @@
 // ============================================
 //  MUSIC.JS — fast 30s preview audio search/send
 //  Author : ZK Zihad
+//  v3.1.1 speed round (ZK Zihad 2026-12-21 18:32
+//  +06: "bad dey native gula lage nah ekhon music
+//  speed barao taratari 1s,2s audio dey"): the native
+//  music-sticker chase is dropped — _music is
+//  audio-only. Engine search is iTunes direct (1.5s
+//  cap + one fast retry + 30min cache over a
+//  keep-alive pool); the preview bytes come from the
+//  engine's trackId disk cache on a repeat track
+//  (winner=cache, no download) and upload over the
+//  pooled keep-alive Facebook connection. Target:
+//  audio in chat 1-2s after the command (cache hit /
+//  warm pool); a cold first hit pays search + preview
+//  fetch + upload (~2-3s).
 //  v2.9.93: the verified delivery result is awaited
 //  before success — an upload ack (or a swallowed send
 //  error returning undefined) no longer counts as
 //  "sent", so ✅ means the audio is in the thread.
-//  v2.9.46 speed round 2 (ZK Zihad: "aro speed Koro
-//  1sec,2sec"): send-first-verify-later — the ack
-//  returns immediately and the fetch-back verify runs
-//  async, resending only on confirmed-invisible.
-//  Engine search: iTunes 1.2s cap + keep-alive +
-//  250ms native grace + 30min cache. Timing logs
+//  One 800ms fetch-back verify guards visibility,
+//  with a temp-file alternate route behind it. -c
+//  lists are text-only numbered names. Timing logs
 //  carry searchMs/streamMs/uploadMs/totalMs.
-//  v2.9.41 speed round (ZK Zihad: "picture bad deo
-//  shudu audio 30sec ... speed diye Hobe 3 sec"):
-//  _music sends ONLY the 30s preview audio with a
-//  one-line caption — no cover picture. The native
-//  Messenger sticker is attempted only when the track
-//  carries FB/IG/catalog native ids. Search races the
-//  native sources against iTunes in the engine (2.6s
-//  budget + 10-minute cache); the audio streams into
-//  the upload instead of downloading first; one 800ms
-//  fetch-back verify guards visibility, with a
-//  temp-file alternate route behind it. -c lists are
-//  text-only numbered names. Target: audio in chat
-//  ~3s after the command.
 // ============================================
 
 const { simpleBox } = require("./assets/zkBox.js");
 const { withReactionFeedback, classifyError } = require("./assets/zkFca.js");
 const { fetchStream, downloadToTemp, sendWithAttachments, cleanupFiles, LIMITS } = require("./assets/zkWeb.js");
-const musicCatalog = require("./assets/zkMusicCatalog.js");
 const { runMediaJob } = require("./assets/zkMediaGate.js");
 
 const LIST_TTL_MS = 5 * 60 * 1000;
 const MAX_LIST = 10;
-// v2.9.41: tight caps for the ~3s target. The engine
-// search budget is 2.6s; the command cap adds slack
-// for the catalog merge. Each send stage is capped so
-// stacked waits stay inside the watchdog.
-// v2.9.46 speed round 2 (1-2s target): engine search
-// budget is 1.6s (iTunes cap 1.2s, native grace
-// 250ms, 30min cache); sends return on ack and the
-// fetch-back verify runs async (send-first-verify-
-// later), so caps only bound search + upload.
-// v3.0.6: the search deadline is separate from the
-// send deadline — 2s killed the engine race before
-// its iTunes fallback landed (live ❌, no audio).
-// The engine race budgets ~6.5s + a 3s fallback
-// window; 10s here lets the fallback attempt run.
-const SEARCH_TIMEOUT_MS = 10000;
+// v3.1.1: engine search is iTunes direct — 1.5s cap
+// + one fast retry (~3.2s worst) over a keep-alive
+// pool, 30min result cache. The command cap adds
+// slack over the engine's own budget; the preview
+// fetch (engine, 4s cap) and each send stage are
+// capped so stacked waits stay inside the watchdog.
+const SEARCH_TIMEOUT_MS = 4000;
 const SEND_TIMEOUT_MS = 6000;
+const PREVIEW_TIMEOUT_MS = 6000;
 const AUDIO_STREAM_TIMEOUT_MS = 4000;
 const AUDIO_DOWNLOAD_TIMEOUT_MS = 4000;
 const VERIFY_TIMEOUT_MS = 800;
 // v2.9.2: visible-reply watchdog — if no visible reply
 // has landed within WATCHDOG_MS of the command
-// starting, the error box goes out immediately and
-// every later send path checks the guard so the
-// original work cannot double-send. v2.9.41: 40s ->
-// 15s (worst bounded path: search 2.6s + native 2.5s
-// + verify 0.8s + stream send ~2s + verify 0.8s +
-// alternate route ~2s + verify 0.8s ≈ 11.5s).
-// v3.0.6: worst bounded path is now search ~9.5s
-// (picker 4s + fallback window) + upload/send ~6s
-// + verify — 25s keeps the ❌ watchdog behind a
-// real audio delivery instead of ahead of it.
+// starting, the ❌ reaction goes out and every later
+// send path checks the guard so the original work
+// cannot double-send. v3.1.1 worst bounded path:
+// search ~3.2s + preview 4s + send 6s + verify 0.8s,
+// then the alternate route (~13s) — 25s keeps the
+// watchdog behind a real audio delivery.
 const WATCHDOG_MS = 25000;
 const ERROR_SEND_TIMEOUT_MS = 10000;
 let watchdogMsOverride = null;
@@ -167,15 +152,11 @@ function trackLine(track, index) {
   return `${index + 1}. ${track.title || "Unknown"}${artist}${dur ? ` (${dur})` : ""}`;
 }
 
-function sourceLabel(source) {
-  if (source === "facebook") return "Facebook Music";
-  if (source === "eaad") return "Facebook Music";
-  if (source === "instagram") return "Instagram Music";
-  if (source === "catalog") return "ZK Music Catalog";
+function sourceLabel() {
   return "iTunes";
 }
 
-const RATE_LIMIT_TEXT = "Facebook is rate limiting music search right now, please try again in a few minutes.";
+const RATE_LIMIT_TEXT = "Music search is rate limited right now, please try again in a few minutes.";
 const INVALID_CHOICE_TEXT = "Invalid choice";
 
 // v2.9.41: text-only numbered list (no cover collage —
@@ -205,42 +186,14 @@ function isRateLimited(err, found) {
   return err.code === "RATE_LIMITED" || err.error === "RATE_LIMITED" || err.zkErrorClass === "rate-limit";
 }
 
-// v2.9.33: catalog-first search. Native ids cannot be
-// searched (no public FB doc_id; the probe returned
-// tracks=0 live), but captured stickers carry them, so
-// the catalog is checked before any network search:
-//  - direct send (no -c): a strong catalog match
-//    (score >= 85) is used immediately — native
-//    re-share, no network wait;
-//  - list mode: catalog matches lead the list, network
-//    results fill the rest, deduped.
-const CATALOG_DIRECT_SCORE = 85;
-
-function catalogMatches(query, limit) {
-  try {
-    return musicCatalog.findMatches(query, limit);
-  } catch (_) {
-    return [];
-  }
-}
-
-function trackDedupeKey(track) {
-  return String(
-    track.fbMusicId || track.attachmentFbid ||
-    `${musicCatalog.normalizeText(track.title)}|${musicCatalog.normalizeText(track.artist)}`
-  );
-}
-
-async function searchTracks(api, query, limit, opts = {}) {
-  const cat = catalogMatches(query, limit);
-  if (cat.length) {
-    mlog(`catalog query="${query}" hits=${cat.length} topScore=${cat[0].score} top="${cat[0].title}"`);
-  }
-  if (opts.direct && cat.length && cat[0].score >= CATALOG_DIRECT_SCORE) {
-    return { tracks: cat, source: "catalog", rateLimited: false };
-  }
+// v3.1.1: engine search only — iTunes direct with
+// its own 30min cache and one fast retry. The
+// command-level retry covers a command-cap timeout
+// (the engine cache usually answers the retry
+// instantly); a rate-limit verdict propagates so the
+// caller reacts ❌.
+async function searchTracks(api, query, limit) {
   if (!api || typeof api.searchMusic !== "function") {
-    if (cat.length) return { tracks: cat, source: "catalog", rateLimited: false };
     const err = new Error("Music search is unavailable on this engine");
     err.zkErrorClass = "unknown";
     throw err;
@@ -249,40 +202,16 @@ async function searchTracks(api, query, limit, opts = {}) {
   try {
     result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search");
   } catch (err) {
-    // v3.0.6: a search timeout must not skip the
-    // audio fallback — retry the engine search once
-    // (its race falls through to iTunes audio; the
-    // per-query cache usually answers instantly).
     if (err && err.code === "ZK_TIMEOUT") {
-      mlog(`search timeout — retrying once for audio fallback`);
-      try {
-        result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search retry");
-      } catch (retryErr) {
-        if (cat.length) return { tracks: cat, source: "catalog", rateLimited: false };
-        throw retryErr;
-      }
-    } else if (cat.length) {
-      mlog(`network search FAIL reason=${String((err && err.message) || err).slice(0, 80)} — catalog hits used`);
-      return { tracks: cat, source: "catalog", rateLimited: false };
+      mlog(`search timeout — retrying once`);
+      result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search retry");
     } else {
       throw err;
     }
   }
-  const netTracks = result && Array.isArray(result.tracks) ? result.tracks : [];
-  mlog(`search query="${query}" results=${netTracks.length} source=${(result && result.source) || "itunes"}`);
-  if (!cat.length) {
-    return { tracks: netTracks, source: (result && result.source) || "itunes", rateLimited: Boolean(result && result.rateLimited) };
-  }
-  const seen = new Set();
-  const merged = [];
-  for (const track of [...cat, ...netTracks]) {
-    const key = trackDedupeKey(track);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(track);
-    if (merged.length >= limit) break;
-  }
-  return { tracks: merged, source: "catalog", rateLimited: Boolean(result && result.rateLimited) };
+  const tracks = result && Array.isArray(result.tracks) ? result.tracks : [];
+  mlog(`search query="${query}" results=${tracks.length} source=itunes`);
+  return { tracks, source: "itunes", rateLimited: Boolean(result && result.rateLimited) };
 }
 
 // v2.9.30: stage logging + fetch-back verification. The
@@ -325,17 +254,17 @@ function trackCaption(track) {
   return `🎵 ${track.title || "Unknown title"} - ${track.artist || "Unknown artist"}`;
 }
 
-function hasNativeIds(track) {
-  return Boolean(track && (track.fbMusicId || track.mediaContentFbid || track.audioAssetId || track.attachmentFbid));
-}
-
-// v2.9.41: audio-only send. Route A streams the preview
-// straight into the upload (fetchStream — headers land,
-// upload starts, no temp-file wait). One 800ms verify;
-// confirmed-invisible (or a stream/send failure) falls
-// to route B: download to a temp file and send the file
-// stream (the proven v2.9.30 shape). The one-line
-// caption text is the guaranteed-visible floor. No
+// v3.1.1: audio-only send. Route A takes the preview
+// bytes from the engine (trackId disk cache on a
+// repeat track — winner=cache, no download; otherwise
+// a keep-alive fetch while the upload connection
+// warms in parallel) and sends the buffer. Engines
+// without getMusicPreview fall back to the streamed
+// fetch. One 800ms verify; confirmed-invisible (or a
+// fetch/send failure) falls to route B: download to a
+// temp file and send the file stream (the proven
+// v2.9.30 shape). The one-line caption text is the
+// guaranteed-visible floor when no preview exists. No
 // cover image is ever fetched or sent.
 async function sendAudioTrack({ api, message, event, track, guard }) {
   const caption = trackCaption(track);
@@ -434,26 +363,50 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
     }
   };
 
-  // Route A: streamed upload. Headers land, upload
-  // starts, ack returns — verify happens after.
+  // Route A: preview bytes from the engine cache/
+  // fetch, sent as one buffer attachment. Engines
+  // without getMusicPreview keep the streamed fetch.
   try {
     const streamStartedAt = Date.now();
-    const { stream } = await fetchStream(track.previewUrl, {
-      label: "Music preview",
-      timeoutMs: AUDIO_STREAM_TIMEOUT_MS,
-      maxBytes: LIMITS.audio,
-      filenamePrefix: "zk-music-preview"
-    });
+    let attachment;
+    let fromCache = false;
+    if (api && typeof api.getMusicPreview === "function") {
+      const preview = await withTimeout(
+        api.getMusicPreview(track),
+        PREVIEW_TIMEOUT_MS,
+        "Music preview"
+      );
+      if (!preview || !preview.buffer || !preview.buffer.length) {
+        const err = new Error("Music preview returned no bytes");
+        err.zkErrorClass = "network";
+        err.code = "ZK_ATTACH_EMPTY";
+        throw err;
+      }
+      fromCache = preview.fromCache === true;
+      attachment = {
+        buffer: preview.buffer,
+        filename: preview.filename || "zk-music-preview.m4a",
+        contentType: preview.contentType || "audio/mp4"
+      };
+    } else {
+      const fetched = await fetchStream(track.previewUrl, {
+        label: "Music preview",
+        timeoutMs: AUDIO_STREAM_TIMEOUT_MS,
+        maxBytes: LIMITS.audio,
+        filenamePrefix: "zk-music-preview"
+      });
+      attachment = fetched.stream;
+    }
     const streamMs = Date.now() - streamStartedAt;
     throwIfWatchdog();
     const uploadStartedAt = Date.now();
     const sent = await withTimeout(
-      message.reply({ body: caption, attachment: stream }),
+      message.reply({ body: caption, attachment }),
       SEND_TIMEOUT_MS,
       "Music audio send"
     );
     const uploadMs = Date.now() - uploadStartedAt;
-    mlog(`audio-stream sent messageID=${(sent && sent.messageID) || "?"} streamMs=${streamMs} uploadMs=${uploadMs}`);
+    mlog(`audio-stream sent messageID=${(sent && sent.messageID) || "?"} streamMs=${streamMs} uploadMs=${uploadMs}${fromCache ? " winner=cache" : ""}`);
     // v2.9.93: await the verdict before claiming success.
     // Confirmed-invisible (or no ack at all) walks to
     // route B inline; only a verified/skip verdict lets
@@ -464,7 +417,7 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
       return routeB();
     }
     if (guard) guard.markReplied();
-    return { ...sent, via: "audio-stream", streamMs, uploadMs, pendingVerify: Promise.resolve(verdict) };
+    return { ...sent, via: "audio-stream", streamMs, uploadMs, fromCache, pendingVerify: Promise.resolve(verdict) };
   } catch (err) {
     if (err && err.code === "ZK_WATCHDOG") throw err;
     if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
@@ -477,51 +430,14 @@ async function sendAudioTrack({ api, message, event, track, guard }) {
 async function sendTrack({ api, message, event, track, guard }) {
   // v2.9.2: the watchdog already put a visible reply out —
   // starting (or continuing) a send now would double-reply.
-  const watchdogSent = () => Boolean(guard && guard.fired);
-  if (watchdogSent()) {
+  if (guard && guard.fired) {
     const err = new Error("Music watchdog already replied");
     err.zkErrorClass = "network";
     err.code = "ZK_WATCHDOG";
     throw err;
   }
 
-  const native = hasNativeIds(track);
-  mlog(`chosen title="${track.title}" artist="${track.artist}" source=${track.source || "unknown"} nativeIds=${native ? "yes" : "no"}`);
-
-  // v2.9.41: the native sticker is attempted ONLY when
-  // the track carries FB/IG/catalog native ids — every
-  // other track goes straight to the streamed audio.
-  if (native && api && typeof api.sendMusicSticker === "function") {
-    try {
-      const sent = await withTimeout(
-        api.sendMusicSticker(track, event.threadID, {
-          replyToMessage: event.messageID,
-          // v2.9.33: catalog tracks re-share natively —
-          // MEDIA shape (send_type 3) first in the engine.
-          reshare: track.source === "catalog"
-        }),
-        SEND_TIMEOUT_MS,
-        "Music sticker send"
-      );
-      const via = (sent && sent.via) || "unknown";
-      mlog(`engine send via=${via} messageID=${(sent && sent.messageID) || "?"} verified=${sent && sent.verified} uploadMs=${sent && sent.uploadMs != null ? sent.uploadMs : "?"}`);
-      // v2.9.46 send-first-verify-later: the engine
-      // returns on ack and verifies in the background
-      // (resending via its alternate route only on a
-      // confirmed-invisible verdict), so the command
-      // accepts the ack immediately. Only an explicit
-      // verified=false (every engine route confirmed
-      // invisible) falls through to the command audio
-      // routes.
-      if (sent && sent.verified !== false) return sent;
-      mlog(`engine send confirmed invisible (via=${via}) — command audio routes`);
-    } catch (err) {
-      if (err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint")) throw err;
-      if (watchdogSent()) throw err;
-      mlog(`engine send FAIL reason=${String((err && err.message) || err).slice(0, 80)} — command audio routes`);
-    }
-  }
-
+  mlog(`chosen title="${track.title}" artist="${track.artist}" source=${track.source || "itunes"}`);
   return sendAudioTrack({ api, message, event, track, guard });
 }
 
@@ -558,7 +474,7 @@ module.exports = {
   config: {
     name: "music",
     aliases: ["musicsticker", "ms"],
-    version: "2.1",
+    version: "2.2",
     author: "ZK Zihad",
     countDown: 10,
     role: 0,
@@ -607,7 +523,7 @@ module.exports = {
     const { count, query } = parseArgs(args);
     if (!query) {
       if (message && typeof message.SyntaxError === "function") return message.SyntaxError();
-      return message.reply(simpleBox("Music Sticker", [
+      return message.reply(simpleBox("Music", [
         "Enter a song name:",
         "_music Tumi Robe Nirobe",
         "For a list: _music -c 5 <song name>"
@@ -641,7 +557,7 @@ module.exports = {
         let found;
         const searchStartedAt = Date.now();
         try {
-          found = await searchTracks(api, query, count > 0 ? count : 5, { direct: count === 0 });
+          found = await searchTracks(api, query, count > 0 ? count : 5);
         } catch (err) {
           await replyError(err);
           throw err;
@@ -683,7 +599,7 @@ module.exports = {
         try {
           const sentTrack = await sendTrack({ api, message, event, track: tracks[0], guard });
           guard.markReplied();
-          mlog(`timing query="${query}" searchMs=${searchMs} streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - sendStartedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
+          mlog(`timing query="${query}" searchMs=${searchMs} streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - sendStartedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}${sentTrack && sentTrack.fromCache ? " winner=cache" : ""}`);
         } catch (err) {
           await replyError(err);
           throw err;
@@ -728,16 +644,16 @@ module.exports = {
     const at = (Reply && Reply.at) || 0;
     if (!tracks.length) return;
     if (at && Date.now() - at > LIST_TTL_MS) {
-      return message.reply(simpleBox("Music Sticker", [
+      return message.reply(simpleBox("Music", [
         "This list has expired — search again with _music -c."
       ], "⏳"));
     }
     const choice = parseInt(String(event.body || "").trim(), 10);
     if (Number.isNaN(choice) || choice < 1 || choice > tracks.length) {
-      return message.reply(simpleBox("Music Sticker", [INVALID_CHOICE_TEXT], "❌"));
+      return message.reply(simpleBox("Music", [INVALID_CHOICE_TEXT], "❌"));
     }
     // The choice is made — take the list down (best-effort;
-    // a failed unsend never blocks the sticker send).
+    // a failed unsend never blocks the audio send).
     const listIDs = (Reply.siblingIDs && Reply.siblingIDs.length ? Reply.siblingIDs : [Reply.messageID]).filter(Boolean);
     if (api && typeof api.unsendMessage === "function") {
       for (const id of listIDs) {
@@ -752,7 +668,7 @@ module.exports = {
         try {
           const sentTrack = await sendTrack({ api, message, event, track: tracks[choice - 1], guard });
           guard.markReplied();
-          mlog(`timing query="reply:${choice}" searchMs=0 streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}`);
+          mlog(`timing query="reply:${choice}" searchMs=0 streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}${sentTrack && sentTrack.fromCache ? " winner=cache" : ""}`);
         } catch (err) {
           if (!guard.fired) {
             await musicFailReact({ message, event, api }, err);
@@ -772,33 +688,11 @@ module.exports = {
     }
   },
 
-  // v2.9.33: capture native music stickers from incoming
-  // messages into the catalog (ids + title/artist), so
-  // _music can re-share them natively later. onAnyEvent
-  // runs for every event with no whitelist/role gate, so
-  // stickers from anyone in the bot's chats are captured.
-  // Side-effect only: returns nothing, never replies, and
-  // swallows every error so capture can never break chat.
-  // Verbose [ZK MusicCap] structure logging is gated
-  // behind ZK_MUSIC_CAPTURE=1 (inside the catalog module).
-  onAnyEvent: async function ({ event, api }) {
-    try {
-      if (!event || !Array.isArray(event.attachments) || !event.attachments.length) return;
-      let botID = "";
-      try {
-        botID = api && typeof api.getCurrentUserID === "function" ? String(api.getCurrentUserID() || "") : "";
-      } catch (_) { /* bot-id lookup is best-effort */ }
-      musicCatalog.captureFromEvent(event, { botID });
-    } catch (_) {
-      /* capture must never break the event path */
-    }
-  },
-
   // Exported for tests
   _test: {
     parseArgs, formatDuration, trackLine, trackCaption, listBox, listText, errorHint, searchTracks, sendTrack, sendAudioTrack, sendList, registerListReply,
     withTimeout, verifyVisible, SEARCH_TIMEOUT_MS, SEND_TIMEOUT_MS, WATCHDOG_MS, VERIFY_TIMEOUT_MS, createReplyGuard, musicFailReact, fireFailReaction,
-    catalogMatches, trackDedupeKey, sourceLabel, CATALOG_DIRECT_SCORE, isRateLimited, trackDurationMs, hasNativeIds,
+    sourceLabel, isRateLimited, trackDurationMs, PREVIEW_TIMEOUT_MS,
     RATE_LIMIT_TEXT, INVALID_CHOICE_TEXT,
     setWatchdogMs: (ms) => { watchdogMsOverride = ms == null ? null : Number(ms); }
   }

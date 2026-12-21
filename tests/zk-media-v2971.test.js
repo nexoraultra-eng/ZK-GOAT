@@ -51,7 +51,7 @@ function tmpDest(ext = "bin") {
 }
 
 test("constants: v2.9.71 priority + cooldowns", () => {
-  assert.equal(require("../package.json").version, "3.1.0"); // v2.9.92 spec change: version bump (attachment delivery)
+  assert.equal(require("../package.json").version, "3.1.1"); // v2.9.92 spec change: version bump (attachment delivery)
   assert.equal(zkMedia.COBALT_403_COOLDOWN_MS, 10 * 60 * 1000);
   assert.equal(zkMedia.INSTANCE_DNS_FAIL_COOLDOWN_MS, 30 * 60 * 1000);
   // Ohio order: piped -> cobalt -> api -> innertube ->

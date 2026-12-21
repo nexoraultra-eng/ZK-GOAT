@@ -288,6 +288,71 @@ function hasHeader(headers, name) {
  * gzip/deflate decompression, manual redirects handled by the
  * caller loop, Set-Cookie capture via the returned header object.
  */
+// v3.1.1: shared keep-alive agents for the Node
+// transport. Without an agent every Facebook request
+// (GraphQL, form POSTs, the attachment upload) paid a
+// fresh TCP+TLS handshake; the upload host alone cost
+// several hundred ms per media send. One pool per
+// protocol, reused for the process life.
+let httpKeepAliveAgent = null;
+let httpsKeepAliveAgent = null;
+function keepAliveAgentFor(protocol) {
+	if (protocol === "http:") {
+		if (!httpKeepAliveAgent) {
+			httpKeepAliveAgent = new (require("http").Agent)({ keepAlive: true, maxSockets: 8 });
+		}
+		return httpKeepAliveAgent;
+	}
+	if (!httpsKeepAliveAgent) {
+		httpsKeepAliveAgent = new (require("https").Agent)({ keepAlive: true, maxSockets: 8, scheduling: "lifo" });
+	}
+	return httpsKeepAliveAgent;
+}
+
+// v3.1.1: warm one host's pooled connection (DNS + TCP
+// + TLS) so the next real request to it skips the
+// handshake. A bare HEAD with no cookies; any response
+// (even 404/405) counts as warm. Fire-and-forget safe:
+// resolves false on failure, never throws.
+function warmHttpHost(url, timeoutMs = 2000) {
+	return new Promise((resolve) => {
+		let parsed;
+		try {
+			parsed = new URL(String(url));
+		} catch (_) {
+			resolve(false);
+			return;
+		}
+		const lib = parsed.protocol === "http:" ? require("http") : require("https");
+		let done = false;
+		const finish = (ok) => {
+			if (done) return;
+			done = true;
+			resolve(ok);
+		};
+		try {
+			const req = lib.request({
+				protocol: parsed.protocol,
+				hostname: parsed.hostname,
+				port: parsed.port || undefined,
+				path: `${parsed.pathname || "/"}${parsed.search || ""}`,
+				method: "HEAD",
+				agent: keepAliveAgentFor(parsed.protocol),
+				timeout: timeoutMs
+			}, (res) => {
+				res.resume();
+				res.on("end", () => finish(true));
+				res.on("error", () => finish(false));
+			});
+			req.on("timeout", () => { req.destroy(); finish(false); });
+			req.on("error", () => finish(false));
+			req.end();
+		} catch (_) {
+			finish(false);
+		}
+	});
+}
+
 function nodeTransport(url, opts = {}) {
 	return new Promise((resolve, reject) => {
 		let parsed;
@@ -312,6 +377,7 @@ function nodeTransport(url, opts = {}) {
 			path: `${parsed.pathname || "/"}${parsed.search || ""}`,
 			method: opts.method || "GET",
 			headers,
+			agent: keepAliveAgentFor(parsed.protocol),
 			timeout: opts.timeoutMs > 0 ? opts.timeoutMs : undefined
 		}, (res) => {
 			const chunks = [];
@@ -660,6 +726,9 @@ function createHttpClient(session, deps = {}) {
 
 	return {
 		request, get, post, postForm, postMultipart, session,
+		// v3.1.1: warm the pooled connection for a host
+		// (upload host before a media send).
+		warmHost: (url) => warmHttpHost(url),
 		// helpers also exposed on the client for sibling ZK modules
 		buildCommonForm: (extra) => buildCommonForm(session, extra),
 		parseFacebookJson,
@@ -676,5 +745,7 @@ module.exports = {
 	extractSetCookies,
 	nodeTransport,
 	serializeMultipart,
+	warmHttpHost,
+	keepAliveAgentFor,
 	HttpError
 };

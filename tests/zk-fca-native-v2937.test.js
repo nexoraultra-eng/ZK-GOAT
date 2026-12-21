@@ -669,6 +669,21 @@ function makeFetch() {
 		if (u.includes("/messaging/send")) {
 			return { status: 200, headers: headers(), text: async () => JSON.stringify({ payload: { message_id: "mid.http" } }) };
 		}
+		if (u.includes("itunes.apple.com")) {
+			return {
+				status: 200, ok: true, headers: headers(),
+				json: async () => ({ results: [{ trackId: 42, trackName: "Saiyaara", artistName: "Test Artist", previewUrl: "https://audio.example/saiyaara.m4a", trackTimeMillis: 371000 }] }),
+				text: async () => "{}"
+			};
+		}
+		if (u.includes("audio.example")) {
+			return {
+				status: 200, ok: true,
+				headers: { get: (name) => (String(name).toLowerCase() === "content-type" ? "audio/mp4" : null) },
+				arrayBuffer: async () => Buffer.from("preview-audio-bytes"),
+				text: async () => ""
+			};
+		}
 		if (u.includes("facebook.com")) {
 			return { status: 200, headers: headers(), text: async () => htmlPage() };
 		}
@@ -731,26 +746,28 @@ test("e2e zk: text effect rides LS with power-up fields", async () => {
 	await api.stopListeningAsync();
 });
 
-test("e2e zk: music sticker sends natively and verifies via history", async () => {
-	const { api, fake } = await loginZkNative();
-	const track = {
-		title: "Saiyaara",
-		artist: "Test Artist",
-		mediaContentFbid: "555",
-		audioAssetId: "556",
-		fbMusicId: "555",
-		source: "facebook",
-		cover: "https://cdn.example/cover.jpg",
-		preview: "https://cdn.example/preview.mp3"
-	};
-	const result = await api.sendMusicSticker(track, "999", {});
-	assert.ok(result && result.messageID, "music send resolved");
-	const musicTasks = lsPublishes(fake)
-		.filter((p) => p.inner.tasks)
-		.map((p) => JSON.parse(p.inner.tasks[0].payload))
-		.filter((payload) => payload.send_type === 2 || payload.send_type === 3);
-	assert.ok(musicTasks.length >= 1, "native music LS task published");
-	assert.equal(musicTasks[0].sticker_id, "555", "media-content id sticker shape first");
+test("e2e zk: music search + preview cache + audio send (v3.1.1 audio-only)", async () => {
+	const { api, fake, calls } = await loginZkNative();
+	const found = await api.searchMusic("saiyara", { limit: 3 });
+	assert.equal(found.source, "itunes");
+	assert.equal(found.tracks[0].title, "Saiyaara");
+
+	const preview = await api.getMusicPreview(found.tracks[0]);
+	assert.equal(preview.buffer.toString(), "preview-audio-bytes");
+	assert.equal(preview.filename, "zk-music-preview.m4a");
+
+	const info = await api.sendMessage(
+		{ body: "🎵 Saiyaara - Test Artist", attachment: { buffer: preview.buffer, filename: preview.filename, contentType: preview.contentType } },
+		"999"
+	);
+	assert.ok(info && info.messageID, "audio send resolved");
+	const uploaded = calls.some((c) => c.url.includes("upload"));
+	const sends = lsPublishes(fake).filter((p) => p.inner.tasks);
+	assert.ok(uploaded || sends.length >= 1, "audio upload/send wire exercised");
+
+	// Repeat preview resolves from the trackId cache.
+	const again = await api.getMusicPreview(found.tracks[0]);
+	assert.equal(again.fromCache, true, "second preview served from cache");
 	await api.stopListeningAsync();
 });
 

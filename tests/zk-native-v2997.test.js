@@ -1,10 +1,11 @@
 "use strict";
 
 // v2.9.98 US-region native IDs: candidate
-// power_up_style wire field, XMA field evidence.
-// Payload-shape tests only — live native rendering is
-// proven by _nativetest on a real account, never here.
-// v3.1.0: avatar power-up tests removed.
+// power_up_style wire field. Payload-shape tests
+// only — live native rendering is proven by
+// _nativetest on a real account, never here.
+// v3.1.0: avatar power-up tests removed. v3.1.1:
+// XMA music tests removed with the sticker chase.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -21,7 +22,6 @@ const {
   buildTextEffectLsPayload,
   listTextEffects
 } = require("../fb-chat-api/fca-zk/nativeEffects");
-const music = require("../fb-chat-api/fca-zk/music");
 
 function payloadOf(lsTaskOpts) {
   return JSON.parse(lsTaskOpts.tasks[0].payload);
@@ -54,61 +54,6 @@ test("candidate text effects carry numeric power_up_style only via allowCandidat
   // No invented named metadata for candidates.
   const metadata = JSON.parse(payload.metadata_dataclass);
   assert.equal(metadata.power_up, undefined);
-});
-
-test("XMA field map matches mautrix-meta LSInsertXmaAttachment indices", () => {
-  assert.equal(music.ATTACHMENT_TYPE.XMA, 7);
-  assert.equal(music.ATTACHMENT_TYPE.SELFIE_STICKER, 10);
-  assert.equal(music.ATTACHMENT_TYPE.POWER_UP, 13);
-  assert.equal(music.XMA_FIELD_INDEX.xmaLayoutType, 33);
-  assert.equal(music.XMA_FIELD_INDEX.xmasTemplateType, 34);
-  assert.equal(music.XMA_FIELD_INDEX.titleText, 58);
-  assert.equal(music.XMA_FIELD_INDEX.attachmentType, 27);
-  assert.equal(music.XMA_FIELD_INDEX.attachmentFbid, 32);
-});
-
-test("readXmaFields reads server XMA evidence from history shapes", () => {
-  const snake = music.readXmaFields({
-    attachment_type: 7,
-    xma_layout_type: 12,
-    xmas_template_type: 3,
-    title_text: "Song",
-    logging_generic_xma_content_type: "music",
-    attachment_fbid: "555"
-  });
-  assert.equal(snake.xmaLayoutType, 12);
-  assert.equal(snake.xmasTemplateType, 3);
-  assert.equal(snake.loggingContentType, "music");
-  assert.equal(snake.attachmentFbid, "555");
-
-  const camel = music.readXmaFields({ xmaLayoutType: 4, titleText: "T" });
-  assert.equal(camel.xmaLayoutType, 4);
-  assert.equal(camel.titleText, "T");
-
-  const nested = music.readXmaFields({ type: "share", xma: { xmasTemplateType: 9 } });
-  assert.equal(nested.xmasTemplateType, 9);
-
-  assert.equal(music.readXmaFields({ type: "photo" }), null);
-  assert.equal(music.readXmaFields(null), null);
-  assert.equal(music.readXmaFields("nope"), null);
-});
-
-test("sendMusicNative logs XMA layout/template evidence from history", async () => {
-  const logs = [];
-  const native = createNativeEffects({
-    lsTask: async () => ({ messageID: "mid.m1" }),
-    fetchHistoryMessage: async () => ({
-      messageID: "mid.m1",
-      attachments: [{ attachment_type: 7, xma_layout_type: 12, xmas_template_type: 3 }]
-    }),
-    log: (line) => logs.push(line)
-  });
-  const result = await native.sendMusicNative(
-    { title: "Song", artist: "Singer", mediaContentFbid: "999" },
-    "55"
-  );
-  assert.equal(result.verified, true);
-  assert.ok(logs.some((l) => l.includes("kind=music") && l.includes("xmaLayout=12") && l.includes("xmaTemplate=3")));
 });
 
 test("nativetest routes effect with the admin candidate flag", async () => {

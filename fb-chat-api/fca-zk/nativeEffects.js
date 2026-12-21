@@ -3,8 +3,10 @@
 /**
  * FCA ZK — true-native effects (original code by ZK Zihad)
  *
- * Two native surfaces stay (v3.1.0 cleanup — avatar and
- * bump removed at ZK Zihad's order, 2026-12-21):
+ * One native surface stays (v3.1.0 cleanup removed
+ * avatar + bump; v3.1.1 dropped the native
+ * music-sticker chase at ZK Zihad's order,
+ * 2026-12-21 — _music is fast audio-only now):
  *   - TEXT EFFECTS: the LS label-46 send task carries
  *     text_effect_id + power_up_style +
  *     metadata_dataclass.power_up for the verified ids
@@ -14,18 +16,9 @@
  *     (2026-12-21 09:32 +06). sendTextEffect is a
  *     strict LS-only send that never degrades to a
  *     plain message.
- *   - MUSIC STICKERS: true native via the XMA path
- *     (LS send_type 2/3 with media_content_fbid /
- *     audio_asset_id / attachment fbid, music.js).
- *     They need native ids (FB picker / IG catalog /
- *     EAAD / env doc); sendMusicNative refuses the
- *     audio fallback so a test result is never a
- *     lookalike. Native render+play proof is still
- *     pending on ZK Zihad's account — the public
- *     _music command keeps its audio fallback.
  *
  * Every send logs one line:
- *   [FCA ZK Native] kind=<effect|music> route=<ls|xma>
+ *   [FCA ZK Native] kind=effect route=ls
  *     ack=<messageID|otid|none> verify=<ok|fail|skip> ...
  * Native proof is the ack + fetch-back history. The
  * final render proof is always a human looking at
@@ -39,16 +32,12 @@ const {
   getCandidatePowerUpFields,
   EFFECT_CATALOG
 } = require("../src/zkTextEffects");
-const musicCore = require("./music");
-
 const LS_SEND_LABEL = "46";
 const LS_SEND_TASK_ID = 400;
 const LS_SEND_VERSION_ID = "24804310205905615";
 const LS_SEND_SOURCE = 2097153;
 const LS_TASK_TIMEOUT_MS = 8000;
 const SEND_TYPE_TEXT = 1;
-const SEND_TYPE_STICKER = 2;
-const SEND_TYPE_MEDIA = 3;
 
 function nativeError(code, message) {
   const err = new Error(message);
@@ -66,17 +55,6 @@ function classifiedError(err) {
     }
   }
   return err;
-}
-
-function isSessionDead(err) {
-  return Boolean(err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint"));
-}
-
-function isRateLimited(err) {
-  if (!err) return false;
-  if (err.zkErrorClass === "rate-limit") return true;
-  const text = `${err.message || ""} ${err.code || ""} ${err.error || ""}`;
-  return /rate.?limit|too many requests|temporarily blocked|RATE_LIMITED/i.test(text) || Number(err.code) === 32;
 }
 
 function errorText(err) {
@@ -300,25 +278,6 @@ function createNativeEffects(deps = {}) {
     return { verdict: false, attachments: [] };
   }
 
-  // Compact XMA evidence from history attachments
-  // (music stickers are server-built XMAs; the layout/
-  // template/content ids prove what the server built).
-  function xmaLogFields(attachments) {
-    if (!Array.isArray(attachments) || !attachments.length) return "";
-    if (typeof musicCore.readXmaFields !== "function") return "";
-    for (const a of attachments) {
-      const x = musicCore.readXmaFields(a);
-      if (x && (x.xmaLayoutType != null || x.xmasTemplateType != null || x.loggingContentType)) {
-        const parts = [];
-        if (x.xmaLayoutType != null) parts.push(`xmaLayout=${x.xmaLayoutType}`);
-        if (x.xmasTemplateType != null) parts.push(`xmaTemplate=${x.xmasTemplateType}`);
-        if (x.loggingContentType) parts.push(`xmaContent=${String(x.loggingContentType).slice(0, 40)}`);
-        return parts.length ? ` ${parts.join(" ")}` : "";
-      }
-    }
-    return "";
-  }
-
   function ackMessageID(ack, otid) {
     const id = ack && (ack.messageID || ack.messageId || ack.mid);
     return id ? String(id) : String(otid);
@@ -359,77 +318,10 @@ function createNativeEffects(deps = {}) {
     };
   }
 
-  async function sendMusicNativeImpl(track, threadID, opts = {}) {
-    const t = musicCore.normalizeTrack(track, track && track.source) || {};
-    if (!musicCore.hasNativeMusicIds(t)) {
-      nlog("kind=music route=xma ack=none verify=skip reason=no-native-ids");
-      throw nativeError(
-        "ZK_NATIVE_NO_MUSIC_IDS",
-        "Track has no native music ids (media_content_fbid / audio_asset_id). " +
-          "Native music needs a captured sticker, an IG session (ZK_IG_SESSIONID), or a configured search doc."
-      );
-    }
-    const attempts = musicCore.buildNativeMusicTasks(t, threadID, opts);
-    if (!attempts.length) {
-      throw nativeError("ZK_NATIVE_NO_MUSIC_IDS", "No native music send shape could be built for this track");
-    }
-    let lastErr = null;
-    for (const attempt of attempts) {
-      let ack;
-      try {
-        ack = await runLsTask(attempt.lsTaskOpts, "Native music LS task");
-      } catch (err) {
-        if (isSessionDead(err) || isRateLimited(err)) throw classifiedError(err);
-        lastErr = err;
-        nlog(`kind=music route=xma ack=none shape=${attempt.kind} verify=skip reason=${errorText(err).slice(0, 80)}`);
-        continue;
-      }
-      const messageID = ackMessageID(ack, attempt.otid);
-      const { verdict, attachments } = await verifyNative(threadID, messageID);
-      // Name the XMA id candidate in the proof line —
-      // the capture comparison reads asset vs cluster
-      // straight off this log.
-      const idField = typeof musicCore.igXmaIdField === "function" ? musicCore.igXmaIdField(opts) : "asset";
-      nlog(
-        `kind=music route=xma ack=${messageID} shape=${attempt.kind} ` +
-          `verify=${verdict === true ? "ok" : verdict === false ? "fail" : "skip"}${xmaLogFields(attachments)} ` +
-          `source=${t.source || "unknown"} idfield=${idField} asset=${t.audioAssetId ? "yes" : "no"} ` +
-          `cluster=${t.audioClusterId ? "yes" : "no"} canonical=${t.musicCanonicalId ? "yes" : "no"} ` +
-          `candidate=${t.verified ? "no" : "yes"}`
-      );
-      if (verdict === false) {
-        lastErr = new Error(`Native music (${attempt.kind}) acked but not visible in thread`);
-        lastErr.zkErrorClass = "network";
-        lastErr.code = "ZK_NATIVE_NOT_VISIBLE";
-        continue;
-      }
-      return {
-        threadID: String(threadID),
-        messageID,
-        timestamp: Date.now(),
-        kind: "music",
-        route: "xma",
-        shape: attempt.kind,
-        title: t.title,
-        artist: t.artist,
-        source: t.source || "unknown",
-        idField: typeof musicCore.igXmaIdField === "function" ? musicCore.igXmaIdField(opts) : "asset",
-        candidate: !t.verified,
-        verified: verdict === true,
-        native: true
-      };
-    }
-    throw classifiedError(lastErr || nativeError("ZK_NATIVE_NOT_VISIBLE", "Native music send not visible"));
-  }
-
   return {
     sendTextEffect: (effect, text, threadID, opts, callback) => {
       if (typeof opts === "function") { callback = opts; opts = {}; }
       return dual(sendTextEffectImpl(effect, text, threadID, opts || {}), callback);
-    },
-    sendMusicNative: (track, threadID, opts, callback) => {
-      if (typeof opts === "function") { callback = opts; opts = {}; }
-      return dual(sendMusicNativeImpl(track, threadID, opts || {}), callback);
     },
     listTextEffects
   };
@@ -441,7 +333,5 @@ module.exports = {
   buildTextEffectLsTask,
   listTextEffects,
   LS_SEND_LABEL,
-  SEND_TYPE_TEXT,
-  SEND_TYPE_STICKER,
-  SEND_TYPE_MEDIA
+  SEND_TYPE_TEXT
 };

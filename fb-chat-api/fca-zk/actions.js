@@ -156,6 +156,16 @@ function createActions(session, http, graphql, sendHelpers) {
     return JSON.parse(body);
   }
 
+  // Facebook numeric codes whose payload carries no text of
+  // its own; the legacy Mercury wire names them (nickname
+  // codes 1545014/1357031 come from the upstream
+  // changeNickname handler).
+  const KNOWN_FB_ERROR_TEXTS = {
+    1545014: "Trying to change nickname of user isn't in thread",
+    1357031:
+      "Trying to change user nickname of a thread that doesn't exist. Have at least one message in the thread before trying to change the user nickname."
+  };
+
   function fbErrorFrom(parsed) {
     if (!parsed || typeof parsed !== "object") return null;
     const candidates = [parsed, parsed.payload].filter(
@@ -165,15 +175,31 @@ function createActions(session, http, graphql, sendHelpers) {
       const code = c.error != null ? Number(c.error) : null;
       if (code != null && Number.isFinite(code) && code !== 0) {
         const err = new Error(
-          c.errorDescription || c.errorSummary || c.error_description || `Facebook error ${code}`
+          c.errorDescription ||
+            c.errorSummary ||
+            c.error_description ||
+            c.errorMessage ||
+            c.error_message ||
+            c.message ||
+            KNOWN_FB_ERROR_TEXTS[code] ||
+            `Facebook error ${code}`
         );
         err.code = code;
         err.error = code;
         return classifiedError(err);
       }
+      if (typeof c.error === "string" && c.error.trim()) {
+        return classifiedError(new Error(c.error));
+      }
       if (Array.isArray(c.errors) && c.errors.length) {
         const first = c.errors[0] || {};
-        const err = new Error(first.message || first.summary || "Facebook returned an error");
+        const err = new Error(
+          first.message ||
+            first.summary ||
+            first.errorDescription ||
+            first.errorSummary ||
+            "Facebook returned an error"
+        );
         if (first.code != null) err.code = first.code;
         return classifiedError(err);
       }
@@ -184,7 +210,17 @@ function createActions(session, http, graphql, sendHelpers) {
     return null;
   }
 
-  function normalizeHttpResponse(res) {
+  // "message (fbCode=N)" — the real Facebook reason, for
+  // logs and combined route failures. Error text only;
+  // never form values.
+  function errorText(err) {
+    if (!err) return "unknown error";
+    const msg = err.message ? String(err.message) : String(err);
+    const code = err.code != null ? err.code : err.error;
+    return code != null && code !== "" ? `${msg} (fbCode=${code})` : msg;
+  }
+
+  function normalizeHttpResponse(res, url) {
     if (res == null) return null;
     if (typeof res === "string") {
       let parsed = null;
@@ -234,7 +270,15 @@ function createActions(session, http, graphql, sendHelpers) {
     const fbErr = fbErrorFrom(parsed);
     if (fbErr) throw fbErr;
     if (status != null && status >= 400) {
-      const err = new Error(`HTTP ${status} from Facebook endpoint`);
+      let path = "";
+      try {
+        path = url ? new URL(String(url)).pathname : "";
+      } catch (_) {
+        path = "";
+      }
+      const err = new Error(
+        `HTTP ${status} from Facebook endpoint${path ? ` ${path}` : ""}`
+      );
       err.statusCode = status;
       throw classifiedError(err);
     }
@@ -249,7 +293,7 @@ function createActions(session, http, graphql, sendHelpers) {
     }
     try {
       const res = await http.postForm(url, form);
-      return normalizeHttpResponse(res);
+      return normalizeHttpResponse(res, url);
     } catch (err) {
       throw classifiedError(err);
     }
@@ -617,14 +661,66 @@ function createActions(session, http, graphql, sendHelpers) {
     return run(async () => {
       const tid = assertId(threadID, "threadID");
       const uid = assertId(userID, "userID");
-      await postForm(
-        `${BASE}/messaging/set_thread_nickname/`,
-        commonForm({
-          thread_fbid: tid,
-          participant_id: uid,
-          nickname: nickname == null ? "" : String(nickname)
-        })
-      );
+      const nick = nickname == null ? "" : String(nickname);
+      // ZK v3.1.1: the primary route is the legacy Mercury
+      // wire (save_thread_nickname + thread_or_other_fbid).
+      // The set_thread_nickname/thread_fbid shape FCA ZK
+      // shipped first is not a Facebook endpoint shape, and
+      // the welcome handler swallowed the failure, so bot
+      // joins never set the nickname (live 2026-12-21
+      // 18:25 +06: welcome sent, no "ZK Bot💀" nickname).
+      // A 200 with a non-JSON body (login/checkpoint HTML)
+      // counts as failure here, not success, so the real
+      // reason reaches the log. Auth/checkpoint/rate-limit
+      // verdicts never fall back (no session churn).
+      const postNickname = async (url, form) => {
+        const parsed = await postForm(url, form);
+        if (parsed == null) {
+          const err = new Error(
+            "Facebook returned an empty/non-JSON response for the nickname update"
+          );
+          err.zkErrorClass = "unknown";
+          throw err;
+        }
+        return parsed;
+      };
+      let primaryErr;
+      try {
+        await postNickname(
+          `${BASE}/messaging/save_thread_nickname/?source=thread_settings&dpr=1`,
+          commonForm({
+            nickname: nick,
+            participant_id: uid,
+            thread_or_other_fbid: tid
+          })
+        );
+        return;
+      } catch (err) {
+        primaryErr = err;
+        if (isHardClass(err)) throw err;
+      }
+      try {
+        await postNickname(
+          `${BASE}/messaging/set_thread_nickname/`,
+          commonForm({
+            thread_fbid: tid,
+            participant_id: uid,
+            nickname: nick
+          })
+        );
+      } catch (fallbackErr) {
+        const err = new Error(
+          `changeNickname failed: ${errorText(primaryErr)}; ` +
+            `fallback set_thread_nickname: ${errorText(fallbackErr)}`
+        );
+        err.code = primaryErr.code != null ? primaryErr.code : fallbackErr.code;
+        err.error = err.code;
+        err.zkErrorClass =
+          primaryErr.zkErrorClass || fallbackErr.zkErrorClass || "unknown";
+        err.primaryError = primaryErr;
+        err.fallbackError = fallbackErr;
+        throw classifiedError(err);
+      }
     }, callback);
   }
 

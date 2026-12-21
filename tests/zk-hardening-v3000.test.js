@@ -242,118 +242,18 @@ test("reconnect controller defaults: 10s base, 120s cap, storm threshold 2", () 
 
 // ---------- 6. FB music search ----------
 
-test("fb search: no doc_id and no opt-in = no strategies (no Incorrect Query burn)", () => {
-	const strategies = music.buildFbSearchStrategies("mood off", 5, {});
-	assert.deepEqual(strategies, []);
-	const discovery = music.buildFbSearchStrategies("mood off", 5, { musicFbTextQuery: true });
-	assert.ok(discovery.length >= 6, "discovery opt-in restores text strategies");
-	assert.ok(discovery.every(s => s.query), "text strategies carry query text");
+test("music search is iTunes-only: no FB/IG/EAAD route surface (v3.1.1)", () => {
+  const music = require("../fb-chat-api/fca-zk/music");
+  for (const gone of [
+    "buildFbSearchStrategies", "searchMusicFbReel", "searchMusicInstagram",
+    "searchMusicEaad", "buildNativeMusicTasks", "hasNativeMusicIds",
+    "igMusicConfig", "parseIgCookies", "eaadConfig", "REEL_MUSIC_DOCS"
+  ]) {
+    assert.equal(music[gone], undefined, `${gone} removed with the native sticker chase`);
+  }
+  assert.equal(typeof music.searchMusicItunes, "function");
+  assert.equal(typeof music.createMusic, "function");
 });
-
-test("fb search: configured doc_id carries Comet picker variable spellings", () => {
-	const strategies = music.buildFbSearchStrategies("mood off", 5, { musicSearchDocId: "1234567890" });
-	// v3.0.1: flat bag + $params shape per doc candidate.
-	assert.equal(strategies.length, 2);
-	assert.equal(strategies[1].name, "doc-params");
-	assert.equal(strategies[0].name, "doc");
-	assert.equal(strategies[0].docId, "1234567890");
-	assert.equal(strategies[0].variables.query, "mood off");
-	assert.equal(strategies[0].variables.text, "mood off");
-	assert.equal(strategies[0].variables.search_type, "MUSIC");
-	assert.equal(strategies[0].variables.surface, "MESSENGER");
-});
-
-test("fb search: recorded response shapes parse native ids", () => {
-	// Shape A: connection edges/node (Comet picker style).
-	const shapeA = {
-		data: {
-			music_search: {
-				edges: [
-					{ node: { id: "111", audio_asset_id: "222", title: "Mood Off", display_artist: "K.Freshh", duration_in_ms: 180000, is_eligible_for_vinyl_sticker: true, web_30s_preview_download_url: "https://cdn.example/a.mp3" } },
-					{ node: { id: "333", media_content_fbid: "444", title: "Other Song", display_artist: "Someone" } }
-				]
-			}
-		}
-	};
-	const tracksA = music.extractFbTracks(shapeA, 5);
-	assert.equal(tracksA.length, 2);
-	assert.equal(music.audioAssetIdOf(tracksA[0]), "222");
-	assert.ok(music.hasNativeMusicIds(tracksA[0]));
-	// Shape B: results array with nested audio_track.
-	const shapeB = {
-		data: {
-			results: [
-				{ id: "555", audio_asset_id: "666", audio_track: { title: "Nested Song", display_artist: "Nested Artist", web_30s_preview_download_url: "https://cdn.example/b.mp3" } }
-			]
-		}
-	};
-	const tracksB = music.extractFbTracks(shapeB, 5);
-	assert.equal(tracksB.length, 1);
-	assert.equal(music.audioAssetIdOf(tracksB[0]), "666");
-});
-
-// ---------- 7. IG full-cookie auth + UA chain ----------
-
-test("ig config: ZK_IG_COOKIES full string supplies sessionid, ds_user_id, csrftoken", () => {
-	const cfg = music.igMusicConfig({
-		igCookies: "sessionid=999%3Aabc%3Adef; ds_user_id=999; csrftoken=csrf-token-1; mid=mid-1; ig_did=did-1"
-	});
-	assert.equal(cfg.sessionId, "999%3Aabc%3Adef");
-	assert.equal(cfg.dsUserId, "999");
-	assert.equal(cfg.csrfToken, "csrf-token-1");
-	assert.equal(cfg.cookieSource, "full-cookies");
-	const headers = music.buildIgAuthHeaders(cfg);
-	assert.ok(headers.Cookie.includes("ds_user_id=999"));
-	assert.ok(headers.Cookie.includes("csrftoken=csrf-token-1"));
-	assert.ok(headers.Cookie.includes("mid=mid-1"));
-	assert.equal(headers["X-CSRFToken"], "csrf-token-1");
-});
-
-test("ig config: sessionid-only fallback still works", () => {
-	const cfg = music.igMusicConfig({ igSessionId: "888%3Ax%3Ay" });
-	assert.equal(cfg.dsUserId, "888");
-	assert.equal(cfg.cookieSource, "sessionid-only");
-	const headers = music.buildIgAuthHeaders(cfg);
-	assert.ok(headers.Cookie.includes("sessionid=888%3Ax%3Ay"));
-	assert.equal(headers["X-CSRFToken"], undefined);
-});
-
-test("ig challenge classification names the refusal type", () => {
-	assert.equal(music.igChallengeType({ message: "login_required" }, 403), "login_required");
-	assert.equal(music.igChallengeType({ message: "challenge_required" }, 400), "challenge_required");
-	assert.equal(music.igChallengeType({ error_type: "checkpoint_required" }, 403), "checkpoint");
-	assert.equal(music.igChallengeType({ message: "feedback_required" }, 400), "feedback_required");
-	assert.equal(music.igChallengeType({}, 429), "rate_limited");
-	assert.equal(music.igChallengeType({}, 500), "unknown");
-});
-
-test("ig search: Android 403 login_required retries once as iOS, then parks", async () => {
-	const logs = [];
-	const seenUas = [];
-	const fetchImpl = async (url, init) => {
-		seenUas.push(init.headers["User-Agent"]);
-		return {
-			ok: false, status: 403,
-			text: async () => JSON.stringify({ message: "login_required", error_type: "login_required" })
-		};
-	};
-	const m = music.createMusic(null, null, null, null, {
-		fetchImpl,
-		igSessionId: "777%3Aa%3Ab",
-		log: (line) => logs.push(line)
-	});
-	const tracks = await m.searchMusic("mood off", { limit: 3 }).catch(() => []);
-	void tracks;
-	const joined = logs.join("\n");
-	assert.ok(joined.includes("challenge=login_required"), "challenge type logged");
-	assert.ok(joined.includes("ua-chain retry ua=ios"), "iOS UA retry happened");
-	assert.ok(joined.includes("parked"), "auth park after both identities refused");
-	assert.ok(seenUas.some(ua => ua.includes("Android")), "Android UA tried first");
-	assert.ok(seenUas.some(ua => ua.includes("iPhone")), "iOS UA tried second");
-	assert.ok(!joined.includes("777%3Aa%3Ab"), "session value never logged");
-});
-
-// ---------- wiring ----------
 
 test("login.js wires remote restore before source choice and mirror on persist", () => {
 	const src = fs.readFileSync(path.join(FORK, "bot/login/login.js"), "utf8");
@@ -364,5 +264,5 @@ test("login.js wires remote restore before source choice and mirror on persist",
 });
 
 test("version is 3.0.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.1.0");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.1.1");
 });

@@ -18,9 +18,9 @@
  *     (OldMessage), numeric text effects 1-5 (incl. magic) with
  *     power-up fields, native stickers (send_type 2), mentions,
  *     replies and attachment upload
- *   - native music stickers: FB/IG/iTunes catalog search plus
- *     the label-46 sticker/media send chain, fetch-back
- *     verified against getThreadHistory (v2.9.37)
+ *   - music: iTunes search + 30s preview audio with a
+ *     trackId disk cache (v3.1.1; the native sticker
+ *     chase was dropped — _music is fast audio-only)
  *   - typing (LS label-3 signal), reactions (LS label 29),
  *     unsend (LS label 33), read receipts (/mark_thread),
  *     delivery receipts, message requests, thread/user info,
@@ -117,14 +117,15 @@ function buildApi(session, deps = {}) {
 	}
 	const music = createMusic(session, http, graphql, sender, {
 		...deps,
-		lsTask,
-		verifySent: typeof deps.verifySent === "function" ? deps.verifySent : verifyMusicSent
+		// v3.1.1: warm the pooled upload connection while
+		// a music preview downloads (and once at boot).
+		warmUploadHost: () => http.warmHost("https://upload.facebook.com/")
 	});
-	// v2.9.96: true-native effects (LS power-up text
-	// effects + native XMA music). Strict LS-only
-	// sends with ack + fetch-back verify and
-	// [FCA ZK Native] log lines; no plain degradation.
-	// Used by _effect and the admin-only _nativetest.
+	// v2.9.96: true-native text effects (LS power-up).
+	// Strict LS-only sends with ack + fetch-back verify
+	// and [FCA ZK Native] log lines; no plain
+	// degradation. Used by _effect and the admin-only
+	// _nativetest. (Native music XMA removed v3.1.1.)
 	const zkNative = createNativeEffects({
 		lsTask,
 		fetchHistoryMessage: fetchHistory,
@@ -371,7 +372,7 @@ function buildApi(session, deps = {}) {
 		sendTypingIndicator: sender.sendTypingIndicator,
 		uploadAttachment: sender.uploadAttachment,
 		searchMusic: music.searchMusic,
-		sendMusicSticker: music.sendMusicSticker,
+		getMusicPreview: music.getMusicPreview,
 		zkNative,
 		// ZK v2.9.37: native Lightspeed surface (adapter parity
 		// with the nx api.lsTask) + fetch-back verifiers.

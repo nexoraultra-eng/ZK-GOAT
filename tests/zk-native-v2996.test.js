@@ -83,30 +83,11 @@ test("sendTextEffect acks and verifies via history", async () => {
   assert.ok(logs.some((l) => l.includes("[FCA ZK Native] kind=effect route=ls ack=mid.1")));
 });
 
-test("sendMusicNative refuses tracks without native ids", async () => {
+test("zkNative surface is text effects only (music XMA removed v3.1.1)", () => {
   const native = createNativeEffects({ lsTask: async () => ({ messageID: "x" }), log: () => {} });
-  await assert.rejects(
-    () => native.sendMusicNative({ title: "Song", artist: "Singer", previewUrl: "https://x/y.m4a" }, "55"),
-    (err) => err.code === "ZK_NATIVE_NO_MUSIC_IDS"
-  );
-});
-
-test("sendMusicNative sends the XMA sticker shape for native ids", async () => {
-  let seenOpts = null;
-  const native = createNativeEffects({
-    lsTask: async (opts) => { seenOpts = opts; return { messageID: "mid.7" }; },
-    fetchHistoryMessage: async () => ({ messageID: "mid.7", attachments: [{ type: "share" }] }),
-    log: () => {}
-  });
-  const result = await native.sendMusicNative(
-    { title: "Song", artist: "Singer", mediaContentFbid: "999", audioAssetId: "888" },
-    "55"
-  );
-  assert.equal(result.route, "xma");
-  assert.equal(result.verified, true);
-  const payload = payloadOf(seenOpts);
-  assert.equal(payload.send_type, 2);
-  assert.equal(payload.sticker_id, "999");
+  assert.equal(typeof native.sendTextEffect, "function");
+  assert.equal(typeof native.listTextEffects, "function");
+  assert.equal(native.sendMusicNative, undefined);
 });
 
 test("nativetest command is bot-admin only and routes subcommands", async () => {

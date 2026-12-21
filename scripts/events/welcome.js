@@ -2,10 +2,43 @@ const { getTime, drive } = global.utils;
 if (!global.temp.welcomeEvent)
 	global.temp.welcomeEvent = {};
 
+// ZK v3.1.1: the bot nickname set on group join used to be
+// fire-and-forget — a failed changeNickname vanished with
+// no log, so joins showed the welcome message but no
+// nickname (live 2026-12-21 18:25 +06). Now the call is
+// awaited, logged, and retried once after 3s. Only the
+// Facebook error text is logged, never form values.
+const NICKNAME_RETRY_DELAY_MS = 3000;
+
+function nicknameErrorText(err) {
+	if (!err) return "unknown error";
+	const raw = err.message ? String(err.message) : String(err);
+	const code = err.code != null ? err.code : err.error;
+	const text = raw.replace(/\s+/g, " ").slice(0, 200);
+	return code != null && code !== "" ? `${text} (fbCode=${code})` : text;
+}
+
+async function setBotNickname(api, nickNameBot, threadID) {
+	const botID = api.getCurrentUserID();
+	for (let attempt = 1; attempt <= 2; attempt++) {
+		try {
+			await api.changeNickname(nickNameBot, threadID, botID);
+			console.log(`[ZK Welcome] nickname set thread=${threadID} ok=yes attempt=${attempt}`);
+			return true;
+		}
+		catch (err) {
+			console.log(`[ZK Welcome] nickname set thread=${threadID} ok=no attempt=${attempt} error=${nicknameErrorText(err)}`);
+			if (attempt === 1)
+				await new Promise((resolve) => setTimeout(resolve, NICKNAME_RETRY_DELAY_MS));
+		}
+	}
+	return false;
+}
+
 module.exports = {
 	config: {
 		name: "welcome",
-		version: "1.7",
+		version: "1.8",
 		author: "NTKhang",
 		category: "events"
 	},
@@ -43,9 +76,25 @@ module.exports = {
 				const dataAddedParticipants = event.logMessageData.addedParticipants;
 				// if new member is bot
 				if (dataAddedParticipants.some((item) => item.userFbId == api.getCurrentUserID())) {
+					// Welcome first: a thread with no message
+					// yet rejects nickname changes (fbCode
+					// 1357031), and the welcome is that first
+					// message. A failed welcome send still
+					// gets its nickname attempt before the
+					// send error propagates.
+					let welcomeResult;
+					let welcomeError;
+					try {
+						welcomeResult = await message.send(getLang("welcomeMessage", prefix));
+					}
+					catch (err) {
+						welcomeError = err;
+					}
 					if (nickNameBot)
-						api.changeNickname(nickNameBot, threadID, api.getCurrentUserID());
-					return message.send(getLang("welcomeMessage", prefix));
+						await setBotNickname(api, nickNameBot, threadID);
+					if (welcomeError)
+						throw welcomeError;
+					return welcomeResult;
 				}
 				// if new member:
 				if (!global.temp.welcomeEvent[threadID])

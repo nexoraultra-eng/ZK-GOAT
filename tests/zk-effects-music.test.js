@@ -284,78 +284,46 @@ test("searchMusicItunes maps iTunes results", async () => {
   assert.equal(musicEngine.formatDuration(214000), "3:34");
 });
 
-test("searchMusic falls back to iTunes and maps FB rate limit", async () => {
+test("searchMusic is iTunes-direct and maps a 429 to rate-limited (v3.1.1)", async () => {
+  const fetchImpl = async () => ({ ok: false, status: 429, json: async () => ({}) });
+  const music = musicEngine.createMusic(fakeSession(), null, null, null, { fetchImpl });
+  await assert.rejects(
+    music.searchMusic("tumi", { limit: 3 }),
+    (err) => err.code === "RATE_LIMITED" || err.zkErrorClass === "rate-limit"
+  );
+});
+
+test("searchMusic never consults GraphQL (native routes removed v3.1.1)", async () => {
+  let graphqlCalls = 0;
   const graphql = {
     postGraphql: async () => {
-      const err = new Error("rate limit exceeded");
-      err.zkErrorClass = "rate-limit";
-      throw err;
+      graphqlCalls += 1;
+      return { data: {} };
     }
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" });
+  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl });
   const result = await music.searchMusic("tumi", { limit: 3 });
   assert.equal(result.source, "itunes");
-  assert.equal(result.rateLimited, true);
-  assert.equal(result.tracks[0].title, "Tumi Robe Nirobe");
+  assert.equal(graphqlCalls, 0, "no FB picker/GraphQL music route runs");
 });
 
-test("searchMusic extracts Facebook tracks when GraphQL answers", async () => {
-  const graphql = {
-    postGraphql: async () => ({
-      data: {
-        music_search: {
-          results: [
-            { music_id: "fb9", title: "FB Song", artist: "FB Artist", duration_ms: 180000, cover_url: "https://img.example/c.jpg" }
-          ]
-        }
-      }
-    })
-  };
-  const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { musicSearchDocId: "12345" });
-  const result = await music.searchMusic("fb", { limit: 5 });
-  assert.equal(result.source, "facebook");
-  assert.equal(result.tracks[0].fbMusicId, "fb9");
-});
-
-test("sendMusicSticker falls back to audio only when native send fails", async () => {
-  const sent = [];
-  const sender = {
-    sendMessage: async (form, threadID) => {
-      sent.push({ form, threadID });
-      if (form.sticker) throw new Error("native sticker rejected");
-      return { messageID: "fb1", threadID };
-    }
-  };
-  const music = musicEngine.createMusic(fakeSession(), null, null, sender, {});
-  const result = await music.sendMusicSticker(
-    { fbMusicId: "fb9", title: "FB Song", artist: "FB Artist", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
-    "t1"
-  );
-  assert.equal(result.via, "fallback");
-  assert.equal(sent[0].form.sticker, "fb9", "native sticker attempted first");
-  // v2.9.41: audio-only fallback — one preview send
-  // with the one-line caption, no cover.
-  assert.equal(sent.length, 2);
-  assert.equal(sent[1].form.attachment, "https://audio.example/p.m4a");
-  assert.equal(sent[1].form.body, "🎵 FB Song - FB Artist");
-});
-
-test("sendMusicSticker native success reports music-sticker via", async () => {
-  const sent = [];
-  const sender = {
-    OldMessage: async (form, threadID) => {
-      sent.push({ form, threadID });
-      return { messageID: "st1", threadID };
-    },
-    sendMessage: async () => {
-      throw new Error("fallback must not run after native success");
-    }
-  };
-  const music = musicEngine.createMusic(fakeSession(), null, null, sender, {});
-  const result = await music.sendMusicSticker({ fbMusicId: "fb9", title: "S", artist: "A" }, "t1");
-  assert.equal(result.via, "music-sticker");
-  assert.equal(sent[0].form.sticker, "fb9");
+test("getMusicPreview fetches preview bytes with filename/contentType", async () => {
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-bytes")
+  });
+  const music = musicEngine.createMusic(fakeSession(), null, null, null, {
+    fetchImpl,
+    previewCacheDir: require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "zk-music-test-"))
+  });
+  const preview = await music.getMusicPreview({ trackId: "77", title: "S", artist: "A", previewUrl: "https://audio.example/p.m4a" });
+  assert.equal(preview.buffer.toString(), "preview-bytes");
+  assert.equal(preview.filename, "zk-music-preview.m4a");
+  assert.equal(preview.contentType, "audio/mp4");
+  assert.equal(preview.fromCache, false);
 });
 
 // ---------- commands ----------
@@ -501,7 +469,7 @@ test("music command: hung search times out into a ❌ reaction, never silence (v
   assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });
 
-test("music command: failed sticker send falls back to caption reply (v2.9.1)", async () => {
+test("music command: no preview falls back to caption reply (v2.9.1)", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => {
     throw new Error("offline");
@@ -515,11 +483,6 @@ test("music command: failed sticker send falls back to caption reply (v2.9.1)", 
         tracks: [{ id: "1", title: "Mehbooba", artist: "Singer", coverUrl: "https://x/c.jpg", previewUrl: "" }],
         source: "itunes"
       }),
-      sendMusicSticker: async () => {
-        const err = new Error("attachment upload failed");
-        err.zkErrorClass = "network";
-        throw err;
-      }
     };
     await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
     assert.ok(captured.length >= 1, "caption reply sent");
@@ -542,8 +505,7 @@ test("music command: search failure marks ❌ even when a reply send would fail 
       const err = new Error("boom");
       err.zkErrorClass = "network";
       throw err;
-    },
-    sendMusicSticker: async () => ({ messageID: "x" })
+    }
   };
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
   assert.equal(captured.length, 0, "no error text attempted");
@@ -627,22 +589,17 @@ test("FCA ZK adapter: multiple URL attachments pass through together (v2.9.87)",
   assert.deepEqual(captured[0].attachment, ["https://img.example/cover.jpg", "https://audio.example/preview.m4a"]);
 });
 
-test("FCA ZK adapter: sendMusicSticker fallback sends one audio URL (v2.9.87)", async () => {
+test("FCA ZK adapter: getMusicPreview returns preview bytes via the shared core (v3.1.1)", async () => {
   const captured = [];
   const api = fakeRawApi(captured);
   zkEngine.adaptApi(api, { fetchImpl: fakeFetchOk("media-bytes", "audio/mp4") }, "zk");
-  const result = await api.sendMusicSticker(
-    { title: "It's You", artist: "Ali Gatie", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" },
-    "t1",
-    { replyToMessage: "e1" }
+  const preview = await api.getMusicPreview(
+    { trackId: "4242", title: "It's You", artist: "Ali Gatie", previewUrl: "https://audio.example/p.m4a" }
   );
-  assert.equal(result.via, "fallback");
-  // v2.9.41: audio-only — one preview, no cover. v2.9.87:
-  // the preview URL passes to FCA ZK's sender, which
-  // downloads it (no adapter temp stream anymore).
-  assert.equal(captured.length, 1);
-  assert.equal(captured[0].attachment, "https://audio.example/p.m4a");
-  assert.equal(String(captured[0].body), "🎵 It's You - Ali Gatie");
+  assert.equal(preview.buffer.toString(), "media-bytes");
+  assert.equal(preview.filename, "zk-music-preview.m4a");
+  assert.equal(preview.contentType, "audio/mp4");
+  assert.equal(captured.length, 0, "preview fetch sends nothing by itself");
 });
 
 // ---------- v2.9.2: music visible-reply watchdog ----------
@@ -654,20 +611,18 @@ test("music command: watchdog marks ❌ within budget and blocks late double-sen
     const captured = [];
     const reactions = [];
     const message = mockMessage(captured, reactions);
-    let stickerCalls = 0;
     const api = {
       searchMusic: () => new Promise((resolve) => setTimeout(() => resolve({
         tracks: [{ id: "1", title: "Slow Song", artist: "Singer", coverUrl: "", previewUrl: "" }],
         source: "itunes"
-      }), 250)),
-      sendMusicSticker: async () => { stickerCalls += 1; return { messageID: "late" }; }
+      }), 250))
     };
     const started = Date.now();
     await musicCmd.onStart({ args: ["slow"], message, event: baseEvent(), api });
     assert.ok(Date.now() - started < 5000, "onStart returned promptly");
     assert.equal(captured.length, 0, "no visible reply (watchdog = ❌ reaction)");
     assert.ok(reactions.includes("❌"), `reactions: ${reactions.join(",")}`);
-    assert.equal(stickerCalls, 0, "late search completion did not trigger a second send");
+    assert.equal(captured.length, 0, "late search completion did not trigger a second send");
   } finally {
     musicCmd._test.setWatchdogMs(null);
   }
@@ -696,30 +651,44 @@ test("music command: late search rejection after watchdog does not double-send (
   }
 });
 
-test("music command: sticker send rejection propagates to a ❌ reaction (v2.9.2)", async () => {
+test("music command: audio send auth rejection propagates to a ❌ reaction (v2.9.2)", async () => {
   // v2.9.78 spec change: ❌ reaction only, no error text.
-  const captured = [];
-  const reactions = [];
-  const message = mockMessage(captured, reactions);
-  const api = {
-    searchMusic: async () => ({
-      // Native-id track: the engine sticker path runs
-      // and its auth rejection must stay authoritative.
-      tracks: [{ id: "1", fbMusicId: "987654321", title: "Song", artist: "Singer", coverUrl: "", previewUrl: "" }],
-      source: "facebook"
-    }),
-    sendMusicSticker: async () => {
+  // An auth-class send failure is authoritative — no
+  // alternate-route retry storm against a dead session.
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "audio/mp4" },
+    arrayBuffer: async () => Buffer.from("preview-audio")
+  });
+  try {
+    const captured = [];
+    const reactions = [];
+    const message = mockMessage(captured, reactions);
+    let sendAttempts = 0;
+    message.reply = async (form) => {
+      sendAttempts += 1;
+      captured.push(form);
       const err = new Error("session dead");
       err.zkErrorClass = "auth";
       throw err;
-    }
-  };
-  await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
-  assert.equal(captured.length, 0, "no error text");
-  assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
+    };
+    const api = {
+      searchMusic: async () => ({
+        tracks: [{ id: "1", title: "Song", artist: "Singer", previewUrl: "https://audio.example/p.m4a" }],
+        source: "itunes"
+      })
+    };
+    await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
+    assert.equal(sendAttempts, 1, "auth failure stops after the first send attempt");
+    assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
-test("music command: engine without sendMusicSticker streams the preview audio (v2.9.41)", async () => {
+test("music command: engine without getMusicPreview streams the preview audio (v2.9.41)", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: true,
@@ -736,7 +705,7 @@ test("music command: engine without sendMusicSticker streams the preview audio (
         tracks: [{ id: "1", title: "Song", artist: "Singer", coverUrl: "https://img.example/c.jpg", previewUrl: "https://audio.example/p.m4a" }],
         source: "itunes"
       })
-      // no sendMusicSticker on this engine
+      // no getMusicPreview on this engine
     };
     await musicCmd.onStart({ args: ["song"], message, event: baseEvent(), api });
     assert.equal(captured.length, 1);

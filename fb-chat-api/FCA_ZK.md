@@ -95,20 +95,22 @@ effect.
 Implementation: `src/zkTextEffects.js` (catalog) +
 `fca-zk/send.js` / `src/sendMessage.js` (`handleEffect`).
 
-## Music stickers (v2.8.0)
+## Music (v3.1.1)
 
 ```js
 const { tracks } = await api.searchMusic("Tumi Robe Nirobe", { limit: 5 });
-await api.sendMusicSticker(tracks[0], threadID);
+const preview = await api.getMusicPreview(tracks[0]);
+await api.sendMessage({ body: "🎵 …", attachment: { buffer: preview.buffer, filename: preview.filename, contentType: preview.contentType } }, threadID);
 ```
 
-`searchMusic` tries Facebook's GraphQL music search first
-(best effort) and falls back to the iTunes Search API;
-Facebook rate limits surface as `rateLimited: true` (class
-`rate-limit`, code `RATE_LIMITED`). `sendMusicSticker` tries
-the native music-sticker payload for tracks with an
-`fbMusicId` (unverified live) and otherwise sends cover +
-preview attachments, so a musical reply always lands.
+`searchMusic` is iTunes-direct (1.5s cap, one fast retry,
+30min result cache over a keep-alive pool); rate limits
+surface as class `rate-limit`, code `RATE_LIMITED`.
+`getMusicPreview` returns the 30s preview bytes, cached on
+disk by iTunes trackId (LRU 60 files / 64MB, 7d TTL) —
+a repeat track resolves from cache with `fromCache: true`.
+The native music-sticker chase was dropped in v3.1.1;
+`_music` sends the preview audio only.
 
 **Client-dependent:** whether the animation actually plays depends on
 Meta's server accepting `text_effect_id` and on the receiving Messenger

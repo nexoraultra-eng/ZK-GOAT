@@ -1,12 +1,11 @@
 "use strict";
 
-// v2.9.34: _music flow rebuilt to the classic music-
-// sticker shape (direct send; -c numbered list; number
-// reply sends; "Invalid choice" on a bad reply; exact
-// rate-limit wording). v2.9.41: the list is text-only
-// and sends are audio-only (native sticker only with
-// native ids). Original ZK code — catalog-first search
-// and the verified send chain stay ours.
+// v2.9.34: _music flow (direct send; -c numbered list;
+// number reply sends; "Invalid choice" on a bad reply;
+// exact rate-limit wording). v2.9.41: the list is
+// text-only and sends are audio-only. v3.1.1: iTunes-
+// direct search + preview cache; the verified send
+// chain stays ours.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -39,8 +38,8 @@ test("config: aliases musicsticker/ms, countDown 10, author ZK Zihad", () => {
   assert.deepEqual(musicCmd.config.aliases, ["musicsticker", "ms"]);
   assert.equal(musicCmd.config.countDown, 10);
   assert.equal(musicCmd.config.author, "ZK Zihad");
-  assert.equal(musicCmd.config.version, "2.1");
-  assert.equal(musicCmd.langs.en.busy, "Facebook is rate limiting music search right now, please try again in a few minutes.");
+  assert.equal(musicCmd.config.version, "2.2");
+  assert.equal(musicCmd.langs.en.busy, "Music search is rate limited right now, please try again in a few minutes.");
   assert.equal(musicCmd.langs.en.invalidReply, "Invalid choice");
 });
 

@@ -9,7 +9,7 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v3.1.0-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.1.1-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Commands](https://img.shields.io/badge/Commands-99-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
@@ -54,7 +54,7 @@ npm start          # or: bash run.sh
 | `_help` | Command list; `_help <command>` shows details |
 | `_uptime` | Uptime and session status |
 | `_sing <song>` | Full song audio (`-c 10` = names-only list) |
-| `_music <song>` | 30-second audio preview; native sticker when catalog ids are available |
+| `_music <song>` | Fast 30-second audio preview (cached per track) |
 | `_video` / `_ytb <video>` | YouTube video/audio download |
 | `_tiktok <word>` | TikTok search + download; react = next page |
 | `_autolink on/off/check` | Auto-download http links in chat |
@@ -77,7 +77,7 @@ npm start          # or: bash run.sh
 - Checkpoint: approve "This was me" in the Facebook app first, then use a fresh cookie and restart once.
 - Admin 😡 reaction on any bot message unsends it.
 - Media failures show only a ❌ reaction, no error text.
-- Native text effects are live-proven (`_effect`). Music plays as an audio preview; the native sticker route is used when the catalog returns native ids.
+- Native text effects are live-proven (`_effect`). Music plays as a fast 30-second audio preview.
 
 ## 🛠️ Scripts
 

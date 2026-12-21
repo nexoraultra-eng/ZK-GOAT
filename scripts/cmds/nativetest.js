@@ -4,20 +4,18 @@
 //  Admin-only live-proof bundle for FCA ZK
 //  true-native sends:
 //    _nativetest effect love <text>
-//    _nativetest music <song>
 //    _nativetest list
 //  Text effects ride the LS power-up wire
 //  (verified ids 1-4; gift + fire live-proven
 //  2026-12-21). Candidate text effects
 //  (magic/seasonal) may be proof-sent here with
 //  allowCandidate (admin-only; public paths stay
-//  strict) and log candidate=yes. Music sends
-//  only with native ids (FB picker / IG catalog
-//  / EAAD / env doc); no audio fallback here, so
-//  a pass can never be a lookalike. Every send
-//  logs [FCA ZK Native] kind=.. route=.. ack=...
-//  v3.1.0: avatar + bump test paths removed
-//  (ZK Zihad's cleanup order, 2026-12-21).
+//  strict) and log candidate=yes. Every send
+//  logs [FCA ZK Native] kind=effect route=ls
+//  ack=... v3.1.0: avatar + bump test paths
+//  removed; v3.1.1: music test path removed
+//  (native sticker chase dropped — _music is
+//  fast audio-only).
 // ============================================
 
 "use strict";
@@ -79,42 +77,6 @@ async function runEffect(ctx, args) {
   }
 }
 
-async function runMusic(ctx, args) {
-  const { api, event, message } = ctx;
-  const query = args.join(" ").trim();
-  if (!query) return message.reply("Usage: _nativetest music <song>");
-  const native = nativeApi(api);
-  if (!native) return message.reply("Native API unavailable on this engine (needs FCA ZK LS transport).");
-  if (typeof api.searchMusic !== "function") return message.reply("Music search unavailable on this engine.");
-  react(ctx, "⏳");
-  try {
-    const found = await api.searchMusic(query, { limit: 5 });
-    const tracks = (found && found.tracks) || [];
-    const track = tracks.find((t) => t && (t.mediaContentFbid || t.audioAssetId || t.fbMusicId || t.attachmentFbid));
-    if (!track) {
-      nlog("kind=music route=xma ack=none reason=no-native-ids");
-      react(ctx, "❌");
-      return message.reply(
-        "No native music ids for that song yet. Send the native music sticker in a bot group once " +
-          "(capture), or set ZK_IG_SESSIONID, then retry."
-      );
-    }
-    const result = await native.sendMusicNative(track, event.threadID, {
-      replyToMessage: event.messageID
-    });
-    nlog(`kind=music route=${result.route} ack=${result.messageID} shape=${result.shape} verify=${result.verified ? "ok" : "skip"} source=${result.source || "unknown"} idfield=${result.idField || "asset"} candidate=${result.candidate ? "yes" : "no"}`);
-    react(ctx, "✅");
-    return message.reply(
-      `${resultLine("music", result)} shape=${result.shape} source=${result.source || "unknown"} ` +
-        `idfield=${result.idField || "asset"}${result.candidate ? " candidate=yes" : ""} (${result.title} - ${result.artist}) — check it plays`
-    );
-  } catch (err) {
-    nlog(`kind=music route=xma ack=none reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
-    react(ctx, "❌");
-    return message.reply(`Native music failed: ${String((err && err.message) || err).slice(0, 160)}`);
-  }
-}
-
 async function runList(ctx) {
   const { api, message } = ctx;
   const native = nativeApi(api);
@@ -128,8 +90,7 @@ async function runList(ctx) {
       "Native test (admin only)",
       `Text effects (verified): ${verified || "none"}`,
       `Candidates (unverified): ${candidates || "none"}`,
-      `Music: IG catalog ${(process.env.ZK_IG_SESSIONID || process.env.ZK_IG_COOKIES) ? "configured" : "not configured (set ZK_IG_SESSIONID or ZK_IG_COOKIES in Render env)"} / FB picker / capture catalog`,
-      "Usage: _nativetest effect love <text> | music <song>"
+      "Usage: _nativetest effect love <text>"
     ].join("\n")
   );
 }
@@ -138,17 +99,16 @@ module.exports = {
   config: {
     name: "nativetest",
     aliases: ["nt"],
-    version: "2.0",
+    version: "2.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
     description: {
-      en: "Admin-only true-native effects test (text effect / music sticker)"
+      en: "Admin-only true-native effects test (text effects)"
     },
     category: "admin",
     guide: {
       en: "{pn} effect <love|gift_wrap|celebration|fire> <text>\n"
-        + "{pn} music <song>\n"
         + "{pn} list"
     }
   },
@@ -162,9 +122,8 @@ module.exports = {
     const sub = String(args[0] || "list").toLowerCase();
     const rest = args.slice(1);
     if (sub === "effect") return runEffect(ctx, rest);
-    if (sub === "music") return runMusic(ctx, rest);
     return runList(ctx);
   },
 
-  _test: { runEffect, runMusic, runList }
+  _test: { runEffect, runList }
 };

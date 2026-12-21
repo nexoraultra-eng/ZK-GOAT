@@ -832,23 +832,15 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		return wrapThreadCall(rawHandleMessageRequest, "handleMessageRequest", [threadID, Boolean(accept)], callback);
 	};
 
-	// v2.8.0 music: FCA ZK ships searchMusic/sendMusicSticker.
+	// v2.8.0 music: FCA ZK ships searchMusic/getMusicPreview.
 	// The adapter supplies the same surface so _music works
-	// on every engine.
-	// v2.9.8: the surface runs the shared ZK
-	// music core (fb-chat-api/fca-zk/music.js) instead of an
-	// iTunes-only shim: Facebook GraphQL music search through
-	// an httpPost shim (best effort, timed), native music
-	// sticker via Lightspeed label-46 tasks on api.lsTask
-	// (sticker send_type 2, then media re-share send_type 3),
-	// then the cover + 30s preview fallback. The sender shim
-	// resolves URL attachments itself (FCA ZK's sender
-	// downloads URL strings; the removed nx engine silently
-	// dropped them).
+	// on every engine. v3.1.1: the shared ZK music core
+	// (fb-chat-api/fca-zk/music.js) is iTunes-direct search
+	// + a trackId preview byte cache — the native sticker
+	// chase (FB picker / IG / EAAD / XMA) was dropped at
+	// ZK Zihad's order; _music is fast audio-only.
 	const rawSearchMusic = typeof api.searchMusic === "function" ? api.searchMusic : null;
-	const rawSendMusicSticker = typeof api.sendMusicSticker === "function" ? api.sendMusicSticker : null;
-	const rawLsTask = typeof api.lsTask === "function" ? api.lsTask : null;
-	const rawMusicHttpPost = typeof api.httpPost === "function" ? api.httpPost : null;
+	const rawGetMusicPreview = typeof api.getMusicPreview === "function" ? api.getMusicPreview : null;
 	const rawGetThreadHistory = typeof api.getThreadHistory === "function" ? api.getThreadHistory : null;
 
 	// v2.9.30: fetch-back verifier for music sends. An acked
@@ -1064,65 +1056,12 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		return retryResult;
 	}
 
-	function musicGraphqlShim() {
-		if (!rawMusicHttpPost) return null;
-		return {
-			postGraphql: async ({ friendlyName, docId, variables, query }) => {
-				const form = {
-					fb_api_req_friendly_name: friendlyName || "",
-					fb_api_caller_class: "RelayModern",
-					server_timestamps: "true",
-					variables: typeof variables === "string" ? variables : JSON.stringify(variables || {})
-				};
-				if (docId != null && docId !== "") form.doc_id = String(docId);
-				if (query) form.query = query;
-				const raw = await rawMusicHttpPost.call(api, "https://www.facebook.com/api/graphql/", form);
-				const text = typeof raw === "string" ? raw : JSON.stringify(raw || {});
-				let parsed;
-				try {
-					parsed = JSON.parse(text.replace(/^for \(;;\);/, ""));
-				} catch (_) {
-					const err = new Error("Facebook music search returned a non-JSON response");
-					err.zkErrorClass = zkErrors.classifyError({ message: text.slice(0, 200) }).class;
-					throw err;
-				}
-				const errors = parsed && Array.isArray(parsed.errors) ? parsed.errors : [];
-				if (errors.length) {
-					const err = new Error(errors.map((e) => (e && e.message) || "GraphQL error").join("; "));
-					err.zkErrorClass = zkErrors.classifyError(err).class;
-					throw err;
-				}
-				return parsed;
-			}
-		};
-	}
-
-	const musicSender = {
-		// FCA ZK's sender resolves URL/Buffer/path attachments
-		// itself, so the music core's forms go straight through
-		// the adapter-wrapped send.
-		sendMessage: async (form, threadID, callback, replyToMessage, isSingleUser) =>
-			api.sendMessage(form, threadID, null, replyToMessage, isSingleUser)
-	};
-
 	let sharedMusic = null;
 	function getSharedMusic() {
 		if (!sharedMusic) {
 			const { createMusic } = require("./fca-zk/music");
-			sharedMusic = createMusic({}, null, musicGraphqlShim(), musicSender, {
-				fetchImpl: deps.fetchImpl || null,
-				lsTask: rawLsTask ? (opts) => rawLsTask.call(api, opts) : null,
-				verifySent: verifyMusicSent,
-				musicSearchDocId: deps.musicSearchDocId || process.env.ZK_MUSIC_SEARCH_DOC_ID || "",
-				musicSearchFriendlyName: deps.musicSearchFriendlyName || process.env.ZK_MUSIC_SEARCH_FRIENDLY_NAME || "",
-				musicSearchQuery: deps.musicSearchQuery || process.env.ZK_MUSIC_SEARCH_QUERY || "",
-				// v2.9.35: Instagram catalog search runs only
-				// when the operator configures an IG session
-				// (a Facebook cookie cannot mint one).
-				igSessionId: deps.igSessionId || process.env.ZK_IG_SESSIONID || "",
-				igDsUserId: deps.igDsUserId || process.env.ZK_IG_DS_USER_ID || "",
-				igAppId: deps.igAppId || process.env.ZK_IG_APP_ID || "",
-				igUserAgent: deps.igUserAgent || process.env.ZK_IG_USER_AGENT || ""
+			sharedMusic = createMusic({}, null, null, null, {
+				fetchImpl: deps.fetchImpl || null
 			});
 		}
 		return sharedMusic;
@@ -1160,25 +1099,23 @@ function adaptApi(api, deps = {}, engine = "zk") {
 		return promise;
 	};
 
-	api.sendMusicSticker = function (track, threadID, opts, callback) {
+	api.getMusicPreview = function (track, opts, callback) {
 		if (typeof opts === "function") {
 			callback = opts;
 			opts = {};
 		}
 		const promise = musicTimeout((async () => {
-			if (rawSendMusicSticker) return rawSendMusicSticker.call(api, track, threadID, opts || {});
-			// v2.9.8: shared core — native LS music sticker
-			// first, audio-only preview fallback inside.
-			return getSharedMusic().sendMusicSticker(track, threadID, opts || {});
-		})(), 12000, "Music sticker send");
+			if (rawGetMusicPreview) return rawGetMusicPreview.call(api, track, opts || {});
+			return getSharedMusic().getMusicPreview(track, opts || {});
+		})(), 8000, "Music preview");
 		if (typeof callback === "function")
 			promise.then((v) => callback(null, v), (e) => callback(e));
 		return promise;
 	};
 
 	// v2.9.96 true-native effects: FCA ZK ships api.zkNative
-	// (LS power-up text effects + native XMA music —
-	// strict, no plain degradation). Engines without it get a
+	// (LS power-up text effects — strict, no plain
+	// degradation). Engines without it get a
 	// shared core over their lsTask when one exists;
 	// without an LS transport the native sends throw
 	// ZK_NATIVE_LS_UNAVAILABLE instead of faking native.

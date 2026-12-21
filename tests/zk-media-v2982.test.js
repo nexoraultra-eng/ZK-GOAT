@@ -37,7 +37,7 @@ const http403 = () => {
 const netTimeout = () => new Error("Download timeout");
 
 test("constants: v2.9.82", () => {
-  assert.equal(require("../package.json").version, "3.1.0"); // v2.9.92 spec change: version bump (attachment delivery)
+  assert.equal(require("../package.json").version, "3.1.1"); // v2.9.92 spec change: version bump (attachment delivery)
 });
 
 test("isDownloadTimeoutError: timeout class only, never HTTP refusals", () => {

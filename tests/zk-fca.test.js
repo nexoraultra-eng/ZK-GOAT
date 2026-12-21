@@ -494,7 +494,16 @@ test("info: thread list/info and user info shapes match database expectations", 
 // ---------------- actions ----------------
 
 test("actions: message request, reaction, unsend, nickname, color forms", async () => {
-	const { api, calls } = await loginZk();
+	// v3.1.1: nickname uses the legacy save_thread_nickname
+	// wire and treats a non-JSON 200 as failure, so the mock
+	// answers it with real JSON.
+	const { api, calls } = await loginZk({
+		"save_thread_nickname": {
+			status: 200,
+			headers: headers(),
+			text: async () => JSON.stringify({ payload: {} })
+		}
+	});
 	await api.handleMessageRequest("999", true);
 	let params = new URLSearchParams(calls.filter((c) => c.url.includes("change_folder")).pop().body);
 	assert.equal(params.get("folder"), "inbox");
@@ -509,8 +518,10 @@ test("actions: message request, reaction, unsend, nickname, color forms", async 
 	await api.markAsRead("999");
 	assert.ok(calls.some((c) => c.url.includes("change_read_status")));
 	await api.changeNickname("Bee", "999", "222");
-	params = new URLSearchParams(calls.filter((c) => c.url.includes("set_thread_nickname")).pop().body);
+	params = new URLSearchParams(calls.filter((c) => c.url.includes("save_thread_nickname")).pop().body);
 	assert.equal(params.get("participant_id"), "222");
+	assert.equal(params.get("thread_or_other_fbid"), "999");
+	assert.equal(params.get("nickname"), "Bee");
 	await api.setTitle("New Title", "999");
 	assert.ok(calls.some((c) => c.url.includes("set_thread_title")));
 	await api.changeThreadColor("196241301102133", "999");
