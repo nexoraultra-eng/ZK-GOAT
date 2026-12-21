@@ -364,5 +364,5 @@ test("login.js wires remote restore before source choice and mirror on persist",
 });
 
 test("version is 3.0.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.0.5");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.0.6");
 });

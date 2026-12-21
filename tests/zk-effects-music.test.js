@@ -495,7 +495,9 @@ test("music command: hung search times out into a ❌ reaction, never silence (v
   // onStart against a generous bound and assert a reply landed.
   const started = Date.now();
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-  assert.ok(Date.now() - started < musicCmd._test.SEARCH_TIMEOUT_MS + 5000, "onStart returned after the search cap");
+  // v3.0.6: a search timeout retries once for the
+  // audio fallback, so the bound is two search caps.
+  assert.ok(Date.now() - started < musicCmd._test.SEARCH_TIMEOUT_MS * 2 + 5000, "onStart returned after the search caps");
   assert.equal(captured.length, 0, "no error text");
   assert.equal(reactions[0], "⏳"); assert.equal(reactions.at(-1), "❌"); assert.ok(!reactions.includes("✅")); // v2.9.78: ❌ may fire twice (fail-react + feedback)
 });

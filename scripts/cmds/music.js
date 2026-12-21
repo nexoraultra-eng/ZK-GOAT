@@ -44,7 +44,12 @@ const MAX_LIST = 10;
 // 250ms, 30min cache); sends return on ack and the
 // fetch-back verify runs async (send-first-verify-
 // later), so caps only bound search + upload.
-const SEARCH_TIMEOUT_MS = 2000;
+// v3.0.6: the search deadline is separate from the
+// send deadline — 2s killed the engine race before
+// its iTunes fallback landed (live ❌, no audio).
+// The engine race budgets ~6.5s + a 3s fallback
+// window; 10s here lets the fallback attempt run.
+const SEARCH_TIMEOUT_MS = 10000;
 const SEND_TIMEOUT_MS = 6000;
 const AUDIO_STREAM_TIMEOUT_MS = 4000;
 const AUDIO_DOWNLOAD_TIMEOUT_MS = 4000;
@@ -57,7 +62,11 @@ const VERIFY_TIMEOUT_MS = 800;
 // 15s (worst bounded path: search 2.6s + native 2.5s
 // + verify 0.8s + stream send ~2s + verify 0.8s +
 // alternate route ~2s + verify 0.8s ≈ 11.5s).
-const WATCHDOG_MS = 10000;
+// v3.0.6: worst bounded path is now search ~9.5s
+// (picker 4s + fallback window) + upload/send ~6s
+// + verify — 25s keeps the ❌ watchdog behind a
+// real audio delivery instead of ahead of it.
+const WATCHDOG_MS = 25000;
 const ERROR_SEND_TIMEOUT_MS = 10000;
 let watchdogMsOverride = null;
 function currentWatchdogMs() {
@@ -240,11 +249,24 @@ async function searchTracks(api, query, limit, opts = {}) {
   try {
     result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search");
   } catch (err) {
-    if (cat.length) {
+    // v3.0.6: a search timeout must not skip the
+    // audio fallback — retry the engine search once
+    // (its race falls through to iTunes audio; the
+    // per-query cache usually answers instantly).
+    if (err && err.code === "ZK_TIMEOUT") {
+      mlog(`search timeout — retrying once for audio fallback`);
+      try {
+        result = await withTimeout(api.searchMusic(query, { limit }), SEARCH_TIMEOUT_MS, "Music search retry");
+      } catch (retryErr) {
+        if (cat.length) return { tracks: cat, source: "catalog", rateLimited: false };
+        throw retryErr;
+      }
+    } else if (cat.length) {
       mlog(`network search FAIL reason=${String((err && err.message) || err).slice(0, 80)} — catalog hits used`);
       return { tracks: cat, source: "catalog", rateLimited: false };
+    } else {
+      throw err;
     }
-    throw err;
   }
   const netTracks = result && Array.isArray(result.tracks) ? result.tracks : [];
   mlog(`search query="${query}" results=${netTracks.length} source=${(result && result.source) || "itunes"}`);

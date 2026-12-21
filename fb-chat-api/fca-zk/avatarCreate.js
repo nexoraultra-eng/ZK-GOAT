@@ -85,7 +85,20 @@ const EDITOR_ROOT_DOC_IDS = Object.freeze(["24758791783821166", "734309902579355
 // shapes (entryPoint/npcID/postID on the root;
 // count/cursor/input/... on Style2 choices;
 // after/first/input on CategoryChoices).
-const EDITOR_ENTRY_POINTS = Object.freeze(["AVATAR_EDITOR", null, "MESSENGER", "PROFILE"]);
+//
+// v3.0.6: live 1675012 split into
+// noncoercible_variable_value (wrong enum values)
+// and missing_required_variable_value (null). The
+// harvested AvatarEditorCometEntryPoint GraphQL
+// enum is uppercase (NEWS_FEED, SELF_PROFILE,
+// CHAT_STICKER_TRAY, ...); the EditorRoot call
+// site sends entryPoint: fromJSEnum(...) ??
+// "NEWS_FEED" — never null, never AVATAR_EDITOR /
+// MESSENGER / PROFILE. Choices inputs likewise
+// always carry entry_path, and config entries ride
+// as {entry_key, entry_value: null,
+// serialized_entry_value} (toDynamicConfig shape).
+const EDITOR_ENTRY_POINTS = Object.freeze(["NEWS_FEED", "SELF_PROFILE", "CHAT_STICKER_TRAY"]);
 const CHOICES_QUERIES = Object.freeze([
   { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["33917002814612662", "9698871773539492", "7827735430646616"], kind: "style2" },
   { friendlyName: "UseAvatarCategoryChoicesQueriesRootQuery", docIds: ["26761160003495598", "7627932380621143"], kind: "category" },
@@ -268,38 +281,117 @@ function harvestEditorCategories(parsed) {
   return categories;
 }
 
-/** v3.0.5 harvested EditorRoot variables. */
-function buildEditorRootVariables(entryPoint) {
+/**
+ * v3.0.6 harvested EditorRoot variables:
+ * { entryPoint: <AvatarEditorCometEntryPoint enum>,
+ * npcID, postID }. entryPoint is never null (null
+ * answered missing_required_variable_value live).
+ */
+function buildEditorRootVariables(entryPoint, npcID = null) {
   return {
-    entryPoint: entryPoint === undefined ? EDITOR_ENTRY_POINTS[0] : entryPoint,
-    npcID: null,
+    entryPoint: entryPoint || EDITOR_ENTRY_POINTS[0],
+    npcID: npcID == null ? null : String(npcID),
     postID: null
   };
 }
 
 /**
- * v3.0.5 harvested choices input (Style2 call site):
- * { avatar_config_entries, avatar_session_id,
- * entry_path, render_style: "MANNEQUIN",
- * surface_type: "WEB" }. entry_path is the
- * category's entry key; avatar_config_entries is
- * the config harvested so far (empty map -> []).
+ * v3.0.6 EditorRoot variable variants: each harvested
+ * enum value with npcID null, then NEWS_FEED with the
+ * bot UID as npcID (the call site passes an npc id
+ * for NPC-editor flows; the viewer id is the only
+ * candidate a bot session has).
+ */
+function buildEditorRootVariableVariants(viewerId = "") {
+  const variants = EDITOR_ENTRY_POINTS.map((entryPoint) => buildEditorRootVariables(entryPoint, null));
+  if (viewerId) variants.push(buildEditorRootVariables("NEWS_FEED", viewerId));
+  return variants;
+}
+
+/**
+ * v3.0.6: config entries in the harvested
+ * toDynamicConfig shape — {entry_key,
+ * entry_value: null, serialized_entry_value}. The
+ * entry_value:null member is part of the input
+ * type; omitting it risks noncoercible rejection.
+ */
+function toDynamicConfigEntries(entries) {
+  return (Array.isArray(entries) ? entries : []).map((e) => ({
+    entry_key: e.entry_key,
+    entry_value: null,
+    serialized_entry_value: e.serialized_entry_value
+  }));
+}
+
+// v3.0.6: entry_path is required on every choices
+// input (the harvested call sites always pass
+// r.entryKey / h[0].entryKey). When the root yields
+// no categories, these harvested navigation keys are
+// tried as entry_path candidates.
+const FALLBACK_ENTRY_PATHS = Object.freeze(["SKIN_TONE", "HAIR", "FACE", "EYES", "CLOTHING"]);
+
+/**
+ * v3.0.6 harvested choices inputs.
+ * Style2 call site: { avatar_config_entries,
+ * avatar_session_id, entry_path,
+ * render_style: "MANNEQUIN", surface_type: "WEB" }.
+ * Category call site: { avatar_config_entries,
+ * entry_path, should_render_with_legacy_assets,
+ * surface_type: "WEB" }.
+ * entry_path is always present (category entry key,
+ * else opts.entryPath, else the first fallback).
  */
 function buildChoicesInput(category, entries, opts = {}) {
-  const input = {
-    avatar_config_entries: (Array.isArray(entries) ? entries : []).map((e) => ({
-      entry_key: e.entry_key,
-      serialized_entry_value: e.serialized_entry_value
-    })),
-    avatar_session_id: String(opts.avatarSessionId || avatarSessionUuid()),
-    render_style: "MANNEQUIN",
+  const entryPath = String(
+    (category && (category.entryKey || category.entry_path)) || opts.entryPath || FALLBACK_ENTRY_PATHS[0]
+  );
+  const base = {
+    avatar_config_entries: toDynamicConfigEntries(entries),
+    entry_path: entryPath,
     surface_type: "WEB"
   };
-  const entryPath = category ? String(category.entryKey || category.entry_path || "") : "";
-  if (entryPath) input.entry_path = entryPath;
-  const grouping = category ? String(category.grouping || "") : "";
-  if (grouping && !entryPath) input.grouping = grouping;
-  return input;
+  if (opts.kind === "category") {
+    return { ...base, should_render_with_legacy_assets: false };
+  }
+  return {
+    ...base,
+    avatar_session_id: String(opts.avatarSessionId || avatarSessionUuid()),
+    render_style: "MANNEQUIN"
+  };
+}
+
+/**
+ * v3.0.6 variables for the plain editor queries,
+ * harvested from their argumentDefinitions:
+ * - blendedPresets: { fetch_default_config_if_null }
+ *   — true asks the server for the default config
+ *   (the bot account has none yet), false is the
+ *   plain read.
+ * - fullPreview: { baseInput, inputs:
+ *   [{ config_entries }], zoom_value: "BODY" } —
+ *   needs harvested entries; skipped without them.
+ * - autogen / fetchNoneAndDefaultColor: no
+ *   harvested argumentDefinitions in the archive;
+ *   empty variables stay, with one input-carrying
+ *   variant for the color query.
+ */
+function buildPlainQueryVariants(query, entries, opts = {}) {
+  const name = query && query.friendlyName;
+  if (name === "CDSAvatarEditorStyle2Queries_blendedPresetsQuery") {
+    return [{ fetch_default_config_if_null: true }, { fetch_default_config_if_null: false }];
+  }
+  if (name === "CDSAvatarEditorStyle2Queries_fullPreviewQuery") {
+    if (!Array.isArray(entries) || !entries.length) return null; // needs a config to preview
+    return [{
+      baseInput: buildChoicesInput(null, entries, { ...opts, kind: "style2" }),
+      inputs: [{ config_entries: toDynamicConfigEntries(entries) }],
+      zoom_value: "BODY"
+    }];
+  }
+  if (name === "UseAvatarFetchNoneAndDefaultColorStyleChoiceQuery") {
+    return [{}, { input: buildChoicesInput(null, entries, { ...opts, kind: "category" }) }];
+  }
+  return [{}];
 }
 
 /** v3.0.5 harvested choices variables per query kind. */
@@ -330,10 +422,10 @@ function buildChoicesVariables(kind, input) {
  * ZK_AVATAR_FLOW_TYPE).
  */
 function buildSaveVariableShapes(entries, viewerId, opts = {}) {
-  const configEntries = (Array.isArray(entries) ? entries : []).map((e) => ({
-    entry_key: e.entry_key,
-    serialized_entry_value: e.serialized_entry_value
-  }));
+  // v3.0.6: save config_entries ride in the same
+  // toDynamicConfig shape ({entry_key,
+  // entry_value: null, serialized_entry_value}).
+  const configEntries = toDynamicConfigEntries(entries);
   const mutationId = String(Date.now());
   const flowType = String(opts.flowType || process.env.ZK_AVATAR_FLOW_TYPE || "").trim();
   const saveMutationInput = {
@@ -506,7 +598,7 @@ function createAvatarCreator(deps = {}) {
     return {
       friendlyName: EDITOR_ROOT_FRIENDLY_NAME,
       docIds: docCandidates("ZK_AVATAR_EDITOR_DOC_ID", EDITOR_ROOT_DOC_IDS, opts.editorDocId),
-      variableVariants: EDITOR_ENTRY_POINTS.map((entryPoint) => buildEditorRootVariables(entryPoint)),
+      variableVariants: buildEditorRootVariableVariants(viewerId()),
       label: "Editor root"
     };
   }
@@ -583,11 +675,8 @@ function createAvatarCreator(deps = {}) {
       const docIds = docCandidates("ZK_AVATAR_CHOICES_DOC_ID", q.docIds, opts.choicesDocId);
       if (q.kind === "style2" || q.kind === "category") {
         const inputs = categories.length
-          ? categories.slice(0, MAX_CATEGORY_CALLS).map((category) => buildChoicesInput(category, [...byKey.values()], { avatarSessionId }))
-          : [
-              buildChoicesInput(null, [...byKey.values()], { avatarSessionId }),
-              { ...buildChoicesInput(null, [...byKey.values()], { avatarSessionId }), grouping: "HAIR" }
-            ];
+          ? categories.slice(0, MAX_CATEGORY_CALLS).map((category) => buildChoicesInput(category, [...byKey.values()], { avatarSessionId, kind: q.kind }))
+          : FALLBACK_ENTRY_PATHS.map((entryPath) => buildChoicesInput(null, [...byKey.values()], { avatarSessionId, kind: q.kind, entryPath }));
         let total = 0;
         for (let i = 0; i < inputs.length; i++) {
           try {
@@ -606,8 +695,14 @@ function createAvatarCreator(deps = {}) {
         plog(`defaults query=${q.friendlyName} categoryCalls=${inputs.length} entries=${total}`);
         continue;
       }
+      const variants = buildPlainQueryVariants(q, [...byKey.values()], { avatarSessionId });
+      if (!variants) {
+        plog(`defaults query=${q.friendlyName} skipped reason=no-entries-to-preview`);
+        sources.push({ name: q.friendlyName, entries: 0, error: "skipped: no entries to preview" });
+        continue;
+      }
       try {
-        const parsed = await runQuery({ friendlyName: q.friendlyName, docIds, variables: {}, label: q.friendlyName });
+        const parsed = await runQuery({ friendlyName: q.friendlyName, docIds, variableVariants: variants, label: q.friendlyName });
         record(q.friendlyName, parsed);
       } catch (err) {
         if (isSessionDead(err)) throw err;
@@ -749,9 +844,13 @@ module.exports = {
   isVariableError,
   harvestEditorCategories,
   buildEditorRootVariables,
+  buildEditorRootVariableVariants,
   buildChoicesInput,
   buildChoicesVariables,
+  buildPlainQueryVariants,
+  toDynamicConfigEntries,
   EDITOR_ENTRY_POINTS,
+  FALLBACK_ENTRY_PATHS,
   SAVE_STYLE2_FRIENDLY_NAME,
   SAVE_STYLE2_DOC_IDS,
   SAVE_FRIENDLY_NAME,

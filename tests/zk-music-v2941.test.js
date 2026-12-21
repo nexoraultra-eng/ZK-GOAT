@@ -105,10 +105,11 @@ test("search: iTunes wins after the grace window when FB probe is slow and empty
   const result = await music.searchMusic("saiyara", { limit: 3 });
   const elapsed = Date.now() - started;
   assert.equal(result.source, "itunes");
-  // v3.0.5: grace is 2s (picker routes get their
-  // window); the race still returns at grace, not
-  // at the full 3.4s budget.
-  assert.ok(elapsed < 3200, `race returned in ${elapsed}ms (grace 2s, not the full probe)`);
+  // v3.0.6: grace is 4.5s and picker routes run
+  // sequentially (1800ms cap each); the race still
+  // returns when the native side settles empty,
+  // inside the 6.5s budget.
+  assert.ok(elapsed < 6200, `race returned in ${elapsed}ms (inside the 6.5s budget)`);
 });
 
 test("search: native hit inside the grace window beats iTunes", async () => {

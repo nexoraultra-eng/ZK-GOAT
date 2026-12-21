@@ -329,8 +329,16 @@ const IG_ENDPOINT_TIMEOUT_MS = 600;
 // wait for it — budget 3.4s, grace 2s. A native
 // miss still falls through to the iTunes audio; the
 // extra wait is the price of the native sticker.
-const SEARCH_BUDGET_MS = 3400;
-const SEARCH_GRACE_MS = 2000;
+// v3.0.6 (live 2026-12-21 14:06): the MW route's
+// params were right but it timed out at the 600ms
+// per-route cap, and the command-side 2s search
+// timeout killed the iTunes fallback (❌, no
+// audio). Picker budget ~4s with an 1800ms
+// per-route cap; the race budget/grace widen to
+// cover it, and the race never gives up before the
+// iTunes fallback has had its attempt.
+const SEARCH_BUDGET_MS = 6500;
+const SEARCH_GRACE_MS = 4500;
 const SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const SEARCH_EMPTY_CACHE_TTL_MS = 60 * 1000;
 const SEARCH_CACHE_MAX = 100;
@@ -2059,7 +2067,10 @@ const REEL_LIBRARY_DOC = Object.freeze({
   friendlyName: "ReelsComposerMusicLibraryContainerSearchQuery",
   envName: "ZK_MUSIC_REEL_LIBRARY_DOC_ID"
 });
-const REEL_SEARCH_BUDGET_MS = 2500;
+// v3.0.6: picker budget ~4s, per-route cap 1800ms
+// (FB_NOTES leads; live MW answers outlived 600ms).
+const REEL_SEARCH_BUDGET_MS = 4000;
+const PICKER_ROUTE_TIMEOUT_MS = 1800;
 
 function reelMusicDocs(deps = {}) {
   return REEL_MUSIC_DOCS.map((doc) => ({
@@ -2297,13 +2308,18 @@ async function searchMusicFbReel(query, { limit = 5, graphql, deps = {}, log, ac
       extract: extractReelTracks
     }
   ];
+  let routesTried = 0;
   for (const attempt of routes) {
-    if (typeof deps.shouldStop === "function" && deps.shouldStop()) return [];
-    const remaining = budgetMs - (Date.now() - startedAt);
-    if (remaining <= 0) {
-      mlog(`fb-picker-search budget exhausted after ${budgetMs}ms`);
+    if (typeof deps.shouldStop === "function" && deps.shouldStop()) {
+      mlog(`fb-picker-search done routes=${routesTried} pickerMs=${Date.now() - startedAt} stopped=yes`);
       return [];
     }
+    const remaining = budgetMs - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      mlog(`fb-picker-search budget exhausted after ${budgetMs}ms routes=${routesTried} pickerMs=${Date.now() - startedAt}`);
+      return [];
+    }
+    routesTried++;
     try {
       const parsed = await withTimeout(
         graphql.postGraphql({
@@ -2311,12 +2327,12 @@ async function searchMusicFbReel(query, { limit = 5, graphql, deps = {}, log, ac
           docId: attempt.doc.docId,
           variables: attempt.variables
         }),
-        Math.min(FB_STRATEGY_TIMEOUT_MS, remaining),
+        Math.min(PICKER_ROUTE_TIMEOUT_MS, remaining),
         "Facebook music picker search"
       );
       const tracks = attempt.extract(parsed, limit);
       if (tracks.length) {
-        mlog(`fb-picker-search route=${attempt.route} tracks=${tracks.length} doc=${attempt.doc.friendlyName} idfield=${fbXmaIdField(deps)}`);
+        mlog(`fb-picker-search route=${attempt.route} tracks=${tracks.length} doc=${attempt.doc.friendlyName} idfield=${fbXmaIdField(deps)} pickerMs=${Date.now() - startedAt}`);
         return tracks;
       }
       const gqlError = firstGraphqlError(parsed);
@@ -2330,6 +2346,7 @@ async function searchMusicFbReel(query, { limit = 5, graphql, deps = {}, log, ac
       // the route set: the next variant may answer.
     }
   }
+  mlog(`fb-picker-search done routes=${routesTried} pickerMs=${Date.now() - startedAt}`);
   return [];
 }
 
@@ -2730,6 +2747,19 @@ function createMusic(session, http, graphql, sender, deps = {}) {
       await Promise.race(waits);
     }
 
+    // v3.0.6: never give up before the iTunes
+    // fallback has had its attempt — if the race
+    // deadline hit while iTunes was still in flight,
+    // give it a final bounded window (the search
+    // deadline is separate from the send deadline).
+    if (!itunes) {
+      mlog(`search deadline reached — awaiting iTunes fallback attempt`);
+      itunes = await Promise.race([
+        itunesSettled,
+        new Promise((resolve) => setTimeout(() => resolve(null), 3000))
+      ]);
+      if (itunes) itunesAt = Date.now();
+    }
     if (native && !native.ok && isSessionDead(native.error)) throw native.error;
     if (native && native.ok && native.value && native.value.tracks.length) return finish(native.value);
     if (itunes && itunes.ok && itunes.value.length) return finish({ tracks: itunes.value, source: "itunes" });

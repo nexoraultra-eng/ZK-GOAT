@@ -19,7 +19,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.4 version", () => {
-  assert.equal(require("../package.json").version, "3.0.5");
+  assert.equal(require("../package.json").version, "3.0.6");
 });
 
 // ---------- reel music: variables + extraction ----------
@@ -300,6 +300,8 @@ const ENTRIES = [
   { entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" },
   { entry_key: "hair_style", serialized_entry_value: "hair:asset:id:12345" }
 ];
+// v3.0.6: wire shape adds entry_value: null
+const WIRE_ENTRIES = ENTRIES.map((e) => ({ entry_key: e.entry_key, entry_value: null, serialized_entry_value: e.serialized_entry_value }));
 
 test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
   const shapes = avatarCreate.buildSaveVariableShapes(ENTRIES, "61597770214321", {
@@ -313,7 +315,7 @@ test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
       is_style_2_assets: true,
       offer_ids: [],
       save_mutation_input: {
-        config_entries: ENTRIES,
+        config_entries: WIRE_ENTRIES,
         is_public: true,
         raw_logging_data: {
           avatar_session_id: "session-uuid-1",
@@ -413,7 +415,7 @@ test("createAvatarDefault: editor flow_type flows into the harvested save", asyn
     is_style_2_assets: true,
     offer_ids: [],
     save_mutation_input: {
-      config_entries: ENTRIES,
+      config_entries: WIRE_ENTRIES,
       flow_type: "MUX",
       is_public: true,
       raw_logging_data: {

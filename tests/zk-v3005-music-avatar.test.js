@@ -22,7 +22,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.5 version", () => {
-  assert.equal(require("../package.json").version, "3.0.5");
+  assert.equal(require("../package.json").version, "3.0.6");
 });
 
 // ---------- music: harvested route shapes ----------
@@ -217,12 +217,13 @@ test("editor docs: harvested current doc ids lead", () => {
 });
 
 test("editor root variables: entryPoint variants for 1675012", () => {
-  assert.deepEqual(avatarCreate.buildEditorRootVariables("AVATAR_EDITOR"), {
-    entryPoint: "AVATAR_EDITOR",
+  // v3.0.6: harvested enum values, never null
+  assert.deepEqual(avatarCreate.buildEditorRootVariables("NEWS_FEED"), {
+    entryPoint: "NEWS_FEED",
     npcID: null,
     postID: null
   });
-  assert.deepEqual(avatarCreate.EDITOR_ENTRY_POINTS, ["AVATAR_EDITOR", null, "MESSENGER", "PROFILE"]);
+  assert.deepEqual(avatarCreate.EDITOR_ENTRY_POINTS, ["NEWS_FEED", "SELF_PROFILE", "CHAT_STICKER_TRAY"]);
 });
 
 test("graphqlErrorInfo: code + 200-char message; 1675012 is a variable error", () => {
@@ -260,8 +261,9 @@ test("choices variables: harvested Style2 + Category shapes", () => {
     [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
     { avatarSessionId: "sess-1" }
   );
+  // v3.0.6: toDynamicConfig entry shape carries entry_value: null
   assert.deepEqual(input, {
-    avatar_config_entries: [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
+    avatar_config_entries: [{ entry_key: "skin_tone", entry_value: null, serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
     avatar_session_id: "sess-1",
     render_style: "MANNEQUIN",
     surface_type: "WEB",
@@ -313,7 +315,7 @@ test("fetchEditorDefaults: root categories drive per-category choices; entries h
   assert.equal(style2Call.variables.input.render_style, "MANNEQUIN");
   const rootCall = seen.find((s) => s.friendlyName === "CometAvatarEditorRootQuery");
   assert.equal(rootCall.docId, "24758791783821166");
-  assert.deepEqual(rootCall.variables, { entryPoint: "AVATAR_EDITOR", npcID: null, postID: null });
+  assert.deepEqual(rootCall.variables, { entryPoint: "NEWS_FEED", npcID: null, postID: null });
 });
 
 test("fetchEditorDefaults: 1675012 on root advances the entryPoint variant", async () => {
@@ -321,9 +323,9 @@ test("fetchEditorDefaults: 1675012 on root advances the entryPoint variant", asy
   const postGraphql = async (opts) => {
     if (opts.friendlyName === "CometAvatarEditorRootQuery") {
       rootVariables.push(opts.variables.entryPoint);
-      if (opts.variables.entryPoint === "AVATAR_EDITOR") {
+      if (opts.variables.entryPoint === "NEWS_FEED") {
         const err = new Error("Variable validation failed");
-        err.fbErrors = [{ code: 1675012, message: "entryPoint AVATAR_EDITOR is not valid" }];
+        err.fbErrors = [{ code: 1675012, message: "noncoercible_variable_value" }];
         throw err;
       }
       return { data: { avatar_editor_info: { categories: [] } } };
@@ -337,8 +339,8 @@ test("fetchEditorDefaults: 1675012 on root advances the entryPoint variant", asy
     log: (l) => logs.push(l)
   });
   await creator.fetchEditorDefaults({ avatarSessionId: "sess-1" });
-  assert.deepEqual(rootVariables, ["AVATAR_EDITOR", null]);
-  assert.ok(logs.some((l) => l.includes("fbCode=1675012") && l.includes("entryPoint AVATAR_EDITOR is not valid")));
+  assert.deepEqual(rootVariables, ["NEWS_FEED", "SELF_PROFILE"]);
+  assert.ok(logs.some((l) => l.includes("fbCode=1675012") && l.includes("noncoercible_variable_value")));
 });
 
 test("fetchEditorDefaults: no categories -> input fallbacks still run", async () => {
@@ -356,7 +358,9 @@ test("fetchEditorDefaults: no categories -> input fallbacks still run", async ()
     log: () => {}
   });
   const { entries } = await creator.fetchEditorDefaults({ avatarSessionId: "sess-1" });
-  assert.equal(style2Inputs.length, 2); // plain input, then HAIR grouping fallback
-  assert.equal(style2Inputs[1].grouping, "HAIR");
+  // v3.0.6: fallback entry_path candidates, entry_path always present
+  assert.equal(style2Inputs.length, 5);
+  assert.equal(style2Inputs[0].entry_path, "SKIN_TONE");
+  assert.equal(style2Inputs[1].entry_path, "HAIR");
   assert.ok(entries.some((e) => e.entry_key === "hair_style"));
 });
