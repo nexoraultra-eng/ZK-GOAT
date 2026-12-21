@@ -33,6 +33,15 @@
 // fbcdn/CDN links and facebook.com.evil.com never
 // match), and media-only messages log
 // "[autolink] skip media-attachment".
+//
+// v3.1.2 spec change (ZK Zihad, 2026-12-21 19:05
+// +06): "ektu link paile dorbe kno" — only VIDEO
+// links trigger (hostname + video path pattern);
+// non-video links are ignored completely (no react,
+// no message), and download failure sends NO error
+// text anymore — ❌ reaction only (his SHOW_ERRORS
+// exception is overridden by his new instruction).
+// Success path (his caption/texts) unchanged.
 
 process.env.YTDLP_PATH = "/nonexistent/yt-dlp";
 
@@ -88,18 +97,22 @@ function cleanup() {
   fs.rmSync(CACHE_DIR, { recursive: true, force: true });
 }
 
-test("loads: ZK Zihad's autolink config verbatim, v2.9.81", () => {
-  assert.equal(require("../package.json").version, "3.1.1"); // v2.9.92 spec change: version bump (attachment delivery)
+test("loads: ZK Zihad's autolink config, v3.1.2 video-only trigger", () => {
+  assert.equal(require("../package.json").version, "3.1.2"); // v3.1.2 spec change: version bump (autolink video-only)
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
-  assert.equal(autolink.config.version, "2.0");
+  assert.equal(autolink.config.version, "2.1");
   assert.equal(typeof autolink.onStart, "function");
   assert.equal(typeof autolink.onChat, "function");
   assert.equal(autolink._test, undefined, "no test export added to his file");
 });
 
-test("source is his original: SHOW_ERRORS=true, box caption, no gate/_test touches", () => {
-  assert.match(SOURCE, /const SHOW_ERRORS = true;/);
+test("source: v3.1.2 video-only trigger, ❌-only failure, his box caption kept", () => {
+  // v3.1.2: no error text path at all.
+  assert.doesNotMatch(SOURCE, /SHOW_ERRORS/);
+  assert.doesNotMatch(SOURCE, /ডাউনলোড করা গেল না/);
+  assert.doesNotMatch(SOURCE, /⚙️ কারণ:/);
+  // His success caption/design unchanged.
   assert.match(SOURCE, /┌─ 📥 VIDEO DOWNLOAD ♨/);
   assert.match(SOURCE, /├ 🌐 \$\{platform\}/);
   assert.match(SOURCE, /└ ⚡ \$\{secs\.toFixed\(1\)\} সেকেন্ডে/);
@@ -110,10 +123,12 @@ test("source is his original: SHOW_ERRORS=true, box caption, no gate/_test touch
   assert.match(SOURCE, /\[autolink\] link found/);
   assert.match(SOURCE, /\[autolink\] skip/);
   assert.match(SOURCE, /function raceSteps/);
-  // v2.9.84 spec change: http-link-only triggering.
-  assert.match(SOURCE, /function isSiteLink/);
+  // v3.1.2 spec change: video-link-only triggering.
+  assert.match(SOURCE, /function isVideoLink/);
+  assert.doesNotMatch(SOURCE, /function isSiteLink/);
   assert.match(SOURCE, /function isShareAttachment/);
   assert.match(SOURCE, /\[autolink\] skip media-attachment/);
+  assert.match(SOURCE, /\[autolink\] skip non-video-link/);
   assert.doesNotMatch(SOURCE, /SITES\.test\(/);
 });
 
@@ -132,7 +147,7 @@ test("on/off toggle via threadsData", async () => {
   assert.match(String(ctx.replies.at(-1)), /চালু/);
 });
 
-test("failure: SHOW_ERRORS=true sends his error reply + ❌ react", async () => {
+test("v3.1.2 failure: ❌ react only, zero messages sent", async () => {
   failNet();
   const ctx = makeCtx();
   await autolink.onChat({
@@ -142,33 +157,30 @@ test("failure: SHOW_ERRORS=true sends his error reply + ❌ react", async () => 
     threadsData: ctx.threadsData
   });
   assert.deepEqual(ctx.reactions, ["⏳", "❌"]);
-  assert.equal(ctx.replies.length, 1, "his original error text is sent");
-  assert.match(String(ctx.replies[0]), /❌ ডাউনলোড করা গেল না/);
-  assert.match(String(ctx.replies[0]), /https:\/\/www\.tiktok\.com\/@user\/video\/123456/);
-  assert.match(String(ctx.replies[0]), /⚙️ কারণ:/);
+  assert.equal(ctx.replies.length, 0, "no error text on failure");
   assert.ok(axiosCalls > 0, "download was attempted");
   cleanup();
 });
 
-test("extractLinks behavior: supported only, deduped, trailing punctuation stripped", async () => {
+test("extractLinks behavior: video links only, deduped, trailing punctuation stripped", async () => {
   failNet();
   const ctx = makeCtx();
-  await autolink.onChat({
+  const lines = await captureLogs(() => autolink.onChat({
     api: ctx.api,
     event: chatEvent(
       "dekho https://www.tiktok.com/@user/video/123456. r abar https://www.tiktok.com/@user/video/123456 " +
-      "https://www.instagram.com/reel/XYZ/ https://example.com/nope"
+      "https://www.instagram.com/reel/XYZ/ https://example.com/nope https://www.facebook.com/someuser"
     ),
     message: ctx.message,
     threadsData: ctx.threadsData
-  });
+  }));
   assert.deepEqual(ctx.reactions, ["⏳", "❌"]);
-  assert.equal(ctx.replies.length, 2, "one error reply per unique supported link");
-  const joined = ctx.replies.map(String).join("\n---\n");
-  assert.match(joined, /https:\/\/www\.tiktok\.com\/@user\/video\/123456\n/);
-  assert.doesNotMatch(joined, /123456\./);
-  assert.match(joined, /https:\/\/www\.instagram\.com\/reel\/XYZ\//);
-  assert.doesNotMatch(joined, /example\.com/);
+  assert.equal(ctx.replies.length, 0, "failures send no text");
+  const found = lines.filter((l) => l.startsWith("[autolink] link found"));
+  assert.deepEqual(found, [
+    "[autolink] link found www.tiktok.com",
+    "[autolink] link found www.instagram.com"
+  ], "deduped video links only; example.com + FB profile ignored");
   cleanup();
 });
 
@@ -297,7 +309,7 @@ test("v2.9.82: entry logs — skip reasons are visible", async () => {
     message: ctx.message,
     threadsData: ctx.threadsData
   }));
-  assert.ok(lines.some((l) => l === "[autolink] skip no-supported-link"), lines.join("\n"));
+  assert.ok(lines.some((l) => l === "[autolink] skip non-video-link"), lines.join("\n"));
   assert.equal(ctx.replies.length, 0);
 
   const offCtx = makeCtx({ enabled: false });
@@ -473,7 +485,7 @@ test("v2.9.84: share attachment with lookalike host — no download", async () =
   assert.equal(ctx.reactions.length, 0);
   assert.equal(ctx.replies.length, 0);
   assert.equal(axiosCalls, 0, "hostname match only — substring lookalikes rejected");
-  assert.ok(lines.some((l) => l === "[autolink] skip no-supported-link"), lines.join("\n"));
+  assert.ok(lines.some((l) => l === "[autolink] skip non-video-link"), lines.join("\n"));
 });
 
 test("v2.9.84: body text tiktok link downloads", async () => {
@@ -524,5 +536,5 @@ test("v2.9.84: body text with CDN url only — no download", async () => {
   assert.equal(ctx.reactions.length, 0);
   assert.equal(ctx.replies.length, 0);
   assert.equal(axiosCalls, 0, "CDN hosts are not site hosts");
-  assert.ok(lines.some((l) => l === "[autolink] skip no-supported-link"), lines.join("\n"));
+  assert.ok(lines.some((l) => l === "[autolink] skip non-video-link"), lines.join("\n"));
 });

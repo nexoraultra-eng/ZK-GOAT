@@ -246,5 +246,5 @@ test("upload: .m4a filename forces audio/mp4 even with a generic content type", 
 
 test("v2.9.94 version pin", () => {
   const pkg = require(path.join(FORK, "package.json"));
-  assert.equal(pkg.version, "3.1.1");
+  assert.equal(pkg.version, "3.1.2");
 });

@@ -8,7 +8,7 @@ const { execFile } = require("child_process");
 const CONCURRENCY = 4;        // একসাথে কয়টা ডাউনলোড চলবে
 const SEND_LIMIT_MB = 24;     // মেসেঞ্জারে সরাসরি পাঠানোর সাইজ; এর বড় হলে অটো ছোট (কমপ্রেস) করবে
 const HARD_LIMIT_MB = 500;    // এর চেয়ে বড় ফাইল নামাবে না (সার্ভার বাঁচাতে)
-const SHOW_ERRORS = true;     // false দিলে ডাউনলোড ফেইল হলে চ্যাটে কিছু লিখবে না (শুধু কনসোলে দেখাবে)
+// v3.1.2: ডাউনলোড ফেইল হলে চ্যাটে কোনো এরর লেখা যাবে না — শুধু ❌ রিঅ্যাক্ট (ZK Zihad, 2026-12-21 19:05 +06)
 const COMPRESS = true;        // বড় ভিডিও অটো ছোট করে পাঠাবে (ffmpeg লাগে)
 const TIMEOUT_MS = 90000;     // সংযোগ আটকে গেলে থামানোর সীমা
 const LONG_TIMEOUT_MS = 600000; // বড় ডাউনলোড/কমপ্রেসের সর্বোচ্চ সময় (১০ মিনিট)
@@ -22,47 +22,65 @@ const APIS = [
   "https://noobs-api.top/dipto/alldl?url={url}"
 ];
 
-// যে সাইটগুলোর লিংক ধরবে
-const SITES = new RegExp(
-  "(youtube\\.com|youtu\\.be|facebook\\.com|fb\\.watch|fb\\.com|tiktok\\.com|instagram\\.com|" +
-  "twitter\\.com|x\\.com|threads\\.net|pinterest\\.com|pin\\.it|reddit\\.com|vimeo\\.com|" +
-  "dailymotion\\.com|twitch\\.tv|soundcloud\\.com|likee\\.video|capcut\\.com|snapchat\\.com|" +
-  "linkedin\\.com|bilibili\\.com|9gag\\.com|streamable\\.com)",
-  "i"
-);
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 // ==========================================
 
-// v2.9.84: লিংক মিলানো হয় শুধু hostname দিয়ে —
-// পুরো URL-এ substring খোঁজা হয় না। আগে SITES regex
-// পুরো string-এ মিলত, তাই fbcdn/CDN লিংক বা
-// "facebook.com.evil.com"-এর মতো লিংকও ধরা পড়ত।
-// হোস্ট তালিকা তার SITES-এরই (উপরে), শুধু মিলানোর
-// পদ্ধতি বদলেছে: hostname ঠিক হোস্ট বা তার subdomain
-// হলেই চলবে।
-const SITE_HOSTS = [
-  "youtube.com", "youtu.be", "facebook.com", "fb.watch", "fb.com",
-  "tiktok.com", "instagram.com", "twitter.com", "x.com", "threads.net",
-  "pinterest.com", "pin.it", "reddit.com", "vimeo.com", "dailymotion.com",
-  "twitch.tv", "soundcloud.com", "likee.video", "capcut.com",
-  "snapchat.com", "linkedin.com", "bilibili.com", "9gag.com",
-  "streamable.com"
-];
+// v3.1.2 (ZK Zihad, 2026-12-21 19:05 +06): শুধু ভিডিও
+// লিংক ধরবে — "ektu link paile dorbe kno"। আগে সাইটের
+// যেকোনো লিংক (প্রোফাইল, পেজ, খবর, ছবির পোস্ট) ধরত।
+// এখন hostname + path দুটোই ভিডিও প্যাটার্নে মিলতে
+// হবে। ভিডিও নয় এমন লিংক পুরোপুরি উপেক্ষা: কোনো
+// রিঅ্যাক্ট নেই, কোনো মেসেজ নেই। সরাসরি মিডিয়া ফাইল
+// (.mp4/.jpg ইত্যাদি) লিংকও ধরবে না।
+const DIRECT_MEDIA_EXT = /\.(mp4|mov|mkv|webm|avi|mp3|m4a|wav|ogg|jpe?g|png|gif|webp)$/i;
 
-function isSiteLink(u) {
-  try {
-    const url = new URL(u);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-    const host = url.hostname.toLowerCase();
-    return SITE_HOSTS.some(h => host === h || host.endsWith("." + h));
-  } catch (_) { return false; }
+function hostIs(host, base) {
+  return host === base || host.endsWith("." + base);
+}
+
+function isVideoLink(u) {
+  let url;
+  try { url = new URL(u); } catch (_) { return false; }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  const host = url.hostname.toLowerCase();
+  const p = url.pathname;
+  if (DIRECT_MEDIA_EXT.test(p)) return false;
+
+  if (host === "fb.watch") return p.length > 1;
+  if (hostIs(host, "facebook.com")) {
+    return /^\/(reel|reels)\//.test(p) ||
+      /^\/watch(\/|$)/.test(p) ||
+      /\/videos\//.test(p) ||
+      /^\/share\/(v|r)\//.test(p);
+  }
+  if (hostIs(host, "instagram.com")) {
+    return /^\/(reel|reels|p|tv)\//.test(p);
+  }
+  if (host === "youtu.be") return p.length > 1;
+  if (hostIs(host, "youtube.com")) {
+    return /^\/watch(\/|$)/.test(p) || /^\/(shorts|live)\//.test(p);
+  }
+  if (host === "vm.tiktok.com" || host === "vt.tiktok.com") return p.length > 1;
+  if (hostIs(host, "tiktok.com")) {
+    return /\/video\//.test(p) || /^\/t\//.test(p) || /^\/v\//.test(p);
+  }
+  if (hostIs(host, "x.com") || hostIs(host, "twitter.com")) {
+    return /\/status\//.test(p);
+  }
+  if (hostIs(host, "dailymotion.com")) return /^\/video\//.test(p);
+  if (host === "dai.ly") return p.length > 1;
+  if (hostIs(host, "vimeo.com")) return /^\/\d+/.test(p);
+  if (hostIs(host, "streamable.com")) return p.length > 1;
+  if (host === "v.redd.it") return p.length > 1;
+  if (hostIs(host, "reddit.com")) return /\/comments\//.test(p);
+  return false;
 }
 
 function extractLinks(text) {
   const all = String(text || "").match(/https?:\/\/[^\s]+/gi) || [];
   const clean = all.map(u => u.replace(/[)\]}>,.!?]+$/, ""));
-  return [...new Set(clean)].filter(isSiteLink);
+  return [...new Set(clean)].filter(isVideoLink);
 }
 
 // v2.9.82: শেয়ার অ্যাটাচমেন্ট থেকে লিংক বের করা —
@@ -95,7 +113,7 @@ function extractAttachmentLinks(event) {
     if (!isShareAttachment(a)) continue;
     const cands = [a.facebookUrl, a.share && a.share.uri, a.url, a.link];
     for (const c of cands) {
-      if (typeof c === "string" && isSiteLink(c)) { out.push(c); break; }
+      if (typeof c === "string" && isVideoLink(c)) { out.push(c); break; }
     }
   }
   return [...new Set(out)];
@@ -510,12 +528,10 @@ function cleanTitle(t) {
 
 function platformName(url) {
   const map = [
-    [/youtube\.com|youtu\.be/i, "YouTube"], [/facebook\.com|fb\.watch|fb\.com/i, "Facebook"],
+    [/youtube\.com|youtu\.be/i, "YouTube"], [/facebook\.com|fb\.watch/i, "Facebook"],
     [/tiktok\.com/i, "TikTok"], [/instagram\.com/i, "Instagram"], [/twitter\.com|x\.com/i, "Twitter / X"],
-    [/threads\.net/i, "Threads"], [/pinterest\.com|pin\.it/i, "Pinterest"], [/reddit\.com/i, "Reddit"],
-    [/vimeo\.com/i, "Vimeo"], [/dailymotion\.com/i, "Dailymotion"], [/twitch\.tv/i, "Twitch"],
-    [/soundcloud\.com/i, "SoundCloud"], [/likee\.video/i, "Likee"], [/capcut\.com/i, "CapCut"],
-    [/snapchat\.com/i, "Snapchat"], [/linkedin\.com/i, "LinkedIn"], [/bilibili\.com/i, "Bilibili"]
+    [/reddit\.com|v\.redd\.it/i, "Reddit"], [/vimeo\.com/i, "Vimeo"],
+    [/dailymotion\.com|dai\.ly/i, "Dailymotion"], [/streamable\.com/i, "Streamable"]
   ];
   const hit = map.find(([re]) => re.test(url));
   return hit ? hit[1] : "Web";
@@ -602,11 +618,11 @@ function compressVideo(input, id) {
 module.exports = {
   config: {
     name: "autolink",
-    version: "2.0",
+    version: "2.1",
     author: "Zihad",
     countDown: 3,
     role: 0,
-    description: "লিংক দিলেই অটো ভিডিও ডাউনলোড (YouTube, Facebook, TikTok, Instagram ও আরও অনেক)",
+    description: "ভিডিও লিংক দিলেই অটো ডাউনলোড (Facebook, Instagram, YouTube, TikTok ও আরও)",
     category: "media",
     guide: { en: "{pn} on | off — অটো ডাউনলোড চালু/বন্ধ\n{pn} check — API চেক" }
   },
@@ -652,7 +668,7 @@ module.exports = {
         // ডাউনলোড হবে না।
         const onlyMediaAtt = atts.length > 0 && atts.every(a => !isShareAttachment(a));
         if (onlyMediaAtt && !hasHttp) console.log("[autolink] skip media-attachment");
-        else if (hasHttp || atts.length) console.log("[autolink] skip no-supported-link");
+        else if (hasHttp || atts.length) console.log("[autolink] skip non-video-link");
         return;
       }
       for (const link of links) {
@@ -688,21 +704,12 @@ module.exports = {
             origMB: sendPath !== file.filepath ? origMB : 0,
             secs: (Date.now() - t0) / 1000
           });
-          try {
-            await message.reply({ body: caption, attachment: fs.createReadStream(sendPath) });
-            okCount++;
-          } catch (sendErr) {
-            if (sendMB <= SEND_LIMIT_MB) throw sendErr;
-            // বড় ফাইল পাঠানো গেল না → সরাসরি ডাউনলোড লিংক
-            await message.reply(
-              `${caption}\n\n⚠️ ভিডিওটা বড় (${origMB.toFixed(1)} MB), মেসেঞ্জারে সরাসরি যাচ্ছে না।\n🔗 ডাউনলোড লিংক:\n${file.directUrl || link}`
-            );
-            okCount++;
-          }
+          await message.reply({ body: caption, attachment: fs.createReadStream(sendPath) });
+          okCount++;
         } catch (e) {
+          // v3.1.2: ফেইল হলে চ্যাটে কোনো লেখা নয় —
+          // কারণ শুধু কনসোলে, ইউজার দেখবে ❌ রিঅ্যাক্ট।
           console.error("[autolink] ব্যর্থ:", link, "|", e && e.message);
-          const reason = ((e && e.message) || "অজানা সমস্যা").replace(/\s+/g, " ").slice(0, 180);
-          if (SHOW_ERRORS) await message.reply(`❌ ডাউনলোড করা গেল না:\n${link}\n\n⚙️ কারণ: ${reason}`);
         } finally {
           if (file && file.filepath) fs.remove(file.filepath).catch(() => {});
           if (smallPath) fs.remove(smallPath).catch(() => {});
