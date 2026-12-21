@@ -73,16 +73,16 @@ async function waitFor(fn, timeoutMs = 2000) {
 // ---------- engine: speed constants ----------
 
 test("speed constants: grace 250ms, iTunes cap 1.2s, cache 30min, budget 1.6s", () => {
-  assert.equal(musicEngine.SEARCH_GRACE_MS, 250);
+  assert.equal(musicEngine.SEARCH_GRACE_MS, 2000); // v3.0.5
   assert.equal(musicEngine.ITUNES_TIMEOUT_MS, 1200);
   assert.equal(musicEngine.SEARCH_CACHE_TTL_MS, 30 * 60 * 1000);
-  assert.equal(musicEngine.SEARCH_BUDGET_MS, 1600);
+  assert.equal(musicEngine.SEARCH_BUDGET_MS, 3400); // v3.0.5
   assert.equal(typeof musicEngine.warmMusicConnections, "function", "boot warm-up exported");
 });
 
-test("search: iTunes wins at the 250ms grace when the native probe is slow", async () => {
+test("search: iTunes wins at the 2s grace when the native probe is slow", async () => {
   const graphql = {
-    postGraphql: () => new Promise((resolve) => setTimeout(() => resolve({ data: {} }), 2000))
+    postGraphql: () => new Promise((resolve) => setTimeout(() => resolve({ data: {} }), 5000))
   };
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => itunesPayload });
   const music = musicEngine.createMusic(fakeSession(), null, graphql, null, { fetchImpl, musicSearchDocId: "12345" });
@@ -90,7 +90,10 @@ test("search: iTunes wins at the 250ms grace when the native probe is slow", asy
   const result = await music.searchMusic("saiyara", { limit: 3 });
   const elapsed = Date.now() - started;
   assert.equal(result.source, "itunes");
-  assert.ok(elapsed < 700, `grace 250ms returned in ${elapsed}ms, not the probe budget`);
+  // v3.0.5: grace is 2s so the FB picker routes can
+  // land; iTunes still wins at grace, not at the
+  // 3.4s race budget.
+  assert.ok(elapsed >= 1500 && elapsed < 3200, `grace 2s returned in ${elapsed}ms, not the probe budget`);
 });
 
 // ---------- engine: send-first-verify-later ----------

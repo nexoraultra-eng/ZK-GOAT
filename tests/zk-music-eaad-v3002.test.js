@@ -306,9 +306,10 @@ test("searchMusic: reel empty, then EAAD wins over discovered docs", async () =>
   const graphql = {
     postGraphql: async (opts) => {
       seen.push(opts);
-      // Reel docs answer empty; the discovered doc
-      // would answer tracks — EAAD must win first.
-      if (opts.docId === "28390145833987158" || opts.docId === "29428851906717346") return { data: {} };
+      // v3.0.5 picker docs (MW + reel + library)
+      // answer empty; the discovered doc would
+      // answer tracks — EAAD must win first.
+      if (["24439058322365411", "28390145833987158", "29428851906717346", "28724710223787312"].includes(opts.docId)) return { data: {} };
       return fbCatalogPayload;
     }
   };
@@ -328,9 +329,9 @@ test("searchMusic: reel empty, then EAAD wins over discovered docs", async () =>
   const result = await music.searchMusic("mood off", { limit: 5 });
   assert.equal(result.source, "eaad");
   assert.equal(result.tracks[0].audioAssetId, "587784541076604");
-  assert.equal(seen[0].docId, "28390145833987158");
+  assert.equal(seen[0].docId, "24439058322365411"); // v3.0.5: MW typeahead first
   assert.ok(!seen.some((s) => s.docId === "1234567890123"));
-  const reelAt = logs.findIndex((l) => l.includes("fb-reel-search tracks=0"));
+  const reelAt = logs.findIndex((l) => l.includes("fb-picker-search route=fb-reel tracks=0"));
   const eaadAt = logs.findIndex((l) => l.includes("[ZK Music] eaad-search endpoint=ig_audio tracks=1"));
   assert.ok(reelAt >= 0 && eaadAt > reelAt);
 });

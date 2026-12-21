@@ -19,7 +19,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.4 version", () => {
-  assert.equal(require("../package.json").version, "3.0.4");
+  assert.equal(require("../package.json").version, "3.0.5");
 });
 
 // ---------- reel music: variables + extraction ----------
@@ -167,12 +167,15 @@ test("fbXmaIdField flip: display default, song flips the send id", () => {
   assert.ok(!stickerIds.includes("587784541076604"));
 });
 
-test("searchMusicFbReel: FB doc wins, variables carry the bot UID, log line named", async () => {
+test("searchMusicFbReel: FB doc wins after MW misses, variables carry the bot UID, log line named", async () => {
   const seen = [];
   const logs = [];
   const graphql = {
     postGraphql: async (opts) => {
       seen.push(opts);
+      // v3.0.5: MW typeahead routes run first; answer
+      // them empty so the reel FB doc wins.
+      if (opts.docId === "24439058322365411") return { data: { xfb_music_picker_connection_container: { items: { edges: [] } } } };
       return reelFbPayload;
     }
   };
@@ -184,14 +187,17 @@ test("searchMusicFbReel: FB doc wins, variables carry the bot UID, log line name
     actorId: "61597770214321"
   });
   assert.equal(tracks.length, 1);
-  assert.equal(seen.length, 1);
-  assert.equal(seen[0].docId, "28390145833987158");
-  assert.equal(seen[0].friendlyName, "ReelComposerAudioSearchResultsContainerFBQuery");
-  assert.equal(seen[0].variables.params.creation_tools_actor_id, "61597770214321");
-  assert.equal(seen[0].variables.params.search_text, "mood off");
-  assert.equal(seen[0].variables.params.product, "CREATOR_STUDIO");
-  assert.equal(seen[0].variables.params.caller_id, "www_cpx_reel_composer");
-  assert.ok(logs.some((l) => l.includes("fb-reel-search tracks=1")));
+  assert.equal(seen.length, 5); // 4 MW product variants + reel FB doc
+  assert.equal(seen[0].docId, "24439058322365411");
+  assert.equal(seen[0].variables.product, "FB_NOTES");
+  const reelCall = seen[4];
+  assert.equal(reelCall.docId, "28390145833987158");
+  assert.equal(reelCall.friendlyName, "ReelComposerAudioSearchResultsContainerFBQuery");
+  assert.equal(reelCall.variables.params.creation_tools_actor_id, "61597770214321");
+  assert.equal(reelCall.variables.params.search_text, "mood off");
+  assert.equal(reelCall.variables.params.product, "CREATOR_STUDIO");
+  assert.equal(reelCall.variables.params.caller_id, "www_cpx_reel_composer");
+  assert.ok(logs.some((l) => l.includes("fb-picker-search route=fb-reel tracks=1")));
 });
 
 test("searchMusicFbReel: empty FB container falls to the plain reel doc", async () => {
@@ -211,8 +217,13 @@ test("searchMusicFbReel: empty FB container falls to the plain reel doc", async 
   });
   assert.equal(tracks.length, 1);
   assert.equal(tracks[0].displayId, "998877665544332");
-  assert.deepEqual(seen.map((s) => s.docId), ["28390145833987158", "29428851906717346"]);
-  assert.equal(seen[0].variables.params.browse_session_id, seen[1].variables.params.browse_session_id);
+  // v3.0.5: 4 MW variants (reel payload parses to 0
+  // MW tracks), then FB reel empty, then plain reel.
+  assert.deepEqual(seen.map((s) => s.docId), [
+    "24439058322365411", "24439058322365411", "24439058322365411", "24439058322365411",
+    "28390145833987158", "29428851906717346"
+  ]);
+  assert.equal(seen[4].variables.params.browse_session_id, seen[5].variables.params.browse_session_id);
 });
 
 test("searchMusicFbReel: doc rejection tries the sibling; session-dead throws", async () => {
@@ -260,9 +271,13 @@ test("searchMusic: reel route wins first (facebook source, native ids, no IG/EAA
   assert.equal(result.source, "facebook");
   assert.equal(result.tracks[0].displayId, "587784541076604");
   assert.equal(result.tracks[0].fbSongId, "112233445566778");
-  assert.equal(seen[0].docId, "28390145833987158");
-  assert.equal(seen[0].variables.params.creation_tools_actor_id, "61597770214321");
-  assert.ok(logs.some((l) => l.includes("[ZK Music] fb-reel-search tracks=1")));
+  // v3.0.5: MW routes first (reel payload = 0 MW
+  // tracks), then the reel FB doc wins.
+  assert.equal(seen[0].docId, "24439058322365411");
+  const reelCall = seen.find((s) => s.docId === "28390145833987158");
+  assert.ok(reelCall);
+  assert.equal(reelCall.variables.params.creation_tools_actor_id, "61597770214321");
+  assert.ok(logs.some((l) => l.includes("[ZK Music] fb-picker-search route=fb-reel tracks=1")));
   assert.ok(logs.some((l) => l.includes("search done") && l.includes("source=facebook")));
 });
 
@@ -276,7 +291,7 @@ test("searchMusic: reel failure falls through to iTunes", async () => {
   });
   const result = await music.searchMusic("mood off", { limit: 5 });
   assert.equal(result.source, "itunes");
-  assert.ok(logs.some((l) => l.includes("fb-reel-search FAIL")));
+  assert.ok(logs.some((l) => l.includes("fb-picker-search route=mw-fb_notes FAIL")));
 });
 
 // ---------- avatar: harvested save shape ----------

@@ -76,9 +76,19 @@ const SAVE_FRIENDLY_NAME = "AvatarEditorSaveAvatarDynamicConfigMutation";
 const SAVE_DOC_IDS = Object.freeze(["24018944091044518", "7981616108537699", "6154773307912986"]);
 const EDITOR_ROOT_FRIENDLY_NAME = "CometAvatarEditorRootQuery";
 const EDITOR_ROOT_DOC_IDS = Object.freeze(["24758791783821166", "7343099025793550", "8740411045978103"]);
+// v3.0.5 (btarchive rev 1051761901): the live
+// editor queries answered fbCode 1675012 (variable
+// error) with the older docs + empty variables.
+// Current docs: Style2 choices 33917002814612662,
+// CategoryChoices 26761160003495598, EditorRoot
+// 24758791783821166 — with their harvested variable
+// shapes (entryPoint/npcID/postID on the root;
+// count/cursor/input/... on Style2 choices;
+// after/first/input on CategoryChoices).
+const EDITOR_ENTRY_POINTS = Object.freeze(["AVATAR_EDITOR", null, "MESSENGER", "PROFILE"]);
 const CHOICES_QUERIES = Object.freeze([
-  { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["9698871773539492", "7827735430646616"] },
-  { friendlyName: "UseAvatarCategoryChoicesQueriesRootQuery", docIds: ["7627932380621143"] },
+  { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["33917002814612662", "9698871773539492", "7827735430646616"], kind: "style2" },
+  { friendlyName: "UseAvatarCategoryChoicesQueriesRootQuery", docIds: ["26761160003495598", "7627932380621143"], kind: "category" },
   { friendlyName: "UseAvatarFetchNoneAndDefaultColorStyleChoiceQuery", docIds: ["7695287913899373"] },
   // Blended presets = Style2 starter avatars (preset
   // configs); autogen = server-recommended config
@@ -189,6 +199,125 @@ function harvestFlowType(parsed) {
     for (const child of children) walk(child, depth + 1);
   })(parsed, 0);
   return found;
+}
+
+/**
+ * v3.0.5: GraphQL failure info from a thrown
+ * transport error or a parsed errors payload.
+ * Returns { code, message } with the server message
+ * capped at 200 chars for diagnosis logs. fbCode
+ * 1675012 is Facebook's variable-validation error —
+ * the signal to try the next variable variant.
+ */
+function graphqlErrorInfo(source) {
+  if (!source || typeof source !== "object") return { code: null, message: "" };
+  const fbErrors = Array.isArray(source.fbErrors) ? source.fbErrors : [];
+  const parsedErrors = Array.isArray(source.errors) ? source.errors : [];
+  const first = fbErrors[0] || parsedErrors[0] || null;
+  let code = null;
+  const rawCode = (first && (first.code != null ? first.code : first.error_code)) != null
+    ? (first.code != null ? first.code : first.error_code)
+    : source.code;
+  if (rawCode != null && /^\d+$/.test(String(rawCode))) code = Number(rawCode);
+  const message = String(
+    (first && (first.message || first.summary)) || source.message || ""
+  ).slice(0, 200);
+  return { code, message };
+}
+
+function isVariableError(info) {
+  return Boolean(info) && (info.code === 1675012 || /variable|1675012/i.test(info.message || ""));
+}
+
+/**
+ * v3.0.5: harvest editor categories from an
+ * EditorRoot response — objects carrying a
+ * `grouping` (and usually an entry_key / id). The
+ * choices queries take one category at a time via
+ * input.entry_path, so the root's categories drive
+ * the choices calls. Returns deduped
+ * [{ entryKey, grouping, id }] (entryKey may be "").
+ */
+function harvestEditorCategories(parsed) {
+  const categories = [];
+  const seenKeys = new Set();
+  const seen = new WeakSet();
+  (function walk(node, depth) {
+    if (!node || typeof node !== "object" || depth > 10 || categories.length >= 24) return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (!Array.isArray(node)) {
+      const grouping = firstString(node, ["grouping"]);
+      const entryKey = firstString(node, ["entry_key", "entryKey"]);
+      const id = firstString(node, ["id"]);
+      // Config entries ({entry_key, serialized_entry_value})
+      // are defaults, not categories — a category must
+      // carry a grouping.
+      const isConfigEntry = Boolean(firstString(node, ["serialized_entry_value", "serializedEntryValue"]));
+      if (grouping && !isConfigEntry) {
+        const key = `${entryKey}|${grouping}|${id}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          categories.push({ entryKey, grouping, id });
+        }
+      }
+    }
+    const children = Array.isArray(node) ? node : Object.values(node);
+    for (const child of children) walk(child, depth + 1);
+  })(parsed, 0);
+  return categories;
+}
+
+/** v3.0.5 harvested EditorRoot variables. */
+function buildEditorRootVariables(entryPoint) {
+  return {
+    entryPoint: entryPoint === undefined ? EDITOR_ENTRY_POINTS[0] : entryPoint,
+    npcID: null,
+    postID: null
+  };
+}
+
+/**
+ * v3.0.5 harvested choices input (Style2 call site):
+ * { avatar_config_entries, avatar_session_id,
+ * entry_path, render_style: "MANNEQUIN",
+ * surface_type: "WEB" }. entry_path is the
+ * category's entry key; avatar_config_entries is
+ * the config harvested so far (empty map -> []).
+ */
+function buildChoicesInput(category, entries, opts = {}) {
+  const input = {
+    avatar_config_entries: (Array.isArray(entries) ? entries : []).map((e) => ({
+      entry_key: e.entry_key,
+      serialized_entry_value: e.serialized_entry_value
+    })),
+    avatar_session_id: String(opts.avatarSessionId || avatarSessionUuid()),
+    render_style: "MANNEQUIN",
+    surface_type: "WEB"
+  };
+  const entryPath = category ? String(category.entryKey || category.entry_path || "") : "";
+  if (entryPath) input.entry_path = entryPath;
+  const grouping = category ? String(category.grouping || "") : "";
+  if (grouping && !entryPath) input.grouping = grouping;
+  return input;
+}
+
+/** v3.0.5 harvested choices variables per query kind. */
+function buildChoicesVariables(kind, input) {
+  if (kind === "style2") {
+    return {
+      count: 24,
+      cursor: null,
+      input,
+      is_color_category: false,
+      is_style_2_illustration_category: false,
+      request_preview_image: true
+    };
+  }
+  if (kind === "category") {
+    return { after: null, first: 24, input };
+  }
+  return {};
 }
 
 /**
@@ -319,7 +448,17 @@ function createAvatarCreator(deps = {}) {
     return err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint");
   }
 
-  async function runQuery({ friendlyName, docIds, variables, label }) {
+  /**
+   * Run one editor query across doc candidates and
+   * (v3.0.5) variable variants. A 1675012 variable
+   * error advances to the next variant on the same
+   * doc; other failures advance to the next doc.
+   * Every failure logs the GraphQL error message
+   * text (first 200 chars) for diagnosis. A parsed
+   * response carrying errors[] counts as a failure
+   * for that attempt, never as data.
+   */
+  async function runQuery({ friendlyName, docIds, variables, variableVariants, label }) {
     if (!postGraphql) {
       throw createError(
         "ZK_AVATAR_GRAPHQL_UNAVAILABLE",
@@ -327,26 +466,49 @@ function createAvatarCreator(deps = {}) {
       );
     }
     const viewer = viewerId();
+    const variants = Array.isArray(variableVariants) && variableVariants.length
+      ? variableVariants
+      : [variables || {}];
     let lastErr = null;
     for (const docId of docIds) {
-      try {
-        return await withTimeout(
-          postGraphql({
-            docId,
-            friendlyName,
-            variables: variables || {},
-            form: viewer ? { av: viewer } : {}
-          }),
-          timeoutMs,
-          label
-        );
-      } catch (err) {
-        if (isSessionDead(err)) throw err;
-        lastErr = err;
-        plog(`${label} doc=${docId} ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+      for (let v = 0; v < variants.length; v++) {
+        try {
+          const parsed = await withTimeout(
+            postGraphql({
+              docId,
+              friendlyName,
+              variables: variants[v],
+              form: viewer ? { av: viewer } : {}
+            }),
+            timeoutMs,
+            label
+          );
+          const info = graphqlErrorInfo(parsed);
+          if (parsed && Array.isArray(parsed.errors) && parsed.errors.length) {
+            const err = createError("ZK_AVATAR_GRAPHQL_ERROR", info.message || "GraphQL error");
+            err.fbCode = info.code;
+            throw err;
+          }
+          return parsed;
+        } catch (err) {
+          if (isSessionDead(err)) throw err;
+          lastErr = err;
+          const info = graphqlErrorInfo(err);
+          plog(`${label} doc=${docId} variant=${v} ok=no fbCode=${info.code == null ? "none" : info.code} error=${info.message || String((err && err.message) || err).slice(0, 200)}`);
+          if (!isVariableError(info)) break; // next doc, not next variant
+        }
       }
     }
     throw lastErr || createError("ZK_AVATAR_QUERY_FAILED", `${label} failed for every doc candidate`);
+  }
+
+  function editorRootQuery(opts = {}) {
+    return {
+      friendlyName: EDITOR_ROOT_FRIENDLY_NAME,
+      docIds: docCandidates("ZK_AVATAR_EDITOR_DOC_ID", EDITOR_ROOT_DOC_IDS, opts.editorDocId),
+      variableVariants: EDITOR_ENTRY_POINTS.map((entryPoint) => buildEditorRootVariables(entryPoint)),
+      label: "Editor root"
+    };
   }
 
   /** Probe: does the account already have avatar stickers? */
@@ -363,12 +525,7 @@ function createAvatarCreator(deps = {}) {
       }
     }
     try {
-      const root = await runQuery({
-        friendlyName: EDITOR_ROOT_FRIENDLY_NAME,
-        docIds: docCandidates("ZK_AVATAR_EDITOR_DOC_ID", EDITOR_ROOT_DOC_IDS, opts.editorDocId),
-        variables: {},
-        label: "Editor root"
-      });
+      const root = await runQuery(editorRootQuery(opts));
       const detected = detectExistingAvatar(root);
       plog(`probe editor-root hasAvatar=${detected.hasAvatar === null ? "unknown" : detected.hasAvatar}`);
       return { hasAvatar: detected.hasAvatar === true, source: "editor-root", stickers: [], rootResponse: root };
@@ -379,34 +536,86 @@ function createAvatarCreator(deps = {}) {
     }
   }
 
-  /** Fetch editor defaults and harvest config entries. */
+  /**
+   * Fetch editor defaults and harvest config entries.
+   * v3.0.5: the root runs with harvested variables
+   * (entryPoint variants on 1675012) and its
+   * categories drive the choices queries — one call
+   * per category (capped), input built from the
+   * harvested Style2 call-site shape. With no
+   * categories harvested, fallbacks try input {}
+   * then a HAIR grouping input. Plain queries
+   * (presets/autogen/preview) keep empty variables.
+   */
   async function fetchEditorDefaults(opts = {}) {
     const byKey = new Map();
     const sources = [];
     let flowType = "";
-    const queries = [
-      { friendlyName: EDITOR_ROOT_FRIENDLY_NAME, docIds: docCandidates("ZK_AVATAR_EDITOR_DOC_ID", EDITOR_ROOT_DOC_IDS, opts.editorDocId), label: "Editor root" },
-      ...CHOICES_QUERIES.map((q) => ({
-        friendlyName: q.friendlyName,
-        docIds: docCandidates("ZK_AVATAR_CHOICES_DOC_ID", q.docIds, opts.choicesDocId),
-        label: q.friendlyName
-      }))
-    ];
-    for (const query of queries) {
+    let categories = [];
+    const avatarSessionId = String(opts.avatarSessionId || avatarSessionUuid());
+    const record = (name, parsed) => {
+      const entries = harvestConfigEntries(parsed);
+      if (!flowType) flowType = harvestFlowType(parsed);
+      for (const entry of entries) byKey.set(entry.entry_key, entry);
+      sources.push({ name, entries: entries.length });
+      plog(`defaults query=${name} entries=${entries.length} total=${byKey.size}`);
+      return entries;
+    };
+    const recordError = (name, err) => {
+      const info = graphqlErrorInfo(err);
+      sources.push({ name, entries: 0, error: (info.message || String((err && err.message) || err)).slice(0, 200) });
+    };
+
+    // 1) Editor root (categories + any inline entries).
+    try {
+      const root = await runQuery(editorRootQuery(opts));
+      record(EDITOR_ROOT_FRIENDLY_NAME, root);
+      categories = harvestEditorCategories(root);
+      plog(`defaults categories=${categories.length}`);
+    } catch (err) {
+      if (isSessionDead(err)) throw err;
+      recordError(EDITOR_ROOT_FRIENDLY_NAME, err);
+    }
+
+    // 2) Choices queries, per harvested category.
+    const MAX_CATEGORY_CALLS = 12;
+    for (const q of CHOICES_QUERIES) {
+      const docIds = docCandidates("ZK_AVATAR_CHOICES_DOC_ID", q.docIds, opts.choicesDocId);
+      if (q.kind === "style2" || q.kind === "category") {
+        const inputs = categories.length
+          ? categories.slice(0, MAX_CATEGORY_CALLS).map((category) => buildChoicesInput(category, [...byKey.values()], { avatarSessionId }))
+          : [
+              buildChoicesInput(null, [...byKey.values()], { avatarSessionId }),
+              { ...buildChoicesInput(null, [...byKey.values()], { avatarSessionId }), grouping: "HAIR" }
+            ];
+        let total = 0;
+        for (let i = 0; i < inputs.length; i++) {
+          try {
+            const parsed = await runQuery({
+              friendlyName: q.friendlyName,
+              docIds,
+              variables: buildChoicesVariables(q.kind, inputs[i]),
+              label: `${q.friendlyName}[${i}]`
+            });
+            total += record(`${q.friendlyName}[${i}]`, parsed).length;
+          } catch (err) {
+            if (isSessionDead(err)) throw err;
+            recordError(`${q.friendlyName}[${i}]`, err);
+          }
+        }
+        plog(`defaults query=${q.friendlyName} categoryCalls=${inputs.length} entries=${total}`);
+        continue;
+      }
       try {
-        const parsed = await runQuery({ ...query, variables: {} });
-        const entries = harvestConfigEntries(parsed);
-        if (!flowType) flowType = harvestFlowType(parsed);
-        for (const entry of entries) byKey.set(entry.entry_key, entry);
-        sources.push({ name: query.friendlyName, entries: entries.length });
-        plog(`defaults query=${query.friendlyName} entries=${entries.length} total=${byKey.size}`);
+        const parsed = await runQuery({ friendlyName: q.friendlyName, docIds, variables: {}, label: q.friendlyName });
+        record(q.friendlyName, parsed);
       } catch (err) {
         if (isSessionDead(err)) throw err;
-        sources.push({ name: query.friendlyName, entries: 0, error: String((err && (err.code || err.message)) || err).slice(0, 80) });
+        recordError(q.friendlyName, err);
       }
     }
     if (flowType) plog(`defaults flow_type=${flowType}`);
-    return { entries: [...byKey.values()], sources, flowType };
+    return { entries: [...byKey.values()], sources, flowType, categories };
   }
 
   /**
@@ -460,14 +669,14 @@ function createAvatarCreator(deps = {}) {
         );
         const hasAvatar = saveResponseHasAvatar(parsed);
         const gqlErrors = parsed && Array.isArray(parsed.errors) && parsed.errors.length
-          ? String((parsed.errors[0] && parsed.errors[0].message) || "graphql error").slice(0, 120)
+          ? String((parsed.errors[0] && parsed.errors[0].message) || "graphql error").slice(0, 200)
           : null;
         attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: !gqlErrors, hasAvatar, error: gqlErrors });
         plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=${gqlErrors ? "no" : "yes"} avatar=${hasAvatar ? "yes" : "no"}${gqlErrors ? ` reason=${gqlErrors}` : ""}`);
         if (!gqlErrors) return { style: step.style, docId: step.docId, shape: step.shape.name, hasAvatar, attempts };
       } catch (err) {
         if (isSessionDead(err)) throw err;
-        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: false, hasAvatar: false, error: String((err && (err.code || err.message)) || err).slice(0, 120) });
+        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: false, hasAvatar: false, error: String((err && (err.code || err.message)) || err).slice(0, 200) });
         plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
       }
     }
@@ -536,6 +745,13 @@ module.exports = {
   detectExistingAvatar,
   buildSaveVariableShapes,
   saveResponseHasAvatar,
+  graphqlErrorInfo,
+  isVariableError,
+  harvestEditorCategories,
+  buildEditorRootVariables,
+  buildChoicesInput,
+  buildChoicesVariables,
+  EDITOR_ENTRY_POINTS,
   SAVE_STYLE2_FRIENDLY_NAME,
   SAVE_STYLE2_DOC_IDS,
   SAVE_FRIENDLY_NAME,

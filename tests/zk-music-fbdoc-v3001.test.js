@@ -173,12 +173,13 @@ test("searchMusic: discovered FB doc yields facebook tracks with cluster ids, no
   assert.equal(result.tracks[0].audioAssetId, "88001");
   assert.equal(result.tracks[0].audioClusterId, "77001");
   assert.equal(result.tracks[0].musicCanonicalId, "66001");
-  // v3.0.4: the harvested reel route runs before
-  // discovered docs; the reel extractor finds no
+  // v3.0.5: the FB picker routes run before
+  // discovered docs; the picker extractors find no
   // picker container in this payload, then the
   // discovered doc answers.
-  assert.equal(seen[0].docId, "28390145833987158");
-  assert.equal(seen[0].friendlyName, "ReelComposerAudioSearchResultsContainerFBQuery");
+  assert.equal(seen[0].docId, "24439058322365411");
+  assert.equal(seen[0].friendlyName, "useMWInboxTrayMusicNoteTypeaheadDataSourceQuery");
+  assert.ok(seen.some((s) => s.docId === "28390145833987158"));
   const discovered = seen.find((s) => s.docId === "1234567890123");
   assert.ok(discovered);
   assert.equal(discovered.friendlyName, "CometMusicSearchQuery");
@@ -202,12 +203,15 @@ test("searchMusic: reel empty + discovery empty + no env doc falls through to iT
   });
   const result = await music.searchMusic("saiyaara", { limit: 5 });
   assert.equal(result.source, "itunes");
-  // v3.0.4: the built-in reel docs are always tried
-  // (no discovery needed); both answer empty here.
-  assert.equal(seen.length, 2);
-  assert.equal(seen[0].docId, "28390145833987158");
-  assert.equal(seen[1].docId, "29428851906717346");
-  assert.ok(logs.some((l) => l.includes("fb-reel-search tracks=0")));
+  // v3.0.5: the built-in picker routes are always
+  // tried (no discovery needed); all answer empty
+  // here: MW x4 + reel x2 + lasso x2 + library.
+  assert.equal(seen.length, 9);
+  assert.equal(seen[0].docId, "24439058322365411");
+  assert.equal(seen[4].docId, "28390145833987158");
+  assert.equal(seen[5].docId, "29428851906717346");
+  assert.equal(seen[8].docId, "28724710223787312");
+  assert.ok(logs.some((l) => l.includes("fb-picker-search route=fb-reel tracks=0")));
 });
 
 test("searchMusic: env doc_id skips discovery entirely", async () => {

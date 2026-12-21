@@ -324,8 +324,13 @@ const IG_ENDPOINT_TIMEOUT_MS = 600;
 // v2.9.41: concurrent-search race bounds + result cache.
 // v2.9.46: budget 2.6s -> 1.6s, grace 600ms -> 250ms,
 // cache 10min -> 30min.
-const SEARCH_BUDGET_MS = 1600;
-const SEARCH_GRACE_MS = 250;
+// v3.0.5: the FB picker route set (MW typeahead +
+// reel variants, ~2.5s budget) needs the race to
+// wait for it — budget 3.4s, grace 2s. A native
+// miss still falls through to the iTunes audio; the
+// extra wait is the price of the native sticker.
+const SEARCH_BUDGET_MS = 3400;
+const SEARCH_GRACE_MS = 2000;
 const SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const SEARCH_EMPTY_CACHE_TTL_MS = 60 * 1000;
 const SEARCH_CACHE_MAX = 100;
@@ -1993,19 +1998,44 @@ async function searchMusicEaad(query, { limit = 5, fetchImpl, deps = {}, log } =
   return cached ? cached.tracks : [];
 }
 
-// ---------- Reel-composer music search (v3.0.4) ----------
+// ---------- FB picker music search (v3.0.4, v3.0.5) ----------
 //
 // Harvested from FB web JS (btarchive rev 1051761901,
-// verified snippets 2026-12-21): the reel composer's
-// audio picker queries fb_music_picker_container /
-// music_picker_container with one $params object.
-// display_id is the audio asset id (XMA candidate #1),
-// song_id candidate #2 (ZK_FB_XMA_ID_FIELD flip).
-// Runs FIRST among built-in native routes (before
-// EAAD/IG); an env ZK_MUSIC_SEARCH_DOC_ID capture
-// still outranks it. Doc ids rotate per web rev —
-// ZK_MUSIC_REEL_FB_DOC_ID / ZK_MUSIC_REEL_DOC_ID
-// override without code.
+// verified snippets 2026-12-21). display_id is the
+// audio asset id (XMA candidate #1), song_id
+// candidate #2 (ZK_FB_XMA_ID_FIELD flip). Runs FIRST
+// among built-in native routes (before EAAD/IG); an
+// env ZK_MUSIC_SEARCH_DOC_ID capture still outranks
+// it. Doc ids rotate per web rev — env overrides
+// absorb rotation without code.
+//
+// v3.0.5 (live 2026-12-21: the CREATOR_STUDIO reel
+// params answered a container with tracks=0 for a
+// bot account): route order is now
+//   1) MW inbox music-note typeahead (Messenger's
+//      own picker — harvested variables
+//      { params: { first, search_text },
+//        product: "FB_NOTES" } on
+//      xfb_music_picker_connection_container),
+//   2) reel docs with the harvested CREATOR_STUDIO
+//      params,
+//   3) reel docs with FB_LASSO_BLUE +
+//      music_picker_mode PRE_CAPTURE params,
+//   4) ReelsComposerMusicLibraryContainerSearchQuery
+//      (harvested entrypoint variables, FB endpoint).
+// Every route logs its tracks count + first error
+// class; the whole FB picker budget is ~2.5s and
+// every miss falls through to EAAD/IG/iTunes audio.
+
+const MW_MUSIC_DOC = Object.freeze({
+  name: "mw-typeahead",
+  docId: "24439058322365411",
+  friendlyName: "useMWInboxTrayMusicNoteTypeaheadDataSourceQuery",
+  envName: "ZK_MUSIC_MW_DOC_ID"
+});
+// Harvested product is FB_NOTES (music notes); the
+// variants cover enum drift / surface gating.
+const MW_MUSIC_PRODUCTS = Object.freeze(["FB_NOTES", "MESSENGER", "FB_LASSO_BLUE", "MUSIC_NOTES"]);
 
 const REEL_MUSIC_DOCS = Object.freeze([
   {
@@ -2023,7 +2053,13 @@ const REEL_MUSIC_DOCS = Object.freeze([
     envName: "ZK_MUSIC_REEL_DOC_ID"
   }
 ]);
-const REEL_SEARCH_BUDGET_MS = 1200;
+const REEL_LIBRARY_DOC = Object.freeze({
+  name: "reel-library",
+  docId: "28724710223787312",
+  friendlyName: "ReelsComposerMusicLibraryContainerSearchQuery",
+  envName: "ZK_MUSIC_REEL_LIBRARY_DOC_ID"
+});
+const REEL_SEARCH_BUDGET_MS = 2500;
 
 function reelMusicDocs(deps = {}) {
   return REEL_MUSIC_DOCS.map((doc) => ({
@@ -2036,14 +2072,44 @@ function reelMusicDocs(deps = {}) {
   }));
 }
 
+function mwMusicDoc(deps = {}) {
+  return {
+    ...MW_MUSIC_DOC,
+    docId: String(deps.mwDocId || process.env[MW_MUSIC_DOC.envName] || MW_MUSIC_DOC.docId)
+  };
+}
+
+function reelLibraryDoc(deps = {}) {
+  return {
+    ...REEL_LIBRARY_DOC,
+    docId: String(deps.reelLibraryDocId || process.env[REEL_LIBRARY_DOC.envName] || REEL_LIBRARY_DOC.docId)
+  };
+}
+
 /**
  * Harvested $params variables for the reel audio
  * picker. creation_tools_actor_id is the bot/viewer
  * UID; browse_session_id is a fresh random id per
  * search (the web picker mints one per session).
+ * v3.0.5: opts.variant "lasso" swaps in the
+ * FB_LASSO_BLUE + PRE_CAPTURE params (the live
+ * CREATOR_STUDIO params returned tracks=0).
  */
 function buildReelMusicVariables(query, limit, opts = {}) {
   void limit; // harvested shape pages 20; extract slices
+  if (opts.variant === "lasso") {
+    return {
+      params: {
+        first: 20,
+        creation_tools_actor_id: String(opts.actorId || ""),
+        product: "FB_LASSO_BLUE",
+        music_picker_mode: "PRE_CAPTURE",
+        search_text: String(query || ""),
+        browse_session_id: String(opts.browseSessionId || igUuid()),
+        caller_id: "www_cpx_reel_composer"
+      }
+    };
+  }
   return {
     params: {
       first: 20,
@@ -2053,6 +2119,44 @@ function buildReelMusicVariables(query, limit, opts = {}) {
       browse_session_id: String(opts.browseSessionId || igUuid()),
       caller_id: "www_cpx_reel_composer"
     }
+  };
+}
+
+/**
+ * Harvested MW typeahead variables (btarchive call
+ * site): { params: { first, search_text }, product }
+ * — product feeds the audio_library_product argument.
+ */
+function buildMwMusicVariables(query, limit, opts = {}) {
+  return {
+    params: {
+      first: Number(limit) > 0 ? Math.min(20, Math.max(1, Number(limit))) : 20,
+      search_text: String(query || "")
+    },
+    product: String(opts.product || MW_MUSIC_PRODUCTS[0])
+  };
+}
+
+/**
+ * Harvested ReelsComposerMusicLibrary entrypoint
+ * variables: fbParams carries the FB-endpoint search
+ * (product FB_REELS_COMET), params the plain one.
+ */
+function buildReelLibraryVariables(query, limit) {
+  const first = Number(limit) > 0 ? Math.min(20, Math.max(1, Number(limit))) : 10;
+  return {
+    fbParams: {
+      caller_id: "www_reels_composer",
+      first,
+      product: "FB_REELS_COMET",
+      search_text: String(query || "")
+    },
+    musicPickerUXImprovementsEnabled: false,
+    params: {
+      first,
+      search_text: String(query || "")
+    },
+    useFBEndpoint: true
   };
 }
 
@@ -2101,10 +2205,62 @@ function extractReelTracks(parsed, limit) {
 }
 
 /**
- * Reel-picker search over the session GraphQL
- * surface. Returns tracks[] ([] on any non-fatal
- * failure; session-dead throws). Logs one
- * fb-reel-search line per doc attempt.
+ * Parse an MW typeahead response (harvested shape):
+ * data.xfb_music_picker_connection_container.items
+ * .edges[].node { item, sub_items[] } — item is a
+ * TRACK (the song itself) or a TAG section whose
+ * sub_items are the songs. Item fields match the
+ * reel picker (display_id, song_id, display_title,
+ * ...), so tracks normalize with source "facebook".
+ */
+function extractMwTracks(parsed, limit) {
+  const tracks = [];
+  const seen = new Set();
+  const data = parsed && typeof parsed === "object" ? (parsed.data || parsed) : {};
+  const container = data && data.xfb_music_picker_connection_container;
+  const items = container && typeof container === "object" ? container.items : null;
+  const edges = items && Array.isArray(items.edges)
+    ? items.edges
+    : Array.isArray(items)
+      ? items
+      : [];
+  const pushItem = (item) => {
+    if (!item || typeof item !== "object" || tracks.length >= limit) return;
+    const displayId = displayIdOf(item);
+    const songId = fbSongIdOf(item);
+    if (!displayId && !songId) return;
+    const track = normalizeTrack(item, "facebook");
+    if (!track) return;
+    const key = displayId || songId || `${track.title}|${track.artist}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    tracks.push(track);
+  };
+  for (const edge of edges) {
+    if (tracks.length >= limit) break;
+    const node = edge && typeof edge === "object" ? (edge.node || edge) : null;
+    if (!node || typeof node !== "object") continue;
+    const item = node.item && typeof node.item === "object" ? node.item : null;
+    const subItems = Array.isArray(node.sub_items) ? node.sub_items : [];
+    if (item && item.display_item_type === "TAG") {
+      for (const sub of subItems) pushItem(sub);
+    } else {
+      pushItem(item || node);
+      for (const sub of subItems) pushItem(sub);
+    }
+  }
+  return tracks.slice(0, limit);
+}
+
+/**
+ * FB picker search over the session GraphQL surface
+ * (v3.0.5 route order: MW typeahead, reel docs,
+ * reel LASSO params, reel library). Returns tracks[]
+ * ([] on any non-fatal failure; session-dead throws,
+ * rate-limit throws rateLimitedError so the caller
+ * stops FB routes but keeps EAAD/IG). Logs one line
+ * per route attempt with tracks count + first error
+ * class, inside a ~2.5s total budget.
  */
 async function searchMusicFbReel(query, { limit = 5, graphql, deps = {}, log, actorId } = {}) {
   const mlog = typeof log === "function" ? log : (() => {});
@@ -2112,37 +2268,66 @@ async function searchMusicFbReel(query, { limit = 5, graphql, deps = {}, log, ac
   const budgetMs = Number(deps.reelSearchBudgetMs) > 0 ? Number(deps.reelSearchBudgetMs) : REEL_SEARCH_BUDGET_MS;
   const startedAt = Date.now();
   const browseSessionId = igUuid();
-  for (const doc of reelMusicDocs(deps)) {
+  const mwDoc = mwMusicDoc(deps);
+  const libraryDoc = reelLibraryDoc(deps);
+  const reelDocs = reelMusicDocs(deps);
+  const routes = [
+    ...MW_MUSIC_PRODUCTS.map((product) => ({
+      route: `mw-${product.toLowerCase()}`,
+      doc: mwDoc,
+      variables: buildMwMusicVariables(query, limit, { product }),
+      extract: extractMwTracks
+    })),
+    ...reelDocs.map((doc) => ({
+      route: doc.name,
+      doc,
+      variables: buildReelMusicVariables(query, limit, { actorId, browseSessionId }),
+      extract: extractReelTracks
+    })),
+    ...reelDocs.map((doc) => ({
+      route: `${doc.name}-lasso`,
+      doc,
+      variables: buildReelMusicVariables(query, limit, { actorId, browseSessionId, variant: "lasso" }),
+      extract: extractReelTracks
+    })),
+    {
+      route: libraryDoc.name,
+      doc: libraryDoc,
+      variables: buildReelLibraryVariables(query, limit),
+      extract: extractReelTracks
+    }
+  ];
+  for (const attempt of routes) {
     if (typeof deps.shouldStop === "function" && deps.shouldStop()) return [];
     const remaining = budgetMs - (Date.now() - startedAt);
     if (remaining <= 0) {
-      mlog(`fb-reel-search budget exhausted after ${budgetMs}ms`);
+      mlog(`fb-picker-search budget exhausted after ${budgetMs}ms`);
       return [];
     }
     try {
       const parsed = await withTimeout(
         graphql.postGraphql({
-          friendlyName: doc.friendlyName,
-          docId: doc.docId,
-          variables: buildReelMusicVariables(query, limit, { actorId, browseSessionId })
+          friendlyName: attempt.doc.friendlyName,
+          docId: attempt.doc.docId,
+          variables: attempt.variables
         }),
         Math.min(FB_STRATEGY_TIMEOUT_MS, remaining),
-        "Facebook reel music search"
+        "Facebook music picker search"
       );
-      const tracks = extractReelTracks(parsed, limit);
+      const tracks = attempt.extract(parsed, limit);
       if (tracks.length) {
-        mlog(`fb-reel-search tracks=${tracks.length} doc=${doc.friendlyName} idfield=${fbXmaIdField(deps)}`);
+        mlog(`fb-picker-search route=${attempt.route} tracks=${tracks.length} doc=${attempt.doc.friendlyName} idfield=${fbXmaIdField(deps)}`);
         return tracks;
       }
       const gqlError = firstGraphqlError(parsed);
-      mlog(`fb-reel-search tracks=0 doc=${doc.friendlyName} shape=${describeFbShape(parsed)}${gqlError ? ` error=${gqlError}` : ""}`);
+      mlog(`fb-picker-search route=${attempt.route} tracks=0 doc=${attempt.doc.friendlyName} shape=${describeFbShape(parsed)}${gqlError ? ` error=${gqlError}` : ""}`);
     } catch (err) {
       const reason = errorText(err).slice(0, 200);
-      mlog(`fb-reel-search FAIL doc=${doc.friendlyName} class=${err.zkErrorClass || "unknown"} reason=${reason}`);
+      mlog(`fb-picker-search route=${attempt.route} FAIL doc=${attempt.doc.friendlyName} class=${err.zkErrorClass || "unknown"} reason=${reason}`);
       if (isSessionDead(err)) throw err;
       if (isRateLimited(err)) throw rateLimitedError(errorText(err) || undefined);
-      // A rejected doc (rotation) must not end the
-      // route: the sibling doc may still answer.
+      // A rejected doc/params variant must not end
+      // the route set: the next variant may answer.
     }
   }
   return [];
@@ -2912,6 +3097,14 @@ module.exports = {
   buildReelMusicVariables,
   extractReelTracks,
   searchMusicFbReel,
+  MW_MUSIC_DOC,
+  MW_MUSIC_PRODUCTS,
+  REEL_LIBRARY_DOC,
+  mwMusicDoc,
+  reelLibraryDoc,
+  buildMwMusicVariables,
+  buildReelLibraryVariables,
+  extractMwTracks,
   displayIdOf,
   fbSongIdOf,
   fbXmaIdField,
