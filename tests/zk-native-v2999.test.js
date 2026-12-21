@@ -39,7 +39,7 @@ function resetIgState() {
 }
 
 test("v2.9.99 version", () => {
-  assert.equal(require("../package.json").version, "3.0.6");
+  assert.equal(require("../package.json").version, "3.0.7");
 });
 
 test("IG endpoint plans include keyword_search last", () => {

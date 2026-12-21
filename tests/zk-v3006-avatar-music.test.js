@@ -9,8 +9,8 @@ const FORK = path.join(__dirname, "..");
 const avatarCreate = require(path.join(FORK, "fb-chat-api/fca-zk/avatarCreate.js"));
 const music = require(path.join(FORK, "fb-chat-api/fca-zk/music.js"));
 
-test("version 3.0.6", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.6");
+test("version 3.0.7", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.0.7");
 });
 
 test("avatar: entryPoint enum variants, never null; npcID variant last", () => {
@@ -60,7 +60,7 @@ test("avatar: save shapes carry entry_value:null config entries", () => {
     { avatarSessionId: "s1" }
   );
   const harvested = shapes[0];
-  assert.equal(harvested.name, "harvested.save_mutation_input");
+  assert.equal(harvested.name, "harvested.flow_style_2_nux");
   assert.deepEqual(harvested.variables.input.save_mutation_input.config_entries, [
     { entry_key: "hair_style", entry_value: null, serialized_entry_value: "hair:asset:id:1" }
   ]);

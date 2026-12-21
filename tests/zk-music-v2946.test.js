@@ -73,10 +73,10 @@ async function waitFor(fn, timeoutMs = 2000) {
 // ---------- engine: speed constants ----------
 
 test("speed constants: grace 250ms, iTunes cap 1.2s, cache 30min, budget 1.6s", () => {
-  assert.equal(musicEngine.SEARCH_GRACE_MS, 4500); // v3.0.6
+  assert.equal(musicEngine.SEARCH_GRACE_MS, 4500); // v3.0.7
   assert.equal(musicEngine.ITUNES_TIMEOUT_MS, 1200);
   assert.equal(musicEngine.SEARCH_CACHE_TTL_MS, 30 * 60 * 1000);
-  assert.equal(musicEngine.SEARCH_BUDGET_MS, 6500); // v3.0.6
+  assert.equal(musicEngine.SEARCH_BUDGET_MS, 6500); // v3.0.7
   assert.equal(typeof musicEngine.warmMusicConnections, "function", "boot warm-up exported");
 });
 
@@ -90,7 +90,7 @@ test("search: iTunes wins at the grace when the native probe is slow", async () 
   const result = await music.searchMusic("saiyara", { limit: 3 });
   const elapsed = Date.now() - started;
   assert.equal(result.source, "itunes");
-  // v3.0.6: grace is 4.5s so the FB picker routes
+  // v3.0.7: grace is 4.5s so the FB picker routes
   // (4s budget, 1800ms/route) can land; iTunes still
   // wins at grace, not at the 6.5s race budget.
   assert.ok(elapsed >= 4000 && elapsed < 6200, `grace 4.5s returned in ${elapsed}ms, not the probe budget`);

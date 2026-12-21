@@ -69,6 +69,21 @@
  * ZK_STICKER_SEARCH_DOC_ID), and every attempt logs
  * its route + outcome. Session-dead verdicts
  * (auth/checkpoint) propagate immediately.
+ *
+ * v3.0.7 (live 2026-12-21: flyout field_exception,
+ * tab 1675030, tray packs=8 avatarPack=none):
+ * harvested variables from btarchive rev
+ * 1051761901 — flyout {fetchAnimatedStickers,
+ * height, scale, width} with small tray sizes
+ * (128/2, then 60/1; the 512 request is the
+ * field_exception suspect), tab {feedbackTargetID,
+ * fetchAnimatedStickers, scale, stickerHeight,
+ * stickerInterface:"MESSAGES", stickerWidth}
+ * (fetchAnimatedStickers was missing). Failures
+ * log fbCode + GraphQL error text, variable
+ * variants advance per doc, and empty results log
+ * the response shape keys so a still-empty pack
+ * names what the server actually returned.
  */
 
 const FLYOUT_FRIENDLY_NAME = "AvatarStickerFlyoutStickerPaginatedSectionQuery";
@@ -316,6 +331,74 @@ function parsePackContentResponse(parsed) {
   return stickers;
 }
 
+/**
+ * v3.0.7: response shape keys for empty-result
+ * diagnosis — key paths with value kinds to depth
+ * 5 (e.g. data.viewer.actor.user_avatar:object),
+ * capped so logs stay one line.
+ */
+function shapeKeys(parsed) {
+  const out = [];
+  const seen = new WeakSet();
+  (function walk(node, path, depth) {
+    if (out.length >= 48 || depth > 5) return;
+    if (!node || typeof node !== "object") {
+      if (path) out.push(`${path}:${node === null ? "null" : typeof node}`);
+      return;
+    }
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      out.push(`${path}:array(${node.length})`);
+      if (node.length) walk(node[0], `${path}[]`, depth + 1);
+      return;
+    }
+    if (path) out.push(`${path}:object`);
+    for (const [key, value] of Object.entries(node)) {
+      walk(value, path ? `${path}.${key}` : key, depth + 1);
+      if (out.length >= 48) return;
+    }
+  })(parsed, "", 0);
+  return out.join(",");
+}
+
+/** v3.0.7 harvested flyout variable variants (small tray sizes first). */
+function buildFlyoutVariableVariants() {
+  return [
+    { fetchAnimatedStickers: true, height: 128, scale: 2, width: 128 },
+    { fetchAnimatedStickers: true, height: 60, scale: 1, width: 60 },
+    { fetchAnimatedStickers: false, height: 128, scale: 2, width: 128 }
+  ];
+}
+
+/** v3.0.7 harvested avatar-tab variable variants (fetchAnimatedStickers included). */
+function buildAvatarTabVariableVariants(viewer) {
+  const base = {
+    feedbackTargetID: viewer || null,
+    fetchAnimatedStickers: true,
+    stickerInterface: "MESSAGES"
+  };
+  return [
+    { ...base, scale: 2, stickerHeight: 128, stickerWidth: 128 },
+    { ...base, scale: 1, stickerHeight: 512, stickerWidth: 512 }
+  ];
+}
+
+/** v3.0.7: GraphQL failure info (fbCode + message ≤200 chars) for diagnosis logs. */
+function graphqlErrorInfo(source) {
+  if (!source || typeof source !== "object") return { code: null, message: "" };
+  const fbErrors = Array.isArray(source.fbErrors) ? source.fbErrors : [];
+  const parsedErrors = Array.isArray(source.errors) ? source.errors : [];
+  const first = fbErrors[0] || parsedErrors[0] || null;
+  let code = null;
+  const rawCode = (first && (first.code != null ? first.code : first.error_code)) != null
+    ? (first.code != null ? first.code : first.error_code)
+    : source.code;
+  if (rawCode != null && /^\d+$/.test(String(rawCode))) code = Number(rawCode);
+  const message = String((first && (first.message || first.summary)) || source.message || "").slice(0, 200);
+  return { code, message };
+}
+
 function buildStickerSearchVariables(query, opts = {}) {
   return {
     stickerWidth: Number(opts.width) > 0 ? Number(opts.width) : 64,
@@ -422,7 +505,7 @@ function createAvatarPack(deps = {}) {
     return err && (err.zkErrorClass === "auth" || err.zkErrorClass === "checkpoint");
   }
 
-  async function runQuery({ friendlyName, docIds, variables, label }) {
+  async function runQuery({ friendlyName, docIds, variables, variableVariants, label }) {
     if (!postGraphql) {
       throw packError(
         "ZK_AVATAR_GRAPHQL_UNAVAILABLE",
@@ -430,23 +513,40 @@ function createAvatarPack(deps = {}) {
       );
     }
     const viewer = viewerId();
+    // v3.0.7: variable variants advance per doc on
+    // failure (1675012 / 1675030 / field_exception
+    // are all variable-shape verdicts), and every
+    // failure logs fbCode + the GraphQL error text.
+    const variants = Array.isArray(variableVariants) && variableVariants.length
+      ? variableVariants
+      : [variables || {}];
     let lastErr = null;
     for (const docId of docIds) {
-      try {
-        return await withTimeout(
-          postGraphql({
-            docId,
-            friendlyName,
-            variables,
-            form: viewer ? { av: viewer } : {}
-          }),
-          timeoutMs,
-          label
-        );
-      } catch (err) {
-        if (isSessionDead(err)) throw err;
-        lastErr = err;
-        plog(`${label} doc=${docId} ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+      for (let v = 0; v < variants.length; v++) {
+        try {
+          const parsed = await withTimeout(
+            postGraphql({
+              docId,
+              friendlyName,
+              variables: variants[v],
+              form: viewer ? { av: viewer } : {}
+            }),
+            timeoutMs,
+            label
+          );
+          const info = graphqlErrorInfo(parsed);
+          if (parsed && Array.isArray(parsed.errors) && parsed.errors.length) {
+            const err = packError("ZK_AVATAR_GRAPHQL_ERROR", info.message || "GraphQL error");
+            err.fbCode = info.code;
+            throw err;
+          }
+          return parsed;
+        } catch (err) {
+          if (isSessionDead(err)) throw err;
+          lastErr = err;
+          const info = graphqlErrorInfo(err);
+          plog(`${label} doc=${docId} variant=${v} ok=no fbCode=${info.code == null ? "none" : info.code} error=${info.message || String((err && err.message) || err).slice(0, 200)}`);
+        }
       }
     }
     throw lastErr || packError("ZK_AVATAR_QUERY_FAILED", `${label} failed for every doc candidate`);
@@ -476,11 +576,14 @@ function createAvatarPack(deps = {}) {
     const parsed = await runQuery({
       friendlyName: FLYOUT_FRIENDLY_NAME,
       docIds: docCandidates("ZK_AVATAR_FLYOUT_DOC_ID", FLYOUT_DOC_IDS, opts.flyoutDocId),
-      variables: { fetchAnimatedStickers: true, height: 512, scale: 1, width: 512 },
+      variableVariants: buildFlyoutVariableVariants(),
       label: "Avatar flyout"
     });
     const stickers = parseAvatarFlyoutResponse(parsed);
-    if (!stickers.length) return null;
+    if (!stickers.length) {
+      plog(`flyout stickers=0 shape=${shapeKeys(parsed)}`);
+      return null;
+    }
     return packResult({
       pack: {
         id: opts.knownPackId ? String(opts.knownPackId) : "avatar",
@@ -500,17 +603,14 @@ function createAvatarPack(deps = {}) {
     const parsed = await runQuery({
       friendlyName: AVATAR_TAB_FRIENDLY_NAME,
       docIds: docCandidates("ZK_AVATAR_TAB_DOC_ID", AVATAR_TAB_DOC_IDS, opts.avatarTabDocId),
-      variables: {
-        feedbackTargetID: viewer || null,
-        stickerHeight: 512,
-        stickerInterface: "MESSAGES",
-        stickerWidth: 512,
-        scale: 1
-      },
+      variableVariants: buildAvatarTabVariableVariants(viewer),
       label: "Avatar tab"
     });
     const stickers = collectStickers(parsed, []);
-    if (!stickers.length) return null;
+    if (!stickers.length) {
+      plog(`avatar-tab stickers=0 shape=${shapeKeys(parsed)}`);
+      return null;
+    }
     return packResult({
       pack: {
         id: opts.knownPackId ? String(opts.knownPackId) : "avatar",
@@ -533,10 +633,14 @@ function createAvatarPack(deps = {}) {
       label: "Sticker tray"
     });
     const { packs } = parseTrayResponse(trayParsed);
-    if (!packs.length) return null;
+    if (!packs.length) {
+      plog(`tray packs=0 shape=${shapeKeys(trayParsed)}`);
+      return null;
+    }
     const { pack, basis } = identifyAvatarPack(packs, opts.knownPackId);
     if (!pack) {
-      plog(`tray packs=${packs.length} avatarPack=none`);
+      const names = packs.slice(0, 8).map((p) => `${p.id}:${p.name || "?"}`).join("|");
+      plog(`tray packs=${packs.length} avatarPack=none names=${names}`);
       return null;
     }
     const packParsed = await runQuery({
@@ -546,7 +650,10 @@ function createAvatarPack(deps = {}) {
       label: "Pack content"
     });
     const stickers = parsePackContentResponse(packParsed);
-    if (!stickers.length) return null;
+    if (!stickers.length) {
+      plog(`pack-content pack=${pack.id} stickers=0 shape=${shapeKeys(packParsed)}`);
+      return null;
+    }
     pack.stickerCount = stickers.length;
     return packResult({
       pack,
@@ -647,6 +754,10 @@ function createAvatarPack(deps = {}) {
 module.exports = {
   createAvatarPack,
   buildStickerSearchVariables,
+  buildFlyoutVariableVariants,
+  buildAvatarTabVariableVariants,
+  shapeKeys,
+  graphqlErrorInfo,
   parseStickerSearchResponse,
   parseAvatarFlyoutResponse,
   parseTrayResponse,

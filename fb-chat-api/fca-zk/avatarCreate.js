@@ -63,6 +63,23 @@
  * only when harvested (editor response / opts /
  * ZK_AVATAR_FLOW_TYPE); the older candidate shapes
  * stay as fallbacks after the harvested lead.
+ *
+ * v3.0.7 (live 2026-12-21: EditorRoot works —
+ * entries=179, categories=16 — but every Style2
+ * save answered 1675012, the style1 save acked
+ * ok=yes avatar=no, and the probe found a legacy
+ * avatar already on the account): the harvested
+ * save input's flow_type is the editor's userFlow
+ * (AvatarEditorUserFlow enum: STYLE_2_NUX, MUX,
+ * STYLE_2_RUX, STYLE_2_MAX_SWITCHING, ...). The
+ * save now tries the harvested flow variants with
+ * referrer_surface "WEB_"+entryPoint, avatar_id
+ * (when the probe found an existing avatar — the
+ * migration path) and should_only_assign_avatar,
+ * and every save failure logs fbCode + the GraphQL
+ * error text. An existing avatar with no sticker
+ * pack no longer short-circuits creation: the
+ * Style2 save runs as a migration.
  */
 
 const avatarPackCore = require("./avatarPack");
@@ -99,6 +116,22 @@ const EDITOR_ROOT_DOC_IDS = Object.freeze(["24758791783821166", "734309902579355
 // as {entry_key, entry_value: null,
 // serialized_entry_value} (toDynamicConfig shape).
 const EDITOR_ENTRY_POINTS = Object.freeze(["NEWS_FEED", "SELF_PROFILE", "CHAT_STICKER_TRAY"]);
+// v3.0.7: the save input's flow_type is the editor's
+// userFlow — harvested AvatarEditorUserFlow GraphQL
+// enum (btarchive rev 1051761901, Mirrored enum).
+// Fresh Style2 creation is STYLE_2_NUX; an account
+// with a legacy avatar migrates via MUX /
+// STYLE_2_MAX_SWITCHING; STYLE_2_RUX is the return
+// flow. The save plan tries these in order (MUX
+// first when an avatar_id is known).
+const AVATAR_EDITOR_USER_FLOWS = Object.freeze([
+  "MAX_SWITCHER", "MUX", "MUX_AUTOMIGRATION", "NUX_MAX_SWITCHER", "SNUX", "SRUX",
+  "STYLE_1_NUX", "STYLE_1_NUX_LEGACY", "STYLE_1_RUX", "STYLE_1_RUX_LEGACY",
+  "STYLE_2_MAX_SWITCHING", "STYLE_2_NUX", "STYLE_2_NUX_FROM_MAX",
+  "STYLE_2_NUX_PREVIEW", "STYLE_2_RUX", "STYLE_2_RUX_PREVIEW"
+]);
+const FLOW_TYPE_VARIANTS = Object.freeze(["STYLE_2_NUX", "MUX", "STYLE_2_RUX", "STYLE_2_MAX_SWITCHING"]);
+const FLOW_TYPE_VARIANTS_WITH_AVATAR = Object.freeze(["MUX", "STYLE_2_MAX_SWITCHING", "STYLE_2_NUX", "STYLE_2_RUX"]);
 const CHOICES_QUERIES = Object.freeze([
   { friendlyName: "useAvatarEditorChoicesStyle2QueryRootQuery", docIds: ["33917002814612662", "9698871773539492", "7827735430646616"], kind: "style2" },
   { friendlyName: "UseAvatarCategoryChoicesQueriesRootQuery", docIds: ["26761160003495598", "7627932380621143"], kind: "category" },
@@ -158,29 +191,37 @@ function harvestConfigEntries(parsed) {
  * Detect an existing avatar from an editor-root
  * response: has_existing_avatar / avatar id fields
  * under user_avatar-ish objects. Returns
- * {hasAvatar: true|false|null} — null when the
- * response carries no signal either way.
+ * {hasAvatar: true|false|null, avatarId} — null
+ * when the response carries no signal either way.
+ * v3.0.7: avatarId feeds the Style2 migration save
+ * (the harvested save input carries avatar_id when
+ * an avatar already exists).
  */
 function detectExistingAvatar(parsed) {
   let signal = null;
+  let avatarId = "";
   const seen = new WeakSet();
   (function walk(node, depth) {
-    if (signal === true || !node || typeof node !== "object" || depth > 10) return;
+    if (!node || typeof node !== "object" || depth > 10) return;
     if (seen.has(node)) return;
     seen.add(node);
     if (!Array.isArray(node)) {
-      if (node.has_existing_avatar === true || node.hasExistingAvatar === true) { signal = true; return; }
+      if (node.has_existing_avatar === true || node.hasExistingAvatar === true) signal = true;
       if (node.has_existing_avatar === false || node.hasExistingAvatar === false) signal = false;
       const avatarNode = node.user_avatar || node.userAvatar;
       if (avatarNode && typeof avatarNode === "object") {
         const id = firstString(avatarNode, ["id", "avatar_id", "avatarId"]);
-        if (id) { signal = true; return; }
+        if (id) { signal = true; if (!avatarId) avatarId = id; }
+      }
+      if (!avatarId) {
+        const direct = firstString(node, ["avatar_id", "avatarId"]);
+        if (direct) { signal = true; avatarId = direct; }
       }
     }
     const children = Array.isArray(node) ? node : Object.values(node);
     for (const child of children) walk(child, depth + 1);
   })(parsed, 0);
-  return { hasAvatar: signal };
+  return { hasAvatar: signal, avatarId };
 }
 
 function avatarSessionUuid() {
@@ -413,13 +454,44 @@ function buildChoicesVariables(kind, input) {
 }
 
 /**
+ * v3.0.7: ordered flow_type candidates for the
+ * Style2 save. A harvested/env value leads; then
+ * the AvatarEditorUserFlow variants (migration
+ * flows first when an avatar_id is known).
+ */
+function flowTypeCandidates(opts = {}) {
+  const known = String(opts.flowType || process.env.ZK_AVATAR_FLOW_TYPE || "").trim();
+  const base = opts.avatarId ? FLOW_TYPE_VARIANTS_WITH_AVATAR : FLOW_TYPE_VARIANTS;
+  const out = [];
+  for (const flow of [known, ...base]) {
+    if (flow && !out.includes(flow)) out.push(flow);
+  }
+  return out;
+}
+
+/**
  * Save variable shapes. The harvested Style2 shape
  * (v3.0.4, btarchive rev 1051761901) leads; the
  * older documented-format candidates stay as
- * fallbacks. opts: { flowType, avatarSessionId } —
- * flow_type is included only when a value is known
- * (harvested from an editor response, opts, or
- * ZK_AVATAR_FLOW_TYPE).
+ * fallbacks. opts: { flowType, avatarId, entryPoint,
+ * avatarSessionId }.
+ *
+ * v3.0.7: live Style2 saves answered 1675012 on
+ * every shape — the missing piece was flow_type
+ * (the editor's userFlow, AvatarEditorUserFlow
+ * enum). The harvested save input (call-site
+ * verified) is { avatar_convergence2_max_push_
+ * profiles?, avatar_id (when existing),
+ * config_entries: toDynamicConfig(config),
+ * flow_type, is_public, raw_logging_data:
+ * { avatar_session_id, referrer_mechanism: "",
+ * referrer_surface: "WEB_"+entryPoint,
+ * surface_type: "WEB" }, should_only_assign_avatar
+ * (avatar exists ? true : null),
+ * should_render_with_legacy_assets: false,
+ * client_mutation_id: "" }. One shape per flow
+ * candidate leads, then the no-flow harvested
+ * shape, then the documented-format fallbacks.
  */
 function buildSaveVariableShapes(entries, viewerId, opts = {}) {
   // v3.0.6: save config_entries ride in the same
@@ -427,32 +499,39 @@ function buildSaveVariableShapes(entries, viewerId, opts = {}) {
   // entry_value: null, serialized_entry_value}).
   const configEntries = toDynamicConfigEntries(entries);
   const mutationId = String(Date.now());
-  const flowType = String(opts.flowType || process.env.ZK_AVATAR_FLOW_TYPE || "").trim();
-  const saveMutationInput = {
+  const avatarId = String(opts.avatarId || "").trim();
+  const entryPoint = String(opts.entryPoint || EDITOR_ENTRY_POINTS[0]).trim() || EDITOR_ENTRY_POINTS[0];
+  const sessionId = String(opts.avatarSessionId || avatarSessionUuid());
+  const harvestedInput = (flowType) => ({
+    ...(avatarId ? { avatar_id: avatarId } : {}),
     config_entries: configEntries,
     ...(flowType ? { flow_type: flowType } : {}),
     is_public: true,
     raw_logging_data: {
-      avatar_session_id: String(opts.avatarSessionId || avatarSessionUuid()),
+      avatar_session_id: sessionId,
       referrer_mechanism: "",
-      referrer_surface: "WEB",
+      referrer_surface: `WEB_${entryPoint}`,
       surface_type: "WEB"
     },
+    should_only_assign_avatar: avatarId ? true : null,
     should_render_with_legacy_assets: false,
+    ...(flowType === "STYLE_2_MAX_SWITCHING" ? { avatar_convergence2_max_push_profiles: null } : {}),
     client_mutation_id: ""
-  };
-  return [
-    {
-      name: "harvested.save_mutation_input",
-      variables: {
-        input: {
-          is_new_avatar_catalog: true,
-          is_style_2_assets: true,
-          offer_ids: [],
-          save_mutation_input: saveMutationInput
-        }
+  });
+  const style2Shape = (name, flowType) => ({
+    name,
+    variables: {
+      input: {
+        is_new_avatar_catalog: true,
+        is_style_2_assets: true,
+        offer_ids: [],
+        save_mutation_input: harvestedInput(flowType)
       }
-    },
+    }
+  });
+  return [
+    ...flowTypeCandidates(opts).map((flow) => style2Shape(`harvested.flow_${flow.toLowerCase()}`, flow)),
+    style2Shape("harvested.save_mutation_input", ""),
     {
       name: "input.config_entries",
       variables: {
@@ -608,7 +687,7 @@ function createAvatarCreator(deps = {}) {
     if (fetchAvatarPack) {
       try {
         const pack = await fetchAvatarPack({ routes: ["flyout", "avatar-tab"], knownPackId: opts.knownPackId });
-        return { hasAvatar: true, source: pack.route, stickers: pack.stickers };
+        return { hasAvatar: true, source: pack.route, stickers: pack.stickers, avatarId: "" };
       } catch (err) {
         if (isSessionDead(err)) throw err;
         if (err && err.code !== "ZK_AVATAR_PACK_NOT_FOUND") {
@@ -619,12 +698,12 @@ function createAvatarCreator(deps = {}) {
     try {
       const root = await runQuery(editorRootQuery(opts));
       const detected = detectExistingAvatar(root);
-      plog(`probe editor-root hasAvatar=${detected.hasAvatar === null ? "unknown" : detected.hasAvatar}`);
-      return { hasAvatar: detected.hasAvatar === true, source: "editor-root", stickers: [], rootResponse: root };
+      plog(`probe editor-root hasAvatar=${detected.hasAvatar === null ? "unknown" : detected.hasAvatar} avatarId=${detected.avatarId ? "yes" : "no"}`);
+      return { hasAvatar: detected.hasAvatar === true, source: "editor-root", stickers: [], avatarId: detected.avatarId || "", rootResponse: root };
     } catch (err) {
       if (isSessionDead(err)) throw err;
       plog(`probe editor-root ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
-      return { hasAvatar: false, source: "none", stickers: [] };
+      return { hasAvatar: false, source: "none", stickers: [], avatarId: "" };
     }
   }
 
@@ -643,6 +722,7 @@ function createAvatarCreator(deps = {}) {
     const byKey = new Map();
     const sources = [];
     let flowType = "";
+    let avatarId = "";
     let categories = [];
     const avatarSessionId = String(opts.avatarSessionId || avatarSessionUuid());
     const record = (name, parsed) => {
@@ -663,7 +743,8 @@ function createAvatarCreator(deps = {}) {
       const root = await runQuery(editorRootQuery(opts));
       record(EDITOR_ROOT_FRIENDLY_NAME, root);
       categories = harvestEditorCategories(root);
-      plog(`defaults categories=${categories.length}`);
+      avatarId = detectExistingAvatar(root).avatarId || "";
+      plog(`defaults categories=${categories.length} avatarId=${avatarId ? "yes" : "no"}`);
     } catch (err) {
       if (isSessionDead(err)) throw err;
       recordError(EDITOR_ROOT_FRIENDLY_NAME, err);
@@ -710,7 +791,7 @@ function createAvatarCreator(deps = {}) {
       }
     }
     if (flowType) plog(`defaults flow_type=${flowType}`);
-    return { entries: [...byKey.values()], sources, flowType, categories };
+    return { entries: [...byKey.values()], sources, flowType, categories, avatarId };
   }
 
   /**
@@ -730,19 +811,19 @@ function createAvatarCreator(deps = {}) {
       if (!docId || !byName.has(shapeName)) return;
       plan.push({ style, friendlyName, docId, shape: byName.get(shapeName) });
     };
-    // v3.0.4: the harvested Style2 shape leads (doc
-    // 9099431110162141); older shapes stay as
-    // fallbacks. The harvested input is Style2-scoped
-    // (is_style_2_assets), so style1 attempts keep
-    // the documented-format shapes.
+    // v3.0.7: the harvested flow variants lead on
+    // the Style2 doc (live: every no-flow shape
+    // answered 1675012); the no-flow harvested shape
+    // and the style1 documented-format shapes stay
+    // as fallbacks. The harvested input is
+    // Style2-scoped (is_style_2_assets), so style1
+    // attempts keep the documented-format shapes.
+    const flowShapes = shapes.filter((s) => s.name.startsWith("harvested.flow_")).map((s) => s.name);
+    for (const name of flowShapes.slice(0, 4)) add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], name);
+    if (flowShapes.length) add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], flowShapes[0]);
     add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "harvested.save_mutation_input");
-    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "input.config_entries");
-    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[1], "harvested.save_mutation_input");
-    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "input.dynamic_config_entries");
-    add("style2", SAVE_STYLE2_FRIENDLY_NAME, style2Docs[0], "config_entries-top");
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.config_entries");
     add("style1", SAVE_FRIENDLY_NAME, style1Docs[1], "input.config_entries");
-    add("style1", SAVE_FRIENDLY_NAME, style1Docs[0], "input.dynamic_config_entries");
     return plan.slice(0, 8);
   }
 
@@ -763,16 +844,23 @@ function createAvatarCreator(deps = {}) {
           "Avatar save"
         );
         const hasAvatar = saveResponseHasAvatar(parsed);
+        // v3.0.7: save failures log fbCode + the
+        // GraphQL error text (live saves only showed
+        // reason=1675012, which hid which variable
+        // the server rejected).
+        const info = graphqlErrorInfo(parsed);
         const gqlErrors = parsed && Array.isArray(parsed.errors) && parsed.errors.length
-          ? String((parsed.errors[0] && parsed.errors[0].message) || "graphql error").slice(0, 200)
+          ? (info.message || "graphql error")
           : null;
-        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: !gqlErrors, hasAvatar, error: gqlErrors });
-        plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=${gqlErrors ? "no" : "yes"} avatar=${hasAvatar ? "yes" : "no"}${gqlErrors ? ` reason=${gqlErrors}` : ""}`);
+        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: !gqlErrors, hasAvatar, error: gqlErrors, fbCode: info.code });
+        plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=${gqlErrors ? "no" : "yes"} avatar=${hasAvatar ? "yes" : "no"}${gqlErrors ? ` fbCode=${info.code == null ? "none" : info.code} error=${gqlErrors}` : ""}`);
         if (!gqlErrors) return { style: step.style, docId: step.docId, shape: step.shape.name, hasAvatar, attempts };
       } catch (err) {
         if (isSessionDead(err)) throw err;
-        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: false, hasAvatar: false, error: String((err && (err.code || err.message)) || err).slice(0, 200) });
-        plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
+        const info = graphqlErrorInfo(err);
+        const message = info.message || String((err && (err.code || err.message)) || err).slice(0, 200);
+        attempts.push({ style: step.style, docId: step.docId, shape: step.shape.name, ok: false, hasAvatar: false, error: message, fbCode: info.code });
+        plog(`save style=${step.style} doc=${step.docId} shape=${step.shape.name} ok=no fbCode=${info.code == null ? "none" : info.code} error=${message}`);
       }
     }
     const err = createError(
@@ -793,18 +881,27 @@ function createAvatarCreator(deps = {}) {
    */
   async function createAvatarDefault(opts = {}) {
     const probe = await probeExistingAvatar(opts);
-    if (probe.hasAvatar) {
-      plog(`probe hasAvatar=yes source=${probe.source} — creation skipped (idempotent)`);
+    if (probe.hasAvatar && probe.stickers.length > 0) {
+      plog(`probe hasAvatar=yes source=${probe.source} stickers=${probe.stickers.length} — creation skipped (idempotent)`);
       return {
         created: false,
         alreadyExisted: true,
-        verified: probe.stickers.length > 0,
+        verified: true,
         stickers: probe.stickers,
         entries: [],
-        save: null
+        save: null,
+        avatarId: probe.avatarId || "",
+        migrated: false
       };
     }
-    const { entries, sources, flowType } = await fetchEditorDefaults(opts);
+    // v3.0.7: an existing (legacy) avatar with no
+    // sticker pack is the migration case, not a
+    // skip — live: probe hasAvatar=true, pack empty,
+    // avatarpower rendered plain text. The Style2
+    // save runs with avatar_id + migration flows.
+    const migrating = probe.hasAvatar === true;
+    if (migrating) plog(`probe hasAvatar=yes source=${probe.source} stickers=0 — Style2 migration save`);
+    const { entries, sources, flowType, avatarId: defaultsAvatarId } = await fetchEditorDefaults(opts);
     if (!entries.length) {
       throw createError(
         "ZK_AVATAR_CREATE_NO_DEFAULTS",
@@ -812,8 +909,9 @@ function createAvatarCreator(deps = {}) {
           `Sources: ${sources.map((s) => `${s.name}=${s.entries}`).join(", ")}`
       );
     }
-    plog(`defaults entries=${entries.length} — attempting save`);
-    const save = await saveAvatar(entries, { ...opts, flowType: opts.flowType || flowType || undefined });
+    const avatarId = probe.avatarId || defaultsAvatarId || "";
+    plog(`defaults entries=${entries.length} avatarId=${avatarId ? "yes" : "no"} — attempting save`);
+    const save = await saveAvatar(entries, { ...opts, flowType: opts.flowType || flowType || undefined, avatarId: opts.avatarId || avatarId || undefined });
     let verified = save.hasAvatar === true;
     let stickers = [];
     if (fetchAvatarPack) {
@@ -827,7 +925,7 @@ function createAvatarCreator(deps = {}) {
         plog(`verify ok=no reason=${String((err && (err.code || err.message)) || err).slice(0, 80)}`);
       }
     }
-    return { created: true, alreadyExisted: false, verified, stickers, entries, save };
+    return { created: true, alreadyExisted: false, verified, stickers, entries, save, avatarId, migrated: migrating };
   }
 
   return { probeExistingAvatar, fetchEditorDefaults, saveAvatar, createAvatarDefault, buildSaveAttemptPlan };
@@ -849,7 +947,11 @@ module.exports = {
   buildChoicesVariables,
   buildPlainQueryVariants,
   toDynamicConfigEntries,
+  flowTypeCandidates,
   EDITOR_ENTRY_POINTS,
+  AVATAR_EDITOR_USER_FLOWS,
+  FLOW_TYPE_VARIANTS,
+  FLOW_TYPE_VARIANTS_WITH_AVATAR,
   FALLBACK_ENTRY_PATHS,
   SAVE_STYLE2_FRIENDLY_NAME,
   SAVE_STYLE2_DOC_IDS,

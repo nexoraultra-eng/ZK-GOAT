@@ -22,7 +22,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.5 version", () => {
-  assert.equal(require("../package.json").version, "3.0.6");
+  assert.equal(require("../package.json").version, "3.0.7");
 });
 
 // ---------- music: harvested route shapes ----------
@@ -217,7 +217,7 @@ test("editor docs: harvested current doc ids lead", () => {
 });
 
 test("editor root variables: entryPoint variants for 1675012", () => {
-  // v3.0.6: harvested enum values, never null
+  // v3.0.7: harvested enum values, never null
   assert.deepEqual(avatarCreate.buildEditorRootVariables("NEWS_FEED"), {
     entryPoint: "NEWS_FEED",
     npcID: null,
@@ -261,7 +261,7 @@ test("choices variables: harvested Style2 + Category shapes", () => {
     [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
     { avatarSessionId: "sess-1" }
   );
-  // v3.0.6: toDynamicConfig entry shape carries entry_value: null
+  // v3.0.7: toDynamicConfig entry shape carries entry_value: null
   assert.deepEqual(input, {
     avatar_config_entries: [{ entry_key: "skin_tone", entry_value: null, serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
     avatar_session_id: "sess-1",
@@ -358,7 +358,7 @@ test("fetchEditorDefaults: no categories -> input fallbacks still run", async ()
     log: () => {}
   });
   const { entries } = await creator.fetchEditorDefaults({ avatarSessionId: "sess-1" });
-  // v3.0.6: fallback entry_path candidates, entry_path always present
+  // v3.0.7: fallback entry_path candidates, entry_path always present
   assert.equal(style2Inputs.length, 5);
   assert.equal(style2Inputs[0].entry_path, "SKIN_TONE");
   assert.equal(style2Inputs[1].entry_path, "HAIR");

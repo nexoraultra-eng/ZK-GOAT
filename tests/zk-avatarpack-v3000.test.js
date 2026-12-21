@@ -15,7 +15,7 @@ const nativeEffects = require("../fb-chat-api/fca-zk/nativeEffects");
 const events = require("../fb-chat-api/fca-zk/events");
 
 test("v3.0.0 version", () => {
-  assert.equal(require("../package.json").version, "3.0.6");
+  assert.equal(require("../package.json").version, "3.0.7");
 });
 
 test("sticker search variables match the documented query shape", () => {
@@ -297,7 +297,9 @@ test("fetchAvatarPack tries doc candidates in order", async () => {
   });
   const result = await fetcher.fetchAvatarPack({ routes: ["flyout"] });
   assert.equal(result.route, "flyout");
-  assert.equal(attempts, 2);
+  // v3.0.7: the stale doc burns its 3 variable
+  // variants before the next doc answers.
+  assert.equal(attempts, 4);
 });
 
 test("buildAvatarStickerLsTask is the native LS sticker send", () => {
@@ -490,14 +492,14 @@ test("buildSaveVariableShapes carries the harvested entries", () => {
     [{ entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" }],
     "61597770214321"
   );
-  assert.equal(shapes.length, 4);
-  // v3.0.4: the harvested Style2 shape leads.
-  assert.equal(shapes[0].name, "harvested.save_mutation_input");
+  // v3.0.7: 4 flow variants + no-flow harvested + 3 fallbacks.
+  assert.equal(shapes.length, 8);
+  assert.equal(shapes[0].name, "harvested.flow_style_2_nux");
   assert.equal(shapes[0].variables.input.save_mutation_input.config_entries[0].entry_key, "skin_tone");
   assert.equal(shapes[0].variables.input.is_style_2_assets, true);
-  assert.equal(shapes[1].name, "input.config_entries");
-  assert.equal(shapes[1].variables.input.config_entries[0].entry_key, "skin_tone");
-  assert.ok(shapes[1].variables.input.client_mutation_id);
+  assert.equal(shapes[5].name, "input.config_entries");
+  assert.equal(shapes[5].variables.input.config_entries[0].entry_key, "skin_tone");
+  assert.ok(shapes[5].variables.input.client_mutation_id);
 });
 
 test("createAvatarDefault: probe miss → defaults → save → flyout verify", async () => {
@@ -634,7 +636,7 @@ test("save attempt plan is capped and Style2/doc-fresh first", () => {
   assert.ok(plan.length <= 8);
   assert.equal(plan[0].style, "style2");
   assert.equal(plan[0].docId, "9099431110162141");
-  assert.equal(plan[0].shape.name, "harvested.save_mutation_input");
+  assert.equal(plan[0].shape.name, "harvested.flow_style_2_nux");
   assert.equal(plan[0].shape.variables.input.save_mutation_input.config_entries[0].entry_key, "a/parameter");
   assert.ok(plan.some((s) => s.style === "style1" && s.docId === "24018944091044518"));
 });

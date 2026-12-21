@@ -19,7 +19,7 @@ const musicEngine = require("../fb-chat-api/fca-zk/music");
 const avatarCreate = require("../fb-chat-api/fca-zk/avatarCreate");
 
 test("v3.0.4 version", () => {
-  assert.equal(require("../package.json").version, "3.0.6");
+  assert.equal(require("../package.json").version, "3.0.7");
 });
 
 // ---------- reel music: variables + extraction ----------
@@ -300,15 +300,17 @@ const ENTRIES = [
   { entry_key: "skin_tone", serialized_entry_value: "FLOAT_RANGE:float:0.5" },
   { entry_key: "hair_style", serialized_entry_value: "hair:asset:id:12345" }
 ];
-// v3.0.6: wire shape adds entry_value: null
+// v3.0.7: wire shape adds entry_value: null
 const WIRE_ENTRIES = ENTRIES.map((e) => ({ entry_key: e.entry_key, entry_value: null, serialized_entry_value: e.serialized_entry_value }));
 
 test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
   const shapes = avatarCreate.buildSaveVariableShapes(ENTRIES, "61597770214321", {
     avatarSessionId: "session-uuid-1"
   });
+  // v3.0.7: the harvested flow variants lead
+  // (STYLE_2_NUX for a fresh creation).
   const harvested = shapes[0];
-  assert.equal(harvested.name, "harvested.save_mutation_input");
+  assert.equal(harvested.name, "harvested.flow_style_2_nux");
   assert.deepEqual(harvested.variables, {
     input: {
       is_new_avatar_catalog: true,
@@ -316,27 +318,32 @@ test("buildSaveVariableShapes: harvested Style2 shape is exact", () => {
       offer_ids: [],
       save_mutation_input: {
         config_entries: WIRE_ENTRIES,
+        flow_type: "STYLE_2_NUX",
         is_public: true,
         raw_logging_data: {
           avatar_session_id: "session-uuid-1",
           referrer_mechanism: "",
-          referrer_surface: "WEB",
+          referrer_surface: "WEB_NEWS_FEED",
           surface_type: "WEB"
         },
+        should_only_assign_avatar: null,
         should_render_with_legacy_assets: false,
         client_mutation_id: ""
       }
     }
   });
-  // No flow_type known -> omitted, never invented.
-  assert.ok(!("flow_type" in harvested.variables.input.save_mutation_input));
+  // The no-flow harvested shape stays as a fallback.
+  const noFlow = shapes.find((s) => s.name === "harvested.save_mutation_input");
+  assert.ok(noFlow);
+  assert.ok(!("flow_type" in noFlow.variables.input.save_mutation_input));
 });
 
-test("buildSaveVariableShapes: flow_type rides only when known", () => {
+test("buildSaveVariableShapes: known flow_type leads", () => {
   const shapes = avatarCreate.buildSaveVariableShapes(ENTRIES, "1", {
     flowType: "MUX",
     avatarSessionId: "s-2"
   });
+  assert.equal(shapes[0].name, "harvested.flow_mux");
   assert.equal(shapes[0].variables.input.save_mutation_input.flow_type, "MUX");
   const minted = avatarCreate.buildSaveVariableShapes(ENTRIES, "1", {});
   assert.ok(minted[0].variables.input.save_mutation_input.raw_logging_data.avatar_session_id.length > 0);
@@ -356,7 +363,7 @@ test("save plan: harvested shape on the Style2 doc first, fallbacks kept, capped
   assert.equal(plan[0].style, "style2");
   assert.equal(plan[0].docId, "9099431110162141");
   assert.equal(plan[0].friendlyName, "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation");
-  assert.equal(plan[0].shape.name, "harvested.save_mutation_input");
+  assert.equal(plan[0].shape.name, "harvested.flow_mux");
   assert.equal(plan[0].shape.variables.input.save_mutation_input.flow_type, "MUX");
   assert.ok(plan.some((s) => s.shape.name === "input.config_entries"));
   assert.ok(plan.some((s) => s.style === "style1" && s.docId === "24018944091044518"));
@@ -407,7 +414,7 @@ test("createAvatarDefault: editor flow_type flows into the harvested save", asyn
   assert.equal(result.created, true);
   assert.equal(result.verified, true);
   assert.equal(result.save.style, "style2");
-  assert.equal(result.save.shape, "harvested.save_mutation_input");
+  assert.equal(result.save.shape, "harvested.flow_mux");
   const saveCall = calls.find((c) => c.friendlyName === "AvatarEditorSaveAvatarDynamicConfigStyle2Mutation");
   assert.equal(saveCall.docId, "9099431110162141");
   assert.deepEqual(saveCall.variables.input, {
@@ -421,9 +428,10 @@ test("createAvatarDefault: editor flow_type flows into the harvested save", asyn
       raw_logging_data: {
         avatar_session_id: "session-uuid-9",
         referrer_mechanism: "",
-        referrer_surface: "WEB",
+        referrer_surface: "WEB_NEWS_FEED",
         surface_type: "WEB"
       },
+      should_only_assign_avatar: null,
       should_render_with_legacy_assets: false,
       client_mutation_id: ""
     }

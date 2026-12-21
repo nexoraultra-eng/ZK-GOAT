@@ -105,7 +105,7 @@ test("search: iTunes wins after the grace window when FB probe is slow and empty
   const result = await music.searchMusic("saiyara", { limit: 3 });
   const elapsed = Date.now() - started;
   assert.equal(result.source, "itunes");
-  // v3.0.6: grace is 4.5s and picker routes run
+  // v3.0.7: grace is 4.5s and picker routes run
   // sequentially (1800ms cap each); the race still
   // returns when the native side settles empty,
   // inside the 6.5s budget.

@@ -495,7 +495,7 @@ test("music command: hung search times out into a ❌ reaction, never silence (v
   // onStart against a generous bound and assert a reply landed.
   const started = Date.now();
   await musicCmd.onStart({ args: ["mehbooba"], message, event: baseEvent(), api });
-  // v3.0.6: a search timeout retries once for the
+  // v3.0.7: a search timeout retries once for the
   // audio fallback, so the bound is two search caps.
   assert.ok(Date.now() - started < musicCmd._test.SEARCH_TIMEOUT_MS * 2 + 5000, "onStart returned after the search caps");
   assert.equal(captured.length, 0, "no error text");
