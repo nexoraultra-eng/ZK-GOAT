@@ -40,7 +40,7 @@ const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "3.2.2");
+	assert.equal(require("../package.json").version, "3.2.3");
 	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 6 * HOUR); // v3.0.0: 6h window
 	assert.equal(budget.LOGIN_BUDGET_MAX, 1);
 	assert.equal(CHECKPOINT_QUIET_MS, 24 * HOUR, "quiet default 24h");
@@ -326,7 +326,7 @@ test("login.js wires boot jitter, budget gate and credential gating", () => {
 	assert.match(src, /Boot jitter: first login attempt/);
 	assert.match(src, /zkLoginBudget\.bootJitterMs\(\)/);
 	assert.match(src, /Login budget exhausted \(1 full login per 6h/);
-	assert.match(src, /warmSessionValid/);
+	assert.match(src, /sessionContinuation: currentAttemptIsSessionContinuation/); // v3.2.3: budget gates cold logins only
 	assert.match(src, /recordLoginAttempt\(\{ kind, fingerprint: currentAppStateFingerprint \}\)/);
 	assert.match(src, /budget 1 per 6h/);
 	// Credential fallback: auth-dead only, never in quiet mode,

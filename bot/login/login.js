@@ -93,6 +93,45 @@ let currentAppStateFingerprint = null;
 // vs account.txt) + its live-probe verdict, for the login
 // budget gate. Set by getAppStateToLogin on every call.
 let lastLoginChoice = { source: "account", probeStatus: "unknown" };
+// v3.2.3: warm-session continuation state. A continuation
+// attempt (living session, budget-free) that Facebook
+// auth-refuses flips this fingerprint to refused: the
+// refusal is recorded in the persisted history (kind
+// "session-refused", mirrored across deploys) and every
+// later attempt with the same cookie goes through the
+// budget gate instead of the continuation bypass.
+let sessionContinuationRefusedFingerprint = null;
+let currentAttemptIsSessionContinuation = false;
+
+/**
+ * v3.2.3: an auth/checkpoint refusal of a session
+ * continuation ends the bypass for this cookie. Records
+ * the refusal as a counted full login (persisted +
+ * mirrored), so the fall-through paths (cookie full login
+ * / credential fallback) and every later boot defer under
+ * the normal budget+quiet rules. Network/unknown failures
+ * never reach here — they keep the continuation open.
+ */
+function noteSessionContinuationRefused(errorClass, err) {
+	if (!currentAttemptIsSessionContinuation)
+		return;
+	if (!zkLoginBudget.isSessionRefusalClass(errorClass) && !isCheckpointError(err))
+		return;
+	currentAttemptIsSessionContinuation = false;
+	sessionContinuationRefusedFingerprint = currentAppStateFingerprint;
+	try {
+		zkSessionStore.recordLoginAttempt({
+			kind: zkLoginBudget.SESSION_REFUSED_KIND,
+			fingerprint: currentAppStateFingerprint
+		});
+		// Mirror the refusal promptly (force past the 60s
+		// push throttle) so a deploy minutes later restores
+		// the refusal instead of re-attempting the refused
+		// session as a fresh continuation.
+		zkRemoteSession.pushRemoteSession({ force: true }).catch(() => { /* mirror must never disturb recovery */ });
+	} catch (_) { /* counting must never block recovery */ }
+	log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Warm session refused by Facebook [${errorClass || "checkpoint"}] — continuation bypass ended for this cookie; the refusal is recorded and later attempts obey the login budget. (ZK Bot)`);
+}
 // v2.9.90: boot jitter applies once per process (first
 // non-interactive startBot), never to recovery re-logins.
 let bootJitterDone = false;
@@ -1070,7 +1109,11 @@ function getSessionRecovery() {
 		// history so restarts cannot reset it (v3.0.0: 1 per 6h).
 		let initialAttemptTimestamps = [];
 		try {
-			initialAttemptTimestamps = zkSessionStore.getLoginHistory().map(entry => entry.at);
+			// v3.2.3: session continuations are not login
+			// attempts — they never seed the recovery cap.
+			initialAttemptTimestamps = zkSessionStore.getLoginHistory()
+				.filter(entry => !zkLoginBudget.isSessionContinuationKind(entry.kind))
+				.map(entry => entry.at);
 		} catch (_) { initialAttemptTimestamps = []; }
 		sessionRecovery = createSessionRecovery({
 			initialAttemptTimestamps,
@@ -1346,12 +1389,38 @@ async function startBot(loginWithEmail) {
 	// continuations/recovery actions, not cold churn. A
 	// deferred login schedules its retry at the budget expiry
 	// with the dashboard/status server up.
+	//
+	// v3.2.3: the budget gates COLD / credential logins only.
+	// A warm-session continuation — structurally valid
+	// session/backup source (mirror-restored or local), probe
+	// not conclusively refused ("unknown" is inconclusive from
+	// a datacenter IP and must never defer a living session),
+	// no recorded auth refusal for this fingerprint — proceeds
+	// immediately and records no budget entry. Recovery
+	// re-logins (pendingLoginKind "relogin") and credential
+	// logins are full logins, never continuations. Only an
+	// auth/checkpoint refusal of the continuation (recorded by
+	// noteSessionContinuationRefused) returns this cookie to
+	// the budget gate below.
+	currentAttemptIsSessionContinuation = false;
 	if (!IS_INTERACTIVE) {
-		const warmSessionValid = (lastLoginChoice.source === "session" || lastLoginChoice.source === "backup")
-			&& lastLoginChoice.probeStatus === "valid";
+		const continuation = (!pendingLoginKind && !loginWithEmail)
+			? zkLoginBudget.evaluateWarmSessionContinuation({
+				source: lastLoginChoice.source,
+				probeStatus: lastLoginChoice.probeStatus,
+				history: zkSessionStore.getLoginHistory(),
+				fingerprint: currentAppStateFingerprint,
+				continuationRefused: sessionContinuationRefusedFingerprint !== null
+					&& sessionContinuationRefusedFingerprint === currentAppStateFingerprint
+			})
+			: { continuation: false, reason: "full-login" };
+		if (continuation.continuation) {
+			currentAttemptIsSessionContinuation = true;
+			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Warm session continuation (source=${lastLoginChoice.source}, probe=${lastLoginChoice.probeStatus}) — continuing the living session; the login budget gates cold logins only and no budget entry is recorded. (ZK Bot)`);
+		}
 		const budget = zkLoginBudget.evaluateLoginBudget(
 			zkSessionStore.getLoginHistory(),
-			{ fingerprint: currentAppStateFingerprint, warmSessionValid }
+			{ fingerprint: currentAppStateFingerprint, sessionContinuation: currentAttemptIsSessionContinuation }
 		);
 		if (!budget.allowed) {
 			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 6h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);
@@ -1370,22 +1439,33 @@ async function startBot(loginWithEmail) {
 			}
 			return;
 		}
-		if (budget.reason === "fresh-cookie")
+		if (budget.reason === "fresh-cookie") {
+			// A fresh cookie is a new session identity — any
+			// refusal recorded against the old cookie no
+			// longer applies.
+			sessionContinuationRefusedFingerprint = null;
 			log.info("LOGIN FACEBOOK", "[ZK LoginGuard] Fresh cookie detected — login budget bypassed for this intentional attempt. (ZK Bot)");
-		else if (budget.reason === "warm-session")
-			log.info("LOGIN FACEBOOK", "[ZK LoginGuard] Warm session probe valid — continuing the living session (login budget bypassed). (ZK Bot)");
+		}
 	}
 	// v2.9.28 login-frequency guard: record this full login in
 	// the persisted history (account.session.json) and log the
 	// counts, so login churn is visible and the v2.9.90 budget
 	// (1 per 6h) survives restarts and deploys (v3.0.0 remote
-	// session mirror). Session reuse is the norm —
-	// a boot that reuses the warm session still performs one
-	// login handshake, counted here.
+	// session mirror).
+	// v3.2.3: a warm-session continuation records NOTHING —
+	// counting continuations is what exhausted the budget
+	// against a living session. Only cold/credential logins
+	// are recorded here; a continuation that Facebook
+	// auth-refuses is recorded at refusal time
+	// (noteSessionContinuationRefused, kind "session-refused").
 	(function recordLoginAttemptForBoot() {
 		try {
 			const kind = pendingLoginKind || (loginWithEmail ? "credential" : "boot");
 			pendingLoginKind = null;
+			if (currentAttemptIsSessionContinuation) {
+				log.info("LOGIN FACEBOOK", "[ZK LoginGuard] Session continuation — no full-login budget entry recorded (continuations never spend the budget). (ZK Bot)");
+				return;
+			}
 			const rec = zkSessionStore.recordLoginAttempt({ kind, fingerprint: currentAppStateFingerprint });
 			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last 6h: ${rec.lastBudgetWindow} (budget 1 per 6h). Session reuse keeps this number low. (ZK Bot)`);
 		} catch (_) { /* counting must never block login */ }
@@ -1475,6 +1555,11 @@ async function startBot(loginWithEmail) {
 				if (isCheckpointError(error))
 					log.err("LOGIN FACEBOOK", "Facebook checkpoint detected. Open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 				const loginErrorClass = zkErrors.classifyError(error).class;
+				// v3.2.3: an auth/checkpoint refusal of a
+				// session continuation records the refusal
+				// and returns this cookie to the budget
+				// gate before any fall-through runs.
+				noteSessionContinuationRefused(loginErrorClass, error);
 				zkSessionStatus.setSessionDead(isCheckpointError(error) ? "checkpoint" : loginErrorClass, { nextRetryAtMs: null });
 				global.responseUptimeCurrent = responseUptimeError;
 				// ZK Bot: on hosting, use the waiting mode (dashboard +
@@ -1536,6 +1621,10 @@ async function startBot(loginWithEmail) {
 				try {
 					await api.zkVerifyMessagingSession();
 					log.info("LOGIN FACEBOOK", "Session verified for messaging (probe OK). (ZK Bot)");
+					// v3.2.3: a verified session is living —
+					// no refusal state may linger against it.
+					sessionContinuationRefusedFingerprint = null;
+					currentAttemptIsSessionContinuation = false;
 					// v2.8.2: a verified session ends any quiet mode.
 					clearCheckpointQuiet();
 					getCredentialFallback().reportHealthy();
@@ -1544,6 +1633,11 @@ async function startBot(loginWithEmail) {
 				catch (verifyErr) {
 					const verifyClass = (verifyErr && verifyErr.zkErrorClass) || zkErrors.classifyError(verifyErr).class;
 					if (verifyClass === "auth" || verifyClass === "checkpoint") {
+						// v3.2.3: messaging refusal of a
+						// continuation is an auth refusal —
+						// record it and end the bypass before
+						// the budget-gated fall-through.
+						noteSessionContinuationRefused(verifyClass, verifyErr);
 						log.err("LOGIN FACEBOOK", `Session not accepted by Facebook for messaging [${verifyClass}] — login succeeded but messaging is refused, likely a login alert/checkpoint for this host IP. Open the Facebook app on the bot account, approve 'This was me' / clear the checkpoint, then redeploy/restart. (ZK Bot)`);
 						// v2.8.2: checkpoint at the verify gate also
 						// enters quiet mode (recovery waits it out).

@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v3.2.3 — Login budget gates cold logins only (warm-session continuation fix)
+
+- Live bug (2026-12-22 00:37 +06, instance hnrf7): the warm session restored from the mirror (`enc=aes-256-gcm`, session file valid, cookie keys present), then `[ZK LoginGuard] Login budget exhausted (1 full login per 6h; 1 in window) — deferring login by 317 minutes.` The bot sat offline holding a living session. Root cause: the budget bypass required the cookie pre-check to report "valid", but from a datacenter IP the pre-check routinely returns "unknown" (inconclusive) for healthy sessions — and every warm boot had been recorded as a full login, so the mirrored history itself kept the budget exhausted.
+- **Budget scope:** the 1-per-6h budget now gates COLD / credential logins only. A warm-session continuation — structurally valid session/backup source (mirror-restored or local `account.session.json`), probe not conclusively refused ("unknown" included), no recorded auth refusal for this fingerprint — proceeds immediately and records NO budget entry. Recovery re-logins and credential logins remain full logins, gated and recorded exactly as before.
+- **Refusal path:** an auth/checkpoint refusal of a continuation (login error or messaging-verify refusal) is recorded as kind `session-refused` (counted like a full login, persisted + mirrored), ends the bypass for that cookie, and the fall-through paths (cookie full login / credential fallback) defer under the normal budget+quiet rules — across restarts, via the mirrored history. Network/unknown failures never end the continuation. A fresh cookie clears the refusal state.
+- **History hygiene:** `recordLoginAttempt` refuses to record continuations (history byte-for-byte unchanged), the budget evaluator excludes `session-continuation` entries unconditionally, and recovery seeding ignores them — mirrored history can never re-create the bug.
+- **Live test (after deploy):** boot log shows `[ZK LoginGuard] Warm session continuation (source=session, probe=unknown) — continuing the living session...` then login ok + LOADED 97 with no "Login budget exhausted" deferral; a second rapid deploy also continues without deferral and the log shows no new "Full login attempt recorded" for the continuation.
+
 ## v3.2.2 — Speed: reaction bucket split, no sync blocks on the command path
 
 - Live root cause (2026-12-22 00:04–00:06 +06, ZK Zihad: "sob command gula slow kno"): sends escalated 419ms → 8.1s → 15.4s → 29.7s. v3.2.1 put reactions/edits/unsends in the same 8/min burst-3 message token bucket — every feedback command (⏳ react + send + ✅ react) ate 3 tokens, the bucket emptied, and successive sends queued 7.5s apart. WATCHDOG also flagged 2.1–2.4s event-loop blocks.

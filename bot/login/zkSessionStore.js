@@ -54,6 +54,10 @@
 
 const fs = require("fs");
 const path = require("path");
+// v3.2.3: the continuation kind name lives in the budget
+// module (pure helpers, no cycle: the budget never requires
+// the store).
+const zkLoginBudget = require("./zkLoginBudget.js");
 
 const DEFAULT_BACKUP_FILE = path.join(__dirname, "..", "..", "database", "zk-session-backups", "latest.json");
 const DEFAULT_SESSION_FILE = path.join(__dirname, "..", "..", "account.session.json");
@@ -376,6 +380,23 @@ function recordLoginAttempt(options = {}) {
 	const sessionFile = options.sessionFile || DEFAULT_SESSION_FILE;
 	const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
 	const kind = typeof options.kind === "string" && options.kind ? options.kind : "login";
+	// v3.2.3: a warm-session continuation is NOT a full
+	// login — recording it spent the 1-per-6h budget on
+	// every deploy and (via the mirror) deferred the next
+	// boot's living session for hours. Continuations leave
+	// the budget history byte-for-byte unchanged; only cold
+	// logins, credential logins and auth-refused
+	// continuations (kind "session-refused") are recorded.
+	if (zkLoginBudget.isSessionContinuationKind(kind)) {
+		const loginHistory = getLoginHistory({ fsImpl, sessionFile, nowMs });
+		return {
+			recorded: false,
+			loginHistory,
+			last24h: loginHistory.length,
+			lastHour: loginsInWindow(loginHistory, 60 * 60 * 1000, nowMs).length,
+			lastBudgetWindow: loginsInWindow(loginHistory, 6 * 60 * 60 * 1000, nowMs).length
+		};
+	}
 	// v2.9.90: one-way cookie fingerprint for the login budget
 	// (hash only — values are never stored or logged).
 	const fingerprint = typeof options.fingerprint === "string" && /^[0-9a-f]{16,128}$/i.test(options.fingerprint)
