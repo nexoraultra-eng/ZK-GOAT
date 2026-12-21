@@ -193,6 +193,61 @@
  *     into ZK_MUSIC_SEARCH_DOC_ID /
  *     ZK_MUSIC_SEARCH_FRIENDLY_NAME.
  *
+ * v3.0.2 EAAD-token route research (2026-12-21,
+ * public sources; ZK Zihad: "EAAD token paile music
+ * native hobe" — Meta music like the apps):
+ *   - "EAAD" tokens are Facebook first-party app user
+ *     access tokens (the EAA family; EAAD6V7-prefixed
+ *     ones come from the FB Android app identity).
+ *     A first-party token calls Graph as the account
+ *     itself, with the app's own permissions — no app
+ *     review, no doc_id capture needed for the
+ *     documented audio edge below.
+ *   - The documented token route to native ids is
+ *     Meta's Instagram Audio API on Graph:
+ *     GET /{version}/ig_audio?audio_type=music&
+ *     user_id={ig-user-id}&search_query={q} with a
+ *     user access token. It returns the licensed
+ *     catalog with audio_id (the audio asset FBID —
+ *     the same id family the Messenger XMA carries
+ *     as audio_asset_id), display_artist,
+ *     cover_artwork_thumbnail_uri and duration_in_ms.
+ *     user_id is the Instagram account linked via
+ *     Facebook Login; FCA ZK resolves it from
+ *     /me/accounts (instagram_business_account) or
+ *     ZK_IG_USER_ID. The catalog is the
+ *     third-party-authorized subset (smaller than the
+ *     in-app catalog) and region-scoped.
+ *   - /audio/recommendations is NOT a search and
+ *     returns no ids (title/artist/artwork only) —
+ *     useless for XMA, never called here.
+ *   - Second shot with the same token: mobile
+ *     GraphQL (POST /graphql + access_token) with a
+ *     configured music doc_id — a first-party token
+ *     may pass where the cookie session got
+ *     "Incorrect Query". Still doc_id-bound, so it
+ *     rides the existing candidates only.
+ *   - Token handling: ZK_FB_ACCESS_TOKEN env only,
+ *     sent as an Authorization header (never in a
+ *     URL, never logged; error text is token-scrubbed
+ *     before logging). OAuth code 190 (expired/
+ *     invalid) parks the route 30 min; rate codes
+ *     park 10 min; every failure falls through to
+ *     the existing FB/IG/iTunes routes — a token
+ *     problem can never break _music. EAAD ids stay
+ *     candidates (verified=false) until a live XMA
+ *     send renders AND plays, same rule as IG ids.
+ *   - Getting a token safely (his own bot account):
+ *     developers.facebook.com > create his own app >
+ *     Graph API Explorer > user token with
+ *     instagram_basic + pages_show_list > Access
+ *     Token Tool > extend (~60 days) > Render env
+ *     ZK_FB_ACCESS_TOKEN. An EAAD token from his own
+ *     FB Android login works in the same env. Never
+ *     paste the token in chat, never use third-party
+ *     "get token" sites that ask for the password —
+ *     a token is full account access.
+ *
  * v2.9.41 speed round: searchMusic races the native-id
  * sources against iTunes concurrently (2.6s budget,
  * 600ms native grace, 10-minute per-query cache) and
@@ -1586,6 +1641,269 @@ async function searchMusicInstagram(query, { limit = 5, fetchImpl, deps = {}, lo
   return [];
 }
 
+// ---------- EAAD token catalog search (v3.0.2) ----------
+//
+// ZK Zihad's route: a Facebook first-party user token
+// (EAAD/EAA family, ZK_FB_ACCESS_TOKEN) calls Meta's
+// documented audio edge — GET /ig_audio on Graph —
+// which returns licensed-catalog tracks carrying
+// audio_id, the audio asset FBID (the same id family
+// a Messenger music XMA carries as audio_asset_id).
+// Tried FIRST among native-id sources; every failure
+// falls through to the FB doc / IG / iTunes routes.
+// The token rides an Authorization header only —
+// never a URL, never a log line (error text is
+// scrubbed of the token substring before logging).
+
+const EAAD_GRAPH_BASE = "https://graph.facebook.com";
+const EAAD_SEARCH_BUDGET_MS = 1200;
+const EAAD_ENDPOINT_TIMEOUT_MS = 700;
+const EAAD_CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const EAAD_AUTH_PARK_MS = 30 * 60 * 1000;
+const EAAD_RATE_PARK_MS = 10 * 60 * 1000;
+const EAAD_IG_USER_TTL_MS = 24 * 60 * 60 * 1000;
+const EAAD_IG_USER_NONE_TTL_MS = 30 * 60 * 1000;
+const eaadState = {
+  cache: new Map(),
+  parkedUntil: 0,
+  igUserId: "",
+  igUserIdAt: 0,
+  igUserVia: ""
+};
+
+function eaadConfig(deps = {}) {
+  const token = String(deps.fbAccessToken || process.env.ZK_FB_ACCESS_TOKEN || "").trim();
+  if (!token) return null;
+  return {
+    token,
+    graphVersion: String(deps.fbGraphVersion || process.env.ZK_FB_GRAPH_VERSION || "v22.0").trim() || "v22.0",
+    igUserId: String(deps.igUserId || process.env.ZK_IG_USER_ID || "").trim(),
+    // Log-safe family label only (prefix class, never the value).
+    tokenKind: /^EAAD/i.test(token) ? "eaad" : /^EAA/i.test(token) ? "eaa" : "other"
+  };
+}
+
+// Classify a Graph error payload for the log line:
+// token-expired (190) | rate-limit (32/613/17/341/429)
+// | permission (10/200/3) | server (5xx) | unknown.
+function eaadErrorClass(parsed, status) {
+  const err = parsed && parsed.error && typeof parsed.error === "object" ? parsed.error : {};
+  const code = Number(err.code || 0);
+  if (code === 190) return "token-expired";
+  if (status === 429 || code === 32 || code === 613 || code === 17 || code === 341) return "rate-limit";
+  if (code === 10 || code === 200 || code === 3) return "permission";
+  if (status >= 500) return "server";
+  return "unknown";
+}
+
+function eaadSafeText(text, token) {
+  let out = String(text || "");
+  if (token) out = out.split(token).join("<redacted>");
+  return out.slice(0, 160);
+}
+
+async function eaadFetchJson(cfg, fetchFn, url, { method = "GET", body = null, timeoutMs = EAAD_ENDPOINT_TIMEOUT_MS } = {}) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  if (timer && typeof timer.unref === "function") timer.unref();
+  try {
+    const init = {
+      method,
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        Accept: "application/json",
+        "User-Agent": "ZKBot/3.0 (FCA ZK music)"
+      },
+      signal: controller ? controller.signal : undefined
+    };
+    if (body) {
+      init.headers["Content-Type"] = "application/x-www-form-urlencoded";
+      init.body = body;
+    }
+    const res = await fetchFn(url, init);
+    const text = res && typeof res.text === "function" ? await res.text() : "";
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(text || "").replace(/^for \(;;\);/, ""));
+    } catch (_) { /* non-JSON handled by caller */ }
+    return { status: res ? res.status : 0, ok: Boolean(res && res.ok), parsed, timedOut: false };
+  } catch (err) {
+    return {
+      status: 0,
+      ok: false,
+      parsed: null,
+      timedOut: Boolean(controller && controller.signal.aborted),
+      error: err
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// Resolve the Instagram user id /ig_audio requires:
+// env ZK_IG_USER_ID first, then the token's linked
+// IG account via /me/accounts. Cached (24h resolved,
+// 30min for a none verdict). Returns { id, via }.
+async function resolveEaadIgUserId(cfg, fetchFn, mlog, now) {
+  if (cfg.igUserId) return { id: cfg.igUserId, via: "env" };
+  const age = now - eaadState.igUserIdAt;
+  if (eaadState.igUserId && age < EAAD_IG_USER_TTL_MS)
+    return { id: eaadState.igUserId, via: "cache" };
+  if (!eaadState.igUserId && eaadState.igUserIdAt && age < EAAD_IG_USER_NONE_TTL_MS)
+    return { id: "", via: "none-cache" };
+  const url = `${EAAD_GRAPH_BASE}/${cfg.graphVersion}/me/accounts?${new URLSearchParams({
+    fields: "instagram_business_account{id},connected_instagram_account{id}",
+    limit: "25"
+  }).toString()}`;
+  const { status, parsed } = await eaadFetchJson(cfg, fetchFn, url, {});
+  let found = "";
+  const rows = parsed && Array.isArray(parsed.data) ? parsed.data : [];
+  for (const row of rows) {
+    const ig = (row && (row.instagram_business_account || row.connected_instagram_account)) || {};
+    if (ig.id) { found = String(ig.id); break; }
+  }
+  eaadState.igUserId = found;
+  eaadState.igUserIdAt = now;
+  eaadState.igUserVia = found ? "me-accounts" : "none";
+  mlog(`eaad-search ig-user=${found ? "resolved" : "none"} http=${status}${found ? " via=me-accounts" : " (link an IG professional account to a Page, or set ZK_IG_USER_ID)"}`);
+  return { id: found, via: eaadState.igUserVia };
+}
+
+function extractEaadTracks(parsed, limit) {
+  const tracks = [];
+  const seen = new Set();
+  const seenNodes = new WeakSet();
+  (function walk(node, depth) {
+    if (!node || typeof node !== "object" || depth > 10 || tracks.length >= limit) return;
+    if (seenNodes.has(node)) return;
+    seenNodes.add(node);
+    if (!Array.isArray(node)) {
+      // /ig_audio music rows carry audio_id (the asset
+      // FBID) + title/display_artist; mobile-GraphQL
+      // rows carry audio_asset_id. Either id qualifies
+      // — it is the whole point of this route.
+      const assetId = audioAssetIdOf(node);
+      const title = firstString(node, ["title", "track_title", "name"]);
+      const artist = firstString(node, ["display_artist", "artist", "artist_name", "subtitle"]);
+      if (assetId && (title || artist) && !seen.has(assetId)) {
+        const track = normalizeTrack(node, "eaad");
+        if (track) {
+          seen.add(assetId);
+          tracks.push(track);
+        }
+      }
+    }
+    const children = Array.isArray(node) ? node : Object.values(node);
+    for (const child of children) walk(child, depth + 1);
+  })(parsed, 0);
+  return tracks.slice(0, limit);
+}
+
+async function searchMusicEaad(query, { limit = 5, fetchImpl, deps = {}, log } = {}) {
+  const cfg = eaadConfig(deps);
+  if (!cfg) return null; // not configured — caller skips silently
+  const mlog = typeof log === "function" ? log : (() => {});
+  const now = typeof deps.eaadNow === "function" ? deps.eaadNow() : Date.now();
+  const cacheKey = igCacheKey(query, limit);
+  const cached = eaadState.cache.get(cacheKey);
+  if (cached && now - cached.at < EAAD_CATALOG_CACHE_TTL_MS) {
+    mlog(`eaad-search cache=hit tracks=${cached.tracks.length}`);
+    return cached.tracks;
+  }
+  if (now < eaadState.parkedUntil) {
+    mlog(`eaad-search parked retryInMs=${eaadState.parkedUntil - now}`);
+    return cached ? cached.tracks : [];
+  }
+  const fetchFn = getMusicFetch(fetchImpl);
+  if (!fetchFn) {
+    mlog("eaad-search skipped reason=no-fetch");
+    return [];
+  }
+  const budgetMs = Number(deps.eaadSearchBudgetMs) > 0 ? Number(deps.eaadSearchBudgetMs) : EAAD_SEARCH_BUDGET_MS;
+  const startedAt = Date.now();
+  const remaining = () => budgetMs - (Date.now() - startedAt);
+
+  // Plan 1: documented Graph audio edge. audio_id in
+  // the response is the asset FBID the XMA send tries
+  // as audio_asset_id (candidate until live proof).
+  if (remaining() > 0) {
+    const igUser = await resolveEaadIgUserId(cfg, fetchFn, mlog, now);
+    const params = new URLSearchParams({ audio_type: "music", search_query: String(query || "") });
+    if (igUser.id) params.set("user_id", igUser.id);
+    const url = `${EAAD_GRAPH_BASE}/${cfg.graphVersion}/ig_audio?${params.toString()}`;
+    const { status, ok, parsed, timedOut } = await eaadFetchJson(cfg, fetchFn, url, {
+      timeoutMs: Math.min(EAAD_ENDPOINT_TIMEOUT_MS, Math.max(remaining(), 1))
+    });
+    if (ok && parsed && !parsed.error) {
+      const tracks = extractEaadTracks(parsed, limit);
+      mlog(`eaad-search endpoint=ig_audio tracks=${tracks.length} token=${cfg.tokenKind} ig-user=${igUser.via}`);
+      if (tracks.length) {
+        eaadState.cache.set(cacheKey, { at: now, tracks });
+        return tracks;
+      }
+    } else {
+      const cls = timedOut ? "timeout" : eaadErrorClass(parsed, status);
+      const code = parsed && parsed.error ? Number(parsed.error.code || 0) : 0;
+      const reason = eaadSafeText(parsed && parsed.error ? parsed.error.message : "", cfg.token);
+      mlog(`eaad-search endpoint=ig_audio FAIL http=${status} code=${code || "-"} reason=${cls}${reason ? ` detail=${reason}` : ""}`);
+      if (cls === "token-expired") {
+        eaadState.parkedUntil = now + EAAD_AUTH_PARK_MS;
+        mlog(`eaad-search parked ms=${EAAD_AUTH_PARK_MS} reason=token-expired (regenerate ZK_FB_ACCESS_TOKEN)`);
+        return cached ? cached.tracks : [];
+      }
+      if (cls === "rate-limit") {
+        eaadState.parkedUntil = now + EAAD_RATE_PARK_MS;
+        mlog(`eaad-search parked ms=${EAAD_RATE_PARK_MS} reason=rate-limit`);
+        return cached ? cached.tracks : [];
+      }
+      // permission/server/unknown: one more shot below.
+    }
+  }
+
+  // Plan 2: mobile GraphQL with the first-party token
+  // + a configured/discovered music doc_id. A
+  // first-party token may pass where the cookie
+  // session was rejected; still doc_id-bound.
+  const candidates = [
+    ...fbDocCandidates(deps),
+    ...(Array.isArray(deps.musicDiscoveredDocs) ? deps.musicDiscoveredDocs : [])
+  ];
+  if (candidates.length && remaining() > 0) {
+    const candidate = candidates[0];
+    const body = new URLSearchParams({
+      doc_id: String(candidate.docId),
+      fb_api_req_friendly_name: candidate.friendlyName || MUSIC_FRIENDLY_NAME,
+      variables: JSON.stringify(fbMusicVariables(query, limit)),
+      server_timestamps: "true"
+    }).toString();
+    const { status, ok, parsed, timedOut } = await eaadFetchJson(cfg, fetchFn, `${EAAD_GRAPH_BASE}/graphql`, {
+      method: "POST",
+      body,
+      timeoutMs: Math.min(EAAD_ENDPOINT_TIMEOUT_MS, Math.max(remaining(), 1))
+    });
+    if (ok && parsed && !parsed.error && !firstGraphqlError(parsed)) {
+      const tracks = extractEaadTracks(parsed, limit);
+      mlog(`eaad-search endpoint=graphql-doc tracks=${tracks.length} token=${cfg.tokenKind}`);
+      if (tracks.length) {
+        eaadState.cache.set(cacheKey, { at: now, tracks });
+        return tracks;
+      }
+    } else {
+      const cls = timedOut ? "timeout" : eaadErrorClass(parsed, status);
+      const gqlError = eaadSafeText(firstGraphqlError(parsed), cfg.token);
+      mlog(`eaad-search endpoint=graphql-doc FAIL http=${status} reason=${cls}${gqlError ? ` detail=${gqlError}` : ""}`);
+      if (cls === "token-expired") {
+        eaadState.parkedUntil = now + EAAD_AUTH_PARK_MS;
+        mlog(`eaad-search parked ms=${EAAD_AUTH_PARK_MS} reason=token-expired (regenerate ZK_FB_ACCESS_TOKEN)`);
+      } else if (cls === "rate-limit") {
+        eaadState.parkedUntil = now + EAAD_RATE_PARK_MS;
+        mlog(`eaad-search parked ms=${EAAD_RATE_PARK_MS} reason=rate-limit`);
+      }
+    }
+  }
+  return cached ? cached.tracks : [];
+}
+
 function createMusic(session, http, graphql, sender, deps = {}) {
   void session;
   // v3.0.1: session-authenticated GET for FB music
@@ -1839,6 +2157,21 @@ function createMusic(session, http, graphql, sender, deps = {}) {
     // { tracks, source } or null; session-dead throws.
     const nativeSearch = async () => {
       if (opts.itunesOnly) return null;
+      // 0) EAAD token route (v3.0.2) — tried FIRST: a
+      // first-party FB token on Graph's documented
+      // /ig_audio edge returns real audio asset ids
+      // with no doc_id and no IG session cookie. Runs
+      // only when ZK_FB_ACCESS_TOKEN is configured;
+      // every failure falls through (a token problem
+      // must never mask the FB cookie session).
+      const eaadTracks = await searchMusicEaad(q, {
+        limit,
+        fetchImpl,
+        deps: { ...deps, musicDiscoveredDocs: discoveredDocs },
+        log: mlog
+      });
+      if (eaadTracks && eaadTracks.length) return { tracks: eaadTracks, source: "eaad" };
+      if (decided) return null;
       // 1) Configured FB doc / captured query.
       if (docStrategies.length) {
         const tracks = await runFbStrategies(docStrategies);
@@ -2268,6 +2601,14 @@ module.exports = {
   IG_CATALOG_CACHE_TTL_MS,
   IG_PARK_MS,
   searchMusicInstagram,
+  eaadConfig,
+  eaadErrorClass,
+  extractEaadTracks,
+  searchMusicEaad,
+  eaadState,
+  EAAD_CATALOG_CACHE_TTL_MS,
+  EAAD_AUTH_PARK_MS,
+  EAAD_RATE_PARK_MS,
   warmMusicConnections,
   isRateLimited,
   isTimeoutError,

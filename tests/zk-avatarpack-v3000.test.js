@@ -15,7 +15,7 @@ const nativeEffects = require("../fb-chat-api/fca-zk/nativeEffects");
 const events = require("../fb-chat-api/fca-zk/events");
 
 test("v3.0.0 version", () => {
-  assert.equal(require("../package.json").version, "3.0.1");
+  assert.equal(require("../package.json").version, "3.0.2");
 });
 
 test("sticker search variables match the documented query shape", () => {

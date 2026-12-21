@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v3.0.2 — EAAD token music route (Meta music like the apps)
+
+- ZK Zihad: "EAAD token paile music native hobe" — FCA ZK now tries a Facebook first-party user token (`ZK_FB_ACCESS_TOKEN`, EAAD/EAA family) FIRST for native music ids. Plan 1 is Meta's documented Graph audio edge: `GET /{version}/ig_audio?audio_type=music&search_query=…&user_id=…` returns licensed tracks carrying `audio_id` (the audio asset FBID the Messenger XMA send tries as `audio_asset_id`), `display_artist`, cover and `duration_in_ms`. The IG user id resolves from `ZK_IG_USER_ID` or `/me/accounts` (`instagram_business_account`), cached 24h.
+- Plan 2 with the same token: mobile GraphQL (`POST /graphql`) with a configured/discovered music doc_id — a first-party token may pass where the cookie session got "Incorrect Query".
+- Token safety: env only, sent as an `Authorization` header (never in a URL), never logged (error text is token-scrubbed); OAuth 190 (expired) parks the route 30 min, rate codes 10 min, results cache 6h; every failure falls through to the FB doc / IG / iTunes routes. EAAD ids stay candidates until a live XMA send renders AND plays. Log evidence: `[ZK Music] eaad-search endpoint=ig_audio tracks=N token=eaad`.
+- `/audio/recommendations` was checked and rejected: it is not a search and returns no ids. Guide: `docs/EAAD-MUSIC.md` (safe token steps, Render env names).
+- **Live test (after deploy + env):** `_music mood off` → judge `eaad-search endpoint=ig_audio tracks=N` then sticker renders + plays; `_nativetest music mood off` for the XMA proof line.
+
 ## v3.0.1 — reply detection fix (bump + number replies)
 
 - Live failure 2026-12-21 11:23 +06: reply + `_bump` answered the usage text — the reply relation never reached the command. FCA ZK reply normalization now reads every known Mercury/LS spelling (ClientPayload `deltaMessageReply` incl. case variants and wrap-level fields, NewMessage-carried `replySourceId`/`repliedToMessageId`/`replied_to_message`/`quotedMessage`, string-form targets, `{id|messageId|mid}` id objects) and sets a flat `event.replyToMessageId` beside `event.messageReply`.
