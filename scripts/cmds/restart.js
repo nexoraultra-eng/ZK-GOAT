@@ -1,9 +1,15 @@
 const fs = require("fs-extra");
 
+// ZK Bot v3.2.6 (user rule 2026-12-22 07:34 +06): _restart
+// is a FULL process restart — process.exit(2) below, the
+// host (Render) starts a fresh process, the session
+// continues via the mirror, and the uptime/Running count
+// starts fresh from that boot. Admin-only (role 2).
+
 module.exports = {
 	config: {
 		name: "restart",
-		version: "1.1",
+		version: "1.2",
 		author: "NTKhang",
 		countDown: 5,
 		role: 2,

@@ -410,9 +410,9 @@ test("pacing: zkEngine routes reaction/edit/unsend through the global bucket", (
 // ---------- version pins ----------
 
 test("v3.2.1: version pins", () => {
-	assert.equal(require("../package.json").version, "3.2.5");
+	assert.equal(require("../package.json").version, "3.2.6");
 	const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-	assert.match(readme, /Bot-v3\.2\.5/);
+	assert.match(readme, /Bot-v3\.2\.6/);
 	const changelog = fs.readFileSync(path.join(FORK, "docs/CHANGELOG.md"), "utf8");
 	assert.match(changelog, /## v3\.2\.1/);
 });

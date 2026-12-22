@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v3.2.6 — Running counts from process boot (restart/deploy reset, install does not)
+
+- User rules (2026-12-22 07:34 +06, supersede the v3.2.4 never-reset and v3.2.5 manual-restart-detection rules; other forks work this way): `_restart` = FULL process restart (any problem clears) and uptime/Running resets fresh; a GitHub push/deploy also resets Running; installing a command file from GoatStore hot-loads with NO restart and does NOT reset Running; no auto-restart (removed v3.2.4, stays removed).
+- **Simplification:** `bot/login/zkRunStart.js` now holds only the process boot moment (`Date.now() - process.uptime()` at load; `ZK_RUN_STARTED_AT` env override kept for forks). The mirror-persisted run start, earliest-wins merge, seed, local run record and v3.2.5 boot-meta detection (commit/instance/heartbeat) are removed; the session-mirror payload no longer carries run/boot meta (older mirrored values are ignored), and the 4-minute mirror heartbeat pushes are gone. Card format unchanged (`Running: Xd Yh Zm` first line, old fields kept); `/uptime` `runStartedAt` = boot, `runningDays` from boot. Boot log: `[ZK Run] Running count started at boot.`
+- **`_restart`** (role 2, command v1.2): already a full `process.exit(2)` after the reply — verified and pinned; the host starts a fresh process, the session continues via the mirror, Running starts fresh.
+- **GoatStore install:** already hot-loads via the framework loader — verified and pinned (install never calls `process.exit`, Running untouched; no exit path in `zkGoatStore.js`/`goatstore.js`).
+- **Live test (after deploy):** `_uptime` shows `Running: 0d 0h …` counting from the deploy boot; `_restart` → bot returns, Running fresh from that boot; `_goatstore install <cmd>` → command works immediately, Running unchanged. LOADED 97.
+
 ## v3.2.5 — Manual restart resets Running; deploy keeps it
 
 - User rule change (2026-12-22 07:14 +06, supersedes the v3.2.4 never-reset rule): no auto-restart (removed in v3.2.4, stays removed, pin test kept); when he manually restarts, uptime resets and Running starts fresh from that moment; a GitHub push/deploy does not reduce uptime; otherwise Running counts continuous days.

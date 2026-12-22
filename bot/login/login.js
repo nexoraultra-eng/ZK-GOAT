@@ -156,24 +156,10 @@ async function acquireInstanceLockOnce() {
 			log.info("LOGIN FACEBOOK", lock.tookOver
 				? `[ZK Lock] Instance lock taken over after ${Math.round(lock.waitedMs / 1000)}s wait — previous instance is gone, this instance owns the session. (ZK Bot)`
 				: "[ZK Lock] Instance lock acquired — this instance owns the session. (ZK Bot)");
-			// v3.2.5: keep the mirror heartbeat fresh (throttled
-			// to 4 min) so the next boot can tell his manual
-			// restart (<10 min heartbeat) from long downtime.
-			let lastMirrorHeartbeatPushMs = 0;
+			// v3.2.6: no mirror heartbeat pushes — Running
+			// counts from process boot, nothing to persist.
 			instanceLockState.stopHeartbeat = zkInstanceLock.startLockHeartbeat({
 				instanceId: lock.instanceId,
-				onHeartbeat: () => {
-					// Never push before the boot decision read
-					// the stored meta — it would clobber the
-					// manual-restart evidence.
-					if (!zkRunStart.isBootDecisionApplied())
-						return;
-					const nowMs = Date.now();
-					if (nowMs - lastMirrorHeartbeatPushMs < 4 * 60 * 1000)
-						return;
-					lastMirrorHeartbeatPushMs = nowMs;
-					zkRemoteSession.pushRemoteSession({ force: true }).catch(() => { /* mirror must never disturb the session */ });
-				},
 				onLost: () => log.warn("LOGIN FACEBOOK", "[ZK Lock] Instance lock heartbeat lost (another instance took over or the session repo is unreachable) — check for a second running instance. (ZK Bot)")
 			});
 			if (!instanceLockState.shutdownHooked) {
@@ -758,12 +744,9 @@ async function getAppStateToLogin(loginWithEmail) {
 			log.info("LOGIN FACEBOOK", `[ZK Session] Warm session restored from private session repo (enc=${restore.enc || "none"}) — deploy continues the living session. (ZK Bot)`);
 		if (restore.quietRestored)
 			log.info("LOGIN FACEBOOK", "[ZK Session] Checkpoint quiet state restored from the session mirror — the quiet period survives this deploy. (ZK Bot)");
-		// v3.2.5: Running-count boot decision (deploy keeps,
-		// his manual restart resets — user rule 07:14 +06).
-		if (restore.runAction === "manual-restart-reset")
-			log.info("LOGIN FACEBOOK", "[ZK Run] Manual restart detected — running count reset. (ZK Bot)");
-		else if (restore.runAction === "long-downtime-reset")
-			log.info("LOGIN FACEBOOK", "[ZK Run] Long downtime detected — running count reset. (ZK Bot)");
+		// v3.2.6: Running counts from this boot (restart /
+		// deploy resets it; install hot-loads, no reset).
+		log.info("LOGIN FACEBOOK", "[ZK Run] Running count started at boot. (ZK Bot)");
 	} catch (_) { /* restore must never block login */ }
 	// ZK Bot v2.4.0: reuse the freshest saved session. When the
 	// session backup (database/zk-session-backups/latest.json)
