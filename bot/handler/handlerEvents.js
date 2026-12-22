@@ -64,7 +64,7 @@ try {
 	zkNoPrefix = require("./zkNoPrefix.js");
 } catch (_) { /* no-prefix unavailable -> prefix required */ }
 
-let zkAngryUnsend = { trackMessage: () => {}, handleAngryUnsend: async () => false };
+let zkAngryUnsend = { trackMessage: () => {}, trackApi: () => {}, handleAngryUnsend: async () => false };
 try {
 	zkAngryUnsend = require("./zkAngryUnsend.js");
 } catch (_) { /* angry unsend unavailable -> reactions flow as before */ }
@@ -324,7 +324,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		// v2.9.13: remember the bot's own sent messageIDs so an
 		// admin 😡 reaction can prove bot-ownership even on
 		// engines without getMessage (see zkAngryUnsend.js).
-		try { zkAngryUnsend.trackMessage(message); } catch (_) { /* tracking only */ }
+		try { zkAngryUnsend.trackMessage(message); if (zkAngryUnsend.trackApi) zkAngryUnsend.trackApi(api); } catch (_) { /* tracking only */ }
 
 		function createMessageSyntaxError(commandName) {
 			message.SyntaxError = async function () {
@@ -749,7 +749,12 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// computed from userID — never senderID.
 			const reactorID = event.userID || senderID;
 			let reactorRole = getRole(threadData, reactorID);
-			if (reactorRole < 1 && threadsData && typeof threadsData.refreshInfo === "function") {
+			// v3.4.3: live admin 😡 arrived with the admin id
+			// in senderID (skip-role fired). Compute roles for
+			// BOTH ids; zkAngryUnsend accepts the admin proof
+			// from either field (member 😡 still does nothing).
+			let senderRole = getRole(threadData, event.senderID);
+			if (Math.max(reactorRole, senderRole) < 1 && threadsData && typeof threadsData.refreshInfo === "function") {
 				// threadData.adminIDs can be stale/empty right
 				// after a restart (fresh instance, thread row
 				// just created) — refresh once and recompute so
@@ -759,12 +764,16 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					if (fresh) {
 						threadData = fresh;
 						reactorRole = getRole(threadData, reactorID);
+						senderRole = getRole(threadData, event.senderID);
 					}
 				} catch (_) { /* keep the role we have */ }
 			}
 			try {
 				const botID = api && typeof api.getCurrentUserID === "function" ? api.getCurrentUserID() : null;
-				const unsent = await zkAngryUnsend.handleAngryUnsend({ event, role: reactorRole, api, message, botID, log });
+				const unsent = await zkAngryUnsend.handleAngryUnsend({
+					event, role: reactorRole, api, message, botID, log,
+					roles: { [String(event.userID || "")]: reactorRole, [String(event.senderID || "")]: senderRole }
+				});
 				if (unsent)
 					return;
 			} catch (_) { /* never break reaction dispatch */ }

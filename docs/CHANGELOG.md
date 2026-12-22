@@ -1,5 +1,12 @@
 # ZK Bot Changelog
 
+## v3.4.3 — fresh cookie wins boot + angry-react unsend fix
+
+- **Live bug (2026-12-22 11:04 +06):** operator pushed a fresh account.txt cookie, but boot reused the warm session file ("newer than account.txt" — the mirror restore rewrites it at boot, so mtime always favoured it), Facebook refused that session and login deferred 349 minutes behind the budget.
+- **Fix:** account.txt CONTENT hash (sha256, values never stored/logged) tracked in session-file meta + mirror payload. Changed content = operator fresh cookie: it wins over warm session/backup regardless of mtime, and ends BOTH the login-budget deferral and checkpoint quiet immediately. Boot-seen hash is recorded + mirrored each boot; the bot's own rewritten account.txt hash is tracked separately so it never reads as an operator change. Migration rule: a refused/quiet warm session meeting a different usable account.txt cookie also yields immediately; a healthy warm session still wins over the stale repo cookie on normal deploys.
+- **Angry-react unsend:** live admin 😡 arrived with the admin id in senderID and skip-role fired. Admin proof is now accepted from either id field (roles computed for both), bot ownership by bot UID string in either field or the sent-message registry — which now also registers direct `api.sendMessage` sends. Member 😡 still does nothing; admin 😡 on a member message still cannot unsend it.
+- Commands stay 358. LOADED 358. **Live test:** push fresh cookie → login proceeds immediately (no deferral); admin 😡 on a bot message → unsent; member 😡 → nothing.
+
 ## v3.4.2 — help pages (_help/_help2) + many AI commands (334 → 358)
 
 - User order (2026-12-22 10:17 +06): with 334 commands _help sent two messages; now _help = page 1 only and _help2 = page 2 (alias of help, no extra LOADED command). Same design (ZK BOT header, one box per category); categories split evenly by size, page footers "Page 1/2 — type _help2" / "Page 2/2 — type _help" with the thread prefix. _help <command> detail unchanged. Help command v3.0.

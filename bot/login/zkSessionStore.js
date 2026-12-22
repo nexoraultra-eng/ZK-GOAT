@@ -54,6 +54,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 // v3.2.3: the continuation kind name lives in the budget
 // module (pure helpers, no cycle: the budget never requires
 // the store).
@@ -163,6 +164,36 @@ function readText(file, fsImpl) {
 	}
 }
 
+
+/**
+ * v3.4.3: one-way hash of the account.txt CONTENT (never
+ * the values). Tracked in the session file + mirror meta so
+ * an operator-pushed fresh cookie is detected by content
+ * change — mtime cannot do it on ephemeral hosts, where the
+ * mirror restore rewrites account.session.json at boot
+ * (fresh mtime) and account.txt carries checkout time, so
+ * the warm file always looked "newer" and a fresh cookie
+ * was ignored while the refused session deferred login.
+ */
+function accountTextHash(text) {
+	if (text === null || text === undefined) return null;
+	const normalized = String(text).replace(/\r\n/g, "\n").trim();
+	if (!normalized) return null;
+	return crypto.createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+function sanitizeAccountHash(value) {
+	return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+/** AppState fingerprint (same recipe as zkCheckpointQuiet). */
+function appStateFingerprint(appState) {
+	const normalized = normalizeAppState(appState);
+	if (!normalized) return null;
+	const pairs = normalized.map(i => `${i.key}=${i.value}`).sort().join(";");
+	return crypto.createHash("sha256").update(pairs, "utf8").digest("hex");
+}
+
 /**
  * Parse account.session.json content. Returns
  * { savedAtMs, appState, loginHistory } or null when the file
@@ -194,7 +225,11 @@ function parseSessionFile(text) {
 			.filter(Boolean)
 			.sort((a, b) => a.at - b.at)
 			.slice(-LOGIN_HISTORY_MAX_ENTRIES);
-		return { savedAtMs, appState, loginHistory };
+		return {
+			savedAtMs, appState, loginHistory,
+			accountHash: sanitizeAccountHash(parsed.accountHash),
+			persistedAccountHash: sanitizeAccountHash(parsed.persistedAccountHash)
+		};
 	} catch (_) {
 		return null;
 	}
@@ -242,6 +277,7 @@ function chooseAppStateSource(options = {}) {
 	const accountFile = options.accountFile;
 	const backupFile = options.backupFile || DEFAULT_BACKUP_FILE;
 	const sessionFile = options.sessionFile || DEFAULT_SESSION_FILE;
+	const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
 
 	const accountMtimeMs = accountFile ? statMtimeMs(accountFile, fsImpl) : null;
 	const backupMtimeMs = statMtimeMs(backupFile, fsImpl);
@@ -255,27 +291,74 @@ function chooseAppStateSource(options = {}) {
 	const account = accountText !== null
 		? classifyAccountText(accountText)
 		: { format: "empty", appState: null };
+	// v3.4.3: content-hash change detection (see
+	// accountTextHash). The stored hash is the account.txt
+	// content as seen at a previous boot (session file /
+	// mirror meta); persistedAccountHash is the bot's own
+	// rewritten account.txt on persistent-disk hosts, which
+	// must not read as an operator change.
+	const accountHash = accountTextHash(accountText);
+	const storedAccountHash = sanitizeAccountHash(options.storedAccountHash)
+		|| (session ? session.accountHash : null);
+	const persistedAccountHash = session ? session.persistedAccountHash : null;
+	const accountUsable = account.format === "json" || account.format === "cookie-string" || account.format === "other";
+	const accountChanged = Boolean(accountUsable && accountHash && storedAccountHash
+		&& accountHash !== storedAccountHash
+		&& accountHash !== persistedAccountHash);
+	const base = {
+		accountMtimeMs, backupMtimeMs, sessionMtimeMs, loginHistory,
+		accountHash, storedAccountHash, accountChanged
+	};
+
+	// v3.4.3: a changed account.txt is the operator's fresh
+	// cookie — it WINS over the warm session/backup no
+	// matter what the mtimes say, and the caller treats it
+	// as a fresh cookie (budget + checkpoint quiet end).
+	if (accountChanged)
+		return { source: "account", appState: null, freshCookie: true, reason: "account.txt content changed since last boot (fresh cookie) — operator cookie wins over warm session", ...base };
+
+	// v3.4.3 migration/refusal rule: no stored hash yet
+	// (first boot with hash tracking) but the warm session
+	// was auth/checkpoint-refused (recorded refusal or an
+	// active quiet state for its fingerprint) and
+	// account.txt holds a DIFFERENT usable cookie — that
+	// cookie is the recovery cookie and wins immediately
+	// instead of deferring behind the refused session.
+	// A healthy warm session never triggers this: the stale
+	// repo cookie differing from the refreshed session is
+	// normal and the warm session still wins below.
+	if (session && account.appState) {
+		const sessionFingerprint = appStateFingerprint(session.appState);
+		const accountFingerprint = appStateFingerprint(account.appState);
+		const quiet = options.quietState && typeof options.quietState === "object" ? options.quietState : null;
+		const quietForSession = Boolean(quiet && quiet.fingerprint === sessionFingerprint
+			&& Number.isFinite(quiet.untilMs) && quiet.untilMs > nowMs);
+		const refused = quietForSession
+			|| zkLoginBudget.hasSessionRefusal(loginHistory, sessionFingerprint, { nowMs });
+		if (refused && accountFingerprint && accountFingerprint !== sessionFingerprint)
+			return { source: "account", appState: null, freshCookie: true, reason: "warm session was refused and account.txt holds a different cookie (fresh cookie) — operator cookie wins", ...base };
+	}
 
 	if (session && account.format !== "other") {
 		const sessionNewerThanAccount = accountMtimeMs === null
 			|| (sessionMtimeMs !== null && sessionMtimeMs > accountMtimeMs);
 		if (account.format === "empty" || account.format === "invalid" || sessionNewerThanAccount)
-			return { source: "session", appState: session.appState, reason: "warm session file (account.session.json) is valid and newer than account.txt", accountMtimeMs, backupMtimeMs, sessionMtimeMs, loginHistory };
+			return { source: "session", appState: session.appState, reason: "warm session file (account.session.json) is valid and newer than account.txt", ...base };
 	}
 
 	if (backupAppState) {
 		if (account.format === "empty" || account.format === "invalid")
-			return { source: "backup", appState: backupAppState, reason: `account.txt is ${account.format}; session backup is valid`, accountMtimeMs, backupMtimeMs, sessionMtimeMs, loginHistory };
+			return { source: "backup", appState: backupAppState, reason: `account.txt is ${account.format}; session backup is valid`, ...base };
 		if ((account.format === "json" || account.format === "cookie-string")
 			&& backupMtimeMs !== null && accountMtimeMs !== null
 			&& backupMtimeMs > accountMtimeMs)
-			return { source: "backup", appState: backupAppState, reason: "session backup is newer than account.txt", accountMtimeMs, backupMtimeMs, sessionMtimeMs, loginHistory };
+			return { source: "backup", appState: backupAppState, reason: "session backup is newer than account.txt", ...base };
 	}
 
 	if (account.format === "empty" && !backupAppState && !session)
-		return { source: "none", appState: null, reason: "no account.txt session, no warm session file and no valid backup", accountMtimeMs, backupMtimeMs, sessionMtimeMs, loginHistory };
+		return { source: "none", appState: null, reason: "no account.txt session, no warm session file and no valid backup", ...base };
 
-	return { source: "account", appState: null, reason: `account.txt (${account.format}) is authoritative`, accountMtimeMs, backupMtimeMs, sessionMtimeMs, loginHistory };
+	return { source: "account", appState: null, reason: `account.txt (${account.format}) is authoritative`, ...base };
 }
 
 /** Atomic write: temp file in the same directory + rename. */
@@ -297,12 +380,47 @@ function writeSessionFileAtomicSync(file, content, fsImpl) {
 	} catch (_) { /* permissions are best-effort (e.g. Windows) */ }
 }
 
-function serializeSessionFile(appState, loginHistory, nowMs) {
+function serializeSessionFile(appState, loginHistory, nowMs, meta = {}) {
+	const accountHash = sanitizeAccountHash(meta.accountHash);
+	const persistedAccountHash = sanitizeAccountHash(meta.persistedAccountHash);
 	return JSON.stringify({
 		savedAt: Number.isFinite(nowMs) ? nowMs : Date.now(),
 		appState,
-		loginHistory: (Array.isArray(loginHistory) ? loginHistory : []).slice(-LOGIN_HISTORY_MAX_ENTRIES)
+		loginHistory: (Array.isArray(loginHistory) ? loginHistory : []).slice(-LOGIN_HISTORY_MAX_ENTRIES),
+		...(accountHash ? { accountHash } : {}),
+		...(persistedAccountHash ? { persistedAccountHash } : {})
 	}, null, 2);
+}
+
+/**
+ * v3.4.3: record the account.txt content hash seen at boot
+ * into the session file meta (appState/history untouched),
+ * so the NEXT operator change is detected by content. The
+ * caller mirrors it (zkRemoteSession payload) so it
+ * survives ephemeral-disk deploys. No session file yet =
+ * nothing to attach meta to; the hash is returned for the
+ * caller to mirror directly. Never throws.
+ */
+function noteAccountHash(options = {}) {
+	const fsImpl = options.fsImpl || fs;
+	const sessionFile = options.sessionFile || DEFAULT_SESSION_FILE;
+	const accountHash = sanitizeAccountHash(options.accountHash);
+	if (!accountHash)
+		return { recorded: false, accountHash: null };
+	const existing = readSessionFile(sessionFile, fsImpl);
+	if (!existing)
+		return { recorded: false, accountHash };
+	if (existing.accountHash === accountHash)
+		return { recorded: true, accountHash, unchanged: true };
+	try {
+		writeSessionFileAtomicSync(sessionFile, serializeSessionFile(
+			existing.appState, existing.loginHistory, existing.savedAtMs || Date.now(),
+			{ accountHash, persistedAccountHash: existing.persistedAccountHash }
+		), fsImpl);
+		return { recorded: true, accountHash };
+	} catch (_) {
+		return { recorded: false, accountHash };
+	}
 }
 
 /**
@@ -342,7 +460,14 @@ function persistAppState(options = {}) {
 	try {
 		const existing = readSessionFile(sessionFile, fsImpl);
 		const history = mergeLoginHistory(existing ? existing.loginHistory : [], pendingLoginHistory, nowMs);
-		writeSessionFileAtomicSync(sessionFile, serializeSessionFile(appState, history, nowMs), fsImpl);
+		// v3.4.3: accountHash stays the boot-seen operator
+		// content (or the explicit option); the bot-written
+		// account.txt hash is tracked separately so our own
+		// rewrite never reads as an operator fresh cookie.
+		writeSessionFileAtomicSync(sessionFile, serializeSessionFile(appState, history, nowMs, {
+			accountHash: sanitizeAccountHash(options.accountHash) || (existing ? existing.accountHash : null),
+			persistedAccountHash: accountWritten ? accountTextHash(content) : (existing ? existing.persistedAccountHash : null)
+		}), fsImpl);
 		sessionWritten = true;
 	} catch (_) { /* reported via return value */ }
 	return { accountWritten, backupWritten, sessionWritten };
@@ -412,7 +537,10 @@ function recordLoginAttempt(options = {}) {
 	let recorded = false;
 	if (existing) {
 		try {
-			writeSessionFileAtomicSync(sessionFile, serializeSessionFile(existing.appState, loginHistory, existing.savedAtMs || nowMs), fsImpl);
+			writeSessionFileAtomicSync(sessionFile, serializeSessionFile(existing.appState, loginHistory, existing.savedAtMs || nowMs, {
+				accountHash: existing.accountHash,
+				persistedAccountHash: existing.persistedAccountHash
+			}), fsImpl);
 			recorded = true;
 		} catch (_) { /* in-process history still counts */ }
 	}
@@ -437,6 +565,11 @@ function getLoginHistory(options = {}) {
 
 module.exports = {
 	chooseAppStateSource,
+	accountTextHash,
+	sanitizeAccountHash,
+	appStateFingerprint,
+	noteAccountHash,
+	serializeSessionFile,
 	persistAppState,
 	recordLoginAttempt,
 	getLoginHistory,

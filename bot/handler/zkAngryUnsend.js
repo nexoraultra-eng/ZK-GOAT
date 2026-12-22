@@ -112,6 +112,38 @@ function trackMessage(message) {
   }
 }
 
+/**
+ * v3.4.3: also register direct api.sendMessage sends
+ * (many commands bypass message.reply/send), so the
+ * registry proves ownership for those bot messages too.
+ * Idempotent per api object; preserves callback + promise.
+ */
+function trackApi(api) {
+  if (!api || typeof api !== "object" || api.__zkAngryTracked) return;
+  if (typeof api.sendMessage !== "function") return;
+  api.__zkAngryTracked = true;
+  const original = api.sendMessage;
+  api.sendMessage = function (...args) {
+    const cbIndex = args.findIndex((a) => typeof a === "function");
+    if (cbIndex >= 0) {
+      const callback = args[cbIndex];
+      args[cbIndex] = function (err, info) {
+        try { if (!err) noteFromInfo(info); } catch (_) { /* tracking only */ }
+        return callback(err, info);
+      };
+      const result = original.apply(this, args);
+      if (result && typeof result.then === "function")
+        result.then((info) => noteFromInfo(info)).catch(() => {});
+      return result;
+    }
+    const result = original.apply(this, args);
+    if (result && typeof result.then === "function")
+      return result.then((info) => { noteFromInfo(info); return info; });
+    noteFromInfo(result);
+    return result;
+  };
+}
+
 /** Is this reaction event an angry reaction? */
 function isAngry(event) {
   if (!event || typeof event !== "object") return false;
@@ -148,13 +180,21 @@ async function proveBotOwnMessage(api, event, botID) {
   const messageID = String((event && event.messageID) || "");
   if (!messageID) return { own: false, via: "none" };
   const bot = botID == null ? "" : String(botID);
-  // Reaction shape: senderID = message author, userID =
-  // reactor. Author proof only counts when the two differ
-  // (a reactor reacting to their own message carries
-  // senderID === userID, which proves nothing about the bot).
-  if (bot && event.senderID != null && event.userID != null
-    && String(event.senderID) === bot
-    && String(event.userID) !== String(event.senderID))
+  // v3.4.3: live 2026-12-22 the admin 😡 arrived with the
+  // two ids effectively swapped for our checks (admin in
+  // senderID, another id in userID) and skip-role fired.
+  // Ownership proof therefore accepts the bot UID string
+  // in EITHER id field (the other id must differ — a
+  // self-reaction carries senderID === userID and proves
+  // nothing), plus the sent-message registry below. The
+  // admin proof in handleAngryUnsend is symmetric, so a
+  // member reacting to a bot message still does nothing
+  // and an admin reacting to a member message still
+  // cannot unsend it (no bot id, not in the registry).
+  const ids = [event.senderID, event.userID]
+    .filter((v) => v != null && String(v) !== "")
+    .map(String);
+  if (bot && ids.includes(bot) && ids.some((id) => id !== bot))
     return { own: true, via: "event-sender" };
   if (sentMessages.has(messageID)) return { own: true, via: "registry" };
   if (!bot) return { own: false, via: "none" };
@@ -213,7 +253,7 @@ function angryLog(log, line) {
  * `role` must be the REACTOR's role (event.userID), computed
  * by the caller.
  */
-async function handleAngryUnsend({ event, role, api, message, botID, log } = {}) {
+async function handleAngryUnsend({ event, role, roles, api, message, botID, log } = {}) {
   const reactorID = String((event && (event.userID || event.senderID)) || "");
   const messageID = String((event && event.messageID) || "");
   // ZK v2.9.89: entry log BEFORE any early return, so a live
@@ -224,12 +264,23 @@ async function handleAngryUnsend({ event, role, api, message, botID, log } = {})
   // and the event in fact never arrived (mqtt self-filter).
   angryLog(log,
     `[ZK Angry] seen emoji=${(event && (event.reaction || (event.reactionID != null ? event.reactionID : ""))) || "none"} user=${reactorID || "?"} sender=${(event && event.senderID) || "?"} thread=${(event && event.threadID) || "?"}`);
+  // v3.4.3: `roles` maps each candidate id (userID and
+  // senderID) to its role; the reactor is whichever id is
+  // an admin and is not the bot itself. Falls back to the
+  // legacy single `role` (reactor = userID) for old callers.
+  const bot = botID == null ? "" : String(botID);
+  const candidateRoles = roles && typeof roles === "object"
+    ? Object.entries(roles)
+    : [[reactorID, role]];
+  const adminCandidate = candidateRoles.find(([id, r]) =>
+    Number(r) >= 1 && String(id) !== "" && String(id) !== bot);
+  const effectiveRole = adminCandidate ? Number(adminCandidate[1]) : (Number(role) || 0);
   const diag = (own, via, action) => angryLog(log,
-    `[ZK Angry] userID=${reactorID || "?"} role=${Number(role) || 0} own=${own} via=${via} action=${action} messageID=${messageID || "?"} threadID=${(event && event.threadID) || "?"}`);
+    `[ZK Angry] userID=${reactorID || "?"} role=${effectiveRole} own=${own} via=${via} action=${action} messageID=${messageID || "?"} threadID=${(event && event.threadID) || "?"}`);
   try {
     if (!isAngry(event)) return false;
     if (!messageID) { diag(false, "none", "skip-no-message"); return false; }
-    if (!(Number(role) >= 1)) { diag(false, "none", "skip-role"); return false; }
+    if (!adminCandidate) { diag(false, "none", "skip-role"); return false; }
     if (unsentDone.has(messageID)) { diag(true, "dedupe", "already-unsent"); return true; }
     if (unsendInFlight.has(messageID)) { diag(true, "inflight", "already-unsent"); return true; }
 
@@ -261,6 +312,7 @@ module.exports = {
   ANGRY_REACTION_ID,
   noteBotMessage,
   trackMessage,
+  trackApi,
   isAngry,
   isBotOwnMessage,
   proveBotOwnMessage,

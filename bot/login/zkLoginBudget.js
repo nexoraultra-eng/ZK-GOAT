@@ -185,6 +185,12 @@ function evaluateLoginBudget(history, options = {}) {
 		? options.fingerprint
 		: null;
 
+	// v3.4.3: account.txt content changed since last boot
+	// (operator fresh cookie, hash-detected) — intentional
+	// recovery, never budgeted, even if the fingerprint
+	// somehow matches the last recorded attempt.
+	if (options.freshCookie === true)
+		return { allowed: true, reason: "fresh-cookie", waitMs: 0, countInWindow: 0, lastAt: null };
 	if (options.sessionContinuation === true)
 		return { allowed: true, reason: "session-continuation", waitMs: 0, countInWindow: 0, lastAt: null };
 	if (options.warmSessionValid === true)

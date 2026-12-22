@@ -103,6 +103,14 @@ let lastLoginChoice = { source: "account", probeStatus: "unknown" };
 // budget gate instead of the continuation bypass.
 let sessionContinuationRefusedFingerprint = null;
 let currentAttemptIsSessionContinuation = false;
+// v3.4.3: account.txt content-hash tracking. bootAccountHash
+// is the account.txt content seen at this boot;
+// currentBootFreshCookie is set when that content changed
+// since the last boot (or a refused warm session meets a
+// different account cookie) — a fresh cookie ends the login
+// budget deferral AND checkpoint quiet immediately.
+let bootAccountHash = null;
+let currentBootFreshCookie = false;
 
 /**
  * v3.2.3: an auth/checkpoint refusal of a session
@@ -477,7 +485,8 @@ function persistFbstate(appState) {
 	const result = zkSessionStore.persistAppState({
 		accountFile: dirAccount,
 		appState,
-		filterFn: filterKeysAppState
+		filterFn: filterKeysAppState,
+		accountHash: bootAccountHash
 	});
 	// v3.0.0: mirror the warm session to the private session
 	// repo so the next deploy restores it instead of
@@ -740,6 +749,7 @@ async function getAppStateToLogin(loginWithEmail) {
 		if (mirror.reason === "no-key")
 			log.warn("LOGIN FACEBOOK", "[ZK Session] ZK_SESSION_GITHUB_TOKEN is set but ZK_SESSION_KEY is missing — the warm-session mirror stays OFF (session material is never pushed unencrypted). Set ZK_SESSION_KEY to enable it. (ZK Bot)");
 		const restore = await zkRemoteSession.restoreRemoteSession();
+		var restoredAccountHash = restore.accountHash || null;
 		if (restore.restored)
 			log.info("LOGIN FACEBOOK", `[ZK Session] Warm session restored from private session repo (enc=${restore.enc || "none"}) — deploy continues the living session. (ZK Bot)`);
 		if (restore.quietRestored)
@@ -759,7 +769,28 @@ async function getAppStateToLogin(loginWithEmail) {
 	// via Set-Cookie during the previous run) is preferred the
 	// same way when it is valid and newer than account.txt —
 	// boot reuses a warm session instead of a cold login.
-	const sourceChoice = zkSessionStore.chooseAppStateSource({ accountFile: dirAccount });
+	// v3.4.3: content-hash fresh-cookie detection — a
+	// changed account.txt wins over the warm session even
+	// though the mirror restore just rewrote the session
+	// file with a newer mtime (the 2026-12-22 11:04 +06
+	// live bug: fresh cookie ignored, login deferred).
+	const sourceChoice = zkSessionStore.chooseAppStateSource({
+		accountFile: dirAccount,
+		storedAccountHash: typeof restoredAccountHash !== "undefined" ? restoredAccountHash : null,
+		quietState: zkCheckpointQuiet.readQuietState()
+	});
+	bootAccountHash = sourceChoice.accountHash || null;
+	currentBootFreshCookie = sourceChoice.freshCookie === true;
+	if (currentBootFreshCookie)
+		log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Fresh cookie in account.txt (${sourceChoice.reason}) — login proceeds now; budget deferral and checkpoint quiet end. (ZK Bot)`);
+	// Record + mirror the boot-seen hash so the NEXT
+	// operator change is detected across deploys.
+	if (bootAccountHash && bootAccountHash !== sourceChoice.storedAccountHash) {
+		try {
+			zkSessionStore.noteAccountHash({ accountHash: bootAccountHash });
+			zkRemoteSession.pushRemoteSession({ accountHash: bootAccountHash }).catch(() => { /* mirror best-effort */ });
+		} catch (_) { /* hash tracking must never block login */ }
+	}
 	if ((sourceChoice.source === "backup" || sourceChoice.source === "session") && sourceChoice.appState) {
 		log.info("LOGIN FACEBOOK", `Session source: ${sourceChoice.source} (${sourceChoice.reason}) — reusing the freshest saved session (values not logged). (ZK Bot)`);
 		const backupKeys = sourceChoice.appState.map(i => i.key).filter(Boolean);
@@ -769,7 +800,7 @@ async function getAppStateToLogin(loginWithEmail) {
 			backupPreCheck = await checkLiveCookie(sourceChoice.appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
 		} catch (_) { /* pre-check must never block login */ }
 		log.info("LOGIN FACEBOOK", `Cookie pre-check: ${backupPreCheck.status} — ${backupPreCheck.detail}. Attempting real Facebook login anyway.`);
-		lastLoginChoice = { source: sourceChoice.source, probeStatus: backupPreCheck.status };
+		lastLoginChoice = { source: sourceChoice.source, probeStatus: backupPreCheck.status, freshCookie: currentBootFreshCookie };
 		return sourceChoice.appState;
 	}
 	if (!existsSync(dirAccount))
@@ -878,7 +909,7 @@ async function getAppStateToLogin(loginWithEmail) {
 				preCheck = await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
 			} catch (_) { /* pre-check must never block login */ }
 			log.info("LOGIN FACEBOOK", `Cookie pre-check: ${preCheck.status} — ${preCheck.detail}. Attempting real Facebook login anyway.`);
-			lastLoginChoice = { source: "account", probeStatus: preCheck.status };
+			lastLoginChoice = { source: "account", probeStatus: preCheck.status, freshCookie: currentBootFreshCookie };
 			if (preCheck.status === "checkpoint")
 				log.warn("LOGIN FACEBOOK", "Pre-check saw a Facebook checkpoint. If login fails: open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
 		}
@@ -1356,10 +1387,12 @@ async function startBot(loginWithEmail) {
 	// quiet mode and gets its one intentional attempt.
 	currentAppStateFingerprint = zkCheckpointQuiet.appStateFingerprint(appState);
 	if (!IS_INTERACTIVE) {
-		const quietDecision = zkCheckpointQuiet.evaluateQuietState(
-			zkCheckpointQuiet.readQuietState(),
-			currentAppStateFingerprint
-		);
+		const quietDecision = currentBootFreshCookie
+			? { action: "clear", reason: "fresh-cookie" }
+			: zkCheckpointQuiet.evaluateQuietState(
+				zkCheckpointQuiet.readQuietState(),
+				currentAppStateFingerprint
+			);
 		if (quietDecision.action === "quiet") {
 			log.warn("LOGIN FACEBOOK", `Checkpoint quiet mode active for this cookie — skipping login attempt; next attempt in ${Math.round(quietDecision.remainingMs / 3600000)}h. Clear the checkpoint, export a fresh cookie, then redeploy to end quiet mode now. (ZK Bot)`);
 			global.responseUptimeCurrent = responseUptimeError;
@@ -1428,7 +1461,7 @@ async function startBot(loginWithEmail) {
 		}
 		const budget = zkLoginBudget.evaluateLoginBudget(
 			zkSessionStore.getLoginHistory(),
-			{ fingerprint: currentAppStateFingerprint, sessionContinuation: currentAttemptIsSessionContinuation }
+			{ fingerprint: currentAppStateFingerprint, sessionContinuation: currentAttemptIsSessionContinuation, freshCookie: currentBootFreshCookie }
 		);
 		if (!budget.allowed) {
 			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 6h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);

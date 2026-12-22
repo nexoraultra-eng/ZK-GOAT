@@ -311,9 +311,9 @@ test("FCA ZK leaveThread/addUserToGroup: wire + honest failure", async () => {
 
 test("v3.4.0: version pins, LOADED expect 358", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(FORK, "package.json"), "utf8"));
-  assert.equal(pkg.version, "3.4.2");
+  assert.equal(pkg.version, "3.4.3");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-  assert.ok(readme.includes("Bot-v3.4.2"), "README version badge");
+  assert.ok(readme.includes("Bot-v3.4.3"), "README version badge");
   assert.ok(readme.includes("Commands-358"), "README commands badge");
   const changelog = fs.readFileSync(path.join(FORK, "docs/CHANGELOG.md"), "utf8");
   assert.ok(changelog.includes("v3.4.0"), "CHANGELOG entry");

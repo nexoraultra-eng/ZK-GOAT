@@ -315,7 +315,7 @@ async function restoreRemoteSession(options = {}) {
 		const localSavedAt = local && Number.isFinite(local.savedAtMs) ? local.savedAtMs : null;
 		const remoteSavedAt = Number.isFinite(parsed.savedAtMs) ? parsed.savedAtMs : null;
 		if (local && localSavedAt !== null && remoteSavedAt !== null && remoteSavedAt <= localSavedAt)
-			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs, runAction };
+			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs, runAction, accountHash: (local && local.accountHash) || zkSessionStore.sanitizeAccountHash(sessionObject.accountHash) };
 		// Merge login histories so a restore can never rewind
 		// the login budget.
 		const mergedHistory = zkSessionStore.mergeLoginHistory(
@@ -323,15 +323,20 @@ async function restoreRemoteSession(options = {}) {
 			local ? local.loginHistory : [],
 			Date.now()
 		);
-		const text = JSON.stringify({
-			savedAt: remoteSavedAt || Date.now(),
-			appState: parsed.appState,
-			loginHistory: mergedHistory
-		}, null, 2);
+		// v3.4.3: the mirrored account.txt content hash rides
+		// along so a fresh operator cookie is detected by
+		// content change after this restore (local meta wins
+		// when present — it is at least as recent).
+		const accountHash = (local && local.accountHash)
+			|| zkSessionStore.sanitizeAccountHash(sessionObject.accountHash);
+		const text = zkSessionStore.serializeSessionFile(
+			parsed.appState, mergedHistory, remoteSavedAt || Date.now(),
+			{ accountHash, persistedAccountHash: local ? local.persistedAccountHash : null }
+		);
 		zkSessionStore.writeSessionFileAtomicSync(sessionFile, text, fsImpl);
 		let enc = "none";
 		try { enc = JSON.parse(remote.text).enc || "none"; } catch (_) { /* keep default */ }
-		return { restored: true, reason: "remote-newer", savedAtMs: remoteSavedAt, enc, quietRestored, runStartedAtMs, runAction };
+		return { restored: true, reason: "remote-newer", savedAtMs: remoteSavedAt, enc, quietRestored, runStartedAtMs, runAction, accountHash };
 	} catch (err) {
 		return { restored: false, reason: `error:${String(err && err.message || err).slice(0, 80)}`, quietRestored: false };
 	}
@@ -370,11 +375,16 @@ async function pushRemoteSession(options = {}) {
 		const checkpointQuiet = zkCheckpointQuiet.sanitizeQuietState(quietRaw);
 		// v3.2.6: no run/boot meta in the payload — Running
 		// counts from process boot and is never persisted.
+		// v3.4.3: mirror the boot-seen account.txt hash so
+		// the next deploy can tell an operator fresh cookie
+		// from the same repo cookie (content, not mtime).
+		const accountHash = zkSessionStore.sanitizeAccountHash(options.accountHash) || local.accountHash;
 		const sessionObject = {
 			savedAt: Number.isFinite(local.savedAtMs) ? local.savedAtMs : nowMs,
 			appState: local.appState,
 			loginHistory: local.loginHistory,
-			...(checkpointQuiet ? { checkpointQuiet } : {})
+			...(checkpointQuiet ? { checkpointQuiet } : {}),
+			...(accountHash ? { accountHash } : {})
 		};
 		const fingerprint = crypto.createHash("sha256").update(JSON.stringify(sessionObject)).digest("hex");
 		if (fingerprint === lastPushFingerprint && !options.force)
