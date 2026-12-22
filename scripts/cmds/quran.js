@@ -100,7 +100,7 @@ module.exports = {
         sections: [{ lines: [`🇧🇩 ${bangla.text}`] }]
       }));
     } catch (err) {
-      return message.reply(simpleBox("Quran", [`Could not fetch the ayah: ${err.message || err}`], "❌"));
+      return message.reply(simpleBox("Quran", ["Could not fetch the ayah. Try again in a bit."], "❌"));
     }
   }
 };

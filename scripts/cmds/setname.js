@@ -94,7 +94,19 @@ module.exports = {
 			return message.reply(getLang("error"));
 		}
 
-		for (const uid of uids)
-			await api.changeNickname(await checkShortCut(nickname, uid, usersData), event.threadID, uid);
+		// Guard each remaining target: one failure (left the
+		// group, no permission, ...) must not abort the rest
+		// or throw out of the command.
+		let failed = 0;
+		for (const uid of uids) {
+			try {
+				await api.changeNickname(await checkShortCut(nickname, uid, usersData), event.threadID, uid);
+			}
+			catch (e) {
+				failed++;
+			}
+		}
+		if (failed)
+			return message.reply(getLang("error"));
 	}
 };

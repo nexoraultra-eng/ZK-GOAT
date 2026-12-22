@@ -11,6 +11,13 @@
  * falls back to NASA's public DEMO_KEY (rate-limited)
  * when the env var is not set.
  *
+ * Live-checked 2026-12-22: REST Countries v3.1 is
+ * deprecated (v5 needs a key), iTunes movie search
+ * returns empty, Jikan/Hipolabs/ip-api time out, and
+ * Open-Meteo/GitHub rate-limit shared IPs — those
+ * commands use a working free route first (or as a
+ * fallback) with the same reply style.
+ *
  * Rules: simple minimal English replies in a simpleBox,
  * missing arguments show usage, and any failure throws
  * so the caller can react ❌ only — never error text,
@@ -24,6 +31,7 @@ const path = require("path");
 const { simpleBox } = require("./zkBox.js");
 const {
   fetchJson: webFetchJson,
+  fetchText: webFetchText,
   fetchBuffer: webFetchBuffer,
   cleanText,
   truncate,
@@ -37,17 +45,24 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 // when no key is needed. _worldclock with no argument
 // uses the local Intl timezone database (no API).
 const APIS = [
-  { name: "REST Countries", url: "https://restcountries.com/v3.1", keyEnv: null },
+  { name: "mledoze Countries dataset", url: "https://raw.githubusercontent.com/mledoze/countries/master/countries.json", keyEnv: null },
+  { name: "World Bank API", url: "https://api.worldbank.org/v2/country", keyEnv: null },
+  { name: "FlagCDN", url: "https://flagcdn.com", keyEnv: null },
+  { name: "ipwho.is", url: "https://ipwho.is", keyEnv: null },
   { name: "ip-api", url: "http://ip-api.com/json", keyEnv: null },
   { name: "Google Public DNS", url: "https://dns.google/resolve", keyEnv: null },
   { name: "Open-Meteo Geocoding", url: "https://geocoding-api.open-meteo.com/v1/search", keyEnv: null },
   { name: "Open-Meteo Forecast", url: "https://api.open-meteo.com/v1/forecast", keyEnv: null },
   { name: "Open-Meteo Air Quality", url: "https://air-quality-api.open-meteo.com/v1/air-quality", keyEnv: null },
+  { name: "Current UV Index", url: "https://currentuvindex.com/api/v1/uvi", keyEnv: null },
+  { name: "Sunrise-Sunset", url: "https://api.sunrise-sunset.org/json", keyEnv: null },
   { name: "CoinGecko", url: "https://api.coingecko.com/api/v3/simple/price", keyEnv: null },
   { name: "USGS Earthquake Feed", url: "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson", keyEnv: null },
   { name: "Open Library", url: "https://openlibrary.org/search.json", keyEnv: null },
+  { name: "Cinemeta (Stremio)", url: "https://v3-cinemeta.strem.io/catalog/movie/top", keyEnv: null },
   { name: "iTunes Search", url: "https://itunes.apple.com/search", keyEnv: null },
   { name: "TVMaze", url: "https://api.tvmaze.com/search/shows", keyEnv: null },
+  { name: "Kitsu", url: "https://kitsu.io/api/edge", keyEnv: null },
   { name: "Jikan (MyAnimeList)", url: "https://api.jikan.moe/v4", keyEnv: null },
   { name: "PokeAPI", url: "https://pokeapi.co/api/v2/pokemon", keyEnv: null },
   { name: "Dog CEO", url: "https://dog.ceo/api", keyEnv: null },
@@ -58,13 +73,14 @@ const APIS = [
   { name: "Where The ISS At", url: "https://api.wheretheiss.at/v1/satellites/25544", keyEnv: null },
   { name: "Open Notify", url: "http://api.open-notify.org/astros.json", keyEnv: null },
   { name: "RandomUser", url: "https://randomuser.me/api/", keyEnv: null },
+  { name: "ROR (Research Organization Registry)", url: "https://api.ror.org/v2/organizations", keyEnv: null },
   { name: "Hipolabs Universities", url: "http://universities.hipolabs.com/search", keyEnv: null },
   { name: "GitHub API", url: "https://api.github.com/users", keyEnv: null },
   { name: "npm Registry", url: "https://registry.npmjs.org/-/v1/search", keyEnv: null },
   { name: "Wikipedia API", url: "https://en.wikipedia.org/w/api.php", keyEnv: null },
   { name: "Urban Dictionary", url: "https://api.urbandictionary.com/v0/define", keyEnv: null },
   { name: "Nager.Date Holidays", url: "https://date.nager.at/api/v3/PublicHolidays", keyEnv: null },
-  { name: "Frankfurter Currencies", url: "https://api.frankfurter.app/currencies", keyEnv: null }
+  { name: "Frankfurter Currencies", url: "https://api.frankfurter.dev/v2/currencies", keyEnv: null }
 ];
 
 // ---------- helpers ----------
@@ -75,13 +91,32 @@ function queryOf(ctx) {
   return (ctx.args || []).join(" ").trim();
 }
 
-async function getJson(deps, url, label) {
+async function getJson(deps, url, label, opts = {}) {
   if (deps && typeof deps.fetchJson === "function") return deps.fetchJson(url);
   return webFetchJson(url, {
-    timeoutMs: deps?.timeoutMs ?? TIMEOUT_MS,
+    timeoutMs: opts.timeoutMs ?? deps?.timeoutMs ?? TIMEOUT_MS,
     fetchImpl: deps?.fetchImpl,
+    headers: opts.headers,
     label: label || "API"
   });
+}
+
+async function getText(deps, url, label, opts = {}) {
+  if (deps && typeof deps.fetchText === "function") return deps.fetchText(url);
+  return webFetchText(url, {
+    timeoutMs: opts.timeoutMs ?? deps?.timeoutMs ?? TIMEOUT_MS,
+    fetchImpl: deps?.fetchImpl,
+    label: label || "Website"
+  });
+}
+
+// cleanText leaves numeric entities (&#039;) untouched.
+function decodeEntities(text) {
+  return String(text || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&");
 }
 
 function req(value, label) {
@@ -186,21 +221,88 @@ async function sendImage(ctx, deps, url, body) {
 
 // ---------- shared lookups ----------
 
-async function fetchCountry(deps, name) {
-  const fields = "name,capital,population,region,subregion,currencies,languages,cca2,flag,flags,area,timezones";
+// REST Countries v3.1 was deprecated (200 + success:false;
+// v5 needs a key), so country data comes from the mledoze
+// dataset it was built on, population from the World Bank,
+// and the flag image from FlagCDN. The dataset is ~1.4MB,
+// so it is cached in memory for 12h on real fetches only
+// (mocked test deps always go through their fetchJson).
+const COUNTRY_DATASET_URL =
+  "https://raw.githubusercontent.com/mledoze/countries/master/countries.json";
+let countryCache = null; // { at, list, population: Map }
+
+async function countryDataset(deps) {
+  const real = !(deps && typeof deps.fetchJson === "function");
+  if (real && countryCache && Date.now() - countryCache.at < 12 * 60 * 60 * 1000)
+    return countryCache.list;
+  const data = await getJson(deps, COUNTRY_DATASET_URL, "Country data", {
+    timeoutMs: deps?.timeoutMs ?? 20000
+  });
+  const list = reqArray(data, "country");
+  if (real) countryCache = { at: Date.now(), list, population: new Map() };
+  return list;
+}
+
+async function fetchPopulation(deps, cca2) {
+  const real = !(deps && typeof deps.fetchJson === "function");
+  if (real && countryCache?.population.has(cca2))
+    return countryCache.population.get(cca2);
   const data = await getJson(
     deps,
-    `https://restcountries.com/v3.1/name/${enc(name)}?fields=${fields}`,
-    "REST Countries"
+    `https://api.worldbank.org/v2/country/${enc(cca2)}` +
+      `/indicator/SP.POP.TOTL?format=json&per_page=5`,
+    "World Bank"
   );
-  const list = reqArray(data, "country");
-  const wanted = name.toLowerCase();
-  const exact = list.find((c) =>
-    String(c?.name?.common || "").toLowerCase() === wanted ||
-    String(c?.name?.official || "").toLowerCase() === wanted);
-  const country = exact || list[0];
+  const rows = Array.isArray(data?.[1]) ? data[1] : [];
+  const hit = rows.find((row) => Number.isFinite(Number(row?.value)) && row.value !== null);
+  const population = hit ? Number(hit.value) : null;
+  if (real && countryCache) countryCache.population.set(cca2, population);
+  return population;
+}
+
+async function fetchCountry(deps, name) {
+  const list = await countryDataset(deps);
+  const wanted = name.trim().toLowerCase();
+  const country =
+    list.find((c) =>
+      String(c?.name?.common || "").toLowerCase() === wanted ||
+      String(c?.name?.official || "").toLowerCase() === wanted ||
+      String(c?.cca2 || "").toLowerCase() === wanted ||
+      String(c?.cca3 || "").toLowerCase() === wanted) ||
+    list.find((c) =>
+      (Array.isArray(c?.altSpellings) ? c.altSpellings : [])
+        .some((alt) => String(alt).toLowerCase() === wanted)) ||
+    list.find((c) =>
+      String(c?.name?.common || "").toLowerCase().includes(wanted) ||
+      String(c?.name?.official || "").toLowerCase().includes(wanted));
   req(country?.name?.common, "country name");
-  return country;
+  let population = Number.isFinite(Number(country.population)) && country.population != null
+    ? Number(country.population)
+    : null;
+  if (population === null && country.cca2) {
+    // Population is a bonus line: a World Bank failure
+    // must not fail the whole country reply.
+    try {
+      population = await fetchPopulation(deps, country.cca2);
+    } catch (_) {
+      population = null;
+    }
+  }
+  return {
+    ...country,
+    population,
+    flags: {
+      png: country.flags?.png ||
+        (country.cca2 ? `https://flagcdn.com/w320/${country.cca2.toLowerCase()}.png` : undefined),
+      svg: country.flags?.svg
+    }
+  };
+}
+
+function populationLine(country) {
+  return country.population != null && Number.isFinite(Number(country.population))
+    ? `Population: ${formatNumber(country.population)}`
+    : null;
 }
 
 function currencyLines(country) {
@@ -242,6 +344,40 @@ async function forecastDaily(deps, place, daily) {
   return data;
 }
 
+// Open-Meteo forecast rate-limits shared IPs (429 daily
+// limit live), so sun times fall back to sunrise-sunset.org
+// in the place's own timezone.
+async function sunTimes(deps, place) {
+  try {
+    const data = await forecastDaily(deps, place, "sunrise,sunset");
+    const sunrise = req(reqArray(data.daily.sunrise, "sunrise")[0], "sunrise");
+    const sunset = req(reqArray(data.daily.sunset, "sunset")[0], "sunset");
+    return {
+      date: String(sunrise).slice(0, 10),
+      sunrise: String(sunrise).slice(11, 16),
+      sunset: String(sunset).slice(11, 16),
+      timezone: data.timezone || place.timezone || ""
+    };
+  } catch (_) {
+    const tz = place.timezone ? `&tzid=${enc(place.timezone)}` : "";
+    const data = await getJson(
+      deps,
+      `https://api.sunrise-sunset.org/json?lat=${place.latitude}` +
+        `&lng=${place.longitude}&formatted=0${tz}`,
+      "Sunrise-Sunset"
+    );
+    if (data?.status && data.status !== "OK") throw new Error("Sun times lookup failed");
+    const sunrise = req(data?.results?.sunrise, "sunrise");
+    const sunset = req(data?.results?.sunset, "sunset");
+    return {
+      date: String(sunrise).slice(0, 10),
+      sunrise: String(sunrise).slice(11, 16),
+      sunset: String(sunset).slice(11, 16),
+      timezone: place.timezone || ""
+    };
+  }
+}
+
 async function cryptoPrice(deps, id) {
   const data = await getJson(
     deps,
@@ -263,6 +399,43 @@ function cryptoLines(row) {
   return lines;
 }
 
+// Jikan times out live (>20s), so anime/manga search
+// uses the free no-key Kitsu API first (JSON:API Accept
+// header required) and keeps Jikan as the fallback.
+async function kitsuSearch(deps, kind, q) {
+  const fields = kind === "anime"
+    ? "canonicalTitle,titles,startDate,subtype,episodeCount,averageRating,status"
+    : "canonicalTitle,titles,startDate,subtype,chapterCount,volumeCount,averageRating,status";
+  const data = await getJson(
+    deps,
+    `https://kitsu.io/api/edge/${kind}?filter[text]=${enc(q)}` +
+      `&page[limit]=5&fields[${kind}]=${fields}`,
+    "Kitsu",
+    { headers: { Accept: "application/vnd.api+json" } }
+  );
+  const rows = reqArray(data?.data, kind).slice(0, 5);
+  return rows.map((row) => {
+    const a = row?.attributes || {};
+    const status = a.status === "current"
+      ? (kind === "anime" ? "Airing" : "Publishing")
+      : a.status
+        ? a.status.charAt(0).toUpperCase() + a.status.slice(1)
+        : "";
+    return {
+      title: req(a.titles?.en || a.canonicalTitle, `${kind} title`),
+      year: String(a.startDate || "").slice(0, 4),
+      type: a.subtype || "",
+      episodes: a.episodeCount || null,
+      chapters: a.chapterCount || null,
+      volumes: a.volumeCount || null,
+      score: Number.isFinite(Number(a.averageRating)) && a.averageRating !== null
+        ? (Number(a.averageRating) / 10).toFixed(1)
+        : null,
+      status
+    };
+  });
+}
+
 // ---------- command registry ----------
 // Each entry: description, guide, run(ctx, deps).
 // run replies once, shows usage on missing args, and
@@ -281,7 +454,7 @@ const registry = {
         c.name.official && c.name.official !== c.name.common ? `Official: ${c.name.official}` : null,
         Array.isArray(c.capital) && c.capital.length ? `Capital: ${c.capital.join(", ")}` : null,
         `Region: ${req(c.region, "region")}${c.subregion ? ` (${c.subregion})` : ""}`,
-        `Population: ${formatNumber(reqNum(c.population, "population"))}`,
+        populationLine(c),
         Number.isFinite(Number(c.area)) ? `Area: ${formatNumber(c.area)} km²` : null,
         currencyLines(c) ? `Currency: ${currencyLines(c)}` : null,
         languages ? `Languages: ${languages}` : null,
@@ -303,7 +476,7 @@ const registry = {
         `Country: ${c.name.common}`,
         `Capital: ${capital}`,
         `Region: ${req(c.region, "region")}`,
-        `Population: ${formatNumber(reqNum(c.population, "population"))}`
+        populationLine(c)
       ]);
     }
   },
@@ -314,21 +487,42 @@ const registry = {
     async run(ctx, deps) {
       const ip = queryOf(ctx);
       if (ip && !/^[0-9a-fA-F:.]+$/.test(ip)) throw new Error("Invalid IP address");
-      const fields = "status,message,country,regionName,city,zip,lat,lon,timezone,isp,org,query";
-      const data = await getJson(deps, `http://ip-api.com/json/${enc(ip)}?fields=${fields}`, "ip-api");
-      if (data?.status !== "success") throw new Error(data?.message || "IP lookup failed");
-      return replyBox(ctx, "IP Info", [
-        `IP: ${req(data.query, "ip")}`,
-        `Country: ${req(data.country, "country")}`,
-        data.regionName ? `Region: ${data.regionName}` : null,
-        data.city ? `City: ${data.city}` : null,
-        data.zip ? `ZIP: ${data.zip}` : null,
-        Number.isFinite(Number(data.lat)) && Number.isFinite(Number(data.lon))
-          ? `Location: ${data.lat}, ${data.lon}` : null,
-        data.timezone ? `Timezone: ${data.timezone}` : null,
-        data.isp ? `ISP: ${data.isp}` : null,
-        data.org && data.org !== data.isp ? `Org: ${data.org}` : null
-      ]);
+      try {
+        // ip-api (http only) times out live; ipwho.is is
+        // the https free route, ip-api stays as fallback.
+        const data = await getJson(deps, `https://ipwho.is/${enc(ip)}`, "ipwho.is");
+        if (data?.success === false) throw new Error(data?.message || "IP lookup failed");
+        const isp = data?.connection?.isp;
+        const org = data?.connection?.org;
+        return replyBox(ctx, "IP Info", [
+          `IP: ${req(data?.ip, "ip")}`,
+          `Country: ${req(data.country, "country")}`,
+          data.region ? `Region: ${data.region}` : null,
+          data.city ? `City: ${data.city}` : null,
+          data.postal ? `ZIP: ${data.postal}` : null,
+          Number.isFinite(Number(data.latitude)) && Number.isFinite(Number(data.longitude))
+            ? `Location: ${data.latitude}, ${data.longitude}` : null,
+          data.timezone?.id ? `Timezone: ${data.timezone.id}` : null,
+          isp ? `ISP: ${isp}` : null,
+          org && org !== isp ? `Org: ${org}` : null
+        ]);
+      } catch (_) {
+        const fields = "status,message,country,regionName,city,zip,lat,lon,timezone,isp,org,query";
+        const data = await getJson(deps, `http://ip-api.com/json/${enc(ip)}?fields=${fields}`, "ip-api");
+        if (data?.status !== "success") throw new Error(data?.message || "IP lookup failed");
+        return replyBox(ctx, "IP Info", [
+          `IP: ${req(data.query, "ip")}`,
+          `Country: ${req(data.country, "country")}`,
+          data.regionName ? `Region: ${data.regionName}` : null,
+          data.city ? `City: ${data.city}` : null,
+          data.zip ? `ZIP: ${data.zip}` : null,
+          Number.isFinite(Number(data.lat)) && Number.isFinite(Number(data.lon))
+            ? `Location: ${data.lat}, ${data.lon}` : null,
+          data.timezone ? `Timezone: ${data.timezone}` : null,
+          data.isp ? `ISP: ${data.isp}` : null,
+          data.org && data.org !== data.isp ? `Org: ${data.org}` : null
+        ]);
+      }
     }
   },
 
@@ -490,14 +684,40 @@ const registry = {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _uvindex <city>");
       const place = await geocode(deps, q);
-      const data = await forecastDaily(deps, place, "uv_index_max");
-      const uv = reqNum(reqArray(data.daily.uv_index_max, "UV index")[0], "UV index");
+      let uv;
+      let date;
+      try {
+        const data = await forecastDaily(deps, place, "uv_index_max");
+        uv = reqNum(reqArray(data.daily.uv_index_max, "UV index")[0], "UV index");
+        date = data.daily.time?.[0];
+      } catch (_) {
+        // Open-Meteo forecast 429s on shared IPs; the
+        // Current UV Index API is the free fallback. Its
+        // hourly forecast gives today's remaining max.
+        const data = await getJson(
+          deps,
+          `https://currentuvindex.com/api/v1/uvi?latitude=${place.latitude}` +
+            `&longitude=${place.longitude}`,
+          "Current UV Index"
+        );
+        const entries = [data?.now, ...(Array.isArray(data?.forecast) ? data.forecast : [])]
+          .filter((entry) => entry && Number.isFinite(Number(entry.uvi)));
+        if (!entries.length) throw new Error("No UV index in API response");
+        const tz = place.timezone || "UTC";
+        const localDate = (value) => new Intl.DateTimeFormat("en-CA", {
+          timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit"
+        }).format(new Date(value));
+        date = localDate(nowOf(deps));
+        const today = entries.filter((entry) => entry.time && localDate(entry.time) === date);
+        const pool = today.length ? today : entries.slice(0, 24);
+        uv = Math.max(...pool.map((entry) => Number(entry.uvi)));
+      }
       const label = uv < 3 ? "Low" : uv < 6 ? "Moderate" : uv < 8 ? "High"
         : uv < 11 ? "Very high" : "Extreme";
       return replyBox(ctx, "UV Index", [
         `Place: ${placeLabel(place)}`,
         `Today max UV: ${uv} (${label})`,
-        data.daily.time?.[0] ? `Date: ${data.daily.time[0]}` : null
+        date ? `Date: ${date}` : null
       ]);
     }
   },
@@ -509,15 +729,13 @@ const registry = {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _sunriseinfo <city>");
       const place = await geocode(deps, q);
-      const data = await forecastDaily(deps, place, "sunrise,sunset");
-      const sunrise = req(reqArray(data.daily.sunrise, "sunrise")[0], "sunrise");
-      const sunset = data.daily.sunset?.[0];
+      const sun = await sunTimes(deps, place);
       return replyBox(ctx, "Sunrise Info", [
         `Place: ${placeLabel(place)}`,
-        `Date: ${String(sunrise).slice(0, 10)}`,
-        `Sunrise: ${String(sunrise).slice(11, 16)}`,
-        sunset ? `Sunset: ${String(sunset).slice(11, 16)}` : null,
-        data.timezone ? `Timezone: ${data.timezone}` : null
+        `Date: ${sun.date}`,
+        `Sunrise: ${sun.sunrise}`,
+        `Sunset: ${sun.sunset}`,
+        sun.timezone ? `Timezone: ${sun.timezone}` : null
       ]);
     }
   },
@@ -529,15 +747,13 @@ const registry = {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _sunsetinfo <city>");
       const place = await geocode(deps, q);
-      const data = await forecastDaily(deps, place, "sunrise,sunset");
-      const sunset = req(reqArray(data.daily.sunset, "sunset")[0], "sunset");
-      const sunrise = data.daily.sunrise?.[0];
+      const sun = await sunTimes(deps, place);
       return replyBox(ctx, "Sunset Info", [
         `Place: ${placeLabel(place)}`,
-        `Date: ${String(sunset).slice(0, 10)}`,
-        `Sunset: ${String(sunset).slice(11, 16)}`,
-        sunrise ? `Sunrise: ${String(sunrise).slice(11, 16)}` : null,
-        data.timezone ? `Timezone: ${data.timezone}` : null
+        `Date: ${sun.date}`,
+        `Sunset: ${sun.sunset}`,
+        `Sunrise: ${sun.sunrise}`,
+        sun.timezone ? `Timezone: ${sun.timezone}` : null
       ]);
     }
   },
@@ -608,25 +824,41 @@ const registry = {
     async run(ctx, deps) {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _moviesearch <title>");
-      // TVMaze covers TV only, so movies use the free
-      // no-key iTunes Search API.
-      const data = await getJson(
-        deps,
-        `https://itunes.apple.com/search?term=${enc(q)}&media=movie&limit=5`,
-        "iTunes Search"
-      );
-      const results = reqArray(data?.results, "movies").slice(0, 5);
-      const lines = [];
-      results.forEach((movie, i) => {
-        const year = String(movie.releaseDate || "").slice(0, 4);
-        lines.push(`${i + 1}. ${req(movie.trackName, "movie title")}${year ? ` (${year})` : ""}`);
-        const meta = [movie.primaryGenreName, movie.contentAdvisoryRating, movie.country]
-          .filter(Boolean).join(" • ");
-        if (meta) lines.push(`   ${meta}`);
-        if (Number.isFinite(Number(movie.trackTimeMillis)) && movie.trackTimeMillis)
-          lines.push(`   Runtime: ${Math.round(movie.trackTimeMillis / 60000)} min`);
-      });
-      return replyBox(ctx, "Movie Search", lines);
+      try {
+        // iTunes movie search now returns empty live, so
+        // movies use the free no-key Cinemeta catalog;
+        // iTunes stays as the fallback below.
+        const data = await getJson(
+          deps,
+          `https://v3-cinemeta.strem.io/catalog/movie/top/search=${enc(q)}.json`,
+          "Cinemeta"
+        );
+        const metas = reqArray(data?.metas, "movies").slice(0, 5);
+        const lines = metas.map((movie, i) => {
+          const year = String(movie?.releaseInfo || "").slice(0, 4);
+          return `${i + 1}. ${req(movie?.name, "movie title")}` +
+            (/^\d{4}$/.test(year) ? ` (${year})` : "");
+        });
+        return replyBox(ctx, "Movie Search", lines);
+      } catch (_) {
+        const data = await getJson(
+          deps,
+          `https://itunes.apple.com/search?term=${enc(q)}&media=movie&limit=5`,
+          "iTunes Search"
+        );
+        const results = reqArray(data?.results, "movies").slice(0, 5);
+        const lines = [];
+        results.forEach((movie, i) => {
+          const year = String(movie.releaseDate || "").slice(0, 4);
+          lines.push(`${i + 1}. ${req(movie.trackName, "movie title")}${year ? ` (${year})` : ""}`);
+          const meta = [movie.primaryGenreName, movie.contentAdvisoryRating, movie.country]
+            .filter(Boolean).join(" • ");
+          if (meta) lines.push(`   ${meta}`);
+          if (Number.isFinite(Number(movie.trackTimeMillis)) && movie.trackTimeMillis)
+            lines.push(`   Runtime: ${Math.round(movie.trackTimeMillis / 60000)} min`);
+        });
+        return replyBox(ctx, "Movie Search", lines);
+      }
     }
   },
 
@@ -665,20 +897,32 @@ const registry = {
     async run(ctx, deps) {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _animesearch <title>");
-      const data = await getJson(
-        deps,
-        `https://api.jikan.moe/v4/anime?q=${enc(q)}&limit=5&sfw=true`,
-        "Jikan"
-      );
-      const rows = reqArray(data?.data, "anime").slice(0, 5);
+      let rows;
+      try {
+        rows = await kitsuSearch(deps, "anime", q);
+      } catch (_) {
+        const data = await getJson(
+          deps,
+          `https://api.jikan.moe/v4/anime?q=${enc(q)}&limit=5&sfw=true`,
+          "Jikan"
+        );
+        rows = reqArray(data?.data, "anime").slice(0, 5).map((anime) => ({
+          title: req(anime.title, "anime title"),
+          year: anime.year || String(anime.aired?.from || "").slice(0, 4),
+          type: anime.type || "",
+          episodes: anime.episodes || null,
+          score: Number.isFinite(Number(anime.score)) && anime.score !== null
+            ? anime.score : null,
+          status: anime.status || ""
+        }));
+      }
       const lines = [];
       rows.forEach((anime, i) => {
-        const year = anime.year || String(anime.aired?.from || "").slice(0, 4);
-        lines.push(`${i + 1}. ${req(anime.title, "anime title")}${year ? ` (${year})` : ""}`);
+        lines.push(`${i + 1}. ${anime.title}${anime.year ? ` (${anime.year})` : ""}`);
         const meta = [
           anime.type || "",
           anime.episodes ? `${anime.episodes} episodes` : "",
-          Number.isFinite(Number(anime.score)) && anime.score !== null ? `Score ${anime.score}` : "",
+          anime.score !== null && anime.score !== undefined ? `Score ${anime.score}` : "",
           anime.status || ""
         ].filter(Boolean).join(" • ");
         if (meta) lines.push(`   ${meta}`);
@@ -693,20 +937,34 @@ const registry = {
     async run(ctx, deps) {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _mangasearch <title>");
-      const data = await getJson(
-        deps,
-        `https://api.jikan.moe/v4/manga?q=${enc(q)}&limit=5&sfw=true`,
-        "Jikan"
-      );
-      const rows = reqArray(data?.data, "manga").slice(0, 5);
+      let rows;
+      try {
+        rows = await kitsuSearch(deps, "manga", q);
+      } catch (_) {
+        const data = await getJson(
+          deps,
+          `https://api.jikan.moe/v4/manga?q=${enc(q)}&limit=5&sfw=true`,
+          "Jikan"
+        );
+        rows = reqArray(data?.data, "manga").slice(0, 5).map((manga) => ({
+          title: req(manga.title, "manga title"),
+          author: Array.isArray(manga.authors) && manga.authors[0]?.name
+            ? manga.authors[0].name : "",
+          chapters: manga.chapters || null,
+          volumes: manga.volumes || null,
+          score: Number.isFinite(Number(manga.score)) && manga.score !== null
+            ? manga.score : null,
+          status: manga.status || ""
+        }));
+      }
       const lines = [];
       rows.forEach((manga, i) => {
-        lines.push(`${i + 1}. ${req(manga.title, "manga title")}`);
+        lines.push(`${i + 1}. ${manga.title}`);
         const meta = [
-          Array.isArray(manga.authors) && manga.authors[0]?.name ? manga.authors[0].name : "",
+          manga.author || "",
           manga.chapters ? `${manga.chapters} chapters` : "",
           manga.volumes ? `${manga.volumes} volumes` : "",
-          Number.isFinite(Number(manga.score)) && manga.score !== null ? `Score ${manga.score}` : "",
+          manga.score !== null && manga.score !== undefined ? `Score ${manga.score}` : "",
           manga.status || ""
         ].filter(Boolean).join(" • ");
         if (meta) lines.push(`   ${meta}`);
@@ -797,7 +1055,11 @@ const registry = {
     guide: "{pn} — random duck picture",
     async run(ctx, deps) {
       const data = await getJson(deps, "https://random-d.uk/api/v2/random", "random-d.uk");
-      return sendImage(ctx, deps, req(data?.url, "duck image"),
+      // The API returns an http:// image URL that times
+      // out live; the same path works over https.
+      const url = req(data?.url, "duck image")
+        .replace(/^http:\/\/(random-d\.uk\/)/, "https://$1");
+      return sendImage(ctx, deps, url,
         simpleBox("Duck Picture", ["Random duck"]));
     }
   },
@@ -854,7 +1116,14 @@ const registry = {
     description: "People currently in space",
     guide: "{pn} — people currently in space",
     async run(ctx, deps) {
-      const data = await getJson(deps, "http://api.open-notify.org/astros.json", "Open Notify");
+      // Open Notify is flaky (first call timed out live,
+      // retry answered in ~3s), so try twice before ❌.
+      let data;
+      try {
+        data = await getJson(deps, "http://api.open-notify.org/astros.json", "Open Notify");
+      } catch (_) {
+        data = await getJson(deps, "http://api.open-notify.org/astros.json", "Open Notify");
+      }
       if (data?.message && data.message !== "success") throw new Error("Space data lookup failed");
       const people = reqArray(data?.people, "people in space");
       const lines = [`Total: ${reqNum(data.number, "people count")}`];
@@ -893,16 +1162,42 @@ const registry = {
     async run(ctx, deps) {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _universitysearch <name>");
-      const data = await getJson(
-        deps,
-        `http://universities.hipolabs.com/search?name=${enc(q)}`,
-        "Hipolabs Universities"
-      );
-      const rows = reqArray(data, "universities").slice(0, 5);
+      let rows;
+      try {
+        // Hipolabs times out live (http and https), so
+        // search uses the free no-key ROR registry first.
+        const data = await getJson(
+          deps,
+          `https://api.ror.org/v2/organizations?query=${enc(q)}&filter=types:education`,
+          "ROR"
+        );
+        rows = reqArray(data?.items, "universities").slice(0, 5).map((item) => {
+          const names = Array.isArray(item?.names) ? item.names : [];
+          const display = names.find((n) =>
+            Array.isArray(n?.types) && n.types.includes("ror_display"));
+          const geo = item?.locations?.[0]?.geonames_details || {};
+          return {
+            name: req(display?.value || names[0]?.value, "university name"),
+            country: geo.country_name || "",
+            code: geo.country_code || ""
+          };
+        });
+      } catch (_) {
+        const data = await getJson(
+          deps,
+          `http://universities.hipolabs.com/search?name=${enc(q)}`,
+          "Hipolabs Universities"
+        );
+        rows = reqArray(data, "universities").slice(0, 5).map((uni) => ({
+          name: req(uni?.name, "university name"),
+          country: uni.country || "",
+          code: uni.alpha_two_code || ""
+        }));
+      }
       const lines = [];
       rows.forEach((uni, i) => {
-        lines.push(`${i + 1}. ${req(uni?.name, "university name")}`);
-        const meta = [uni.country, uni.alpha_two_code].filter(Boolean).join(" • ");
+        lines.push(`${i + 1}. ${uni.name}`);
+        const meta = [uni.country, uni.code].filter(Boolean).join(" • ");
         if (meta) lines.push(`   ${meta}`);
       });
       return replyBox(ctx, "University Search", lines);
@@ -916,18 +1211,50 @@ const registry = {
       const q = queryOf(ctx);
       if (!q) return usage(ctx, "Usage: _githubuser <username>");
       if (!/^[a-zA-Z0-9-]+$/.test(q)) throw new Error("Invalid GitHub username");
-      const data = await getJson(deps, `https://api.github.com/users/${enc(q)}`, "GitHub API");
-      return replyBox(ctx, "GitHub User", [
-        `Username: ${req(data?.login, "GitHub login")}`,
-        data.name ? `Name: ${data.name}` : null,
-        data.bio ? truncate(data.bio, 200) : null,
-        `Public repos: ${reqNum(data.public_repos, "public repos")}`,
-        `Followers: ${formatNumber(reqNum(data.followers, "followers"))}`,
-        `Following: ${formatNumber(reqNum(data.following, "following"))}`,
-        data.location ? `Location: ${data.location}` : null,
-        data.company ? `Company: ${data.company}` : null,
-        data.created_at ? `Joined: ${String(data.created_at).slice(0, 10)}` : null
-      ]);
+      try {
+        const data = await getJson(deps, `https://api.github.com/users/${enc(q)}`, "GitHub API");
+        return replyBox(ctx, "GitHub User", [
+          `Username: ${req(data?.login, "GitHub login")}`,
+          data.name ? `Name: ${data.name}` : null,
+          data.bio ? truncate(data.bio, 200) : null,
+          `Public repos: ${reqNum(data.public_repos, "public repos")}`,
+          `Followers: ${formatNumber(reqNum(data.followers, "followers"))}`,
+          `Following: ${formatNumber(reqNum(data.following, "following"))}`,
+          data.location ? `Location: ${data.location}` : null,
+          data.company ? `Company: ${data.company}` : null,
+          data.created_at ? `Joined: ${String(data.created_at).slice(0, 10)}` : null
+        ]);
+      } catch (_) {
+        // The unauthenticated API rate-limits shared IPs
+        // (403 live), so fall back to the public profile
+        // page and parse the same fields from its HTML.
+        const html = await getText(deps, `https://github.com/${enc(q)}`, "GitHub profile");
+        const grab = (re) => {
+          const match = String(html || "").match(re);
+          return match ? decodeEntities(cleanText(match[1])) : "";
+        };
+        const username = grab(/property="profile:username" content="([^"]*)"/);
+        if (!username || username.toLowerCase() !== q.toLowerCase())
+          throw new Error("GitHub profile not found");
+        const repos = grab(/property="og:description" content="[^"]*? has ([\d,]+) repositor/);
+        const followers = grab(/<span class="text-bold color-fg-default">([^<]+)<\/span>\s*followers/);
+        const following = grab(/<span class="text-bold color-fg-default">([^<]+)<\/span>\s*following/);
+        if (!repos && !followers) throw new Error("GitHub profile data missing");
+        const name = grab(/itemprop="name"[^>]*>([^<]*)</);
+        const bio = grab(/data-bio-text="([^"]*)"/);
+        const location = grab(/itemprop="homeLocation"[^>]*aria-label="Home location: ([^"]*)"/);
+        const company = grab(/itemprop="worksFor"[^>]*aria-label="Organization: ([^"]*)"/);
+        return replyBox(ctx, "GitHub User", [
+          `Username: ${username}`,
+          name ? `Name: ${name}` : null,
+          bio ? truncate(bio, 200) : null,
+          repos ? `Public repos: ${repos}` : null,
+          followers ? `Followers: ${followers}` : null,
+          following ? `Following: ${following}` : null,
+          location ? `Location: ${location}` : null,
+          company ? `Company: ${company}` : null
+        ]);
+      }
     }
   },
 
@@ -970,7 +1297,7 @@ const registry = {
       const lines = [];
       rows.forEach((row, i) => {
         lines.push(`${i + 1}. ${req(row?.title, "article title")}`);
-        const snippet = cleanText(row.snippet || "");
+        const snippet = decodeEntities(cleanText(row.snippet || ""));
         if (snippet) lines.push(`   ${truncate(snippet, 180)}`);
       });
       return replyBox(ctx, "Wikipedia Search", lines);
@@ -1058,11 +1385,30 @@ const registry = {
     guide: "{pn} [search] — list of currency codes",
     async run(ctx, deps) {
       const q = queryOf(ctx).toLowerCase();
-      const data = await getJson(deps, "https://api.frankfurter.app/currencies", "Frankfurter");
-      if (!data || typeof data !== "object" || Array.isArray(data))
-        throw new Error("Missing currency data");
-      let entries = Object.entries(data)
-        .filter(([code, name]) => /^[A-Z]{3}$/.test(code) && typeof name === "string");
+      let entries;
+      try {
+        // Frankfurter v1 lists only ~30 currencies (no
+        // BDT); v2 has the full list including taka.
+        const data = await getJson(
+          deps, "https://api.frankfurter.dev/v2/currencies", "Frankfurter");
+        if (!Array.isArray(data)) throw new Error("Missing currency data");
+        const byCode = new Map();
+        for (const row of data) {
+          if (row?.type !== "currency") continue;
+          if (!/^[A-Z]{3}$/.test(row.iso_code || "") || typeof row.name !== "string") continue;
+          const prev = byCode.get(row.iso_code);
+          if (!prev || String(row.end_date || "") > String(prev.end_date || ""))
+            byCode.set(row.iso_code, row);
+        }
+        entries = [...byCode.values()].map((row) => [row.iso_code, row.name]);
+        if (!entries.length) throw new Error("Missing currency data");
+      } catch (_) {
+        const data = await getJson(deps, "https://api.frankfurter.app/currencies", "Frankfurter");
+        if (!data || typeof data !== "object" || Array.isArray(data))
+          throw new Error("Missing currency data");
+        entries = Object.entries(data)
+          .filter(([code, name]) => /^[A-Z]{3}$/.test(code) && typeof name === "string");
+      }
       if (q)
         entries = entries.filter(([code, name]) =>
           code.toLowerCase().includes(q) || name.toLowerCase().includes(q));

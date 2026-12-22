@@ -1,6 +1,6 @@
 const { getStreamFromURL } = global.utils;
-const { errorBox } = require("./assets/zkBox.js");
-const { fetchJson, safeErrorMessage } = require("./assets/zkWeb.js");
+const { fireReaction } = require("./assets/zkFca.js");
+const { fetchJson } = require("./assets/zkWeb.js");
 
 // ZK Bot v2.2: direct iTunes Search API via fetch (free, no key).
 // The old searchitunes package goes through axios, which can fail
@@ -35,7 +35,7 @@ async function searchApps(term, limit, deps = {}) {
 	return (await itunes({ entity: "software", country: "VN", term, limit })).results;
 }
 
-async function run({ message, args, commandName, envCommands, getLang }, deps = {}) {
+async function run({ message, args, commandName, envCommands, getLang, event, api }, deps = {}) {
 	if (!args[0])
 		return message.reply(getLang("missingKeyword"));
 	const keyword = args.join(" ");
@@ -44,10 +44,8 @@ async function run({ message, args, commandName, envCommands, getLang }, deps = 
 		results = await searchApps(keyword, envCommands[commandName].limitResult || 3, deps);
 	}
 	catch (err) {
-		return message.reply(errorBox(
-			"App Store",
-			`Could not search for apps — network/server problem (${safeErrorMessage(err, "App Store server did not respond")}). Try again in a bit.`
-		));
+		// Media failure = ❌ reaction only, no error text.
+		return fireReaction(message, api, event, "❌");
 	}
 
 	if (results.length > 0) {
@@ -74,7 +72,7 @@ async function run({ message, args, commandName, envCommands, getLang }, deps = 
 			attachment: pedningImages
 		} : msg);
 	}
-	return message.reply(getLang("noResult", keyword));
+	return fireReaction(message, api, event, "❌");
 }
 
 

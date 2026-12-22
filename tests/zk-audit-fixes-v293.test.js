@@ -57,10 +57,13 @@ const EVENT = { senderID: "999", threadID: "123", isGroup: true, messageID: "m1"
 
 function fakeMessage() {
   const replies = [];
+  const reactions = [];
   const state = { syntaxErrors: 0 };
   return {
     replies,
+    reactions,
     state,
+    reaction: async (emoji) => { reactions.push(emoji); },
     reply: async (payload) => {
       replies.push(payload);
       return { messageID: `r${replies.length}` };
@@ -234,6 +237,8 @@ test("translate: hung sockets end in a timeout error box, not a hang", async () 
 
 const appstoreCtx = (message, args = ["pubg"]) => ({
   message,
+  event: EVENT,
+  api: {},
   args,
   commandName: "appstore",
   envCommands: { appstore: { limitResult: 3 } },
@@ -243,37 +248,34 @@ const appstoreCtx = (message, args = ["pubg"]) => ({
   })
 });
 
-test("appstore: network/HTTP failure is an error box, not 'no result'", async () => {
+test("appstore: network/HTTP failure is ❌ reaction only (v3.4.5 batch D)", async () => {
   const message = fakeMessage();
   await appstore._test.run(appstoreCtx(message), {
     fetchImpl: async () => makeResponse({ status: 500, text: "server down" }),
     timeoutMs: 1000
   });
-  const text = replyText(message);
-  assert.ok(text.includes("┌"), "zkBox tree-box style");
-  assert.match(text, /network\/server problem/);
-  assert.doesNotMatch(text, /No result found/);
+  assert.deepEqual(message.reactions, ["❌"]);
+  assert.equal(message.replies.length, 0, "no error text");
 });
 
-test("appstore: hung fetch times out into the error box", async () => {
+test("appstore: hung fetch times out into ❌ reaction only", async () => {
   const message = fakeMessage();
   await appstore._test.run(appstoreCtx(message), {
     fetchImpl: hangingFetch(),
     timeoutMs: 50
   });
-  const text = replyText(message);
-  assert.match(text, /Could not search for apps/);
-  assert.match(text, /took too long to respond/);
-  assert.doesNotMatch(text, /No result found/);
+  assert.deepEqual(message.reactions, ["❌"]);
+  assert.equal(message.replies.length, 0, "no error text");
 });
 
-test("appstore: empty results keep the noResult reply", async () => {
+test("appstore: empty results are ❌ reaction only", async () => {
   const message = fakeMessage();
   await appstore._test.run(appstoreCtx(message, ["zzzznoapp"]), {
     fetchImpl: async () => makeResponse({ json: { resultCount: 0, results: [] } }),
     timeoutMs: 1000
   });
-  assert.equal(replyText(message), "No result found for keyword zzzznoapp");
+  assert.deepEqual(message.reactions, ["❌"]);
+  assert.equal(message.replies.length, 0, "no error text");
 });
 
 test("appstore: results list names and ratings", async () => {

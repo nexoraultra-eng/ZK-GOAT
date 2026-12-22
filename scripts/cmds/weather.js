@@ -166,7 +166,7 @@ module.exports = {
 
       return message.reply(msg.trim());
     } catch (err) {
-      return message.reply(`❌ Could not fetch the weather: ${err.message || err}`);
+      return message.reply("❌ Could not fetch the weather. Try again in a bit.");
     }
   },
 

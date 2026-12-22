@@ -66,6 +66,25 @@ async function sendEffectReply({ api, event, message } = {}, text, effect) {
     ? api.zkNative
     : null;
   if (native && threadID) {
+    // Native effect sends bypass api.sendMessage, so they
+    // must draw from the send pacer themselves or effect
+    // replies burst unpaced. The plain fallback below goes
+    // through sendMessage (already paced) — acquiring here
+    // only on the native path avoids double-counting.
+    try {
+      const pacer = api && typeof api.__zkSendPacer === "function"
+        ? api.__zkSendPacer()
+        : (api && api.zkSendPacer && typeof api.zkSendPacer.acquire === "function" ? api.zkSendPacer : null);
+      if (pacer && typeof pacer.acquire === "function") {
+        const verdict = await pacer.acquire(threadID);
+        if (verdict && verdict.dropped) {
+          try {
+            console.log(`[ZK EffectReply] effect=${chosenEffect} dropped=${verdict.reason || "stale"} (pacing queue)`);
+          } catch (_) { /* logging only */ }
+          return null;
+        }
+      }
+    } catch (_) { /* pacing must never break a reply */ }
     try {
       const result = await native.sendTextEffect(chosenEffect, text, threadID, {
         replyToMessage: event.messageID

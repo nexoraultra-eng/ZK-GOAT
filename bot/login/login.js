@@ -85,6 +85,30 @@ const LOGIN_RETRY_STEPS_MS = [10, 30, 60].map(m => m * 60 * 1000);
 const CHECKPOINT_QUIET_MS = zkCheckpointQuiet.quietMsFromEnv();
 let loginRetryAttempt = 0;
 let loginRetryTimer = null;
+// The account.txt watcher is armed once per process:
+// every relogin used to stack another watcher, and one
+// account.txt edit then fired several startBot() calls.
+let accountWatcherArmed = false;
+
+/**
+ * Schedule the waiting-mode login retry. ALWAYS clears
+ * and reschedules: the latest failure reason wins (a
+ * checkpoint arriving while a 10-minute network retry is
+ * pending must replace it with the quiet period, not be
+ * ignored because a timer already exists).
+ */
+function scheduleLoginRetry(delayMs, onFire) {
+	if (loginRetryTimer) {
+		clearTimeout(loginRetryTimer);
+		loginRetryTimer = null;
+	}
+	loginRetryTimer = setTimeout(() => {
+		loginRetryTimer = null;
+		onFire();
+	}, delayMs);
+	if (typeof loginRetryTimer.unref === "function")
+		loginRetryTimer.unref();
+}
 let statusServer = null;
 // Fingerprint (hash only) of the appState currently being
 // attempted, so quiet mode can recognise the checkpointed
@@ -439,6 +463,36 @@ function setSessionDeadStatus(errorClass) {
 	// v2.9.28: a dead session must not be persisted over the
 	// last warm one.
 	stopSessionPersister();
+	// Listen-path checkpoint/auth death gets the same
+	// treatment as a login-path refusal: record the
+	// session-refused budget entry (once per fingerprint
+	// per window — the verify path may already have
+	// recorded it) and, for checkpoint, enter quiet mode.
+	// Without this, a checkpoint first seen by the
+	// listener scheduled a plain re-login minutes later
+	// against the flagged cookie.
+	try {
+		if (errorClass === "checkpoint" || errorClass === "auth") {
+			if (currentAppStateFingerprint
+				&& !zkLoginBudget.hasSessionRefusal(zkSessionStore.getLoginHistory(), currentAppStateFingerprint)) {
+				zkSessionStore.recordLoginAttempt({
+					kind: zkLoginBudget.SESSION_REFUSED_KIND,
+					fingerprint: currentAppStateFingerprint
+				});
+				zkRemoteSession.pushRemoteSession({ force: true }).catch(() => { /* mirror best-effort */ });
+			}
+			sessionContinuationRefusedFingerprint = currentAppStateFingerprint;
+			currentAttemptIsSessionContinuation = false;
+			if (errorClass === "checkpoint") {
+				const existingQuiet = zkCheckpointQuiet.evaluateQuietState(
+					zkCheckpointQuiet.readQuietState(),
+					currentAppStateFingerprint
+				);
+				if (existingQuiet.action !== "quiet")
+					enterCheckpointQuiet();
+			}
+		}
+	} catch (_) { /* guard bookkeeping must never block recovery */ }
 	const scheduled = getSessionRecovery().reportSessionDead(errorClass);
 	zkSessionStatus.setSessionDead(errorClass, {
 		nextRetryAtMs: scheduled.nextRetryAt,
@@ -446,6 +500,30 @@ function setSessionDeadStatus(errorClass) {
 	});
 	global.responseUptimeCurrent = responseUptimeError;
 	return scheduled;
+}
+
+/**
+ * Persist config.json WITHOUT writing credentials back:
+ * email/password/2FASecret in memory may have come from
+ * host env vars, account.txt, an interactive prompt or a
+ * 2FA exchange — none of those may land in config.json.
+ * The serialized copy keeps whatever those fields already
+ * held on disk (so a config the operator filled in by
+ * hand is preserved, and the config watcher reloads the
+ * same values), or blanks when there is no readable
+ * on-disk value.
+ */
+function writeConfigWithoutSecrets() {
+	const snapshot = JSON.parse(JSON.stringify(global.GoatBot.config));
+	if (snapshot && snapshot.facebookAccount && typeof snapshot.facebookAccount === "object") {
+		let onDisk = {};
+		try {
+			onDisk = JSON.parse(readFileSync(global.client.dirConfig, "utf8")).facebookAccount || {};
+		} catch (_) { onDisk = {}; }
+		for (const key of ["email", "password", "2FASecret"])
+			snapshot.facebookAccount[key] = typeof onDisk[key] === "string" ? onDisk[key] : "";
+	}
+	writeFileSync(global.client.dirConfig, JSON.stringify(snapshot, null, 2));
 }
 
 // Legacy/global entry point (utils.js send paths, zkSession
@@ -514,7 +592,9 @@ global.responseUptimeError = responseUptimeError;
 
 global.statusAccountBot = zkSessionStatus.getStatus().statusAccountBot;
 let changeFbStateByCode = false;
-let latestChangeContentAccount = fs.statSync(dirAccount).mtimeMs;
+let latestChangeContentAccount = (() => {
+	try { return fs.statSync(dirAccount).mtimeMs; } catch (_) { return 0; }
+})();
 let dashBoardIsRunning = false;
 
 
@@ -673,7 +753,7 @@ async function getAppStateFromEmail(spin = { _start: () => { }, _stop: () => { }
 	}
 
 	global.GoatBot.config.facebookAccount['2FASecret'] = code2FATemp || "";
-	writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
+	writeConfigWithoutSecrets();
 	return appState;
 }
 
@@ -724,6 +804,11 @@ function pushI_user(appState, value) {
 
 let spin;
 async function getAppStateToLogin(loginWithEmail) {
+	// Recomputed below from the account.txt content hash;
+	// reset first so a stale true from a previous cycle
+	// can never bypass quiet/budget on the pending-state
+	// or credential paths that return before recomputing.
+	currentBootFreshCookie = false;
 	let appState = [];
 	// v3.2.1: a credential login that already ran this
 	// cycle (scheduled cookie refresh) hands its appState
@@ -828,7 +913,11 @@ async function getAppStateToLogin(loginWithEmail) {
 				spin._start();
 				appState = accountText.split(';')
 					.map(i => {
-						const [key, value] = i.split('=');
+						// Split on the FIRST '=' only: cookie
+						// values may themselves contain '='.
+						const eqIndex = i.indexOf('=');
+						const key = eqIndex >= 0 ? i.slice(0, eqIndex) : i;
+						const value = eqIndex >= 0 ? i.slice(eqIndex + 1) : "";
 						return {
 							key: (key || "").trim(),
 							value: (value || "").trim(),
@@ -862,7 +951,7 @@ async function getAppStateToLogin(loginWithEmail) {
 				// the log-sanitizer registry before any login attempt.
 				if (typeof log.setSecrets === "function")
 					log.setSecrets([global.GoatBot.config.facebookAccount.email, global.GoatBot.config.facebookAccount.password, global.GoatBot.config.facebookAccount['2FASecret']]);
-				writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
+				writeConfigWithoutSecrets();
 			}
 			// is json (cookies or appstate)
 			else {
@@ -985,7 +1074,7 @@ async function getAppStateToLogin(loginWithEmail) {
 				facebookAccount.email = email || '';
 				facebookAccount.password = password || '';
 				facebookAccount['2FASecret'] = twoFactorAuth || '';
-				writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
+				writeConfigWithoutSecrets();
 			}
 			else if (currentOption == 1) {
 				const token = await input(getText('login', 'inputToken') + " ");
@@ -1106,17 +1195,25 @@ let pendingLoginKind = null; // v2.9.28: kind for the next recorded login
 // (one-way fingerprint compare), ±20% jitter, skipped unless
 // the session is verified online; values are never logged.
 let sessionPersisterTimer = null;
+// Mutable slot: a relogin hands over a NEW api object
+// while a persist timer from the old session is still
+// pending. The timer must read the current api at fire
+// time, never the stale closure capture.
+let sessionPersisterApi = null;
 let lastPersistedSessionFingerprint = null;
 const SESSION_PERSIST_INTERVAL_MS = 30 * 60 * 1000;
 function scheduleSessionPersist(api) {
-	if (sessionPersisterTimer) return;
+	if (api)
+		sessionPersisterApi = api;
+	if (sessionPersisterTimer || !sessionPersisterApi) return;
 	const jitter = 0.8 + Math.random() * 0.4;
 	sessionPersisterTimer = setTimeout(() => {
 		sessionPersisterTimer = null;
+		const liveApi = sessionPersisterApi;
 		try {
 			const status = zkSessionStatus.getStatus();
-			if (status && status.sessionState === "live" && api && typeof api.getAppState === "function") {
-				const appState = filterKeysAppState(api.getAppState() || []);
+			if (status && status.sessionState === "live" && liveApi && typeof liveApi.getAppState === "function") {
+				const appState = filterKeysAppState(liveApi.getAppState() || []);
 				const fingerprint = zkCheckpointQuiet.appStateFingerprint(appState);
 				if (fingerprint && fingerprint !== lastPersistedSessionFingerprint) {
 					const result = persistFbstate(appState);
@@ -1127,7 +1224,10 @@ function scheduleSessionPersist(api) {
 				}
 			}
 		} catch (_) { /* persistence must never disturb the session */ }
-		scheduleSessionPersist(api);
+		// Reschedule only while a live api slot remains
+		// (stopSessionPersister clears it on session death).
+		if (sessionPersisterApi)
+			scheduleSessionPersist(sessionPersisterApi);
 	}, Math.round(SESSION_PERSIST_INTERVAL_MS * jitter));
 	if (sessionPersisterTimer && typeof sessionPersisterTimer.unref === "function")
 		sessionPersisterTimer.unref();
@@ -1137,6 +1237,7 @@ function stopSessionPersister() {
 		clearTimeout(sessionPersisterTimer);
 		sessionPersisterTimer = null;
 	}
+	sessionPersisterApi = null;
 }
 function getSessionRecovery() {
 	if (!sessionRecovery) {
@@ -1276,35 +1377,54 @@ async function handleLoginUnavailable(err) {
 	if (reason)
 		log.err("LOGIN FACEBOOK", `Reason: ${reason}`);
 	await ensureDashboardOrStatusServer(null);
-	if (!loginRetryTimer) {
-		const retryMs = nextLoginRetryMs(err);
-		log.info("LOGIN FACEBOOK", retryMs >= 3600000
-			? `Will retry login in ${Math.round(retryMs / 3600000)} hours.`
-			: `Will retry login in ${retryMs / 60000} minutes.`);
-		loginRetryTimer = setTimeout(() => {
-			loginRetryTimer = null;
-			// ZK Bot v2.3.2: waiting-mode retry starts a fresh cycle
-			// (a v2.4.0 checkpoint credential pause survives it).
-			getCredentialFallback().resetCycle();
-			zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
-			startBot();
-		}, retryMs);
-		if (typeof loginRetryTimer.unref === "function")
-			loginRetryTimer.unref();
-		// v2.4.0: publish can't-login/checkpoint + next attempt
-		// time so /uptime monitors see the real state.
-		const statusOpts = {
-			nextRetryAtMs: Date.now() + retryMs,
-			credentialPausedUntilMs: getCredentialFallback().getState().pausedUntil
-		};
-		if (isCheckpointError(err))
-			zkSessionStatus.setCheckpoint(statusOpts);
-		else
-			zkSessionStatus.setCantLogin(statusOpts);
-	}
+	// Always clear + reschedule with the latest reason: a
+	// checkpoint arriving over a pending short retry must
+	// extend the wait to the quiet period (and a fresher
+	// failure replaces the stale status below).
+	const retryMs = nextLoginRetryMs(err);
+	log.info("LOGIN FACEBOOK", retryMs >= 3600000
+		? `Will retry login in ${Math.round(retryMs / 3600000)} hours.`
+		: `Will retry login in ${retryMs / 60000} minutes.`);
+	scheduleLoginRetry(retryMs, () => {
+		// ZK Bot v2.3.2: waiting-mode retry starts a fresh cycle
+		// (a v2.4.0 checkpoint credential pause survives it).
+		getCredentialFallback().resetCycle();
+		zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
+		startBot();
+	});
+	// v2.4.0: publish can't-login/checkpoint + next attempt
+	// time so /uptime monitors see the real state.
+	const statusOpts = {
+		nextRetryAtMs: Date.now() + retryMs,
+		credentialPausedUntilMs: getCredentialFallback().getState().pausedUntil
+	};
+	if (isCheckpointError(err))
+		zkSessionStatus.setCheckpoint(statusOpts);
+	else
+		zkSessionStatus.setCantLogin(statusOpts);
 }
 
-async function startBot(loginWithEmail) {
+// Single-flight: concurrent startBot() callers (watcher,
+// recovery timer, waiting-mode retry, refresh) coalesce
+// onto the in-flight boot instead of presenting parallel
+// logins. The guard covers the boot body (jitter, lock,
+// appState choice, gates); it releases when that body
+// returns, so recovery re-logins during listen still run.
+let startBotInFlight = null;
+function startBot(loginWithEmail) {
+	if (startBotInFlight)
+		return startBotInFlight;
+	const run = startBotOnce(loginWithEmail);
+	startBotInFlight = run;
+	const clearInFlight = () => {
+		if (startBotInFlight === run)
+			startBotInFlight = null;
+	};
+	run.then(clearInFlight, clearInFlight);
+	return run;
+}
+
+async function startBotOnce(loginWithEmail) {
 	console.log(colors.hex("#f5ab00")(createLine("START LOGGING IN", true)));
 	const currentVersion = require("../../package.json").version;
 	// ZK Bot: version-age check is best-effort; a network hiccup must not block login.
@@ -1397,17 +1517,12 @@ async function startBot(loginWithEmail) {
 				credentialPausedUntilMs: getCredentialFallback().getState().pausedUntil
 			});
 			await ensureDashboardOrStatusServer(null);
-			if (!loginRetryTimer) {
-				loginRetryTimer = setTimeout(() => {
-					loginRetryTimer = null;
-					clearCheckpointQuiet();
-					getCredentialFallback().resetCycle();
-					zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
-					startBot();
-				}, quietDecision.remainingMs);
-				if (typeof loginRetryTimer.unref === "function")
-					loginRetryTimer.unref();
-			}
+			scheduleLoginRetry(quietDecision.remainingMs, () => {
+				clearCheckpointQuiet();
+				getCredentialFallback().resetCycle();
+				zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
+				startBot();
+			});
 			return;
 		}
 		if (quietDecision.action === "clear") {
@@ -1464,16 +1579,11 @@ async function startBot(loginWithEmail) {
 			global.responseUptimeCurrent = responseUptimeError;
 			zkSessionStatus.setRecovery({ sessionState: "re-login", errorClass: "auth", nextRetryAtMs: Date.now() + budget.waitMs });
 			await ensureDashboardOrStatusServer(null);
-			if (!loginRetryTimer) {
-				loginRetryTimer = setTimeout(() => {
-					loginRetryTimer = null;
-					getCredentialFallback().resetCycle();
-					zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
-					startBot();
-				}, budget.waitMs);
-				if (typeof loginRetryTimer.unref === "function")
-					loginRetryTimer.unref();
-			}
+			scheduleLoginRetry(budget.waitMs, () => {
+				getCredentialFallback().resetCycle();
+				zkSessionStatus.setRecovery({ sessionState: "re-login", nextRetryAtMs: null });
+				startBot();
+			});
 			return;
 		}
 		if (budget.reason === "fresh-cookie") {
@@ -1513,6 +1623,13 @@ async function startBot(loginWithEmail) {
 		global.GoatBot.aliases = new Map();
 		global.GoatBot.onChat = [];
 		global.GoatBot.onEvent = [];
+		// loadScripts pushes into these on every login;
+		// without resetting, each relogin duplicated
+		// onFirstChat/onAnyEvent handlers and file paths.
+		global.GoatBot.onFirstChat = [];
+		global.GoatBot.onAnyEvent = [];
+		global.GoatBot.commandFilesPath = [];
+		global.GoatBot.eventCommandsFilesPath = [];
 		global.GoatBot.onReply = new Map();
 		global.GoatBot.onReaction = new Map();
 		clearInterval(global.intervalRestartListenMqtt);
@@ -1885,7 +2002,7 @@ async function startBot(loginWithEmail) {
 			console.log(`\x1b[1m\x1b[33m${("COPYRIGHT:")}\x1b[0m\x1b[1m\x1b[37m \x1b[0m\x1b[1m\x1b[36m${("Project GoatBot v2 created by ntkhang03 (https://github.com/ntkhang03), please do not sell this source code or claim it as your own. Thank you!")}\x1b[0m`);
 			logColor("#f5ab00", character);
 			global.GoatBot.config.adminBot = adminBot;
-			writeFileSync(global.client.dirConfig, JSON.stringify(global.GoatBot.config, null, 2));
+			writeConfigWithoutSecrets();
 			writeFileSync(global.client.dirConfigCommands, JSON.stringify(global.GoatBot.configCommands, null, 2));
 
 			// ——————————————————————————————————————————————————— //
@@ -2210,7 +2327,8 @@ async function startBot(loginWithEmail) {
 		});
 	})(fullAppState);
 
-	if (global.GoatBot.config.autoReloginWhenChangeAccount) {
+	if (global.GoatBot.config.autoReloginWhenChangeAccount && !accountWatcherArmed) {
+		accountWatcherArmed = true;
 		setTimeout(function () {
 			// ZK Bot v2.4.0: fbstate writes are atomic renames,
 			// which replace the watched inode — re-arm the watch

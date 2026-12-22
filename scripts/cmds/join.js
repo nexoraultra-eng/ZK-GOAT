@@ -49,7 +49,10 @@ async function showPendingInvites(ctx, h) {
   return h.prompt(
     `Pending group invites (${groups.length}):\n${lines.join("\n")}\n\nReply with a number to join that group.`,
     async (body, c, hh) => {
-      const target = groups[parseInt(body.trim(), 10) - 1];
+      // Strict number only: "1abc" must not join group 1.
+      const text = body.trim();
+      if (!/^\d{1,2}$/.test(text)) return hh.fail();
+      const target = groups[parseInt(text, 10) - 1];
       if (!target) return hh.fail();
       await hh.callApi(c.api.handleMessageRequest, c.api, [target.threadID, true]);
       return hh.reply(`✅ Joined: ${threadLabel(target)}`);
@@ -74,8 +77,9 @@ async function showJoinList(ctx, h) {
     async (body, c, hh) => {
       const text = body.trim().toLowerCase();
       if (text === "pending") return showPendingInvites(c, hh);
+      if (!/^\d{1,2}$/.test(text)) return hh.fail();
       const target = groups[parseInt(text, 10) - 1];
-      if (!target || !/^\d{1,2}$/.test(text)) return hh.fail();
+      if (!target) return hh.fail();
       if (isMember(target, adminID))
         return hh.reply(`✅ Already in: ${threadLabel(target)}`);
       // Throws on failure → handler answers ❌ only.

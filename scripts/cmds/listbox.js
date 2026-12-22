@@ -26,7 +26,13 @@ const joinCmd = require("./join.js");
 const LIST_CAP = 30;
 
 function groupName(t) {
-  return (t && t.threadName) || "Unnamed group";
+  // Same fallback as _join's threadLabel: name, then
+  // threadName, then participant names, then unnamed.
+  const name = t && (t.name || t.threadName);
+  if (name && String(name).trim()) return String(name).trim();
+  const participants = t && Array.isArray(t.participants) ? t.participants : [];
+  const names = participants.map((p) => p && p.name).filter(Boolean);
+  return names.length ? names.slice(0, 3).join(", ") : "Unnamed group";
 }
 
 async function leaveGroup(ctx, h, target) {
@@ -148,5 +154,5 @@ module.exports = {
   onStart,
   onReply: panel.onReply,
 
-  _test: { panel, botGroups, showList, groupSubmenu, confirmOut, leaveGroup, onStart }
+  _test: { panel, botGroups, showList, groupSubmenu, confirmOut, leaveGroup, groupName, onStart }
 };

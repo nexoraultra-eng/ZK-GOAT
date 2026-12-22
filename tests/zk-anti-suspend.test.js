@@ -490,7 +490,7 @@ test("effectiveMqttRestartMs floors the legacy 1h at 24h, honours explicit overr
 	assert.deepEqual([r.intervalMs, r.floored], [86400000, true]);
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({ restartListenMqtt: { timeRestart: 43200000 } });
-	assert.deepEqual([r.intervalMs, r.floored], [86400000, true], "12h is under the 24h floor (v3.4.4)");
+	assert.deepEqual([r.intervalMs, r.floored], [86400000, true], "12h is under the 24h floor (v3.4.5)");
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({ restartListenMqtt: { timeRestart: 172800000 } });
 	assert.deepEqual([r.intervalMs, r.floored], [172800000, false]);

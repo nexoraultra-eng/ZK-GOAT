@@ -1,4 +1,5 @@
 const { Readable } = require("stream");
+const { fireReaction } = require("./assets/zkFca.js");
 const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 module.exports = {
@@ -60,25 +61,26 @@ module.exports = {
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const contentType = res.headers.get("content-type") || "";
 				if (!contentType.includes("image"))
-					return message.reply(getLang("invalidImageFormat"));
+					// Media failure = ❌ reaction only, no error text.
+					return fireReaction(message, api, event, "❌");
 				imageStream = Readable.from(Buffer.from(await res.arrayBuffer()));
 			}
 			else {
 				const axios = require("axios");
 				const response = await axios.get(imageURL, { responseType: "stream", timeout: 30000 });
 				if (!(response.headers["content-type"] || "").includes("image"))
-					return message.reply(getLang("invalidImageFormat"));
+					return fireReaction(message, api, event, "❌");
 				imageStream = response.data;
 			}
 		}
 		catch (err) {
-			return message.reply(getLang("cannotGetImage"));
+			return fireReaction(message, api, event, "❌");
 		}
 		imageStream.path = "avatar.jpg";
 
 		api.changeAvatar(imageStream, caption, expirationAfter ? expirationAfter * 1000 : null, (err) => {
 			if (err)
-				return message.err(err);
+				return fireReaction(message, api, event, "❌");
 			return message.reply(getLang("changedAvatar"));
 		});
 	}

@@ -30,7 +30,7 @@ const tmpDest = (ext = "mp4") =>
   path.join(os.tmpdir(), `zk-v2972-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`);
 
 test("constants: v2.9.72 caps", () => {
-  assert.equal(require("../package.json").version, "3.4.4"); // v2.9.92 spec change: version bump (attachment delivery)
+  assert.equal(require("../package.json").version, "3.4.5"); // v2.9.92 spec change: version bump (attachment delivery)
   assert.equal(zkMedia.FAST_PROBE_PHASE_CAP_MS, 4000);
   assert.equal(zkMedia.SEARCH_SOURCE_CAP_MS, 5000);
   assert.equal(zkMedia.SEARCH_ROUND2_SOURCE_CAP_MS, 5000);
@@ -225,7 +225,7 @@ function storeFixture() {
 const cmdCode = (name, aliases = []) =>
   `module.exports = { config: { name: "${name}", aliases: ${JSON.stringify(aliases)}, author: "X", version: "1.0", category: "fun" }, onStart: async () => {} };`;
 
-test("install guard: entry name, config name and alias collisions refused", async () => {
+test("install guard: entry/config name collisions refused, alias collision dropped", async () => {
   const deps = storeFixture();
   await assert.rejects(
     store.installEntry({ name: "tiktok", framework: "goat", rawCode: cmdCode("tiktok") }, deps),
@@ -236,13 +236,15 @@ test("install guard: entry name, config name and alias collisions refused", asyn
     (err) => err.code === "ZK_STORE_BUILTIN",
     "gs_ file carrying config.name=tiktok refused"
   );
-  await assert.rejects(
-    store.installEntry({ name: "newcmd", framework: "goat", rawCode: cmdCode("newcmd", ["tt"]) }, deps),
-    (err) => err.code === "ZK_STORE_BUILTIN",
-    "alias collision with built-in alias refused"
-  );
+  // v3.4.5: an alias collision no longer refuses the
+  // whole install — the alias is dropped and the
+  // command installs/works by name.
+  const done = await store.installEntry(
+    { name: "newcmd", framework: "goat", rawCode: cmdCode("newcmd", ["tt"]) }, deps);
+  assert.equal(done.name, "newcmd");
+  assert.deepEqual(done.droppedAliases, ["tt"]);
   assert.equal(fs.existsSync(path.join(deps.cmdsDir, "gs_123.js")), false);
-  assert.equal(fs.existsSync(path.join(deps.cmdsDir, "newcmd.js")), false);
+  assert.equal(fs.existsSync(path.join(deps.cmdsDir, "newcmd.js")), true);
 });
 
 test("boot ignore: registry entry colliding with built-in is ignored, clean one loads", () => {

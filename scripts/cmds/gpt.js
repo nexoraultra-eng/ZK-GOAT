@@ -247,7 +247,7 @@ module.exports = {
           attachment: fs.createReadStream(tmpPath)
         });
       } catch (err) {
-        await message.reply(`❌ Could not create the image: ${err.message || err}`);
+        await message.reply("❌ Could not create the image. Try again in a bit.");
       } finally {
         using[senderID] = false;
         await fs.remove(tmpPath).catch(() => {});

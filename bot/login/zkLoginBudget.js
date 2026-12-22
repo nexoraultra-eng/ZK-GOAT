@@ -185,12 +185,6 @@ function evaluateLoginBudget(history, options = {}) {
 		? options.fingerprint
 		: null;
 
-	// v3.4.3: account.txt content changed since last boot
-	// (operator fresh cookie, hash-detected) — intentional
-	// recovery, never budgeted, even if the fingerprint
-	// somehow matches the last recorded attempt.
-	if (options.freshCookie === true)
-		return { allowed: true, reason: "fresh-cookie", waitMs: 0, countInWindow: 0, lastAt: null };
 	if (options.sessionContinuation === true)
 		return { allowed: true, reason: "session-continuation", waitMs: 0, countInWindow: 0, lastAt: null };
 	if (options.warmSessionValid === true)
@@ -203,14 +197,25 @@ function evaluateLoginBudget(history, options = {}) {
 			&& (!kinds || kinds.includes(entry.kind || "login")))
 		.sort((a, b) => a.at - b.at);
 
+	// Fresh-cookie bypass (v3.4.3 hash-detected account.txt
+	// change, or a fingerprint different from the last
+	// attempt) applies ONLY to a fingerprint never attempted
+	// in this window. Alternating two already-tried cookies
+	// (A/B/A) or re-supplying the same cookie must not mint
+	// a fresh bypass on every swap — that is login churn.
+	const fingerprintAttemptedInWindow = Boolean(fingerprint)
+		&& entries.some(entry => entry.fingerprint === fingerprint);
+	const freshCookieBypass = Boolean(fingerprint) && !fingerprintAttemptedInWindow
+		&& (options.freshCookie === true
+			|| (entries.length > 0 && entries[entries.length - 1].fingerprint
+				&& entries[entries.length - 1].fingerprint !== fingerprint));
+	if (freshCookieBypass)
+		return { allowed: true, reason: "fresh-cookie", waitMs: 0, countInWindow: entries.length, lastAt: entries.length ? entries[entries.length - 1].at : null };
+
 	if (entries.length < max)
 		return { allowed: true, reason: "within-budget", waitMs: 0, countInWindow: entries.length, lastAt: entries.length ? entries[entries.length - 1].at : null };
 
 	const last = entries[entries.length - 1];
-	// A different cookie than the last budgeted attempt is the
-	// operator's fresh-cookie recovery action — never budgeted.
-	if (fingerprint && last.fingerprint && last.fingerprint !== fingerprint)
-		return { allowed: true, reason: "fresh-cookie", waitMs: 0, countInWindow: entries.length, lastAt: last.at };
 
 	// The (count - max + 1)-th oldest entry in the window is the
 	// one that must age out before the count drops below max.

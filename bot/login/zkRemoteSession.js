@@ -72,6 +72,9 @@ const DEFAULT_REPO = "ventronai/zk-session-private";
 const DEFAULT_REMOTE_PATH = "session/account.session.json";
 const ENVELOPE_VERSION = 1;
 const PUSH_MIN_GAP_MS = 60 * 1000;
+// Every GitHub round-trip is time-boxed: a hung connection
+// must never stall boot restore / lock acquire forever.
+const FETCH_TIMEOUT_MS = 15 * 1000;
 
 /**
  * v3.2.1 mirror status: the mirror runs only with BOTH a
@@ -209,9 +212,27 @@ function githubHeaders(cfg) {
  * Shared by the session envelope and the v3.2.1
  * single-instance lock (zkInstanceLock).
  */
+async function fetchWithTimeout(cfg, doFetch, url, init) {
+	const timeoutMs = Number.isFinite(cfg && cfg.fetchTimeoutMs) && cfg.fetchTimeoutMs > 0
+		? cfg.fetchTimeoutMs
+		: FETCH_TIMEOUT_MS;
+	if (typeof AbortController !== "function")
+		return doFetch(url, init);
+	const controller = new AbortController();
+	const timer = setTimeout(() => {
+		try { controller.abort(); } catch (_) { /* already settled */ }
+	}, timeoutMs);
+	if (timer && typeof timer.unref === "function") timer.unref();
+	try {
+		return await doFetch(url, { ...init, signal: controller.signal });
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function fetchRepoFile(cfg, remotePath, fetchFn) {
 	const doFetch = typeof fetchFn === "function" ? fetchFn : fetch;
-	const res = await doFetch(`${contentsUrl(cfg, remotePath)}?ref=${encodeURIComponent(cfg.branch)}`, { headers: githubHeaders(cfg) });
+	const res = await fetchWithTimeout(cfg, doFetch, `${contentsUrl(cfg, remotePath)}?ref=${encodeURIComponent(cfg.branch)}`, { headers: githubHeaders(cfg) });
 	if (!res || res.status === 404)
 		return null;
 	if (!res.ok)
@@ -231,7 +252,7 @@ async function putRepoFile(cfg, remotePath, text, sha, fetchFn, message) {
 	};
 	if (sha)
 		payload.sha = sha;
-	const res = await doFetch(contentsUrl(cfg, remotePath), {
+	const res = await fetchWithTimeout(cfg, doFetch, contentsUrl(cfg, remotePath), {
 		method: "PUT",
 		headers: { ...githubHeaders(cfg), "Content-Type": "application/json" },
 		body: JSON.stringify(payload)
@@ -306,6 +327,15 @@ async function restoreRemoteSession(options = {}) {
 		const parsed = zkSessionStore.parseSessionFile(JSON.stringify(sessionObject));
 		if (!parsed)
 			return { restored: false, reason: "remote-invalid", quietRestored: false };
+		// A missing/non-positive savedAt cannot prove the
+		// remote session is newer than anything — reject it
+		// instead of stamping it "now" and letting it win.
+		// A future savedAt (clock skew / corrupt payload) is
+		// clamped to now so it cannot pin the mirror ahead
+		// of every later local session forever.
+		const restoreNowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+		if (!Number.isFinite(parsed.savedAtMs) || parsed.savedAtMs <= 0)
+			return { restored: false, reason: "remote-invalid-savedAt", quietRestored: false };
 		const quietRestored = restoreQuietState(sessionObject.checkpointQuiet, options);
 		// v3.2.6: any run meta mirrored by older versions is
 		// ignored — Running counts from this process boot.
@@ -313,9 +343,12 @@ async function restoreRemoteSession(options = {}) {
 		const runAction = "boot";
 		const local = zkSessionStore.readSessionFile(sessionFile, fsImpl);
 		const localSavedAt = local && Number.isFinite(local.savedAtMs) ? local.savedAtMs : null;
-		const remoteSavedAt = Number.isFinite(parsed.savedAtMs) ? parsed.savedAtMs : null;
-		if (local && localSavedAt !== null && remoteSavedAt !== null && remoteSavedAt <= localSavedAt)
-			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs, runAction, accountHash: (local && local.accountHash) || zkSessionStore.sanitizeAccountHash(sessionObject.accountHash) };
+		const remoteSavedAt = Math.min(parsed.savedAtMs, restoreNowMs);
+		if (local && localSavedAt !== null && remoteSavedAt <= localSavedAt)
+			// accountHash comes from the WINNING side only:
+			// the losing remote hash must not contaminate
+			// fresh-cookie detection for the local session.
+			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs, runAction, accountHash: (local && local.accountHash) || null };
 		// Merge login histories so a restore can never rewind
 		// the login budget.
 		const mergedHistory = zkSessionStore.mergeLoginHistory(
@@ -325,13 +358,13 @@ async function restoreRemoteSession(options = {}) {
 		);
 		// v3.4.3: the mirrored account.txt content hash rides
 		// along so a fresh operator cookie is detected by
-		// content change after this restore (local meta wins
-		// when present — it is at least as recent).
-		const accountHash = (local && local.accountHash)
-			|| zkSessionStore.sanitizeAccountHash(sessionObject.accountHash);
+		// content change after this restore. The remote
+		// session won, so ITS accountHash wins too — a stale
+		// local hash would misread the next cookie change.
+		const accountHash = zkSessionStore.sanitizeAccountHash(sessionObject.accountHash);
 		const text = zkSessionStore.serializeSessionFile(
-			parsed.appState, mergedHistory, remoteSavedAt || Date.now(),
-			{ accountHash, persistedAccountHash: local ? local.persistedAccountHash : null }
+			parsed.appState, mergedHistory, remoteSavedAt,
+			{ accountHash, persistedAccountHash: zkSessionStore.sanitizeAccountHash(sessionObject.persistedAccountHash) }
 		);
 		zkSessionStore.writeSessionFileAtomicSync(sessionFile, text, fsImpl);
 		let enc = "none";
@@ -344,6 +377,34 @@ async function restoreRemoteSession(options = {}) {
 
 let lastPushFingerprint = null;
 let lastPushAtMs = 0;
+// Pushes are serialized through this chain: concurrent
+// callers (persister, quiet transition, refusal record)
+// must not race the GET-sha/PUT pair or the fingerprint
+// bookkeeping. A throttled push schedules ONE trailing
+// push after the gap instead of being silently dropped —
+// the newest session/quiet state still reaches the mirror.
+let pushChain = Promise.resolve();
+let trailingPushTimer = null;
+let trailingPushOptions = null;
+
+function scheduleTrailingPush(options, delayMs) {
+	trailingPushOptions = options;
+	if (trailingPushTimer)
+		return;
+	trailingPushTimer = setTimeout(() => {
+		trailingPushTimer = null;
+		const opts = trailingPushOptions;
+		trailingPushOptions = null;
+		// Re-reads the local file, so it mirrors the
+		// freshest state, not the throttled snapshot. The
+		// injected test clock is dropped: the trailing run
+		// happens in real time, after the real gap.
+		const { nowMs: _droppedNowMs, ...rest } = opts || {};
+		pushRemoteSession(rest).catch(() => { /* mirror best-effort */ });
+	}, Math.max(0, delayMs));
+	if (trailingPushTimer && typeof trailingPushTimer.unref === "function")
+		trailingPushTimer.unref();
+}
 
 /**
  * Mirror the local session file to the remote repo.
@@ -355,7 +416,7 @@ let lastPushAtMs = 0;
  * material is never pushed in plaintext.
  * Returns { pushed, reason } — never throws.
  */
-async function pushRemoteSession(options = {}) {
+async function pushRemoteSessionOnce(options = {}) {
 	const { cfg, offReason } = resolveConfig(options);
 	if (!cfg)
 		return { pushed: false, reason: offReason || "no-token" };
@@ -389,8 +450,10 @@ async function pushRemoteSession(options = {}) {
 		const fingerprint = crypto.createHash("sha256").update(JSON.stringify(sessionObject)).digest("hex");
 		if (fingerprint === lastPushFingerprint && !options.force)
 			return { pushed: false, reason: "unchanged" };
-		if (!options.force && nowMs - lastPushAtMs < PUSH_MIN_GAP_MS && lastPushFingerprint !== null)
-			return { pushed: false, reason: "throttled" };
+		if (!options.force && nowMs - lastPushAtMs < PUSH_MIN_GAP_MS && lastPushFingerprint !== null) {
+			scheduleTrailingPush(options, PUSH_MIN_GAP_MS - (nowMs - lastPushAtMs));
+			return { pushed: false, reason: "throttled", trailingScheduled: true };
+		}
 		const envelopeText = encodeRemoteSession(sessionObject, cfg.keyMaterial, options.randomBytesFn);
 		let sha = null;
 		try {
@@ -406,10 +469,25 @@ async function pushRemoteSession(options = {}) {
 	}
 }
 
+/**
+ * Serialized push entry point (see pushChain above).
+ * Returns { pushed, reason } — never throws.
+ */
+function pushRemoteSession(options = {}) {
+	const run = pushChain.then(() => pushRemoteSessionOnce(options));
+	pushChain = run.catch(() => {});
+	return run;
+}
+
 /** Test hook: forget push throttle state. */
 function _resetPushStateForTests() {
 	lastPushFingerprint = null;
 	lastPushAtMs = 0;
+	if (trailingPushTimer) {
+		clearTimeout(trailingPushTimer);
+		trailingPushTimer = null;
+	}
+	trailingPushOptions = null;
 }
 
 module.exports = {
@@ -426,5 +504,6 @@ module.exports = {
 	DEFAULT_REPO,
 	DEFAULT_REMOTE_PATH,
 	PUSH_MIN_GAP_MS,
+	FETCH_TIMEOUT_MS,
 	_resetPushStateForTests
 };

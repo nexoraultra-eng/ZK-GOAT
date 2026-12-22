@@ -9,14 +9,14 @@
  * Usage: _qr <text or link>
  */
 
-const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
+const { fireReaction } = require("./assets/zkFca.js");
 const {
   fetchBuffer,
   writeBufferToTemp,
   sendWithAttachments,
   cleanupFiles,
   truncate,
-  safeErrorMessage,
   LIMITS
 } = require("./assets/zkWeb.js");
 
@@ -47,7 +47,7 @@ function formatCaption(text) {
 }
 
 async function run(ctx, deps = {}) {
-  const { args = [], message } = ctx;
+  const { args = [], message, event, api } = ctx;
   const text = args.join(" ").trim();
   if (!text) {
     return message.reply(simpleBox("QR Code", ["Usage:", "_qr https://example.com", "_qr Hello ZK Bot"], "🔳"));
@@ -73,7 +73,8 @@ async function run(ctx, deps = {}) {
     });
   } catch (err) {
     if (filePath) await cleanupFiles(filePath, 0);
-    return message.reply(errorBox("QR Code", safeErrorMessage(err, "Could not create QR code")));
+    // Media failure = ❌ reaction only, no error text.
+    return fireReaction(message, api, event, "❌");
   }
 }
 

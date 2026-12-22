@@ -68,7 +68,9 @@ test("his Vercel placeholders stay as-is for him to fill", () => {
 test("his Bengali guide and messages are untouched", () => {
   assert.match(source, /\{pn\} <কমান্ডের নাম> → বটের কমান্ড ফাইলের লিংক/);
   assert.match(source, /নামে কোনো ফাইল পাওয়া যায়নি।/);
-  assert.match(source, /❌ আপলোড ফেল হয়েছে: /);
+  // v3.4.5 batch D: failure line kept, raw err.message stripped.
+  assert.match(source, /❌ আপলোড ফেল হয়েছে। আবার চেষ্টা করো।/);
+  assert.doesNotMatch(source, /আপলোড ফেল হয়েছে: " \+ err\.message/);
   assert.match(source, /• কোডে রিপ্লাই দিয়ে raw/);
 });
 

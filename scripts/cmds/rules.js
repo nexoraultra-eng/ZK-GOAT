@@ -1,4 +1,5 @@
 const { getPrefix } = global.utils;
+const { simpleBox } = require("./assets/zkBox.js");
 
 module.exports = {
 	config: {
@@ -125,7 +126,8 @@ module.exports = {
 				message.reply(getLang("success"));
 			}
 			catch (err) {
-				message.err(err);
+				// No raw error leak: short failure box only.
+				message.reply(simpleBox("Rules", ["Could not save the rules. Try again in a bit."], "❌"));
 			}
 		}
 		else if (["edit", "-e"].includes(type)) {
@@ -145,7 +147,8 @@ module.exports = {
 				message.reply(getLang("successEdit", stt, newContent));
 			}
 			catch (err) {
-				message.err(err);
+				// No raw error leak: short failure box only.
+				message.reply(simpleBox("Rules", ["Could not save the rules. Try again in a bit."], "❌"));
 			}
 		}
 		else if (["move", "-m"].includes(type)) {
@@ -174,7 +177,8 @@ module.exports = {
 				message.reply(getLang("successMove", num1, num2));
 			}
 			catch (err) {
-				message.err(err);
+				// No raw error leak: short failure box only.
+				message.reply(simpleBox("Rules", ["Could not save the rules. Try again in a bit."], "❌"));
 			}
 		}
 		else if (["delete", "del", "-d"].includes(type)) {

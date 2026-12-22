@@ -10,7 +10,8 @@
  * Usage: _meme
  */
 
-const { zkBox, errorBox } = require("./assets/zkBox.js");
+const { zkBox } = require("./assets/zkBox.js");
+const { fireReaction } = require("./assets/zkFca.js");
 const {
   fetchJson,
   fetchImageToTemp,
@@ -18,7 +19,6 @@ const {
   cleanupFiles,
   truncate,
   formatNumber,
-  safeErrorMessage
 } = require("./assets/zkWeb.js");
 
 function isSafeMeme(meme) {
@@ -59,7 +59,7 @@ function formatCaption(meme, noteLines = []) {
 }
 
 async function run(ctx, deps = {}) {
-  const { message } = ctx;
+  const { message, event, api } = ctx;
   let file = null;
   try {
     const meme = await fetchMeme(deps);
@@ -76,13 +76,11 @@ async function run(ctx, deps = {}) {
       });
     } catch (err) {
       if (file?.path) await cleanupFiles(file.path, 0);
-      return message.reply(formatCaption(meme, [
-        `⚠️ Could not send the image attachment (${safeErrorMessage(err)}).`,
-        `Image link: ${meme.url}`
-      ]));
+      // Media failure = ❌ reaction only, no error text/link.
+      return fireReaction(message, api, event, "❌");
     }
   } catch (err) {
-    return message.reply(errorBox("Meme", safeErrorMessage(err, "Could not fetch a meme")));
+    return fireReaction(message, api, event, "❌");
   }
 }
 

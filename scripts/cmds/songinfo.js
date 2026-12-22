@@ -11,7 +11,7 @@
 
 const fs = require("fs-extra");
 const path = require("path");
-const { httpGetJson, httpGetBuffer } = require("./assets/zkFca.js");
+const { httpGetJson, httpGetBuffer, fireReaction } = require("./assets/zkFca.js");
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 function withTimeout(promise, ms = 6000) {
@@ -82,14 +82,15 @@ module.exports = {
     }
   },
 
-  onStart: async function ({ args, message }) {
+  onStart: async function ({ args, message, event, api }) {
     const query = args.join(" ").trim();
     if (!query) return message.reply(simpleBox("Song Info", ["Enter a song name:", "/songinfo Tumi Robe Nirobe"], "🎧"));
 
     try {
       const data = await searchSong(query);
       const results = (data?.results || []).filter((r) => r.kind === "song" || r.wrapperType === "track");
-      if (!results.length) return message.reply(simpleBox("Song Info", [`No song found for "${query}".`], "❌"));
+      // Media failure = ❌ reaction only, no error text.
+      if (!results.length) return fireReaction(message, api, event, "❌");
 
       const song = results[0];
       const infoLines = [{ label: "Artist", value: song.artistName }];
@@ -133,7 +134,7 @@ module.exports = {
       }
       return message.reply(msg.trim());
     } catch (err) {
-      return message.reply(simpleBox("Song Info", [`Could not get song info: ${err.message || err}`], "❌"));
+      return fireReaction(message, api, event, "❌");
     }
   }
 };

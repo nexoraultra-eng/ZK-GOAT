@@ -146,6 +146,6 @@ test("follow/like: admin gate + honest ❌ for admin too", async () => {
 });
 
 test("version 3.4.2, tiktok command v1.1", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.4");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
   assert.equal(tiktok.config.version, "1.1");
 });

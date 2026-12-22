@@ -1,6 +1,9 @@
-const deltaNext = global.GoatBot.configCommands.envCommands.rank.deltaNext;
+// Load-time guard: a fresh fork may not have the rank
+// env config (or utils.drive) yet — default instead of
+// crashing the whole command load.
+const deltaNext = Number(global.GoatBot?.configCommands?.envCommands?.rank?.deltaNext) || 5;
 const expToLevel = exp => Math.floor((1 + Math.sqrt(1 + 8 * exp / deltaNext)) / 2);
-const { drive } = global.utils;
+const drive = global.utils?.drive;
 
 module.exports = {
 	config: {
@@ -46,7 +49,7 @@ module.exports = {
 
 	onChat: async function ({ threadsData, usersData, event, message, getLang }) {
 		const threadData = await threadsData.get(event.threadID);
-		const sendRankupMessage = threadData.settings.sendRankupMessage;
+		const sendRankupMessage = threadData?.settings?.sendRankupMessage;
 		if (!sendRankupMessage)
 			return;
 		const { exp } = await usersData.get(event.senderID);
@@ -77,7 +80,7 @@ module.exports = {
 				formMessage.body = getLang("notiMessage", currentLevel);
 			}
 
-			if (threadData.data.rankup?.attachments?.length > 0) {
+			if (drive && threadData.data?.rankup?.attachments?.length > 0) {
 				const files = threadData.data.rankup.attachments;
 				const attachments = files.reduce((acc, file) => {
 					acc.push(drive.getFile(file, "stream"));

@@ -1,4 +1,5 @@
 const { removeHomeDir, log } = global.utils;
+const { fireReaction } = require("./assets/zkFca.js");
 
 module.exports = {
 	config: {
@@ -71,6 +72,14 @@ module.exports = {
 				);
 			}
 		})()`;
-		eval(cmd);
+		try {
+			eval(cmd);
+		}
+		catch (err) {
+			// Syntax error in the given code (the inner try
+			// never runs): ❌ reaction only, no error text.
+			log.err("eval command", err);
+			return fireReaction(message, api, event, "❌");
+		}
 	}
 };

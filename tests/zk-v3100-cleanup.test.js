@@ -15,7 +15,7 @@ const path = require("node:path");
 const FORK = path.join(__dirname, "..");
 
 test("version pin (3.1.1)", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.4");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
 });
 
 test("removed files are gone", () => {

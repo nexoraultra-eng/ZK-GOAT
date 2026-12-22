@@ -167,8 +167,10 @@ test("fresh cookie bypasses login budget deferral", () => {
 	const history = [{ at: now - 60000, kind: "boot", fingerprint: "a".repeat(64) }];
 	const deferred = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: "a".repeat(64) });
 	assert.equal(deferred.allowed, false);
+	// v3.4.5: bypass only for a fingerprint never attempted
+	// in the window (A/B/A alternation cannot mint bypasses).
 	const fresh = budget.evaluateLoginBudget(history, {
-		nowMs: now, fingerprint: "a".repeat(64), freshCookie: true
+		nowMs: now, fingerprint: "b".repeat(64), freshCookie: true
 	});
 	assert.equal(fresh.allowed, true);
 	assert.equal(fresh.reason, "fresh-cookie");
@@ -285,6 +287,6 @@ test("registry proves ownership for api.sendMessage sends (trackApi)", async () 
 	assert.equal(ok, true);
 });
 
-test("version pin 3.4.4", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.4");
+test("version pin 3.4.5", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
 });

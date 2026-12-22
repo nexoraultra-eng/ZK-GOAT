@@ -24,7 +24,8 @@
 const { execFile } = require("child_process");
 const fs = require("fs-extra");
 const path = require("path");
-const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
+const { fireReaction } = require("./assets/zkFca.js");
 const {
   fetchJson,
   fetchImageToTemp,
@@ -33,7 +34,6 @@ const {
   cleanupFiles,
   truncate,
   cleanText,
-  safeErrorMessage,
   BROWSER_UA,
   LIMITS,
   TMP_DIR
@@ -698,11 +698,12 @@ async function sendPinVideo(message, pin, deps = {}) {
 
 /** Legacy behavior: list fail hole ager moto image gula pathay. */
 async function legacySend(ctx, query, count, deps = {}) {
-  const { message } = ctx;
+  const { message, event, api } = ctx;
   const files = [];
   const pins = (await searchPins(query, deps)).slice(0, count);
   if (!pins.length) {
-    return message.reply(simpleBox("Pinterest", [`No pins found for "${query}".`], "❌"));
+    // Media failure = ❌ reaction only, no error text.
+    return fireReaction(message, api, event, "❌");
   }
   const downloads = await Promise.all(pins.map(async (pin) => {
     const imageUrl = pinImageUrl(pin);
@@ -727,11 +728,7 @@ async function legacySend(ctx, query, count, deps = {}) {
     sentPins.push(d.pin);
   });
   if (!files.length) {
-    const links = pins.flatMap((pin, i) => [`${i + 1}. ${pinTitle(pin)}`, pinImageUrl(pin)]);
-    return message.reply(formatCaption(query, pins, [
-      "⚠️ Could not send the image attachment. Links:",
-      ...links
-    ]));
+    return fireReaction(message, api, event, "❌");
   }
   return sendWithAttachments(message, formatCaption(query, sentPins), files, {
     cleanupDelayMs: deps.cleanupDelayMs ?? 2000
@@ -793,7 +790,7 @@ async function sendList(ctx, session, deps = {}) {
 }
 
 async function run(ctx, deps = {}) {
-  const { args = [], message } = ctx;
+  const { args = [], message, event, api } = ctx;
   const { query, count, mode } = parseArgs(args);
   if (!query) {
     return message.reply(simpleBox("Pinterest", [
@@ -807,7 +804,7 @@ async function run(ctx, deps = {}) {
   try {
     const { pins, bookmark } = await searchPage(query, { mode }, deps);
     if (!pins.length) {
-      return message.reply(simpleBox("Pinterest", [`No ${mode === "video" ? "video" : "pin"} found for "${query}".`], "❌"));
+      return fireReaction(message, api, event, "❌");
     }
     try {
       return await sendList(ctx, { query, mode, pins, page: 1, bookmark }, deps);
@@ -817,10 +814,7 @@ async function run(ctx, deps = {}) {
       return legacySend(ctx, query, count, deps);
     }
   } catch (err) {
-    return message.reply(errorBox(
-      "Pinterest",
-      `${safeErrorMessage(err, "Could not search Pinterest")}\nSearch page: https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}`
-    ));
+    return fireReaction(message, api, event, "❌");
   }
 }
 
@@ -860,7 +854,7 @@ async function handleReply(ctx, deps = {}) {
         bookmark
       }, deps);
     } catch (err) {
-      return message.reply(errorBox("Pinterest", safeErrorMessage(err, "Could not load the next page")));
+      return fireReaction(message, api, event, "❌");
     }
   }
 
@@ -883,11 +877,8 @@ async function handleReply(ctx, deps = {}) {
     await react("✅");
     return sent;
   } catch (err) {
-    const fallbackUrl = pinVideoInfo(pin)?.mp4Url || pinImageUrl(pin);
-    return message.reply(errorBox(
-      "Pinterest",
-      `${safeErrorMessage(err, "Could not send this pin")}${fallbackUrl ? `\nLink: ${fallbackUrl}` : ""}`
-    ));
+    await react("❌");
+    return undefined;
   }
 }
 

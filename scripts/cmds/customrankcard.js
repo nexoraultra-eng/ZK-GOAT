@@ -2,6 +2,7 @@
 const checkUrlRegex = /https?:\/\/.*\.(?:png|jpg|jpeg|gif)/gi;
 const regExColor = /#([0-9a-f]{6})|rgb\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\)|rgba\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3}),\s*(\d+\.?\d*)\)/gi;
 const { uploadImgbb } = global.utils;
+const { simpleBox } = require("./assets/zkBox.js");
 
 module.exports = {
 	config: {
@@ -196,7 +197,8 @@ module.exports = {
 				});
 			}
 			catch (err) {
-				message.err(err);
+				// No raw error leak: short failure box only.
+				message.reply(simpleBox("Custom Rank Card", ["Could not save your changes. Try again in a bit."], "❌"));
 			}
 		}
 		else if (["alphasubcolor", "alphasubcard"].includes(key)) {
@@ -215,7 +217,8 @@ module.exports = {
 				});
 			}
 			catch (err) {
-				message.err(err);
+				// No raw error leak: short failure box only.
+				message.reply(simpleBox("Custom Rank Card", ["Could not save your changes. Try again in a bit."], "❌"));
 			}
 		}
 		else if (key == "reset") {
@@ -224,7 +227,8 @@ module.exports = {
 				message.reply(getLang("reseted"));
 			}
 			catch (err) {
-				message.err(err);
+				// No raw error leak: short failure box only.
+				message.reply(simpleBox("Custom Rank Card", ["Could not save your changes. Try again in a bit."], "❌"));
 			}
 		}
 		else

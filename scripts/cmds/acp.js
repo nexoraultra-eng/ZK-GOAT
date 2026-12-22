@@ -73,6 +73,8 @@ async function onStart(ctx) {
   const h = panel.helpers(ctx);
   if (args[0] === "reject" || args[0] === "accept") {
     const requests = await fetchRequests(ctx, h);
+    // Strict number only: "_acp reject 1abc" rejects nobody.
+    if (!/^\d{1,2}$/.test(String(args[1] || ""))) return h.fail();
     const target = requests[parseInt(args[1], 10) - 1];
     if (!target) return h.fail();
     const accept = args[0] === "accept";

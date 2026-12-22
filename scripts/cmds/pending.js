@@ -30,8 +30,20 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 // senderID -> { at: number, threads: [{ threadID, name, count, folder }] }
 const listCache = new Map();
 
-// `${threadID}:${ownerID}` -> messageID of the active list message
+// `${threadID}:${ownerID}` -> { messageID, threads, at, owner }
+// v3.4.5: the entry itself (not just the onReply store) is
+// the source of truth, so a plain number in the same thread
+// approves even when reply metadata is missing/mismatched
+// (live 2026-12-22 19:21: reply number did nothing — the
+// ack messageID key never matched the reply target).
 const activeLists = new Map();
+
+// Event ids already handled by onChat/onReply for one list
+// action — handlerAction fires both for the same event.
+const processedEvents = new Set();
+// List messageIDs already claimed — onReply fallback must
+// not re-execute a list onChat just consumed.
+const claimedListIDs = new Set();
 
 function cacheList(senderID, threads) {
   listCache.set(String(senderID), { at: Date.now(), threads });
@@ -158,19 +170,30 @@ function activeKey(threadID, ownerID) {
 
 function registerListReply(sent, event, threads) {
   const store = global.GoatBot?.onReply;
-  if (!sent?.messageID || !store) return;
+  if (!sent?.messageID) return;
+  // v3.4.5: always a string key — ack ids can be numeric
+  // while the incoming reply target is always a string.
+  const messageID = String(sent.messageID);
   const key = activeKey(event.threadID, event.senderID);
   const previous = activeLists.get(key);
-  if (previous && previous !== sent.messageID) store.delete(previous);
-  store.set(sent.messageID, {
-    commandName: "pending",
-    messageID: sent.messageID,
-    author: event.senderID,
-    threadID: event.threadID,
+  if (store && previous && previous.messageID !== messageID) store.delete(previous.messageID);
+  const entry = {
+    messageID,
     threads,
-    at: Date.now()
-  });
-  activeLists.set(key, sent.messageID);
+    at: Date.now(),
+    owner: String(event.senderID)
+  };
+  activeLists.set(key, entry);
+  if (store) {
+    store.set(messageID, {
+      commandName: "pending",
+      messageID,
+      author: event.senderID,
+      threadID: event.threadID,
+      threads,
+      at: entry.at
+    });
+  }
 }
 
 function clearListReply(threadID, ownerID, messageID) {
@@ -178,10 +201,43 @@ function clearListReply(threadID, ownerID, messageID) {
   const key = activeKey(threadID, ownerID);
   const active = activeLists.get(key);
   if (store) {
-    if (messageID) store.delete(messageID);
-    if (active && active !== messageID) store.delete(active);
+    if (messageID) store.delete(String(messageID));
+    if (active && active.messageID !== String(messageID)) store.delete(active.messageID);
   }
   activeLists.delete(key);
+}
+
+// Synchronously claim the active list for thread+admin.
+// First caller (onChat plain number or onReply) wins; the
+// second sees no entry and stays silent — no double approve.
+// Returns { entry } | { expired: true } | null.
+function claimActiveList(threadID, ownerID) {
+  const key = activeKey(threadID, ownerID);
+  const entry = activeLists.get(key);
+  if (!entry) return null;
+  activeLists.delete(key);
+  claimedListIDs.add(entry.messageID);
+  if (claimedListIDs.size > 200) claimedListIDs.clear();
+  const store = global.GoatBot?.onReply;
+  if (store) store.delete(entry.messageID);
+  if (entry.at && Date.now() - entry.at > CACHE_TTL_MS) return { expired: true };
+  return { entry };
+}
+
+function restoreActiveList(threadID, ownerID, entry) {
+  if (!entry) return;
+  activeLists.set(activeKey(threadID, ownerID), entry);
+  const store = global.GoatBot?.onReply;
+  if (store) {
+    store.set(entry.messageID, {
+      commandName: "pending",
+      messageID: entry.messageID,
+      author: ownerID,
+      threadID,
+      threads: entry.threads,
+      at: entry.at
+    });
+  }
 }
 
 async function sendList({ event, message, api, prefix }) {
@@ -241,7 +297,7 @@ module.exports = {
   config: {
     name: "pending",
     aliases: ["pend"],
-    version: "1.1",
+    version: "1.2",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
@@ -294,46 +350,32 @@ module.exports = {
     }
   },
 
-  onReply: async function ({ event, message, Reply, api }) {
+  // Shared approve/reject execution for onReply + onChat.
+  // `entry` was already claimed synchronously by the caller.
+  _executeListAction: async function ({ event, message, api, parsed, entry }) {
     const prefix = global.GoatBot?.config?.prefix || "/";
-    const parsed = parseReplyAction(event.body);
-    if (!parsed) return; // unrelated chat on the list message — stay silent
-
-    const owner = Reply.author;
-    if (String(event.senderID) !== String(owner)) {
-      return message.reply(simpleBox("Pending", ["Only an admin can approve — the admin who opened the list must reply."], "⚠️"));
-    }
-
-    if (Reply.at && Date.now() - Reply.at > CACHE_TTL_MS) {
-      clearListReply(event.threadID, owner, Reply.messageID);
-      return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
-    }
-
-    const threads = Array.isArray(Reply.threads) && Reply.threads.length
-      ? Reply.threads
+    const owner = entry.owner || event.senderID;
+    const threads = Array.isArray(entry.threads) && entry.threads.length
+      ? entry.threads
       : getCachedList(owner);
     if (!threads || !threads.length) {
-      clearListReply(event.threadID, owner, Reply.messageID);
       return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
     }
-
     const thread = threads[parsed.n - 1];
     if (!thread) {
+      restoreActiveList(event.threadID, owner, entry);
       return message.reply(simpleBox("Pending", [{ text: `No thread at number ${parsed.n} (total ${threads.length}). Reply with a number from the list.`, raw: true }], "❌"));
     }
-
     const accept = parsed.action === "approve";
     try {
       await performAction(api, thread, accept);
     } catch (err) {
-      return message.reply(errorLine(err)); // list stays active so the admin can retry
+      restoreActiveList(event.threadID, owner, entry); // retry stays possible
+      return message.reply(errorLine(err));
     }
-
     listCache.delete(String(owner));
-    clearListReply(event.threadID, owner, Reply.messageID);
     await message.reply(confirmationLine(thread, accept));
-
-    // Refresh: send the remaining list with a fresh onReply, or say none remain.
+    // Refresh: send the remaining list with a fresh registration.
     try {
       const remaining = await fetchPendingThreads(api);
       cacheList(owner, remaining);
@@ -347,10 +389,69 @@ module.exports = {
     }
   },
 
+  onReply: async function ({ event, message, Reply, api }) {
+    const prefix = global.GoatBot?.config?.prefix || "/";
+    const parsed = parseReplyAction(event.body);
+    if (!parsed) return; // unrelated chat on the list message — stay silent
+    const owner = Reply.author;
+    if (String(event.senderID) !== String(owner)) {
+      return message.reply(simpleBox("Pending", ["Only an admin can approve — the admin who opened the list must reply."], "⚠️"));
+    }
+    // Claim synchronously: if onChat already took this list
+    // for the same event, stay silent (no double approve).
+    const claim = claimActiveList(event.threadID, owner);
+    if (claim && claim.expired) {
+      return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
+    }
+    if (claim && claim.entry) {
+      return this._executeListAction({ event, message, api, parsed, entry: claim.entry });
+    }
+    // No active entry: either onChat already handled this
+    // event, or the entry was lost while the onReply
+    // registration survived. Dedupe by event id, then fall
+    // back to the Reply payload once.
+    if (Reply.messageID && claimedListIDs.has(String(Reply.messageID))) return;
+    const eventKey = event.messageID ? String(event.messageID) : null;
+    if (eventKey && processedEvents.has(eventKey)) return;
+    if (Reply.at && Date.now() - Reply.at > CACHE_TTL_MS) {
+      return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
+    }
+    if (eventKey) {
+      processedEvents.add(eventKey);
+      if (processedEvents.size > 200) processedEvents.clear();
+    }
+    return this._executeListAction({
+      event, message, api, parsed,
+      entry: { messageID: String(Reply.messageID || ""), threads: Reply.threads, at: Reply.at, owner: String(owner) }
+    });
+  },
+
+  // v3.4.5 plain-number fallback: admin sends just "1" (or
+  // "reject 2") in the same thread within 5 minutes of the
+  // list — approve even if reply metadata never arrives.
+  // Handler gates onChat at role 2; the active-list key
+  // additionally binds thread + the admin who opened it.
+  onChat: async function ({ event, message, api, role }) {
+    const parsed = parseReplyAction(event.body);
+    if (!parsed) return;
+    if (role != null && Number(role) < 2) return;
+    const claim = claimActiveList(event.threadID, event.senderID);
+    if (!claim) return; // no active list here — normal chat
+    if (event.messageID) {
+      processedEvents.add(String(event.messageID));
+      if (processedEvents.size > 200) processedEvents.clear();
+    }
+    if (claim.expired) {
+      const prefix = global.GoatBot?.config?.prefix || "/";
+      return message.reply(simpleBox("Pending", [`This list has expired. Run ${prefix}pending to get a new list.`], "⏳"));
+    }
+    return this._executeListAction({ event, message, api, parsed, entry: claim.entry });
+  },
+
   // Exported for tests
   _test: {
     classifyError, threadName, participantCount, formatList,
     cacheList, getCachedList, fetchPendingThreads, listCache,
-    parseReplyAction, registerListReply, clearListReply, activeLists
+    parseReplyAction, registerListReply, clearListReply, activeLists, claimActiveList
   }
 };

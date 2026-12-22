@@ -95,27 +95,56 @@ function getState(name, ctx, deps) {
 }
 function setState(name, ctx, deps, state) {
   state.at = nowMs(deps);
-  states.set(stateKey(name, ctx), state);
+  const key = stateKey(name, ctx);
+  const previous = states.get(key);
+  // A fresh game replaces the old one: disarm the old
+  // board too, or replying to it answers the old game
+  // and clears the new one.
+  if (previous && previous !== state && Array.isArray(previous.zkReplyIDs)) {
+    for (const id of previous.zkReplyIDs) deleteGameRegistration(id);
+    previous.zkReplyIDs = [];
+  }
+  states.set(key, state);
   return state;
 }
 function clearState(name, ctx) {
   states.delete(stateKey(name, ctx));
 }
+function deleteGameRegistration(messageID) {
+  const onReply = global.GoatBot && global.GoatBot.onReply;
+  if (!onReply || messageID == null || typeof onReply.delete !== "function") return;
+  onReply.delete(String(messageID));
+  // Drop a stale non-string duplicate key for the same message.
+  if (typeof messageID !== "string") onReply.delete(messageID);
+  else if (/^\d+$/.test(messageID) && Number.isSafeInteger(Number(messageID)))
+    onReply.delete(Number(messageID));
+}
+function registerGameReply(ctx, name, sent, state) {
+  const onReply = global.GoatBot && global.GoatBot.onReply;
+  const rawID = sent && sent.messageID;
+  if (rawID == null || rawID === "" || !onReply || typeof onReply.set !== "function") return;
+  const id = String(rawID);
+  // Only the latest board stays armed: registrations for
+  // earlier boards of this game are stale duplicates.
+  const previous = Array.isArray(state.zkReplyIDs) ? state.zkReplyIDs : [];
+  for (const oldID of previous) {
+    if (String(oldID) !== id) deleteGameRegistration(oldID);
+  }
+  deleteGameRegistration(rawID);
+  onReply.set(id, {
+    commandName: name,
+    messageID: id,
+    author: ctx.event && ctx.event.senderID,
+    threadID: ctx.event && ctx.event.threadID,
+    zkPackFun: name,
+    zkState: state,
+    at: Date.now()
+  });
+  state.zkReplyIDs = [id];
+}
 async function sendGame(ctx, name, title, lines, state) {
   const sent = await reply(ctx, title, lines);
-  const onReply = global.GoatBot && global.GoatBot.onReply;
-  const id = sent && sent.messageID;
-  if (id && onReply && typeof onReply.set === "function") {
-    onReply.set(id, {
-      commandName: name,
-      messageID: id,
-      author: ctx.event && ctx.event.senderID,
-      threadID: ctx.event && ctx.event.threadID,
-      zkPackFun: name,
-      zkState: state,
-      at: Date.now()
-    });
-  }
+  registerGameReply(ctx, name, sent, state);
   return sent;
 }
 // Returns the answer text if args are an answer attempt, else null.
@@ -152,15 +181,34 @@ function questionGame(name, title, start, check) {
 }
 async function finishCheck(ctx, deps, name, title, state, ans, check) {
   const result = check(state, ans, ctx, deps);
-  if (result.done) clearState(name, ctx);
-  else setState(name, ctx, deps, state);
-  if (result.done) return reply(ctx, title, result.lines);
+  if (result.done) {
+    clearState(name, ctx);
+    // Finished game: disarm every reply registration for
+    // it (the answered board plus any tracked board), so
+    // a late reply cannot replay the finished state.
+    const ids = new Set(Array.isArray(state.zkReplyIDs) ? state.zkReplyIDs : []);
+    if (ctx.Reply && ctx.Reply.messageID != null) ids.add(ctx.Reply.messageID);
+    for (const id of ids) deleteGameRegistration(id);
+    state.zkReplyIDs = [];
+    return reply(ctx, title, result.lines);
+  }
+  setState(name, ctx, deps, state);
   return sendGame(ctx, name, title, result.lines, state);
 }
 async function onReplyGame(name, ctx, deps) {
   const entry = ctx.Reply || {};
   const state = entry.zkState || getState(name, ctx, deps);
   if (!state) return undefined;
+  // TTL: a reply to a stale board never answers; disarm it.
+  const registeredAt = entry.at || state.at;
+  if (registeredAt && nowMs(deps) - registeredAt > STATE_TTL_MS) {
+    const ids = new Set(Array.isArray(state.zkReplyIDs) ? state.zkReplyIDs : []);
+    if (entry.messageID != null) ids.add(entry.messageID);
+    for (const id of ids) deleteGameRegistration(id);
+    state.zkReplyIDs = [];
+    clearState(name, ctx);
+    return undefined;
+  }
   if (entry.author && ctx.event && ctx.event.senderID &&
       String(entry.author) !== String(ctx.event.senderID)) return undefined;
   const def = registry[name];
@@ -247,14 +295,17 @@ function pairCmd(title, salt, label) {
 }
 function mcCheck(state, ans) {
   const item = state.item;
-  const a = ans.trim().toLowerCase();
-  const idx = "abcd".indexOf(a[0]);
-  const ok = (a.length === 1 && idx === item.a) || a === item.o[item.a].toLowerCase();
+  const a = ans.trim().toLowerCase().replace(/\s+/g, " ");
+  // Exact match only: the letter, or the full option text.
+  const ok = (a.length === 1 && "abcd".indexOf(a) === item.a) ||
+    a === item.o[item.a].toLowerCase();
   return { done: true, lines: ok ? ["✅ Correct! Well done."] : [`❌ Wrong. Answer: ${"ABCD"[item.a]}) ${item.o[item.a]}`] };
 }
 function textCheck(state, ans) {
-  const a = ans.trim().toLowerCase().replace(/[.!?]+$/, "");
-  const ok = state.answers.some((x) => a === x || a.includes(x));
+  const a = ans.trim().toLowerCase().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  // Exact match only — an answer buried in a longer
+  // sentence ("the answer is water") does not count.
+  const ok = state.answers.some((x) => a === x);
   return { done: true, lines: ok ? ["✅ Correct! Well done."] : [`❌ Wrong. Answer: ${cap(state.answers[0])}`] };
 }
 
@@ -353,7 +404,11 @@ def("rollnumber", "Random number in a range", "{pn} [max|min max]", "game", asyn
   if (nums.length === 1) max = nums[0];
   if (nums.length === 2) [min, max] = nums;
   if (max < min || Math.abs(max - min) > 1000000) return usage(ctx, "Rollnumber", "_rollnumber [max|min max]");
-  return reply(ctx, "Rollnumber", [`🔢 ${randInt(deps, Math.ceil(min), Math.floor(max))}`, `Range: ${min} - ${max}`]);
+  const lo = Math.ceil(min), hi = Math.floor(max);
+  // No whole number inside e.g. 0.5-0.6: usage, never
+  // an out-of-range roll.
+  if (hi < lo) return usage(ctx, "Rollnumber", "_rollnumber [max|min max]");
+  return reply(ctx, "Rollnumber", [`🔢 ${randInt(deps, lo, hi)}`, `Range: ${min} - ${max}`]);
 });
 
 // ----- interactive question games -----
@@ -498,17 +553,12 @@ def("reactiontest", "Reaction speed test", "{pn} — wait for GO, then reply go 
       ["⏳ Get ready... when GO appears, reply: go", "Or use _reactiontest answer go"], state);
     const schedule = (deps && deps.setTimeout) || setTimeout;
     const timer = schedule(async () => {
+      // Stale timer: the game was restarted or already
+      // finished — its GO must not fire into the new one.
+      if (getState("reactiontest", ctx, deps) !== state) return;
       try {
         const go = await reply(ctx, "Reactiontest", ["🟢 GO! Reply: go"]);
-        const onReply = global.GoatBot && global.GoatBot.onReply;
-        if (go && go.messageID && onReply && typeof onReply.set === "function") {
-          onReply.set(go.messageID, {
-            commandName: "reactiontest", messageID: go.messageID,
-            author: ctx.event && ctx.event.senderID,
-            threadID: ctx.event && ctx.event.threadID,
-            zkPackFun: "reactiontest", zkState: state, at: Date.now()
-          });
-        }
+        registerGameReply(ctx, "reactiontest", go, state);
       } catch (_) { /* GO send failed; answer-args path still works */ }
     }, delay);
     if (timer && typeof timer.unref === "function") timer.unref();
@@ -587,7 +637,8 @@ def("zodiac", "Find zodiac sign", "{pn} <day-month> — e.g. _zodiac 15-08", "fu
   const m = t.match(/^(\d{1,2})[-/. ](\d{1,2})(?:[-/. ]\d{2,4})?$/);
   if (!m) return usage(ctx, "Zodiac", "_zodiac 15-08");
   const day = Number(m[1]), month = Number(m[2]);
-  if (day < 1 || day > 31 || month < 1 || month > 12) return usage(ctx, "Zodiac", "_zodiac 15-08");
+  const daysInMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth) return usage(ctx, "Zodiac", "_zodiac 15-08");
   const sign = zodiacOf(day, month);
   return reply(ctx, "Zodiac", [`✨ Born ${day}-${month}: ${cap(sign)}`, SIGN_LINES[SIGNS.indexOf(sign)]]);
 });

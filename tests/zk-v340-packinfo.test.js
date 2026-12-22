@@ -41,20 +41,32 @@ const PNG = Buffer.concat([
   Buffer.alloc(2000, 1)
 ]);
 
+// mledoze dataset shape (no population, no flag image —
+// population comes from the World Bank, flag from FlagCDN).
 const countryFixture = [{
   name: { common: "Bangladesh", official: "People's Republic of Bangladesh" },
   capital: ["Dhaka"],
-  population: 173562364,
   region: "Asia",
   subregion: "Southern Asia",
   currencies: { BDT: { name: "Bangladeshi taka", symbol: "৳" } },
   languages: { ben: "Bengali" },
   cca2: "BD",
+  cca3: "BGD",
+  altSpellings: ["BD"],
   flag: "🇧🇩",
-  flags: { png: "https://flagcdn.com/w320/bd.png", svg: "https://flagcdn.com/bd.svg" },
   area: 147570,
   timezones: ["UTC+06:00"]
 }];
+
+const populationFixture = [
+  { page: 1, pages: 1, per_page: 5, total: 1 },
+  [{ indicator: { id: "SP.POP.TOTL" }, country: { id: "BD" }, date: "2025", value: 173562364 }]
+];
+
+const countryRoutes = [
+  ["mledoze/countries", countryFixture],
+  ["api.worldbank.org", populationFixture]
+];
 
 const geocodeFixture = {
   results: [{
@@ -82,21 +94,22 @@ const cryptoFixture = (id, usd) => ({
 const CASES = {
   countryinfo: {
     args: ["Bangladesh"],
-    routes: [["restcountries.com", countryFixture]],
+    routes: countryRoutes,
     expect: /Bangladesh[\s\S]*Capital: Dhaka[\s\S]*Population: 173,562,364/
   },
   capitalinfo: {
     args: ["Bangladesh"],
-    routes: [["restcountries.com", countryFixture]],
+    routes: countryRoutes,
     expect: /Capital: Dhaka/
   },
   ipinfo: {
     args: ["8.8.8.8"],
-    routes: [["ip-api.com", {
-      status: "success", country: "United States", regionName: "Virginia",
-      city: "Ashburn", zip: "20149", lat: 39.03, lon: -77.5,
-      timezone: "America/New_York", isp: "Google LLC", org: "Google Public DNS",
-      query: "8.8.8.8"
+    routes: [["ipwho.is", {
+      ip: "8.8.8.8", success: true, country: "United States",
+      region: "Virginia", city: "Ashburn", postal: "20149",
+      latitude: 39.03, longitude: -77.5,
+      timezone: { id: "America/New_York" },
+      connection: { isp: "Google LLC", org: "Google Public DNS" }
     }]],
     expect: /IP: 8\.8\.8\.8[\s\S]*City: Ashburn/
   },
@@ -203,15 +216,12 @@ const CASES = {
   },
   moviesearch: {
     args: ["Inception"],
-    routes: [["itunes.apple.com", {
-      resultCount: 1,
-      results: [{
-        trackName: "Inception", artistName: "Christopher Nolan",
-        releaseDate: "2010-07-16T07:00:00Z", primaryGenreName: "Sci-Fi",
-        contentAdvisoryRating: "PG-13", country: "USA", trackTimeMillis: 8880000
+    routes: [["v3-cinemeta.strem.io", {
+      metas: [{
+        id: "tt1375666", type: "movie", name: "Inception", releaseInfo: "2010"
       }]
     }]],
-    expect: /1\. Inception \(2010\)[\s\S]*Runtime: 148 min/
+    expect: /1\. Inception \(2010\)/
   },
   tvsearch: {
     args: ["Breaking", "Bad"],
@@ -226,23 +236,31 @@ const CASES = {
   },
   animesearch: {
     args: ["Naruto"],
-    routes: [["api.jikan.moe/v4/anime", {
+    routes: [["kitsu.io/api/edge/anime", {
       data: [{
-        title: "Naruto", type: "TV", episodes: 220, score: 8.0,
-        status: "Finished Airing", year: 2002, aired: { from: "2002-10-03T00:00:00+00:00" }
+        id: "11", type: "anime",
+        attributes: {
+          canonicalTitle: "Naruto", titles: { en: "Naruto" },
+          startDate: "2002-10-03", subtype: "TV", episodeCount: 220,
+          averageRating: "80.23", status: "finished"
+        }
       }]
     }]],
-    expect: /1\. Naruto \(2002\)[\s\S]*220 episodes/
+    expect: /1\. Naruto \(2002\)[\s\S]*220 episodes[\s\S]*Score 8\.0/
   },
   mangasearch: {
     args: ["One", "Piece"],
-    routes: [["api.jikan.moe/v4/manga", {
+    routes: [["kitsu.io/api/edge/manga", {
       data: [{
-        title: "One Piece", chapters: 1100, volumes: 108, score: 9.2,
-        status: "Publishing", authors: [{ name: "Oda, Eiichiro" }]
+        id: "38", type: "manga",
+        attributes: {
+          canonicalTitle: "One Piece", titles: { en: "One Piece" },
+          startDate: "1997-07-22", subtype: "manga", chapterCount: 1100,
+          volumeCount: 108, averageRating: "92.0", status: "current"
+        }
       }]
     }]],
-    expect: /1\. One Piece[\s\S]*Oda, Eiichiro/
+    expect: /1\. One Piece[\s\S]*1100 chapters[\s\S]*Score 9\.2[\s\S]*Publishing/
   },
   pokemoninfo: {
     args: ["pikachu"],
@@ -285,7 +303,7 @@ const CASES = {
   duckpic: {
     args: [],
     image: true,
-    routes: [["random-d.uk", { url: "https://random-d.uk/api/12.jpg", message: "Powered by random-d.uk" }]],
+    routes: [["random-d.uk", { url: "http://random-d.uk/api/12.jpg", message: "Powered by random-d.uk" }]],
     expect: /Duck Picture/
   },
   apod: {
@@ -335,11 +353,18 @@ const CASES = {
   },
   universitysearch: {
     args: ["Dhaka"],
-    routes: [["universities.hipolabs.com", [{
-      name: "University of Dhaka", country: "Bangladesh",
-      alpha_two_code: "BD", domains: ["du.ac.bd"], web_pages: ["https://www.du.ac.bd/"]
-    }]]],
-    expect: /1\. University of Dhaka[\s\S]*Bangladesh/
+    routes: [["api.ror.org", {
+      number_of_results: 1,
+      items: [{
+        names: [
+          { lang: null, types: ["acronym"], value: "DU" },
+          { lang: "en", types: ["ror_display", "label"], value: "University of Dhaka" }
+        ],
+        types: ["education"],
+        locations: [{ geonames_details: { country_name: "Bangladesh", country_code: "BD" } }]
+      }]
+    }]],
+    expect: /1\. University of Dhaka[\s\S]*Bangladesh • BD/
   },
   githubuser: {
     args: ["octocat"],
@@ -400,14 +425,17 @@ const CASES = {
   flaginfo: {
     args: ["Bangladesh"],
     image: true,
-    routes: [["restcountries.com", countryFixture]],
+    routes: countryRoutes,
     expect: /Country: Bangladesh[\s\S]*Capital: Dhaka/
   },
   currencylist: {
     args: [],
-    routes: [["api.frankfurter.app", {
-      USD: "United States Dollar", BDT: "Bangladeshi Taka", EUR: "Euro"
-    }]],
+    routes: [["api.frankfurter.dev/v2/currencies", [
+      { iso_code: "USD", name: "United States Dollar", type: "currency", end_date: "2026-12-22" },
+      { iso_code: "BDT", name: "Bangladeshi Taka", type: "currency", end_date: "2026-12-22" },
+      { iso_code: "EUR", name: "Euro", type: "currency", end_date: "2026-12-22" },
+      { iso_code: "BTC", name: "Bitcoin", type: "crypto", end_date: "2026-12-22" }
+    ]]],
     expect: /Total: 3[\s\S]*BDT — Bangladeshi Taka/
   }
 };
@@ -442,6 +470,10 @@ function mockDeps(routes) {
     fetchBuffer: async (url) => {
       calls.push(url);
       return PNG;
+    },
+    fetchText: async (url) => {
+      calls.push(url);
+      throw new Error(`No mock text route for ${url}`);
     }
   };
 }
@@ -521,7 +553,8 @@ for (const name of EXPECTED) {
       now: new Date("2026-12-22T04:00:00Z"),
       env: {},
       fetchJson: async () => { throw new Error("network down"); },
-      fetchBuffer: async () => { throw new Error("network down"); }
+      fetchBuffer: async () => { throw new Error("network down"); },
+      fetchText: async () => { throw new Error("network down"); }
     };
     await assert.rejects(() => pack.command(name)._test.run(ctx, deps));
     assert.equal(ctx.replies.length, 0, `${name} must not reply on failure`);
@@ -535,7 +568,8 @@ for (const name of EXPECTED) {
       now: new Date("2026-12-22T04:00:00Z"),
       env: {},
       fetchJson: async () => ({}),
-      fetchBuffer: async () => Buffer.from("not an image")
+      fetchBuffer: async () => Buffer.from("not an image"),
+      fetchText: async () => ""
     };
     await assert.rejects(() => pack.command(name)._test.run(ctx, deps));
     assert.equal(ctx.replies.length, 0, `${name} must not reply on bad shape`);
@@ -583,4 +617,187 @@ test("apod uses NASA_API_KEY env when set, DEMO_KEY otherwise", async () => {
   const withoutKey = mockDeps(spec.routes);
   await pack.command("apod")._test.run(makeCtx([]), withoutKey);
   assert.ok(withoutKey.calls[0].includes("api_key=DEMO_KEY"));
+});
+
+// ---------- live-fix fallbacks (2026-12-22) ----------
+
+test("countryinfo: World Bank failure still replies, no population line", async () => {
+  const ctx = makeCtx(["Bangladesh"]);
+  const deps = mockDeps([["mledoze/countries", countryFixture]]);
+  await pack.command("countryinfo")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /Capital: Dhaka/);
+  assert.doesNotMatch(bodyOf(ctx.replies[0]), /Population:/);
+});
+
+test("flaginfo: flag image comes from FlagCDN by country code", async () => {
+  const ctx = makeCtx(["Bangladesh"]);
+  const deps = mockDeps(countryRoutes);
+  await pack.command("flaginfo")._test.run(ctx, deps);
+  assert.ok(deps.calls.includes("https://flagcdn.com/w320/bd.png"));
+});
+
+test("ipinfo: falls back to ip-api when ipwho.is fails", async () => {
+  const ctx = makeCtx(["8.8.8.8"]);
+  const deps = mockDeps([["ip-api.com", {
+    status: "success", country: "United States", regionName: "Virginia",
+    city: "Ashburn", zip: "20149", lat: 39.03, lon: -77.5,
+    timezone: "America/New_York", isp: "Google LLC", org: "Google Public DNS",
+    query: "8.8.8.8"
+  }]]);
+  await pack.command("ipinfo")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /IP: 8\.8\.8\.8[\s\S]*City: Ashburn/);
+});
+
+test("uvindex: falls back to Current UV Index on Open-Meteo 429", async () => {
+  const ctx = makeCtx(["Dhaka"]);
+  const deps = mockDeps([
+    ["geocoding-api.open-meteo.com", geocodeFixture],
+    ["currentuvindex.com", {
+      ok: true,
+      now: { time: "2026-12-22T04:00:00Z", uvi: 2 },
+      forecast: [
+        { time: "2026-12-22T06:00:00Z", uvi: 5.4 },
+        { time: "2026-12-22T20:00:00Z", uvi: 9 }
+      ]
+    }]
+  ]);
+  await pack.command("uvindex")._test.run(ctx, deps);
+  // 20:00Z is already 2026-12-23 in Dhaka, so max is 5.4.
+  assert.match(bodyOf(ctx.replies[0]), /Today max UV: 5\.4 \(Moderate\)/);
+});
+
+test("sunriseinfo: falls back to sunrise-sunset.org", async () => {
+  const ctx = makeCtx(["Dhaka"]);
+  const deps = mockDeps([
+    ["geocoding-api.open-meteo.com", geocodeFixture],
+    ["api.sunrise-sunset.org", {
+      results: {
+        sunrise: "2026-12-22T06:36:34+06:00",
+        sunset: "2026-12-22T17:17:02+06:00"
+      },
+      status: "OK"
+    }]
+  ]);
+  await pack.command("sunriseinfo")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /Sunrise: 06:36[\s\S]*Sunset: 17:17/);
+});
+
+test("moviesearch: falls back to iTunes when Cinemeta fails", async () => {
+  const ctx = makeCtx(["Inception"]);
+  const deps = mockDeps([["itunes.apple.com", {
+    resultCount: 1,
+    results: [{
+      trackName: "Inception", releaseDate: "2010-07-16T07:00:00Z",
+      primaryGenreName: "Sci-Fi", contentAdvisoryRating: "PG-13",
+      country: "USA", trackTimeMillis: 8880000
+    }]
+  }]]);
+  await pack.command("moviesearch")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /1\. Inception \(2010\)[\s\S]*Runtime: 148 min/);
+});
+
+test("animesearch: falls back to Jikan when Kitsu fails", async () => {
+  const ctx = makeCtx(["Naruto"]);
+  const deps = mockDeps([["api.jikan.moe/v4/anime", {
+    data: [{
+      title: "Naruto", type: "TV", episodes: 220, score: 8.0,
+      status: "Finished Airing", year: 2002
+    }]
+  }]]);
+  await pack.command("animesearch")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /1\. Naruto \(2002\)[\s\S]*220 episodes/);
+});
+
+test("duckpic: http image URL is upgraded to https", async () => {
+  const ctx = makeCtx([]);
+  const deps = mockDeps(CASES.duckpic.routes);
+  await pack.command("duckpic")._test.run(ctx, deps);
+  assert.ok(deps.calls.includes("https://random-d.uk/api/12.jpg"));
+});
+
+test("peopleinspace: retries once after a failed first call", async () => {
+  const ctx = makeCtx([]);
+  let attempts = 0;
+  const deps = {
+    now: new Date("2026-12-22T04:00:00Z"),
+    env: {},
+    fetchJson: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("timeout");
+      return {
+        message: "success", number: 1,
+        people: [{ name: "Example One", craft: "ISS" }]
+      };
+    },
+    fetchBuffer: async () => PNG,
+    fetchText: async () => ""
+  };
+  await pack.command("peopleinspace")._test.run(ctx, deps);
+  assert.equal(attempts, 2);
+  assert.match(bodyOf(ctx.replies[0]), /Total: 1[\s\S]*Example One \(ISS\)/);
+});
+
+test("universitysearch: falls back to Hipolabs when ROR fails", async () => {
+  const ctx = makeCtx(["Dhaka"]);
+  const deps = mockDeps([["universities.hipolabs.com", [{
+    name: "University of Dhaka", country: "Bangladesh", alpha_two_code: "BD"
+  }]]]);
+  await pack.command("universitysearch")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /1\. University of Dhaka[\s\S]*Bangladesh • BD/);
+});
+
+test("githubuser: falls back to profile HTML on API rate limit", async () => {
+  const ctx = makeCtx(["octocat"]);
+  const html = [
+    '<meta property="og:description" content="octocat has 8 repositories available. Follow their code on GitHub." />',
+    '<meta property="profile:username" content="octocat" />',
+    '<span class="p-name vcard-fullname d-block overflow-hidden" itemprop="name">The Octocat</span>',
+    '<div class="p-note user-profile-bio" data-bio-text="GitHub mascot"></div>',
+    '<span class="text-bold color-fg-default">10k</span> followers',
+    '<span class="text-bold color-fg-default">9</span> following',
+    '<li itemprop="worksFor" aria-label="Organization: @github"></li>',
+    '<li itemprop="homeLocation" aria-label="Home location: San Francisco"></li>'
+  ].join("\n");
+  const deps = {
+    now: new Date("2026-12-22T04:00:00Z"),
+    env: {},
+    fetchJson: async () => { throw new Error("HTTP 403 rate limit"); },
+    fetchBuffer: async () => PNG,
+    fetchText: async () => html
+  };
+  await pack.command("githubuser")._test.run(ctx, deps);
+  assert.match(
+    bodyOf(ctx.replies[0]),
+    /Username: octocat[\s\S]*Public repos: 8[\s\S]*Followers: 10k[\s\S]*Location: San Francisco/
+  );
+});
+
+test("currencylist: search taka finds BDT in Frankfurter v2", async () => {
+  const ctx = makeCtx(["taka"]);
+  const deps = mockDeps(CASES.currencylist.routes);
+  await pack.command("currencylist")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /Total: 1[\s\S]*BDT — Bangladeshi Taka/);
+});
+
+test("currencylist: falls back to Frankfurter v1 map", async () => {
+  const ctx = makeCtx([]);
+  const deps = mockDeps([["api.frankfurter.app", {
+    USD: "United States Dollar", EUR: "Euro"
+  }]]);
+  await pack.command("currencylist")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /Total: 2[\s\S]*USD — United States Dollar/);
+});
+
+test("wikisearch: numeric entities in snippets are decoded", async () => {
+  const ctx = makeCtx(["Bangladesh"]);
+  const deps = mockDeps([["en.wikipedia.org", {
+    query: {
+      search: [{
+        title: "Bangladesh",
+        snippet: "the People&#039;s Republic of Bangladesh"
+      }]
+    }
+  }]]);
+  await pack.command("wikisearch")._test.run(ctx, deps);
+  assert.match(bodyOf(ctx.replies[0]), /People's Republic/);
 });

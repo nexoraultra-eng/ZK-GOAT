@@ -206,9 +206,18 @@ module.exports = {
         if (wallpaper) finalBuffer = wallpaper;
       }
       await fs.writeFile(tmpPath, finalBuffer);
-      await message.reply({ body: msg, attachment: fs.createReadStream(tmpPath) });
+      const imageStream = fs.createReadStream(tmpPath);
+      // Unhandled stream 'error' would crash the process;
+      // fall back to the text-only phase info once.
+      let streamFailed = false;
+      imageStream.on("error", () => {
+        if (streamFailed) return;
+        streamFailed = true;
+        Promise.resolve(message.reply(msg + "\n\n⚠️ Could not send the image, but the phase info is above.")).catch(() => {});
+      });
+      await message.reply({ body: msg, attachment: imageStream });
     } catch (err) {
-      await message.reply(msg + `\n\n⚠️ Could not send the image: ${err.message || err}`);
+      await message.reply(msg + "\n\n⚠️ Could not send the image, but the phase info is above.");
     } finally {
       await fs.remove(tmpPath).catch(() => {});
     }

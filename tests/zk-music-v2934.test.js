@@ -232,9 +232,10 @@ test("list: -c flow end-to-end, number reply unsends list and sends chosen track
   }
 });
 
-test("reply: out-of-range and non-numeric replies get 'Invalid choice'", async () => {
+test("reply: out-of-range and non-numeric replies get ❌ reaction only (v3.4.5 batch D)", async () => {
   const captured = [];
-  const message = mockMessage(captured, []);
+  const reactions = [];
+  const message = mockMessage(captured, reactions);
   const Reply = {
     messageID: "list1",
     tracks: [{ title: "One" }, { title: "Two" }],
@@ -242,14 +243,11 @@ test("reply: out-of-range and non-numeric replies get 'Invalid choice'", async (
   };
   const api = { sendMusicSticker: async () => ({ messageID: "x", via: "music-sticker", verified: true }) };
 
-  await musicCmd.onReply({ event: { ...baseEvent(), body: "9" }, message, Reply, api });
-  assert.match(bodyOf(captured[0]), /Invalid choice/);
-
-  captured.length = 0;
-  await musicCmd.onReply({ event: { ...baseEvent(), body: "hello" }, message, Reply, api });
-  assert.match(bodyOf(captured[0]), /Invalid choice/);
-
-  captured.length = 0;
-  await musicCmd.onReply({ event: { ...baseEvent(), body: "0" }, message, Reply, api });
-  assert.match(bodyOf(captured[0]), /Invalid choice/);
+  for (const body of ["9", "hello", "0"]) {
+    captured.length = 0;
+    reactions.length = 0;
+    await musicCmd.onReply({ event: { ...baseEvent(), body }, message, Reply, api });
+    assert.deepEqual(reactions, ["❌"], `body=${body} ❌ only`);
+    assert.equal(captured.length, 0, `body=${body} no error text`);
+  }
 });

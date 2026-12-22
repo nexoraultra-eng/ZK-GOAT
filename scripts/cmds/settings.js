@@ -168,8 +168,10 @@ const items = [
       return h.prompt(
         `Banned users (${banned.length}):\n${lines.join("\n")}\n\nReply with a number to unban.`,
         async (body, c, hh) => {
-          const n = parseInt(body.trim(), 10);
-          const target = banned[n - 1];
+          // Strict number only: "1abc" must not unban row 1.
+          const text = body.trim();
+          if (!/^\d+$/.test(text)) return hh.fail();
+          const target = banned[parseInt(text, 10) - 1];
           if (!target) return hh.fail();
           await c.usersData.set(target.userID, { banned: {} });
           return hh.reply(`✅ Unbanned: ${target.name || target.userID}`);
@@ -187,8 +189,9 @@ const items = [
       return h.prompt(
         `Banned groups (${banned.length}):\n${lines.join("\n")}\n\nReply with a number to unban.`,
         async (body, c, hh) => {
-          const n = parseInt(body.trim(), 10);
-          const target = banned[n - 1];
+          const text = body.trim();
+          if (!/^\d+$/.test(text)) return hh.fail();
+          const target = banned[parseInt(text, 10) - 1];
           if (!target) return hh.fail();
           await c.threadsData.set(target.threadID, { banned: {} });
           return hh.reply(`✅ Unbanned group: ${target.threadName || target.threadID}`);

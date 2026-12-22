@@ -1,6 +1,7 @@
 const cheerio = require("cheerio");
 const ZK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 const { errorBox } = require("./assets/zkBox.js");
+const { fireReaction } = require("./assets/zkFca.js");
 
 // ZK Bot v2.9.3 (audit fix): the emojiall scrape is time-boxed
 // (10s) so a slow/hung page cannot hang the command, and a small
@@ -139,7 +140,7 @@ module.exports = {
 		}
 	},
 
-	onStart: async function ({ args, message, event, threadsData, getLang, commandName }) {
+	onStart: async function ({ args, message, event, threadsData, getLang, commandName, api }) {
 		const emoji = args[0];
 		if (!emoji)
 			return message.reply(getLang("missingEmoji"));
@@ -164,7 +165,8 @@ module.exports = {
 					}
 				}
 				if (tryNumber == 3)
-					return message.reply(getLang("manyRequest"));
+					// Media failure = ❌ reaction only, no error text.
+					return fireReaction(message, api, event, "❌");
 			}
 		}
 		// ZK Bot v2.2: upstream crashed here when the scrape failed for any
@@ -175,7 +177,7 @@ module.exports = {
 			const local = lookupLocalMeaning(emoji);
 			if (local)
 				return message.reply(errorBox("Emoji Meaning", `📌 ${emoji} — ${local}\nCodepoint: ${codePoints}\n\n(Online source is busy right now, so here is the local meaning.)`));
-			return message.reply(errorBox("Emoji Meaning", `📌 ${emoji}\nCodepoint: ${codePoints}\n\nCould not fetch the emoji meaning right now (source busy or timeout). Try again in a bit.`));
+			return fireReaction(message, api, event, "❌");
 		}
 		if (!getMeaning.images || !getMeaning.images.length) {
 			const { meaning, moreMeaning, shortcode, source } = getMeaning;
@@ -289,6 +291,10 @@ module.exports = {
 			attachment: imageStream
 		}, (err, info) => {
 			fs.unlink(pahtSave, () => {});
+			if (err || !info?.messageID) {
+				fireReaction(message, api, event, "❌");
+				return;
+			}
 			if (wikiText)
 				global.GoatBot.onReaction.set(info.messageID, {
 					commandName,

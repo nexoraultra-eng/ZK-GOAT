@@ -245,7 +245,7 @@ test("settings [5] auto-restart shows OFF and cannot be enabled", async () => {
 test("settings [6] updates, [7]/[8] ban lists unban by number", async () => {
   resetConfig();
   let ctx = await drive(settings, makeCtx(), ["6"]);
-  assert.match(ctx._replies.at(-1), /ZK Bot v3\.4\.4/);
+  assert.match(ctx._replies.at(-1), /ZK Bot v3\.4\.5/);
   assert.match(ctx._replies.at(-1), /GoatStore commands: 4516/);
 
   ctx = await drive(settings, makeCtx(), ["7", "1"]);
@@ -371,9 +371,9 @@ test("gcadmin list/add/remove, gate, bot-not-admin, failure ❌", async () => {
 });
 
 test("version pins: 3.4.0, 358 commands, help categories exist", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.4");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-  assert.match(readme, /Bot-v3\.4\.4/);
+  assert.match(readme, /Bot-v3\.4\.5/);
   assert.match(readme, /Commands-358/);
   const cmds = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
   assert.equal(cmds.length, 358, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");

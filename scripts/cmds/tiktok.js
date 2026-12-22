@@ -843,15 +843,45 @@ async function advanceListState(state, deps = {}) {
 // Register reply + reaction paging on the list
 // message(s). Reaction stays armed only while a next
 // page exists (last page disarms).
+// Registrations are keyed by String(messageID) (send acks
+// can be numeric, reply/reaction targets are strings).
+// Deleting also drops a stale non-string duplicate key.
+function deleteRegistration(registry, messageID) {
+  if (!registry || messageID == null || typeof registry.delete !== "function") return;
+  registry.delete(String(messageID));
+  if (typeof messageID !== "string") registry.delete(messageID);
+  else if (/^\d+$/.test(messageID) && Number.isSafeInteger(Number(messageID)))
+    registry.delete(Number(messageID));
+}
+function deleteListRegistrations(ids, deps = {}, keepIDs = []) {
+  const keep = new Set(keepIDs.filter((id) => id != null).map(String));
+  const onReply = deps.onReplyRegistry || global.GoatBot?.onReply;
+  const onReaction = deps.onReactionRegistry || global.GoatBot?.onReaction;
+  for (const id of ids || []) {
+    if (id == null || keep.has(String(id))) continue;
+    deleteRegistration(onReply, id);
+    deleteRegistration(onReaction, id);
+  }
+}
+
 function registerListSession(ids, state, ctx, deps = {}) {
   const registry = deps.onReplyRegistry || global.GoatBot?.onReply;
   if (!registry || typeof registry.set !== "function") return false;
   const reactionRegistry = deps.onReactionRegistry || global.GoatBot?.onReaction;
-  for (const id of ids) {
+  // One string key per message: numeric/string forms of
+  // the same id collapse, and any stale non-string
+  // duplicate from an earlier registration is removed
+  // before re-registering (react-edit path included).
+  const siblingIDs = [...new Set((ids || []).filter((id) => id != null && id !== "").map(String))];
+  for (const rawID of ids || []) {
+    deleteRegistration(registry, rawID);
+    deleteRegistration(reactionRegistry, rawID);
+  }
+  for (const id of siblingIDs) {
     const entry = {
       commandName: ctx.commandName || "tiktok",
-      messageID: id,
-      siblingIDs: ids,
+      messageID: String(id),
+      siblingIDs,
       author: ctx.event?.senderID,
       threadID: ctx.event?.threadID,
       type: "tiktok-search",
@@ -859,10 +889,9 @@ function registerListSession(ids, state, ctx, deps = {}) {
       at: Date.now(),
       expiresAt: Date.now() + SESSION_TTL_MS
     };
-    registry.set(id, entry);
-    if (reactionRegistry && typeof reactionRegistry.set === "function") {
-      if (stateHasNext(state)) reactionRegistry.set(id, entry);
-      else if (typeof reactionRegistry.delete === "function") reactionRegistry.delete(id);
+    registry.set(String(id), entry);
+    if (reactionRegistry && typeof reactionRegistry.set === "function" && stateHasNext(state)) {
+      reactionRegistry.set(String(id), entry);
     }
   }
   return true;
@@ -928,9 +957,18 @@ async function onReactionRun(ctx, deps = {}) {
   const reactionText = String(event.reaction || "").trim();
   if (!reactionText && !(Number(event.reactionID) > 0)) return;
   const reactorID = event.userID != null ? event.userID : event.senderID;
-  if (Reaction.author && reactorID != null && String(reactorID) !== String(Reaction.author)) return;
+  // Fail closed: only the recorded list owner may page it;
+  // an entry with no author (or no reactor id) never pages.
+  if (Reaction.author == null || reactorID == null ||
+      String(reactorID) !== String(Reaction.author)) return;
   const now = deps.now ? deps.now() : Date.now();
-  if (Reaction.expiresAt && now > Reaction.expiresAt) return;
+  if (Reaction.expiresAt && now > Reaction.expiresAt) {
+    deleteListRegistrations(
+      [Reaction.messageID, ...(Array.isArray(Reaction.siblingIDs) ? Reaction.siblingIDs : [])],
+      deps
+    );
+    return;
+  }
   if (!stateHasNext(Reaction)) return;
 
   const messageID = String(Reaction.messageID || event.messageID || "");
@@ -943,7 +981,7 @@ async function onReactionRun(ctx, deps = {}) {
     const nextState = await advanceListState(Reaction, deps);
     if (!nextState) {
       const reactionRegistry = deps.onReactionRegistry || global.GoatBot?.onReaction;
-      if (reactionRegistry && typeof reactionRegistry.delete === "function") reactionRegistry.delete(messageID);
+      deleteRegistration(reactionRegistry, Reaction.messageID != null ? Reaction.messageID : messageID);
       return;
     }
     const body = formatSearchResults(nextState.keyword, nextState.videos, {
@@ -958,9 +996,10 @@ async function onReactionRun(ctx, deps = {}) {
       try {
         await editMessage(body, messageID);
         ttLog(deps, `page=${nextState.page} edit=ok`);
-        const ids = Array.isArray(Reaction.siblingIDs) && Reaction.siblingIDs.length
-          ? Reaction.siblingIDs
-          : [messageID];
+        const ids = [
+          Reaction.messageID != null ? Reaction.messageID : messageID,
+          ...(Array.isArray(Reaction.siblingIDs) ? Reaction.siblingIDs : [])
+        ];
         registerListSession(ids, nextState, {
           commandName: Reaction.commandName || "tiktok",
           event: { senderID: Reaction.author || reactorID, threadID: Reaction.threadID || event.threadID }
@@ -982,10 +1021,13 @@ async function onReactionRun(ctx, deps = {}) {
       ...nextState,
       videos: [...nextState.videos, ...nextState.restVideos]
     }, deps);
-    const onReply = deps.onReplyRegistry || global.GoatBot?.onReply;
-    const onReaction = deps.onReactionRegistry || global.GoatBot?.onReaction;
-    if (onReply && typeof onReply.delete === "function") onReply.delete(messageID);
-    if (onReaction && typeof onReaction.delete === "function") onReaction.delete(messageID);
+    // Old list (and every sibling key) is stale now; the
+    // fresh page's registration is the only live one.
+    deleteListRegistrations(
+      [Reaction.messageID, messageID, ...(Array.isArray(Reaction.siblingIDs) ? Reaction.siblingIDs : [])],
+      deps,
+      [sent && sent.messageID]
+    );
     if (messageID && api && typeof api.unsendMessage === "function") {
       try { await api.unsendMessage(messageID, Reaction.threadID || event.threadID); } catch (_) {}
     }
@@ -1357,26 +1399,74 @@ async function run(ctx, deps = {}) {
   }
 }
 
+// In-flight reply consumption guard: a valid number/next
+// reply consumes the list registration synchronously and
+// debounces a concurrent duplicate reply to the same list
+// while the download/page advance is still running.
+const replyInFlight = new Set();
+
 async function handleReply(ctx, deps = {}) {
   const { event, message, Reply, api } = ctx;
-  if (!Reply || String(event.senderID) !== String(Reply.author)) return;
+  if (!Reply || Reply.author == null || event.senderID == null ||
+      String(event.senderID) !== String(Reply.author)) return;
+
+  const listIDs = [Reply.messageID,
+    ...(Array.isArray(Reply.siblingIDs) ? Reply.siblingIDs : [])]
+    .filter((id) => id != null && id !== "");
 
   if (Reply.expiresAt && Date.now() > Reply.expiresAt) {
+    deleteListRegistrations(listIDs, deps);
     return message.reply(simpleBox("TikTok Search", ["Search session expired — run _tiktok <word> again."], "⏳"));
   }
 
   const text = String(event.body || "").trim().toLowerCase();
-  if (api && typeof api.unsendMessage === "function") {
-    const ids = new Set([Reply.messageID, ...(Array.isArray(Reply.siblingIDs) ? Reply.siblingIDs : [])]);
-    for (const id of ids) {
-      if (!id) continue;
-      const pending = api.unsendMessage(id);
-      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  const videos = Array.isArray(Reply.videos) ? Reply.videos : [];
+
+  // Validate BEFORE unsending or consuming the list: an
+  // invalid reply (partial number, out of range, "next"
+  // on the last page, a row with no link) leaves the list
+  // armed so the user can reply again correctly.
+  let video = null;
+  let url = null;
+  if (text === "next") {
+    if (!stateHasNext(Reply)) {
+      return message.reply(simpleBox("TikTok Search", ["No more videos — that was the last page."], "🔎"));
     }
+  } else if (/^\d+$/.test(text)) {
+    const choice = Number(text);
+    if (choice < 1 || choice > videos.length) {
+      return message.reply(simpleBox("TikTok Search", [`Reply with a number from 1-${videos.length}, or type "next".`], "🔎"));
+    }
+    video = videos[choice - 1];
+    url = videoUrlFor(video);
+    if (!url) return ttFailReact(ctx, new Error("video link not found"), deps);
+  } else {
+    return message.reply(simpleBox("TikTok Search", [`Reply with a number from 1-${videos.length}, or type "next".`], "🔎"));
   }
 
-  if (text === "next") {
-    try {
+  // Consumption/debounce, synchronously before any await:
+  // the registration is deleted and a concurrent duplicate
+  // reply to this list is ignored while this one runs.
+  const flightKey = listIDs.length
+    ? String(listIDs[0])
+    : `${event.threadID}:${event.senderID}`;
+  if (replyInFlight.has(flightKey)) return undefined;
+  replyInFlight.add(flightKey);
+  deleteListRegistrations(listIDs, deps);
+
+  const unsendList = (keepID) => {
+    if (!api || typeof api.unsendMessage !== "function") return;
+    for (const id of new Set(listIDs.map(String))) {
+      if (keepID != null && id === String(keepID)) continue;
+      try {
+        const pending = api.unsendMessage(id);
+        if (pending && typeof pending.catch === "function") pending.catch(() => {});
+      } catch (_) { /* unsend is best-effort */ }
+    }
+  };
+
+  try {
+    if (text === "next") {
       // v2.9.76: reply "next" and react share one
       // advance path (cursor fetch or local Bing pool).
       const state = {
@@ -1392,36 +1482,43 @@ async function handleReply(ctx, deps = {}) {
         page: Reply.page || 1,
         seenIds: Reply.seenIds || (Reply.videos || []).map((v) => String(v.id))
       };
-      const nextState = await advanceListState(state, deps);
-      if (!nextState) {
-        return message.reply(simpleBox("TikTok Search", ["No more videos — that was the last page."], "🔎"));
+      try {
+        const nextState = await advanceListState(state, deps);
+        if (!nextState) {
+          // Pool exhausted: the old list was never unsent,
+          // so re-arm it — its rows are still pickable.
+          registerListSession(listIDs, state,
+            { commandName: ctx.commandName || Reply.commandName, event }, deps);
+          return message.reply(simpleBox("TikTok Search", ["No more videos — that was the last page."], "🔎"));
+        }
+        const sent = await sendSearchList(ctx, {
+          ...nextState,
+          videos: [...nextState.videos, ...nextState.restVideos]
+        }, { ...deps, prefetchDownloads: deps.prefetchDownloads !== false });
+        unsendList(sent && sent.messageID);
+        return sent;
+      } catch (err) {
+        // Advance/send failed before a new list landed:
+        // restore the old registration (list still visible)
+        // and fail with ❌ only.
+        registerListSession(listIDs, state,
+          { commandName: ctx.commandName || Reply.commandName, event }, deps);
+        return ttFailReact(ctx, err, deps);
       }
-      return await sendSearchList(ctx, {
-        ...nextState,
-        videos: [...nextState.videos, ...nextState.restVideos]
-      }, { ...deps, prefetchDownloads: deps.prefetchDownloads !== false });
+    }
+
+    unsendList(null);
+    try {
+      return await runDownload(url, {
+        ...ctx,
+        preferredTitle: video.title,
+        preferredAuthor: video.author
+      }, deps);
     } catch (err) {
       return ttFailReact(ctx, err, deps);
     }
-  }
-
-  const videos = Array.isArray(Reply.videos) ? Reply.videos : [];
-  const choice = Number.parseInt(text, 10);
-  if (!Number.isInteger(choice) || choice < 1 || choice > videos.length) {
-    return message.reply(simpleBox("TikTok Search", [`Reply with a number from 1-${videos.length}, or type "next".`], "🔎"));
-  }
-
-  const video = videos[choice - 1];
-  const url = videoUrlFor(video);
-  try {
-    if (!url) throw new Error("video link not found");
-    return await runDownload(url, {
-      ...ctx,
-      preferredTitle: video.title,
-      preferredAuthor: video.author
-    }, deps);
-  } catch (err) {
-    return ttFailReact(ctx, err, deps);
+  } finally {
+    replyInFlight.delete(flightKey);
   }
 }
 
@@ -1499,6 +1596,7 @@ module.exports = {
     CHALLENGE_CAP_MS,
     onReactionRun,
     reactPagingState,
+    replyInFlight,
     advanceListState,
     stateHasNext,
     listStateFromSession,

@@ -157,11 +157,15 @@ function clearQuietState(file = DEFAULT_QUIET_FILE, fsImpl = fs) {
 function evaluateQuietState(state, fingerprint, nowMs = Date.now()) {
 	if (!state)
 		return { action: "none" };
-	if (!fingerprint || fingerprint !== state.fingerprint)
-		return { action: "clear", reason: "fresh-cookie" };
 	const remainingMs = state.untilMs - nowMs;
 	if (remainingMs < 60 * 1000)
 		return { action: "clear", reason: "expired" };
+	// No fingerprint (empty/unusable appState) proves nothing
+	// about a fresh cookie — it must never clear quiet mode.
+	// Only a DIFFERENT fingerprint is the operator's fresh
+	// cookie ending quiet early.
+	if (fingerprint && fingerprint !== state.fingerprint)
+		return { action: "clear", reason: "fresh-cookie" };
 	return { action: "quiet", remainingMs };
 }
 

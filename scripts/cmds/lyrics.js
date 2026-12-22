@@ -9,7 +9,7 @@
  *        /lyrics <song> - <artist>
  */
 
-const { httpGetJson } = require("./assets/zkFca.js");
+const { httpGetJson, fireReaction } = require("./assets/zkFca.js");
 const { zkBox, simpleBox } = require("./assets/zkBox.js");
 
 const MAX_LYRICS_CHARS = 3500;
@@ -113,7 +113,7 @@ module.exports = {
     }
   },
 
-  onStart: async function ({ args, message }) {
+  onStart: async function ({ args, message, event, api }) {
     const input = args.join(" ").trim();
     if (!input) return message.reply(simpleBox("Lyrics", ["Enter a song name:", "/lyrics Imagine - John Lennon"], "🎵"));
 
@@ -121,11 +121,12 @@ module.exports = {
 
     try {
       const results = await searchLyrics(input, track, artist);
+      // Media failure = ❌ reaction only, no error text.
       if (!Array.isArray(results) || !results.length)
-        return message.reply(simpleBox("Lyrics", [`Lyrics not found for "${input}".`], "❌"));
+        return fireReaction(message, api, event, "❌");
 
       const best = pickBest(results, track, artist);
-      if (!best) return message.reply(simpleBox("Lyrics", [`Lyrics not found for "${input}".`], "❌"));
+      if (!best) return fireReaction(message, api, event, "❌");
 
       const title = best.trackName || best.name || track;
       const singer = best.artistName || artist || "Unknown artist";
@@ -135,7 +136,7 @@ module.exports = {
       }
 
       let lyrics = cleanLyrics(best.plainLyrics);
-      if (!lyrics) return message.reply(simpleBox("Lyrics", [`Lyrics not found for "${title}".`], "❌"));
+      if (!lyrics) return fireReaction(message, api, event, "❌");
 
       let truncated = false;
       if (lyrics.length > MAX_LYRICS_CHARS) {
@@ -156,7 +157,7 @@ module.exports = {
         ]
       }));
     } catch (err) {
-      return message.reply(simpleBox("Lyrics", [`Could not get lyrics: ${err.message || err}`], "❌"));
+      return fireReaction(message, api, event, "❌");
     }
   }
 };

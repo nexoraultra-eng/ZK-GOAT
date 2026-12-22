@@ -9056,28 +9056,67 @@ async function handleRequestInner({ type, args, message, event, commandName, api
     attachments.length ? { body, attachment: attachments } : body
   );
 
-  if (sent?.messageID && global.GoatBot?.onReply) {
-    global.GoatBot.onReply.set(sent.messageID, {
+  if (sent?.messageID != null && sent.messageID !== "" && global.GoatBot?.onReply) {
+    // Keyed by String(messageID): send acks can be numeric
+    // while the reply target arrives as a string. Drop any
+    // stale non-string duplicate of the same message first.
+    const onReply = global.GoatBot.onReply;
+    onReply.delete(String(sent.messageID));
+    if (typeof sent.messageID !== "string") onReply.delete(sent.messageID);
+    else if (/^\d+$/.test(sent.messageID) && Number.isSafeInteger(Number(sent.messageID)))
+      onReply.delete(Number(sent.messageID));
+    onReply.set(String(sent.messageID), {
       commandName,
-      messageID: sent.messageID,
+      messageID: String(sent.messageID),
       author: event.senderID,
       type,
       results,
-      searchMs
+      searchMs,
+      at: Date.now()
     });
   }
 }
 
-async function handleReplyInner({ type, event, message, Reply, api }, deps = {}) {
-  if (event.senderID !== Reply.author) return;
+const SING_REPLY_TTL_MS = 5 * 60 * 1000;
 
-  const choice = parseInt((event.body || "").trim(), 10);
+function deleteSingRegistration(Reply) {
+  const onReply = global.GoatBot?.onReply;
+  if (!onReply || !Reply || Reply.messageID == null) return;
+  onReply.delete(String(Reply.messageID));
+  if (typeof Reply.messageID !== "string") onReply.delete(Reply.messageID);
+  else if (/^\d+$/.test(Reply.messageID) && Number.isSafeInteger(Number(Reply.messageID)))
+    onReply.delete(Number(Reply.messageID));
+}
+
+async function handleReplyInner({ type, event, message, Reply, api }, deps = {}) {
+  if (!Reply || Reply.author == null || event.senderID == null ||
+      String(event.senderID) !== String(Reply.author)) return;
+  if (Reply._zkConsumed) return;
+
+  // TTL: a number reply to a stale list (at + 5min) never
+  // downloads; the registration is dropped with the list.
+  const now = deps.now ? deps.now() : Date.now();
+  const expired = Boolean(Reply.at && now - Reply.at > SING_REPLY_TTL_MS);
+
+  // Strict number only: "1abc" / "1.5" cancel, never pick 1.
+  const body = String(event.body || "").trim();
+  const choice = /^\d+$/.test(body) ? Number(body) : NaN;
   const results = Reply.results || [];
 
-  if (api && Reply.messageID) api.unsendMessage(Reply.messageID).catch(() => {});
+  // Consume the list on the author's first reply (pick or
+  // cancel), before any download starts.
+  Reply._zkConsumed = true;
+  deleteSingRegistration(Reply);
 
-  if (isNaN(choice) || choice < 1 || choice > results.length) {
-    return; // cancel
+  if (api && typeof api.unsendMessage === "function" && Reply.messageID != null) {
+    try {
+      const pending = api.unsendMessage(String(Reply.messageID));
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (_) { /* unsend is best-effort */ }
+  }
+
+  if (expired || isNaN(choice) || choice < 1 || choice > results.length) {
+    return; // expired / cancel
   }
 
   const picked = results[choice - 1];
@@ -9138,13 +9177,19 @@ async function handleRequest(ctx, deps = {}) {
 
 async function handleReply(ctx, deps = {}) {
   const { type, event, Reply } = ctx;
-  const choice = parseInt((event?.body || "").trim(), 10);
+  const body = String(event?.body || "").trim();
+  const choice = /^\d+$/.test(body) ? Number(body) : NaN;
   const results = Reply?.results || [];
   const picked = Number.isInteger(choice) && choice >= 1 && choice <= results.length
     ? results[choice - 1]
     : null;
-  // Invalid choice / wrong author = cancel path, ungated.
-  if (!picked || String(event?.senderID) !== String(Reply?.author)) {
+  const now = deps.now ? deps.now() : Date.now();
+  const expired = Boolean(Reply?.at && now - Reply.at > SING_REPLY_TTL_MS);
+  // Invalid choice / wrong author / expired / consumed =
+  // cancel path, ungated (inner re-checks every gate).
+  if (!picked || expired || Reply?._zkConsumed ||
+      Reply?.author == null || event?.senderID == null ||
+      String(event.senderID) !== String(Reply.author)) {
     return handleReplyInner(ctx, deps);
   }
   const { result } = await runMediaJob(
@@ -9169,6 +9214,7 @@ module.exports = {
   formatDuration,
   handleRequest,
   handleReply,
+  SING_REPLY_TTL_MS,
   fetchAndSend,
   mediaCaption,
   downloadViaApi,

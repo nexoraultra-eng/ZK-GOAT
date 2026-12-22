@@ -148,8 +148,13 @@ function formatCommandDetails(cfg, prefix) {
 		: (cfg.description?.en || "");
 	const description = rawDescription.replace(/\s*\n\s*/g, " ").trim();
 
-	let guide = cfg.guide?.en || cfg.guide || "";
-	if (typeof guide === "object") guide = guide.en || "";
+	// Guide shapes in the wild: "text", { en: "text" } and
+	// { en: { body: "text", attachment: {...} } } (setname,
+	// setleave, setwelcome, customrankcard) — the body shape
+	// used to yield no Usage line at all.
+	let guide = cfg.guide?.en ?? cfg.guide ?? "";
+	if (guide && typeof guide === "object")
+		guide = guide.body || guide.en?.body || guide.en || "";
 	guide = String(guide).replace(/\{pn\}/g, `${prefix}${cfg.name}`);
 	const usageLine = guide.split("\n")
 		.map(line => line.trim())

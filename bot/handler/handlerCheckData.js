@@ -8,18 +8,17 @@ module.exports = async function (usersData, threadsData, event) {
 	const senderID = event.senderID || event.author || event.userID;
 
 	// ———————————— CHECK THREAD DATA ———————————— //
-	if (threadID) {
+	// v3.4.5 batch A: an existing/failed thread row skips only
+	// the thread check — it must not return from the whole
+	// function and skip creating the user row below.
+	if (threadID && !global.temp.createThreadDataError.includes(threadID)) {
 		try {
-			if (global.temp.createThreadDataError.includes(threadID))
-				return;
-
 			const findInCreatingThreadData = creatingThreadData.find(t => t.threadID == threadID);
 			if (!findInCreatingThreadData) {
-				if (global.db.allThreadData.some(t => t.threadID == threadID))
-					return;
-
-				const threadData = await threadsData.create(threadID);
-				log.info("DATABASE", `New Thread: ${threadID} | ${threadData.threadName} | ${config.database.type}`);
+				if (!global.db.allThreadData.some(t => t.threadID == threadID)) {
+					const threadData = await threadsData.create(threadID);
+					log.info("DATABASE", `New Thread: ${threadID} | ${threadData.threadName} | ${config.database.type}`);
+				}
 			}
 			else {
 				await findInCreatingThreadData.promise;
@@ -39,11 +38,10 @@ module.exports = async function (usersData, threadsData, event) {
 		try {
 			const findInCreatingUserData = creatingUserData.find(u => u.userID == senderID);
 			if (!findInCreatingUserData) {
-				if (db.allUserData.some(u => u.userID == senderID))
-					return;
-
-				const userData = await usersData.create(senderID);
-				log.info("DATABASE", `New User: ${senderID} | ${userData.name} | ${config.database.type}`);
+				if (!db.allUserData.some(u => u.userID == senderID)) {
+					const userData = await usersData.create(senderID);
+					log.info("DATABASE", `New User: ${senderID} | ${userData.name} | ${config.database.type}`);
+				}
 			}
 			else {
 				await findInCreatingUserData.promise;

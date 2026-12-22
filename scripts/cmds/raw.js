@@ -199,7 +199,7 @@ module.exports = {
         `╰─ ${link}`
       );
     } catch (err) {
-      return message.reply("❌ আপলোড ফেল হয়েছে: " + err.message);
+      return message.reply("❌ আপলোড ফেল হয়েছে। আবার চেষ্টা করো।");
     }
   }
 };

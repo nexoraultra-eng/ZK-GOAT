@@ -680,11 +680,21 @@ def("fraction", "Fraction", "Simplify a fraction or decimal", "Simplify fraction
       denominator = int(parts[1], "denominator");
     } else {
       const text = String(args[0]).trim();
-      const value = num(text, "decimal");
-      const decimals = /\.(\d+)$/.test(text) ? text.split(".")[1].length : 0;
-      if (decimals > 10) fail("Too many decimal places (max 10)");
-      denominator = 10 ** decimals;
-      numerator = Math.round(value * denominator);
+      num(text, "decimal"); // shape check
+      // Exact decimal parse, exponent included:
+      // 1e-3 is 1/1000, 2.5e-1 is 1/4 (a float
+      // round-trip used to turn both into 0).
+      const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+      const digits = (m[2] + (m[3] || "")).replace(/^0+(?=\d)/, "");
+      const scale = (m[3] || "").length - Number(m[4] || 0);
+      if (digits.length > 15 || Math.abs(scale) > 15) fail("Too many decimal places (max 15)");
+      numerator = Number(digits) * (m[1] === "-" ? -1 : 1);
+      denominator = 1;
+      if (scale > 0) denominator = 10 ** scale;
+      else if (scale < 0) numerator *= 10 ** -scale;
+      if (!Number.isSafeInteger(numerator) || !Number.isSafeInteger(denominator)) {
+        fail("Decimal is too large");
+      }
     }
     if (denominator === 0) fail("Denominator cannot be zero");
     if (denominator < 0) { numerator = -numerator; denominator = -denominator; }

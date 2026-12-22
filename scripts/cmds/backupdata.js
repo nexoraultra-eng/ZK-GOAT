@@ -1,4 +1,13 @@
 const fs = require("fs-extra");
+const path = require("path");
+
+// A read stream with no 'error' handler crashes the whole
+// bot process if the file vanishes mid-send; swallow it.
+function backupStream(filePath) {
+	const stream = fs.createReadStream(filePath);
+	stream.on("error", () => {});
+	return stream;
+}
 
 module.exports = {
 	config: {
@@ -34,6 +43,7 @@ module.exports = {
 			dashBoardData.getAll()
 		]);
 
+		await fs.ensureDir(path.join(__dirname, "tmp"));
 		const pathThreads = `${__dirname}/tmp/threadsData.json`;
 		const pathUsers = `${__dirname}/tmp/usersData.json`;
 		const pathDashBoard = `${__dirname}/tmp/dashBoardData.json`;
@@ -47,10 +57,10 @@ module.exports = {
 		message.reply({
 			body: getLang("backedUp"),
 			attachment: [
-				fs.createReadStream(pathThreads),
-				fs.createReadStream(pathUsers),
-				fs.createReadStream(pathDashBoard),
-				fs.createReadStream(pathGlobal)
+				backupStream(pathThreads),
+				backupStream(pathUsers),
+				backupStream(pathDashBoard),
+				backupStream(pathGlobal)
 			]
 		});
 	}

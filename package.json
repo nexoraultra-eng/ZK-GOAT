@@ -1,6 +1,6 @@
 {
   "name": "zk-goatbot",
-  "version": "3.4.4",
+  "version": "3.4.5",
   "description": "ZK Bot — Messenger bot with FCA ZK: native text effects (live-proven), fast music audio previews, media commands",
   "main": "index.js",
   "engines": {

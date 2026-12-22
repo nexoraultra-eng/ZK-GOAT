@@ -1,4 +1,5 @@
 const { getStreamsFromAttachment, log } = global.utils;
+const { simpleBox } = require("./assets/zkBox.js");
 const mediaTypes = ["photo", 'png', "animated_image", "video", "audio"];
 
 module.exports = {
@@ -140,7 +141,8 @@ module.exports = {
 
 				api.sendMessage(formMessage, threadID, (err, info) => {
 					if (err)
-						return message.err(err);
+						// No raw error leak: short failure box only.
+						return message.reply(simpleBox("Call Admin", ["Could not send your reply. Try again in a bit."], "❌"));
 					message.reply(getLang("replyUserSuccess"));
 					global.GoatBot.onReply.set(info.messageID, {
 						commandName,
@@ -171,7 +173,7 @@ module.exports = {
 
 				api.sendMessage(formMessage, threadID, (err, info) => {
 					if (err)
-						return message.err(err);
+						return message.reply(simpleBox("Call Admin", ["Could not send your reply. Try again in a bit."], "❌"));
 					message.reply(getLang("replySuccess"));
 					global.GoatBot.onReply.set(info.messageID, {
 						commandName,

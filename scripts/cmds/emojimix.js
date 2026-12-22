@@ -1,4 +1,4 @@
-const { httpGetBuffer } = require("./assets/zkFca.js");
+const { httpGetBuffer, fireReaction } = require("./assets/zkFca.js");
 const fs = require("fs-extra");
 const path = require("path");
 
@@ -47,7 +47,7 @@ module.exports = {
     category: "fun"
   },
 
-  onStart: async function ({ message, args }) {
+  onStart: async function ({ message, args, event, api }) {
     const emoji1 = args[0];
     const emoji2 = args[1];
     if (!emoji1 || !emoji2) return message.SyntaxError();
@@ -64,7 +64,8 @@ module.exports = {
       if (mix2 && (!mix1 || !mix2.equals(mix1))) buffers.push(mix2);
 
       if (!buffers.length) {
-        return message.reply(`❌ Sorry, ${emoji1} and ${emoji2} can't be mixed. Try other emojis.`);
+        // Media failure = ❌ reaction only, no error text.
+        return fireReaction(message, api, event, "❌");
       }
 
       const attachments = [];
@@ -81,7 +82,7 @@ module.exports = {
         attachment: attachments
       });
     } catch (err) {
-      return message.reply(`❌ Emojimix failed: ${err.message || err}`);
+      return fireReaction(message, api, event, "❌");
     } finally {
       for (const p of tmpFiles) await fs.remove(p).catch(() => {});
     }

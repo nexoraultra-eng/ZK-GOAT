@@ -3,6 +3,34 @@ const path = require("path");
 const axios = require("axios");
 const cheerio = require("cheerio");
 
+
+// Load, installing a missing npm package (bounded,
+// shell-free) only when the require actually fails.
+async function loadEventScriptsWithPackages(args) {
+	const compat = require("./assets/zkCommandCompat.js");
+	let infoLoad = global.utils.loadScripts(...args);
+	const tried = new Set();
+	while (infoLoad.status != "success" && infoLoad.error) {
+		const match = /missing package "([^"]+)"/.exec(infoLoad.error.message || "") ||
+			/Cannot find module '([^']+)'/.exec(infoLoad.error.message || "");
+		if (!match)
+			break;
+		const spec = match[1];
+		const root = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
+		if (spec.startsWith(".") || spec.startsWith("/") || !compat.isValidPackageName(root) ||
+			tried.has(root) || tried.size >= compat.MAX_PACKAGES)
+			break;
+		tried.add(root);
+		try {
+			await compat.ensurePackages([root], { rootDir: process.cwd() });
+		} catch (_) {
+			break;
+		}
+		infoLoad = global.utils.loadScripts(...args);
+	}
+	return infoLoad;
+}
+
 function getDomain(url) {
 	const regex = /^(?:https?:\/\/)?(?:[^@\n]+@)?(?:www\.)?([^:/\n]+)/im;
 	const match = url.match(regex);
@@ -212,7 +240,7 @@ module.exports = {
 					});
 				});
 			else {
-				const infoLoad = loadScripts("events", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode);
+				const infoLoad = await loadEventScriptsWithPackages(["events", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode]);
 				infoLoad.status == "success" ?
 					message.reply(getLang("installed", infoLoad.name, path.join(__dirname, fileName).replace(process.cwd(), ""))) :
 					message.reply(getLang("installedError", infoLoad.name, infoLoad.error.name, infoLoad.error.message));
@@ -228,7 +256,9 @@ module.exports = {
 			return;
 		const { configCommands } = global.GoatBot;
 		const { log, loadScripts } = global.utils;
-		const infoLoad = loadScripts("cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode);
+		// v3.4.5: was "cmds" — a react-confirmed event
+		// install wrote/loaded into the commands folder.
+		const infoLoad = await loadEventScriptsWithPackages(["events", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode]);
 		infoLoad.status == "success" ?
 			message.reply(getLang("installed", infoLoad.name, path.join(__dirname, '..', 'events', fileName).replace(process.cwd(), ""), () => message.unsend(messageID))) :
 			message.reply(getLang("installedError", infoLoad.name, infoLoad.error.name, infoLoad.error.message, () => message.unsend(messageID)));

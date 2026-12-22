@@ -41,6 +41,16 @@ const DEFAULT_BURST = 3;
 // v3.0.0: typing indicators are Facebook-visible signals too —
 // at most one typing-on per thread per 8s (was 5s).
 const TYPING_MIN_GAP_MS = 8000;
+// Bounded queue: a non-command send that waited longer
+// than the TTL in the pacing queue is stale — dropping it
+// from the queue (resolve { dropped: true }, no token
+// spent) drains the backlog instead of bursting minutes-
+// old messages at Facebook. At most MAX_QUEUE non-command
+// sends may pend; excess drops immediately the same way.
+// Command replies (acquire(id, { command: true })) are
+// exempt from both — a user is waiting on those.
+const DEFAULT_QUEUE_TTL_MS = 120 * 1000;
+const DEFAULT_MAX_QUEUE = 100;
 
 function pacingConfig(config) {
 	const anti = config && typeof config === "object" && config.antiSuspend && typeof config.antiSuspend === "object"
@@ -70,8 +80,34 @@ function createSendPacer(options = {}) {
 	const refillPerMs = perMinute / 60000;
 	let tokens = burst;
 	let lastRefillAt = now();
+	const queueTtlMs = Number.isFinite(options.queueTtlMs) && options.queueTtlMs > 0
+		? options.queueTtlMs
+		: DEFAULT_QUEUE_TTL_MS;
+	const maxQueue = Number.isFinite(options.maxQueue) && options.maxQueue >= 1
+		? Math.floor(options.maxQueue)
+		: DEFAULT_MAX_QUEUE;
 	const threadChains = new Map(); // threadID -> tail promise
 	const threadLastStartAt = new Map(); // threadID -> last send-start ms
+	const threadPending = new Map(); // threadID -> queued acquire count
+	let pendingAcquires = 0;
+
+	// Prune idle threads: no queued acquire and the
+	// per-thread gap already satisfied, so forgetting the
+	// last-start cannot let a burst through. Keeps the
+	// maps bounded by recently-active threads.
+	function pruneIdleThreads() {
+		const t = now();
+		for (const key of threadChains.keys()) {
+			if ((threadPending.get(key) || 0) > 0)
+				continue;
+			const lastStart = threadLastStartAt.get(key) || 0;
+			if (t - lastStart >= perThreadMs) {
+				threadChains.delete(key);
+				threadLastStartAt.delete(key);
+				threadPending.delete(key);
+			}
+		}
+	}
 
 	function refill() {
 		const t = now();
@@ -96,16 +132,25 @@ function createSendPacer(options = {}) {
 	 * so tokens are handed out in arrival order.
 	 */
 	let tokenChain = Promise.resolve();
-	function takeToken() {
+	// deadlineMs (optional): give up (resolve false, no
+	// token spent) once the deadline passes — stale
+	// non-command sends leave the queue instead of holding
+	// the token chain. No deadline = wait as before.
+	function takeToken(deadlineMs) {
 		const take = tokenChain.then(async () => {
 			for (;;) {
 				refill();
 				if (tokens >= 1) {
 					tokens -= 1;
-					return;
+					return true;
 				}
+				if (deadlineMs && now() >= deadlineMs)
+					return false;
 				const deficitMs = Math.ceil((1 - tokens) / refillPerMs);
-				await wait(Math.max(1, deficitMs));
+				const waitMs = deadlineMs
+					? Math.min(Math.max(1, deficitMs), Math.max(1, deadlineMs - now()))
+					: Math.max(1, deficitMs);
+				await wait(waitMs);
 			}
 		});
 		// Keep the chain alive even if a waiter somehow fails.
@@ -115,23 +160,50 @@ function createSendPacer(options = {}) {
 
 	/**
 	 * Acquire permission to start one send to `threadID`.
-	 * Resolves when the send may start. Never rejects.
+	 * Resolves { dropped: false } when the send may start,
+	 * or { dropped: true, reason } when a stale/over-cap
+	 * non-command send was dropped from the bounded queue
+	 * (callers that must deliver ignore the flag and send;
+	 * callers that can skip, skip). Never rejects.
+	 * options: { command: true } exempts stale/cap drops.
 	 */
-	function acquire(threadID) {
-		if (!enabled) return Promise.resolve();
+	function acquire(threadID, acquireOptions = {}) {
+		if (!enabled) return Promise.resolve({ dropped: false });
+		const isCommand = Boolean(acquireOptions && (acquireOptions.command === true || acquireOptions.priority === "command"));
+		if (!isCommand && pendingAcquires >= maxQueue)
+			return Promise.resolve({ dropped: true, reason: "queue-full" });
+		pruneIdleThreads();
 		const key = String(threadID || "");
+		const enqueuedAt = now();
+		const deadlineMs = isCommand ? null : enqueuedAt + queueTtlMs;
+		pendingAcquires += 1;
+		threadPending.set(key, (threadPending.get(key) || 0) + 1);
 		const previous = threadChains.get(key) || Promise.resolve();
 		const turn = previous.then(async () => {
-			const lastStart = threadLastStartAt.get(key) || 0;
-			const gapWait = lastStart + perThreadMs - now();
-			if (gapWait > 0) await wait(gapWait);
-			await takeToken();
-			threadLastStartAt.set(key, now());
+			try {
+				if (deadlineMs && now() >= deadlineMs)
+					return { dropped: true, reason: "stale" };
+				const lastStart = threadLastStartAt.get(key) || 0;
+				const gapWait = lastStart + perThreadMs - now();
+				if (gapWait > 0) await wait(gapWait);
+				if (deadlineMs && now() >= deadlineMs)
+					return { dropped: true, reason: "stale" };
+				const gotToken = await takeToken(deadlineMs);
+				if (!gotToken)
+					return { dropped: true, reason: "stale" };
+				threadLastStartAt.set(key, now());
+				return { dropped: false };
+			} finally {
+				pendingAcquires -= 1;
+				const left = (threadPending.get(key) || 1) - 1;
+				if (left > 0) threadPending.set(key, left);
+				else threadPending.delete(key);
+			}
 		});
 		// The stored tail never rejects, so one failed turn
 		// cannot wedge the thread queue.
 		threadChains.set(key, turn.catch(() => {}));
-		return turn.catch(() => {});
+		return turn.catch(() => ({ dropped: false }));
 	}
 
 	/**
@@ -150,7 +222,8 @@ function createSendPacer(options = {}) {
 	let actionTokens = actionBurst;
 	let actionLastRefillAt = now();
 	let actionChain = Promise.resolve();
-	function takeActionToken() {
+	let pendingActions = 0;
+	function takeActionToken(deadlineMs) {
 		const take = actionChain.then(async () => {
 			for (;;) {
 				const t = now();
@@ -161,20 +234,32 @@ function createSendPacer(options = {}) {
 				}
 				if (actionTokens >= 1) {
 					actionTokens -= 1;
-					return;
+					return true;
 				}
-				await wait(Math.max(1, Math.ceil((1 - actionTokens) / actionRefillPerMs)));
+				if (deadlineMs && now() >= deadlineMs)
+					return false;
+				const deficitMs = Math.max(1, Math.ceil((1 - actionTokens) / actionRefillPerMs));
+				await wait(deadlineMs ? Math.min(deficitMs, Math.max(1, deadlineMs - now())) : deficitMs);
 			}
 		});
 		actionChain = take.catch(() => {});
 		return take;
 	}
-	function acquireGlobal() {
-		if (!enabled) return Promise.resolve();
-		return takeActionToken().catch(() => {});
+	function acquireGlobal(acquireOptions = {}) {
+		if (!enabled) return Promise.resolve({ dropped: false });
+		const isCommand = Boolean(acquireOptions && (acquireOptions.command === true || acquireOptions.priority === "command"));
+		if (!isCommand && pendingActions >= maxQueue)
+			return Promise.resolve({ dropped: true, reason: "queue-full" });
+		pendingActions += 1;
+		const deadlineMs = isCommand ? null : now() + queueTtlMs;
+		return takeActionToken(deadlineMs)
+			.then((got) => (got ? { dropped: false } : { dropped: true, reason: "stale" }))
+			.catch(() => ({ dropped: false }))
+			.finally(() => { pendingActions -= 1; });
 	}
 
 	function getState() {
+		pruneIdleThreads();
 		refill();
 		const t = now();
 		const actionElapsed = t - actionLastRefillAt;
@@ -191,7 +276,11 @@ function createSendPacer(options = {}) {
 			actionPerMinute,
 			actionBurst,
 			actionTokens: Math.floor(actionTokens * 100) / 100,
-			threadsTracked: threadChains.size
+			threadsTracked: threadChains.size,
+			pendingAcquires,
+			pendingActions,
+			queueTtlMs,
+			maxQueue
 		};
 	}
 
@@ -212,9 +301,18 @@ function createTypingThrottler(options = {}) {
 	const now = typeof options.now === "function" ? options.now : Date.now;
 	const lastTypingAt = new Map(); // threadID -> last typing-on ms
 
+	function pruneIdle() {
+		const t = now();
+		for (const [key, last] of lastTypingAt) {
+			if (t - last >= minGapMs)
+				lastTypingAt.delete(key);
+		}
+	}
+
 	function tryAcquire(threadID) {
 		const key = String(threadID || "");
 		if (!key) return false;
+		if (lastTypingAt.size > 500) pruneIdle();
 		const t = now();
 		const last = lastTypingAt.get(key) || 0;
 		if (t - last < minGapMs) return false;
@@ -223,6 +321,7 @@ function createTypingThrottler(options = {}) {
 	}
 
 	function getState() {
+		pruneIdle();
 		return { minGapMs, threadsTracked: lastTypingAt.size };
 	}
 
@@ -236,5 +335,7 @@ module.exports = {
 	DEFAULT_PER_THREAD_MS,
 	DEFAULT_PER_MINUTE,
 	DEFAULT_BURST,
-	TYPING_MIN_GAP_MS
+	TYPING_MIN_GAP_MS,
+	DEFAULT_QUEUE_TTL_MS,
+	DEFAULT_MAX_QUEUE
 };

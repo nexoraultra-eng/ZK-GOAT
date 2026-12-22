@@ -79,19 +79,25 @@ function isVideoLink(u) {
   const p = url.pathname;
   if (DIRECT_MEDIA_EXT.test(p)) return false;
 
-  if (host === "fb.watch") return p.length > 1;
+  if (host === "fb.watch" || host === "fb.com") return p.length > 1;
   if (hostIs(host, "facebook.com")) {
+    // v3.4.5: modern share links are /share/1AbC... (no
+    // v/r segment) and shared videos also arrive as
+    // story.php?story_fbid=... — both were silently
+    // skipped, so the link did nothing at all.
     return /^\/(reel|reels)\//.test(p) ||
       /^\/watch(\/|$)/.test(p) ||
       /\/videos\//.test(p) ||
-      /^\/share\/(v|r)\//.test(p);
+      /^\/share\/[\w-]+\//.test(p) ||
+      /^\/share\/[\w-]+$/.test(p) ||
+      (p === "/story.php" && Boolean(url.searchParams.get("story_fbid")));
   }
-  if (hostIs(host, "instagram.com")) {
-    return /^\/(reel|reels|p|tv)\//.test(p);
+  if (hostIs(host, "instagram.com") || host === "instagr.am") {
+    return /^\/(reel|reels|p|tv)\//.test(p) || /^\/share\/(reel|p)\//.test(p);
   }
   if (host === "youtu.be") return p.length > 1;
   if (hostIs(host, "youtube.com")) {
-    return /^\/watch(\/|$)/.test(p) || /^\/(shorts|live|embed|v)\//.test(p);
+    return /^\/watch(\/|$)/.test(p) || /^\/(shorts|live|embed|v|clip)\//.test(p);
   }
   if (host === "vm.tiktok.com" || host === "vt.tiktok.com") return p.length > 1;
   if (hostIs(host, "tiktok.com")) {
@@ -112,7 +118,18 @@ function isVideoLink(u) {
 function extractLinks(text) {
   const all = String(text || "").match(/https?:\/\/[^\s]+/gi) || [];
   const clean = all.map(u => u.replace(/[)\]}>,.!?]+$/, ""));
-  return [...new Set(clean)].filter(isVideoLink);
+  // v3.4.5: Messenger wraps pasted links as
+  // l.facebook.com/l.php?u=<encoded real link> — unwrap
+  // so the real video link inside is what gets checked.
+  const unwrapped = clean.map(u => {
+    try {
+      const parsed = new URL(u);
+      if (/^(l|lm)\.facebook\.com$/i.test(parsed.hostname) && parsed.searchParams.get("u"))
+        return parsed.searchParams.get("u");
+    } catch (_) {}
+    return u;
+  });
+  return [...new Set(unwrapped)].filter(isVideoLink);
 }
 
 // v2.9.82: শেয়ার অ্যাটাচমেন্ট থেকে লিংক বের করা —
@@ -264,12 +281,25 @@ async function saveStream(videoUrl, id, title) {
   // 206 দিলে মোট সাইজ জানা যায় (parallel হবে), 200
   // দিলে ওই stream-টাই sequential নামে — বাড়তি
   // রিকোয়েস্ট নষ্ট হয় না।
-  const res = await axios.get(videoUrl, {
-    responseType: "stream",
-    timeout: TIMEOUT_MS,
-    headers: { "User-Agent": BROWSER_UA, Range: "bytes=0-0" },
-    ...netAgents()
-  });
+  // v3.4.5: some CDNs refuse the Range probe itself
+  // (403/416) — that used to fail the whole download.
+  // Fall back to a plain GET stream instead.
+  let res;
+  try {
+    res = await axios.get(videoUrl, {
+      responseType: "stream",
+      timeout: TIMEOUT_MS,
+      headers: { "User-Agent": BROWSER_UA, Range: "bytes=0-0" },
+      ...netAgents()
+    });
+  } catch (probeErr) {
+    res = await axios.get(videoUrl, {
+      responseType: "stream",
+      timeout: TIMEOUT_MS,
+      headers: { "User-Agent": BROWSER_UA },
+      ...netAgents()
+    });
+  }
   const rangeTotal = Number(String(res.headers["content-range"] || "").split("/")[1] || 0);
   const len = rangeTotal || Number(res.headers["content-length"] || 0);
   if (len && len / 1024 / 1024 > HARD_LIMIT_MB) {
@@ -464,12 +494,22 @@ async function apiDownload(url, id) {
     if (!m.list.length) throw new Error("API খালি উত্তর দিয়েছে");
     return m;
   };
-  try {
-    // সব API একসাথে ডাকা হয়, যেটা আগে সঠিক উত্তর দেয় সেটা ব্যবহার হয়
-    const m = await Promise.any(APIS.map(fetchApi));
-    return await pickWithAudio(m.list.slice(0, 3), id, m.title);
-  } catch (e) {
-    lastErr = (e.errors && e.errors[0] && e.errors[0].message) || e.message || lastErr;
+  // v3.4.5: আগে Promise.any প্রথম API-র উত্তর নিত; ওই
+  // API-র media লিংক মরা হলে পুরো step ফেইল করত, দ্বিতীয়
+  // API আর চেষ্টাই হতো না। এখন সব API-র উত্তর একসাথে
+  // এনে একে একে media নামানো হয় যতক্ষণ একটা কাজ করে।
+  const settled = await Promise.allSettled(APIS.map(fetchApi));
+  let tried = 0;
+  for (const s of settled) {
+    if (s.status !== "fulfilled") {
+      lastErr = (s.reason && s.reason.message) || lastErr;
+      continue;
+    }
+    try {
+      return await pickWithAudio(s.value.list.slice(0, 3), `${id}_a${tried++}`, s.value.title);
+    } catch (e) {
+      lastErr = (e && e.message) || lastErr;
+    }
   }
   throw new Error(lastErr);
 }
@@ -968,7 +1008,7 @@ module.exports = {
 
   onChat: async function ({ api, event, message, threadsData }) {
     try {
-      if (event.senderID === api.getCurrentUserID()) return;
+      if (String(event.senderID) === String(api.getCurrentUserID())) return;
 
       // v2.9.82: বডিতে লিংক না থাকলে শেয়ার/ভিডিও
       // অ্যাটাচমেন্টের লিংক নেওয়া হয় (শেয়ার করা

@@ -10,12 +10,12 @@
  * Usage: _wallpaper [seed]
  */
 
-const { zkBox, errorBox } = require("./assets/zkBox.js");
+const { zkBox } = require("./assets/zkBox.js");
+const { fireReaction } = require("./assets/zkFca.js");
 const {
   fetchImageToTemp,
   sendWithAttachments,
-  cleanupFiles,
-  safeErrorMessage
+  cleanupFiles
 } = require("./assets/zkWeb.js");
 
 function wallpaperUrl(seed) {
@@ -45,7 +45,7 @@ function formatCaption(seed, finalUrl) {
 }
 
 async function run(ctx, deps = {}) {
-  const { args = [], message } = ctx;
+  const { args = [], message, event, api } = ctx;
   const seed = makeSeed(args, deps);
   let file = null;
   try {
@@ -60,7 +60,8 @@ async function run(ctx, deps = {}) {
     });
   } catch (err) {
     if (file?.path) await cleanupFiles(file.path, 0);
-    return message.reply(errorBox("Wallpaper", `${safeErrorMessage(err, "Could not fetch a wallpaper")}\nDirect link: ${wallpaperUrl(seed)}`));
+    // Media failure = ❌ reaction only, no error text/link.
+    return fireReaction(message, api, event, "❌");
   }
 }
 

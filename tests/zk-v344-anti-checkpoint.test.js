@@ -1,6 +1,6 @@
 "use strict";
 /**
- * ZK Bot v3.4.4 — anti-checkpoint hardening.
+ * ZK Bot v3.4.5 — anti-checkpoint hardening.
  * Checkpoints 2026-12-22 10:46 / 11:25 / ~16:52 +06 despite
  * warm session. Audit removed self-inflicted Facebook touches:
  * daily credential cookie refresh, 30m token refresh, duplicate
@@ -15,9 +15,9 @@ const path = require("path");
 const FORK = path.join(__dirname, "..");
 const read = (p) => fs.readFileSync(path.join(FORK, p), "utf8");
 
-test("version pin 3.4.4", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.4");
-	assert.match(read("README.md"), /Bot-v3\.4\.4/);
+test("version pin 3.4.5", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
+	assert.match(read("README.md"), /Bot-v3\.4\.5/);
 });
 
 test("config: no scheduled credential cookie refresh, no thread-info storm", () => {

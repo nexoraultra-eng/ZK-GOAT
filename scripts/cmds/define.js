@@ -10,8 +10,8 @@
  * Usage: _define <word>
  */
 
-const { zkBox, simpleBox, errorBox } = require("./assets/zkBox.js");
-const { fetchJson, truncate, cleanText, safeErrorMessage } = require("./assets/zkWeb.js");
+const { zkBox, simpleBox } = require("./assets/zkBox.js");
+const { fetchJson, truncate, cleanText } = require("./assets/zkWeb.js");
 
 // v2.9.9 speed: per-word cache (definitions don't change, 1h
 // TTL) + API timeout tightened 20s -> 8s.
@@ -91,7 +91,8 @@ async function run(ctx, deps = {}) {
     if (err.status === 404) {
       return message.reply(simpleBox("Dictionary", [`"${word}" was not found in the dictionary. Check the spelling.`], "❌"));
     }
-    return message.reply(errorBox("Dictionary", safeErrorMessage(err, "Could not fetch the meaning")));
+    // Short failure box only — never raw err.message.
+    return message.reply(simpleBox("Dictionary", ["Could not fetch the meaning. Try again in a bit."], "❌"));
   }
 }
 

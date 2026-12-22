@@ -435,13 +435,16 @@ test("music command: -c list registers reply; number reply sends chosen track", 
     assert.equal(String(audioSend.body), "🎵 Two - B");
 
     captured.length = 0;
+    reactions.length = 0;
     await musicCmd.onReply({
       event: { ...baseEvent(), body: "9" },
       message,
       Reply: registration,
       api
     });
-    assert.match(String(captured[0]), /Invalid choice/);
+    // v3.4.5 batch D: invalid choice is ❌ reaction only.
+    assert.deepEqual(reactions, ["❌"]);
+    assert.equal(captured.length, 0, "no error text");
   } finally {
     globalThis.fetch = originalFetch;
   }

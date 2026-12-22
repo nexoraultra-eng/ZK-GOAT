@@ -19,13 +19,13 @@
  *
  *   - boot writes { instanceId, startedAtMs,
  *     heartbeatAtMs } before its first login attempt;
- *   - if a FRESH lock (< 90s heartbeat age) from ANOTHER
+ *   - if a FRESH lock (< 180s heartbeat age) from ANOTHER
  *     instance exists, boot delays its login until that
  *     heartbeat expires or 120s pass, then takes over —
  *     the old instance is being replaced by the deploy
  *     and its heartbeat stops when it dies;
  *   - the running instance refreshes its heartbeat every
- *     60s and releases the lock on shutdown (released
+ *     30s and releases the lock on shutdown (released
  *     marker with heartbeatAtMs 0, so the next instance
  *     takes over immediately);
  *   - without the mirror there is no shared store to lock
@@ -42,10 +42,15 @@ const crypto = require("crypto");
 const zkRemoteSession = require("./zkRemoteSession.js");
 
 const DEFAULT_LOCK_PATH = "session/instance-lock.json";
-const LOCK_FRESH_MS = 90 * 1000;
+// Heartbeat 30s / fresh window 180s: six missed beats
+// before another instance may treat this lock as stale,
+// so a slow GitHub round-trip or a brief host stall can
+// never make a live instance look dead (the old 60s/90s
+// pairing left barely one beat of slack).
+const LOCK_FRESH_MS = 180 * 1000;
 const LOCK_WAIT_MAX_MS = 120 * 1000;
 const LOCK_POLL_MS = 10 * 1000;
-const HEARTBEAT_MS = 60 * 1000;
+const HEARTBEAT_MS = 30 * 1000;
 
 function lockPath(env = process.env) {
 	return String((env && env.ZK_SESSION_LOCK_PATH) || DEFAULT_LOCK_PATH).trim() || DEFAULT_LOCK_PATH;
@@ -248,8 +253,11 @@ async function releaseInstanceLock(options = {}) {
 }
 
 /**
- * Start the 60s heartbeat loop. Returns a stop function.
- * Timers are unref'd and injectable for tests.
+ * Start the heartbeat loop. Returns a stop function.
+ * Timers are unref'd and injectable for tests. Ticks are
+ * single-flight: a heartbeat still in flight (slow GitHub
+ * round-trip) makes later ticks skip instead of stacking
+ * concurrent lock writes that can land out of order.
  */
 function startLockHeartbeat(options = {}) {
 	const intervalMs = Number.isFinite(options.intervalMs) && options.intervalMs > 0
@@ -260,7 +268,11 @@ function startLockHeartbeat(options = {}) {
 	const onLost = typeof options.onLost === "function" ? options.onLost : null;
 	const onHeartbeat = typeof options.onHeartbeat === "function" ? options.onHeartbeat : null;
 	let lost = false;
+	let heartbeatInFlight = false;
 	const timer = setIntervalFn(() => {
+		if (heartbeatInFlight)
+			return;
+		heartbeatInFlight = true;
 		heartbeatInstanceLock(options)
 			.then((ok) => {
 				// v3.2.5: lets login.js refresh the mirror
@@ -273,7 +285,8 @@ function startLockHeartbeat(options = {}) {
 					if (onLost) onLost();
 				}
 			})
-			.catch(() => { /* heartbeat must never disturb the session */ });
+			.catch(() => { /* heartbeat must never disturb the session */ })
+			.finally(() => { heartbeatInFlight = false; });
 	}, intervalMs);
 	if (timer && typeof timer.unref === "function") timer.unref();
 	return function stopLockHeartbeat() {

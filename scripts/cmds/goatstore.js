@@ -87,10 +87,28 @@ function getSession(event, deps = {}) {
   return s;
 }
 
+// Registrations are keyed by String(messageID) (send acks
+// can be numeric, reply/reaction targets are strings).
+// Deleting also drops a stale non-string duplicate key.
+function deleteRegistration(registry, messageID) {
+  if (!registry || messageID == null || typeof registry.delete !== "function") return;
+  registry.delete(String(messageID));
+  if (typeof messageID !== "string") registry.delete(messageID);
+  else if (/^\d+$/.test(messageID) && Number.isSafeInteger(Number(messageID)))
+    registry.delete(Number(messageID));
+}
+function deleteListRegistrations(messageID) {
+  if (!global.GoatBot || messageID == null) return;
+  deleteRegistration(global.GoatBot.onReply, messageID);
+  deleteRegistration(global.GoatBot.onReaction, messageID);
+}
+
 function registerReply(sent, event, data) {
   const onReply = global.GoatBot && global.GoatBot.onReply;
-  const id = sent && sent.messageID;
-  if (!id || !onReply) return;
+  const rawID = sent && sent.messageID;
+  if (rawID == null || rawID === "" || !onReply) return;
+  const id = String(rawID);
+  deleteRegistration(onReply, rawID);
   onReply.set(id, {
     commandName: "goatstore",
     messageID: id,
@@ -107,8 +125,10 @@ function registerReply(sent, event, data) {
 // both flows share one state.
 function registerReaction(sent, event, data) {
   const onReaction = global.GoatBot && global.GoatBot.onReaction;
-  const id = sent && sent.messageID;
-  if (!id || !onReaction) return;
+  const rawID = sent && sent.messageID;
+  if (rawID == null || rawID === "" || !onReaction) return;
+  const id = String(rawID);
+  deleteRegistration(onReaction, rawID);
   onReaction.set(id, {
     commandName: "goatstore",
     messageID: id,
@@ -255,9 +275,13 @@ function sessionEntry(session, n) {
   if (!session || !Array.isArray(session.results)) return null;
   const byId = session.results.find((e) => e.id && e.id === String(n));
   if (byId && session.preferId) return byId;
+  if (!Number.isInteger(n) || n < 1) return null;
+  // Displayed numbers run offset+1 .. offset+results.length
+  // (page 2 shows 11-20); a number outside that window is
+  // not on this page and must not wrap to another row.
   const offset = Number(session.offset) || 0;
-  const idx = n > offset ? n - offset - 1 : n - 1;
-  return session.results[idx] || session.results[n - 1] || null;
+  const idx = n - offset - 1;
+  return idx >= 0 ? session.results[idx] || null : null;
 }
 
 function resolveToken(entries, token, event, deps) {
@@ -318,6 +342,10 @@ async function sendResultList(ctx, result, meta, deps) {
 async function doInstall(ctx, target, deps, kindOverride) {
   const { message, role } = ctx;
   if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
+  // Dependency installs can take a while: ⏳ while
+  // working, ✅ on success, ❌ only on failure (reason
+  // in the bot log — no error text in chat).
+  reactStore(ctx, "⏳");
   try {
     let done;
     if (target && typeof target === "object") {
@@ -331,19 +359,30 @@ async function doInstall(ctx, target, deps, kindOverride) {
         const found = await store.searchCloud(String(target), { limit: 5, kind: kindOverride || "command", senderID: ctx.event.senderID }, deps);
         entry = found.entries.find((e) => e.name === String(target).toLowerCase()) || found.entries[0] || null;
       }
-      if (!entry) return message.reply(errorBox(TITLE, `Command not found: ${target}`));
+      if (!entry) {
+        reactStore(ctx, "❌");
+        return message.reply(errorBox(TITLE, `Command not found: ${target}`));
+      }
       done = await store.installEntry(entry, { ...deps, kind: kindOverride || entry.kind });
     }
-    return message.reply(simpleBox(TITLE, [
+    reactStore(ctx, "✅");
+    const lines = [
       `Installed: ${done.name} v${done.config.version} by ${done.config.author}${done.id ? ` [ID ${done.id}]` : ""}`,
       done.hotLoaded
         ? done.kind === "event"
           ? "Event loaded."
           : `Loaded — try it: _${done.name}`
         : "Saved — restart the bot to load it."
-    ], "✅"));
+    ];
+    if (done.droppedAliases && done.droppedAliases.length)
+      lines.push(`Alias already used, skipped: ${done.droppedAliases.join(", ")}`);
+    if (done.installedPackages && done.installedPackages.length)
+      lines.push(`Packages installed: ${done.installedPackages.join(", ")}`);
+    return message.reply(simpleBox(TITLE, lines, "✅"));
   } catch (err) {
-    return message.reply(errorBox(TITLE, String((err && err.message) || err)));
+    console.log(`[ZK GoatStore] install failed react=❌ reason=${String((err && (err.code + " " + err.message)) || err).slice(0, 160)}`);
+    reactStore(ctx, "❌");
+    return undefined;
   }
 }
 
@@ -626,12 +665,15 @@ async function uploadReply(ctx, fileName, kind, coreDeps) {
 async function removeReply(ctx, name, kind, coreDeps) {
   try {
     const done = store.removeInstalled(name, { ...coreDeps, kind: kind || undefined });
+    reactStore(ctx, "✅");
     return ctx.message.reply(simpleBox(TITLE, [
       `Removed: ${done.name}${done.kind === "event" ? " (event)" : ""}`,
       done.unloaded ? "Unloaded from the bot." : "File deleted — restart clears it fully."
     ], "✅"));
   } catch (err) {
-    return ctx.message.reply(errorBox(TITLE, String((err && err.message) || err)));
+    console.log(`[ZK GoatStore] remove failed react=❌ reason=${String((err && (err.code + " " + err.message)) || err).slice(0, 160)}`);
+    reactStore(ctx, "❌");
+    return undefined;
   }
 }
 
@@ -646,7 +688,9 @@ async function fetchPage(ctx, meta, page, deps) {
 async function onReplyRun(ctx, deps = {}) {
   const { event, message, Reply, role } = ctx;
   if (!Reply) return;
-  if (Reply.at && Date.now() - Reply.at > SESSION_TTL_MS) {
+  const now = deps.now ? deps.now() : Date.now();
+  if (Reply.at && now - Reply.at > SESSION_TTL_MS) {
+    deleteListRegistrations(Reply.messageID);
     return message.reply(simpleBox(TITLE, ["This list has expired — search again."], "⏳"));
   }
   const body = String(event.body || "").trim();
@@ -654,8 +698,23 @@ async function onReplyRun(ctx, deps = {}) {
   const results = Reply.results || [];
   const coreDeps = coreDepsFor(ctx, deps);
 
+  // Author check BEFORE the install branch: another user
+  // replying to this list can neither browse it nor (as a
+  // bot admin) install from someone else's list. Install
+  // additionally fails closed when the entry has no
+  // recorded author; plain browsing of a legacy
+  // author-less entry stays public, like the store itself.
+  const isAuthor = Reply.author != null && event.senderID != null &&
+    String(event.senderID) === String(Reply.author);
+  if (Reply.author != null && !isAuthor) {
+    return message.reply(simpleBox(TITLE, ["This list belongs to another user — run _goatstore yourself."], "❌"));
+  }
+
   const inMatch = lower.match(/^in(?:\s+(\S+))?$/);
   if (inMatch) {
+    if (!isAuthor) {
+      return message.reply(simpleBox(TITLE, ["This list belongs to another user — run _goatstore yourself."], "❌"));
+    }
     if (!isBotAdmin(role)) return message.reply(errorBox(TITLE, "Bot admin only."));
     const token = inMatch[1];
     if (token) {
@@ -668,10 +727,6 @@ async function onReplyRun(ctx, deps = {}) {
       (results.length === 1 ? results[0] : null);
     if (single) return doInstall(ctx, single, coreDeps, single.kind);
     return message.reply(simpleBox(TITLE, ["Reply \"in <id>\" to install a file from this list."], "❌"));
-  }
-
-  if (Reply.author && event.senderID && String(event.senderID) !== String(Reply.author)) {
-    return message.reply(simpleBox(TITLE, ["This list belongs to another user — run _goatstore yourself."], "❌"));
   }
 
   const pageMatch = lower.match(/^(?:page|p)\s*(\d+)$/);
@@ -699,9 +754,8 @@ async function onReplyRun(ctx, deps = {}) {
     }, deps);
   }
 
-  const n = Number(body);
-  if (Number.isInteger(n) && n >= 1) {
-    const entry = sessionEntry({ results, offset: Reply.offset || 0 }, n);
+  if (/^\d+$/.test(body)) {
+    const entry = sessionEntry({ results, offset: Reply.offset || 0 }, Number(body));
     if (entry) return sendDetails(ctx, entry, coreDeps);
   }
   return message.reply(simpleBox(TITLE, ["Reply a number for details, \"in <id>\" to install, or next for more."], "❌"));
@@ -729,7 +783,10 @@ async function onReactionRun(ctx, deps = {}) {
   const reactorID = event.userID != null ? event.userID : event.senderID;
   if (Reaction.author && reactorID != null && String(reactorID) !== String(Reaction.author)) return;
   const now = deps.now ? deps.now() : Date.now();
-  if (Reaction.at && now - Reaction.at > SESSION_TTL_MS) return;
+  if (Reaction.at && now - Reaction.at > SESSION_TTL_MS) {
+    deleteListRegistrations(Reaction.messageID != null ? Reaction.messageID : event.messageID);
+    return;
+  }
   const page = Number(Reaction.page) || 1;
   const totalPages = Number(Reaction.totalPages) || 1;
   if (page >= totalPages) return;
@@ -786,17 +843,18 @@ async function onReactionRun(ctx, deps = {}) {
         const onReaction = global.GoatBot && global.GoatBot.onReaction;
         const entry = {
           commandName: "goatstore",
-          messageID,
+          messageID: String(messageID),
           author: Reaction.author || reactEvent.senderID,
           threadID: Reaction.threadID || event.threadID,
           ...data,
           at: Date.now()
         };
-        if (onReply) onReply.set(messageID, entry);
-        if (onReaction) {
-          if (result.page < result.pages) onReaction.set(messageID, entry);
-          else onReaction.delete(messageID);
-        }
+        // Re-register under the string key only: drop any
+        // stale non-string duplicate of the same message.
+        deleteRegistration(onReply, Reaction.messageID != null ? Reaction.messageID : event.messageID);
+        deleteRegistration(onReaction, Reaction.messageID != null ? Reaction.messageID : event.messageID);
+        if (onReply) onReply.set(String(messageID), entry);
+        if (onReaction && result.page < result.pages) onReaction.set(String(messageID), entry);
         // Keep the live Reaction object in sync for
         // handlers that hold the reference.
         Object.assign(Reaction, data, { at: entry.at });
@@ -809,9 +867,8 @@ async function onReactionRun(ctx, deps = {}) {
     }
     // Last resort: fresh message + unsend the old list.
     const sent = await sendResultList(reactCtx, result, meta, deps);
-    if (messageID && global.GoatBot) {
-      if (global.GoatBot.onReply) global.GoatBot.onReply.delete(messageID);
-      if (global.GoatBot.onReaction) global.GoatBot.onReaction.delete(messageID);
+    if (messageID && String(sent && sent.messageID) !== String(messageID)) {
+      deleteListRegistrations(Reaction.messageID != null ? Reaction.messageID : messageID);
     }
     if (messageID && api && typeof api.unsendMessage === "function") {
       try { await api.unsendMessage(messageID, Reaction.threadID || event.threadID); } catch (_) {}

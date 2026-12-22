@@ -12,7 +12,10 @@
  * APIs (all free, NO keys, 8s timeout, deps.fetch injectable):
  *   animequote  https://api.animechan.io/v1/quotes/random
  *   animepic /
- *   waifu/neko  https://api.waifu.pics/sfw/<category>
+ *   waifu/neko  https://nekos.best/api/v2/<category>
+ *               (waifu.pics fallback; live check
+ *               2026-12-22: waifu.pics closes the socket,
+ *               nekos.best answers with a real UA)
  *   tts         https://translate.google.com/translate_tts
  *   shortenurl  https://is.gd/create.php (fallback tinyurl.com)
  *   expandurl   HEAD/GET redirect follow (no service)
@@ -39,7 +42,7 @@ const MAX_MENTIONS = 100;
 
 const APIS = {
   animequote: "https://api.animechan.io/v1/quotes/random (free, no key)",
-  waifuPics: "https://api.waifu.pics/sfw/<category> (free, no key)",
+  waifuPics: "https://nekos.best/api/v2/<category>, fallback https://api.waifu.pics/sfw/<category> (free, no key)",
   tts: "https://translate.google.com/translate_tts (free, no key)",
   shortenurl: "https://is.gd/create.php, fallback https://tinyurl.com/api-create.php (free, no key)",
   expandurl: "direct HEAD/GET redirect follow (no service, no key)",
@@ -556,11 +559,39 @@ async function runAnimequote(ctx, deps) {
 }
 
 const ANIME_CATEGORIES = ["waifu", "neko", "shinobu", "megumin", "awoo", "hug", "pat", "smile", "wave", "wink"];
+// nekos.best has no shinobu/megumin/awoo route; map those
+// categories to its closest picture route. waifu.pics
+// (fallback) keeps the original category names.
+const NEKOS_BEST_CATEGORY = { shinobu: "kitsune", megumin: "waifu", awoo: "kitsune" };
+const ANIME_UA = { "User-Agent": "ZKBot/3.4.5 (Messenger bot; by ZK Zihad)" };
+
+async function fetchAnimeImageUrl(deps, category) {
+  const routes = [
+    {
+      url: `https://nekos.best/api/v2/${NEKOS_BEST_CATEGORY[category] || category}`,
+      pick: (data) => data && data.results && data.results[0] && data.results[0].url
+    },
+    {
+      url: `https://api.waifu.pics/sfw/${category}`,
+      pick: (data) => data && data.url
+    }
+  ];
+  let lastErr;
+  for (const route of routes) {
+    try {
+      const data = await fetchJson(deps, route.url, { headers: ANIME_UA });
+      const url = route.pick(data);
+      if (!url || !/^https:\/\//.test(String(url)))
+        throw new Error("bad image response");
+      return String(url);
+    } catch (err) { lastErr = err; }
+  }
+  throw lastErr || new Error("bad image response");
+}
+
 async function runWaifuPics(ctx, deps, category, title) {
-  const data = await fetchJson(deps, `https://api.waifu.pics/sfw/${category}`);
-  const url = data && data.url;
-  if (!url || !/^https:\/\//.test(String(url))) throw new Error("bad image response");
-  const buffer = await fetchBuffer(deps, String(url));
+  const url = await fetchAnimeImageUrl(deps, category);
+  const buffer = await fetchBuffer(deps, url, { headers: ANIME_UA });
   const ext = imageExt(buffer);
   if (!ext) throw new Error("invalid image bytes");
   return sendAttachment(ctx, buffer, ext, title);
@@ -735,6 +766,7 @@ async function runExpandurl(ctx, deps) {
   const start = validHttpUrl(args(ctx)[0]);
   if (!start) return usage(ctx, "_expandurl <short-url>");
   let current = start.href;
+  let redirected = false;
   for (let hop = 0; hop <= 5; hop++) {
     let res = await doFetch(deps, current, { method: "HEAD", redirect: "manual" });
     if (res.status === 405 || res.status === 501)
@@ -742,9 +774,13 @@ async function runExpandurl(ctx, deps) {
     const location = headerValue(res, "location");
     if (res.status >= 300 && res.status < 400 && location) {
       current = new URL(location, current).href;
+      redirected = true;
       continue;
     }
-    if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
+    // Once a redirect was followed, the destination IS the
+    // answer — even if that page itself 404s (live check
+    // 2026-12-22: is.gd -> example.com/long/path = 404).
+    if (res.status >= 400 && !redirected) throw new Error(`HTTP ${res.status}`);
     return reply(ctx, "Expanded URL", [`🔗 ${current}`]);
   }
   throw new Error("too many redirects");

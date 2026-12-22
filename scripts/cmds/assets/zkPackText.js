@@ -151,7 +151,17 @@ function base32Decode(text) {
       bits -= 8;
     }
   }
-  return Buffer.from(bytes).toString("utf8");
+  return decodeUtf8(Buffer.from(bytes), "base32");
+}
+
+// Strict UTF-8: invalid bytes throw instead of
+// replying with replacement characters.
+function decodeUtf8(bytes, label) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (_) {
+    throw new Error(`Invalid ${label}`);
+  }
 }
 
 function hashHex(algorithm, text) {
@@ -195,8 +205,13 @@ function permutations(word, cap) {
       }
       return;
     }
+    // Skip a letter already tried at this level, or a
+    // word like "aaaaaaaaaa" walks all 10! orders to
+    // find its single distinct permutation.
+    const tried = new Set();
     for (let i = 0; i < chars.length; i++) {
-      if (used[i]) continue;
+      if (used[i] || tried.has(chars[i])) continue;
+      tried.add(chars[i]);
       used[i] = true;
       current.push(chars[i]);
       walk();
@@ -238,7 +253,9 @@ const registry = {
   titlecase: def("Make text Title Case", "{pn} <text>", (ctx, guide) =>
     needText(ctx, guide)
       .toLowerCase()
-      .replace(/[a-z]+/g, (word) => word[0].toUpperCase() + word.slice(1))
+      // Capitalise a letter only at a word start, so
+      // "don't" stays "Don't", not "Don'T".
+      .replace(/(^|[^a-z'])([a-z])/g, (m, pre, ch) => pre + ch.toUpperCase())
   ),
   sentencecase: def("Make text Sentence case", "{pn} <text>", (ctx, guide) =>
     needText(ctx, guide)
@@ -330,7 +347,7 @@ const registry = {
     for (let i = 0; i < clean.length; i += 8) {
       bytes.push(parseInt(clean.slice(i, i + 8), 2));
     }
-    return Buffer.from(bytes).toString("utf8");
+    return decodeUtf8(Buffer.from(bytes), "binary");
   }),
   morse: def("Text to morse code and back", "{pn} [decode] <text>", (ctx, guide) => {
     const { mode, text } = modeText(ctx, guide);
@@ -348,13 +365,14 @@ const registry = {
         )
         .join(" / ");
     }
-    return text
-      .split("/")
+    const words = text.split("/").map((word) => word.trim());
+    // A bare or trailing "/" has no word on one side:
+    // invalid, not a blank reply.
+    if (words.some((word) => !word)) throw new Error("Invalid morse code");
+    return words
       .map((word) =>
         word
-          .trim()
           .split(/\s+/)
-          .filter(Boolean)
           .map((code) => {
             if (!MORSE_REVERSE[code]) throw new Error("Invalid morse code");
             return MORSE_REVERSE[code];
@@ -371,9 +389,7 @@ const registry = {
       throw new Error("Invalid base64");
     }
     const padded = clean.padEnd(Math.ceil(clean.length / 4) * 4, "=");
-    const decoded = Buffer.from(padded, "base64").toString("utf8");
-    if (decoded.includes("�")) throw new Error("Invalid base64");
-    return decoded;
+    return decodeUtf8(Buffer.from(padded, "base64"), "base64");
   }),
   base32: def("Text to base32 and back", "{pn} [decode] <text>", (ctx, guide) => {
     const { mode, text } = modeText(ctx, guide);
@@ -386,7 +402,7 @@ const registry = {
     if (!/^[0-9a-fA-F]+$/.test(clean) || clean.length % 2 !== 0) {
       throw new Error("Invalid hex");
     }
-    return Buffer.from(clean, "hex").toString("utf8");
+    return decodeUtf8(Buffer.from(clean, "hex"), "hex");
   }),
   urlencode: def("URL encode and decode text", "{pn} [decode] <text>", (ctx, guide) => {
     const { mode, text } = modeText(ctx, guide);

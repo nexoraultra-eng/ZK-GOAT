@@ -1,5 +1,4 @@
 const axios = require("axios");
-const { execSync } = require("child_process");
 const fs = require("fs-extra");
 const path = require("path");
 const cheerio = require("cheerio");
@@ -254,7 +253,7 @@ module.exports = {
 					});
 				});
 			else {
-				const infoLoad = loadScripts("cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode);
+				const infoLoad = await loadScriptsWithPackages(["cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode]);
 				infoLoad.status == "success" ?
 					message.reply(getLang("installed", infoLoad.name, path.join(__dirname, fileName).replace(process.cwd(), ""))) :
 					message.reply(getLang("installedError", infoLoad.name, infoLoad.error.name, infoLoad.error.message));
@@ -269,303 +268,321 @@ module.exports = {
 		const { author, data: { fileName, rawCode } } = Reaction;
 		if (event.userID != author)
 			return;
-		const infoLoad = loadScripts("cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode);
+		const infoLoad = await loadScriptsWithPackages(["cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode]);
 		infoLoad.status == "success" ?
 			message.reply(getLang("installed", infoLoad.name, path.join(__dirname, fileName).replace(process.cwd(), ""))) :
 			message.reply(getLang("installedError", infoLoad.name, infoLoad.error.name, infoLoad.error.message));
 	}
 };
 
-// do not edit this code because it use for obfuscate code
-const packageAlready = [];
-const { builtinModules } = require("module"); // ZK Bot: builtins (stream, path, ...) must never be npm-installed
-const spinner = "\\|/-";
-let count = 0;
+// Hot loader (shared by _cmd load/install, _event and
+// GoatStore install). v3.4.5 install fix: registration
+// is transactional and shape-normalized via
+// zkCommandCompat — mixed-case names/aliases, string
+// aliases, missing category, run/handle* handlers,
+// role/countDown variants all register in the one shape
+// the handler looks up. A failed load mutates nothing:
+// the previous registration (if any) keeps working.
+// Missing npm packages are NOT installed here (sync
+// shell npm froze the bot and was injectable via the
+// package name); callers ensure them bounded/async
+// first (GoatStore install, _cmd install below).
+const compat = require("./assets/zkCommandCompat.js");
 
-function loadScripts(folder, fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode) {
-	// global.GoatBot[folderModules == "cmds" ? "commandFilesPath" : "eventCommandsFilesPath"].push({
-	// 	filePath: pathCommand,
-	// 	commandName: [commandName, ...validAliases]
-	// });
-	const storageCommandFilesPath = global.GoatBot[folder == "cmds" ? "commandFilesPath" : "eventCommandsFilesPath"];
+// Load, installing a missing npm package (bounded,
+// shell-free) only when the require actually fails —
+// optional try/catch requires never force an install.
+async function loadScriptsWithPackages(args) {
+	let infoLoad = loadScripts(...args);
+	const tried = new Set();
+	while (infoLoad.status != "success" && infoLoad.error) {
+		const match = /missing package "([^"]+)"/.exec(infoLoad.error.message || "") ||
+			/Cannot find module '([^']+)'/.exec(infoLoad.error.message || "");
+		if (!match)
+			break;
+		const spec = match[1];
+		const root = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
+		if (spec.startsWith(".") || spec.startsWith("/") || !compat.isValidPackageName(root) ||
+			tried.has(root) || tried.size >= compat.MAX_PACKAGES)
+			break;
+		tried.add(root);
+		let declared = new Set();
+		try {
+			const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8"));
+			declared = new Set([...Object.keys(pkg.dependencies || {}), ...Object.keys(pkg.devDependencies || {})]);
+		} catch (_) { /* install what is missing */ }
+		try {
+			await compat.ensurePackages([root], { rootDir: process.cwd(), declared });
+		} catch (_) {
+			break; // loader error already names the package
+		}
+		infoLoad = loadScripts(...args);
+	}
+	return infoLoad;
+}
+
+function saveConfigCommands(configCommands) {
+	// Best effort only: a config write failure must never
+	// fail a load that already registered (that left the
+	// command in memory, the file deleted by the store,
+	// and no registry row — installed but broken).
+	try {
+		const dir = global.client && global.client.dirConfigCommands;
+		if (dir)
+			fs.writeFileSync(dir, JSON.stringify(configCommands, null, 2));
+	} catch (_) { /* config persistence is not registration */ }
+}
+
+function loadScripts(folder, fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang, rawCode, opts = {}) {
+	const { GoatBot } = global;
+	const setMap = folder == "cmds" ? "commands" : "eventCommands";
+	const typeEnvCommand = folder == "cmds" ? "envCommands" : "envEvents";
+	const commandType = folder == "cmds" ? "command" : "event command";
+	const filesPathKey = folder == "cmds" ? "commandFilesPath" : "eventCommandsFilesPath";
+	if (!Array.isArray(GoatBot[filesPathKey]))
+		GoatBot[filesPathKey] = [];
+	for (const list of ["onChat", "onFirstChat", "onEvent", "onAnyEvent"])
+		if (!Array.isArray(GoatBot[list]))
+			GoatBot[list] = [];
+	if (!GoatBot.aliases)
+		GoatBot.aliases = new Map();
+	if (!GoatBot[setMap])
+		GoatBot[setMap] = new Map();
+
+	// Basename only: a fileName must never escape scripts/.
+	fileName = path.basename(String(fileName || "")).replace(/\.js$/i, "");
+	let pathCommand = path.normalize(process.cwd() + `/scripts/${folder}/${fileName}.js`);
+	if (process.env.NODE_ENV == "development") {
+		const devPath = path.normalize(process.cwd() + `/scripts/${folder}/${fileName}.dev.js`);
+		if (fs.existsSync(devPath))
+			pathCommand = devPath;
+	}
 
 	try {
-		if (rawCode) {
-			fileName = fileName.slice(0, -3);
-			fs.writeFileSync(path.normalize(`${process.cwd()}/scripts/${folder}/${fileName}.js`), rawCode);
-		}
-		const regExpCheckPackage = /require(\s+|)\((\s+|)[`'"]([^`'"]+)[`'"](\s+|)\)/g;
-		const { GoatBot } = global;
-		const { onFirstChat: allOnFirstChat, onChat: allOnChat, onEvent: allOnEvent, onAnyEvent: allOnAnyEvent } = GoatBot;
-		let setMap, typeEnvCommand, commandType;
-		if (folder == "cmds") {
-			typeEnvCommand = "envCommands";
-			setMap = "commands";
-			commandType = "command";
-		}
-		else if (folder == "events") {
-			typeEnvCommand = "envEvents";
-			setMap = "eventCommands";
-			commandType = "event command";
-		}
-		// const pathCommand = path.normalize(path.normalize(process.cwd() + `/${folder}/${fileName}.js`));
-		let pathCommand;
-		if (process.env.NODE_ENV == "development") {
-			const devPath = path.normalize(process.cwd() + `/scripts/${folder}/${fileName}.dev.js`);
-			if (fs.existsSync(devPath))
-				pathCommand = devPath;
-			else
-				pathCommand = path.normalize(process.cwd() + `/scripts/${folder}/${fileName}.js`);
-		}
-		else
-			pathCommand = path.normalize(process.cwd() + `/scripts/${folder}/${fileName}.js`);
+		if (!fileName)
+			throw new Error("missing file name");
+		if (rawCode)
+			fs.writeFileSync(pathCommand, rawCode);
+		if (!fs.existsSync(pathCommand))
+			throw new Error(`file "${fileName}.js" not found`);
 
-		// ————————————————— CHECK PACKAGE ————————————————— //
-		const contentFile = fs.readFileSync(pathCommand, "utf8");
-		let allPackage = contentFile.match(regExpCheckPackage);
-		if (allPackage) {
-			allPackage = allPackage
-				.map(p => p.match(/[`'"]([^`'"]+)[`'"]/)[1])
-				.filter(p => p.indexOf("/") !== 0 && p.indexOf("./") !== 0 && p.indexOf("../") !== 0 && p.indexOf(__dirname) !== 0);
-			for (let packageName of allPackage) {
-				// @user/abc => @user/abc
-				// @user/abc/dist/xyz.js => @user/abc
-				// @user/abc/dist/xyz => @user/abc
-				if (packageName.startsWith('@'))
-					packageName = packageName.split('/').slice(0, 2).join('/');
-				else
-					packageName = packageName.split('/')[0];
-
-				// ZK Bot: skip Node builtins — they resolve to core modules,
-				// not node_modules; auto-installing them mutates package.json.
-				if (builtinModules.includes(packageName) || builtinModules.includes(packageName.replace(/^node:/, "")))
-					continue;
-
-				if (!packageAlready.includes(packageName)) {
-					packageAlready.push(packageName);
-					if (!fs.existsSync(`${process.cwd()}/node_modules/${packageName}`)) {
-						let wating;
-						try {
-							wating = setInterval(() => {
-								count++;
-								loading.info("PACKAGE", `Installing ${packageName} ${spinner[count % spinner.length]}`);
-							}, 80);
-							execSync(`npm install ${packageName} --save`, { stdio: "pipe" });
-							clearInterval(wating);
-							process.stderr.clearLine();
-						}
-						catch (error) {
-							clearInterval(wating);
-							process.stderr.clearLine();
-							throw new Error(`Can't install package ${packageName}`);
-						}
-					}
-				}
+		// Previous registration for THIS file (by location),
+		// whatever name it used — a renamed reinstall must
+		// not leave the old name/aliases/hooks behind.
+		let previousName = null;
+		let previousCommand = null;
+		for (const [key, value] of GoatBot[setMap].entries()) {
+			if (value && value.location && path.normalize(value.location) == pathCommand) {
+				previousName = key;
+				previousCommand = value;
+				break;
 			}
 		}
-		// ———————————————— GET OLD COMMAND ———————————————— //
-		const oldCommand = require(pathCommand);
-		const oldCommandName = oldCommand?.config?.name;
-		// —————————————— CHECK COMMAND EXIST ——————————————— //
-		// v2.9.72: hot-load must never shadow a built-in —
-		// the old check was inverted (!oldCommandName), so
-		// a store file carrying a built-in's config.name
-		// overwrote it in memory. Same-file reload stays
-		// allowed; a different location with the same
-		// normalized name/alias is refused.
-		if (oldCommandName) {
-			const existing = GoatBot[setMap].get(String(oldCommandName).toLowerCase()) || GoatBot[setMap].get(oldCommandName);
-			if (existing && existing.location && path.normalize(existing.location) != path.normalize(pathCommand))
-				throw new Error(`${commandType} name "${oldCommandName}" is already exist in command "${removeHomeDir(existing.location || "")}"`);
-			const rawAliases = oldCommand.config.aliases;
-			for (const alias of (Array.isArray(rawAliases) ? rawAliases : rawAliases ? [rawAliases] : [])) {
-				const owner = GoatBot.aliases.get(alias) || GoatBot.aliases.get(String(alias).toLowerCase());
-				if (owner && String(owner).toLowerCase() != String(oldCommandName).toLowerCase()) {
-					const ownerCmd = GoatBot[setMap].get(String(owner).toLowerCase()) || GoatBot[setMap].get(owner);
-					if (!ownerCmd || !ownerCmd.location || path.normalize(ownerCmd.location) != path.normalize(pathCommand))
-						throw new Error(`alias "${alias}" is already exist in ${commandType} "${owner}"`);
-				}
+		const previousCache = (() => {
+			try { return require.cache[require.resolve(pathCommand)]; } catch (_) { return undefined; }
+		})();
+
+		let command;
+		compat.ensureLegacyGlobals();
+		try {
+			delete require.cache[require.resolve(pathCommand)];
+			command = require(pathCommand);
+		} catch (err) {
+			// Restore the old module in cache so the still-
+			// registered previous command stays consistent.
+			try {
+				if (previousCache)
+					require.cache[require.resolve(pathCommand)] = previousCache;
+			} catch (_) { /* cache restore is best effort */ }
+			if (err && err.code == "MODULE_NOT_FOUND") {
+				const missing = /Cannot find module '([^']+)'/.exec(err.message || "");
+				throw new Error(missing
+					? `missing package "${missing[1]}" — install it via _goatstore install or npm`
+					: err.message);
 			}
+			throw err;
 		}
-		// ————————————————— CHECK ALIASES ————————————————— //
-		if (oldCommand.config.aliases) {
-			let oldAliases = oldCommand.config.aliases;
-			if (typeof oldAliases == "string")
-				oldAliases = [oldAliases];
-			for (const alias of oldAliases)
-				GoatBot.aliases.delete(alias);
-		}
-		// ——————————————— DELETE OLD COMMAND ——————————————— //
-		delete require.cache[require.resolve(pathCommand)];
-		// —————————————————————————————————————————————————— //
-
-
-
-		// ———————————————— GET NEW COMMAND ———————————————— //
-		const command = require(pathCommand);
 		command.location = pathCommand;
+
+		// Normalize BEFORE any registry mutation.
+		const normalized = compat.normalizeCommand(command, {
+			fallbackName: opts.fallbackName || fileName,
+			lenient: true,
+			kind: folder == "cmds" ? "command" : "event"
+		});
+		const scriptName = normalized.name;
 		const configCommand = command.config;
-		if (!configCommand || typeof configCommand != "object")
-			throw new Error("config of command must be an object");
-		// —————————————————— CHECK SYNTAX —————————————————— //
-		const scriptName = configCommand.name;
 
-		// Check onChat function
-		const indexOnChat = allOnChat.findIndex(item => item == oldCommandName);
-		if (indexOnChat != -1)
-			allOnChat.splice(indexOnChat, 1);
+		// Duplicate name owned by a DIFFERENT file: refuse,
+		// mutate nothing (never shadow a built-in).
+		const existing = GoatBot[setMap].get(scriptName);
+		if (existing && existing !== previousCommand &&
+			(!existing.location || path.normalize(existing.location) != pathCommand))
+			throw new Error(`${commandType} name "${scriptName}" is already exist in command "${removeHomeDir(existing.location || "")}"`);
 
-		// Check onFirstChat function
-		const indexOnFirstChat = allOnChat.findIndex(item => item == oldCommandName);
-		let oldOnFirstChat;
-		if (indexOnFirstChat != -1) {
-			oldOnFirstChat = allOnFirstChat[indexOnFirstChat];
-			allOnFirstChat.splice(indexOnFirstChat, 1);
+		// Alias collisions drop the alias, not the command.
+		const keptAliases = [];
+		const droppedAliases = [];
+		for (const alias of normalized.aliases) {
+			if (Array.isArray(opts.droppedAliases) && opts.droppedAliases.includes(alias)) {
+				droppedAliases.push(alias);
+				continue;
+			}
+			const owner = GoatBot.aliases.get(alias);
+			if (owner !== undefined && String(owner).toLowerCase() != scriptName &&
+				String(owner).toLowerCase() != String(previousName || "").toLowerCase())
+				droppedAliases.push(alias);
+			else
+				keptAliases.push(alias);
+		}
+		configCommand.aliases = keptAliases;
+
+		// onLoad before registration (boot loader order).
+		// Sync throw = load failure, nothing mutated.
+		// Async rejection is logged, never an unhandled
+		// rejection that can crash the bot.
+		if (command.onLoad) {
+			const loaded = command.onLoad({ api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData });
+			if (loaded && typeof loaded.catch == "function")
+				loaded.catch(err => {
+					try { log.err("LOAD", `onLoad of ${commandType} "${scriptName}" failed`, err); } catch (_) { /* log only */ }
+				});
 		}
 
-		// Check onEvent function
-		const indexOnEvent = allOnEvent.findIndex(item => item == oldCommandName);
-		if (indexOnEvent != -1)
-			allOnEvent.splice(indexOnEvent, 1);
-
-		// Check onAnyEvent function
-		const indexOnAnyEvent = allOnAnyEvent.findIndex(item => item == oldCommandName);
-		if (indexOnAnyEvent != -1)
-			allOnAnyEvent.splice(indexOnAnyEvent, 1);
-
-		// Check onLoad function
-		if (command.onLoad)
-			command.onLoad({ api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData });
-
+		// envGlobal / envConfig (validated, then applied).
 		const { envGlobal, envConfig } = configCommand;
-		if (!command.onStart)
-			throw new Error('Function onStart is missing!');
-		if (typeof command.onStart != "function")
-			throw new Error('Function onStart must be a function!');
-		if (!scriptName)
-			throw new Error('Name of command is missing!');
-		// ————————————————— CHECK ALIASES ————————————————— //
-		if (configCommand.aliases) {
-			let { aliases } = configCommand;
-			if (typeof aliases == "string")
-				aliases = [aliases];
-			for (const alias of aliases) {
-				if (aliases.filter(item => item == alias).length > 1)
-					throw new Error(`alias "${alias}" duplicate in ${commandType} "${scriptName}" with file name "${removeHomeDir(pathCommand || "")}"`);
-				if (GoatBot.aliases.has(alias))
-					throw new Error(`alias "${alias}" is already exist in ${commandType} "${GoatBot.aliases.get(alias)}" with file name "${removeHomeDir(GoatBot[setMap].get(GoatBot.aliases.get(alias))?.location || "")}"`);
-				GoatBot.aliases.set(alias, scriptName);
+		if (envGlobal && (typeof envGlobal != "object" || Array.isArray(envGlobal)))
+			throw new Error("envGlobal must be an object");
+		if (envConfig && (typeof envConfig != "object" || Array.isArray(envConfig)))
+			throw new Error("envConfig must be an object");
+		if (configCommands) {
+			if (!configCommands.envGlobal)
+				configCommands.envGlobal = {};
+			if (envGlobal)
+				for (const key in envGlobal)
+					configCommands.envGlobal[key] = envGlobal[key];
+			if (envConfig) {
+				if (!configCommands[typeEnvCommand])
+					configCommands[typeEnvCommand] = {};
+				configCommands[typeEnvCommand][scriptName] = {
+					...(configCommands[typeEnvCommand][scriptName] || {}),
+					...envConfig
+				};
 			}
 		}
-		// ————————————————— CHECK ENVCONFIG ————————————————— //
-		// env Global
-		if (envGlobal) {
-			if (typeof envGlobal != "object" || Array.isArray(envGlobal))
-				throw new Error("envGlobal must be an object");
-			for (const key in envGlobal)
-				configCommands.envGlobal[key] = envGlobal[key];
-		}
-		// env Config
-		if (envConfig && typeof envConfig == "object" && !Array.isArray(envConfig)) {
-			if (!configCommands[typeEnvCommand][scriptName])
-				configCommands[typeEnvCommand][scriptName] = {};
-			configCommands[typeEnvCommand][scriptName] = envConfig;
-		}
-		GoatBot[setMap].delete(oldCommandName);
+
+		// ——— commit: replace previous registration ——— //
+		const firstChatThreads = (() => {
+			const entry = GoatBot.onFirstChat.find(item => item && item.commandName == (previousName || scriptName));
+			return entry ? entry.threadIDsChattedFirstTime : [];
+		})();
+		if (previousName)
+			compat.unregisterCommand(previousName, folder == "cmds" ? "command" : "event", GoatBot, { preservePending: previousName == scriptName });
+		if (scriptName != previousName)
+			compat.unregisterCommand(scriptName, folder == "cmds" ? "command" : "event", GoatBot, { preservePending: true });
+
 		GoatBot[setMap].set(scriptName, command);
-		fs.writeFileSync(client.dirConfigCommands, JSON.stringify(configCommands, null, 2));
-		const keyUnloadCommand = folder == "cmds" ? "commandUnload" : "commandEventUnload";
-		const findIndex = (configCommands[keyUnloadCommand] || []).indexOf(`${fileName}.js`);
-		if (findIndex != -1)
-			configCommands[keyUnloadCommand].splice(findIndex, 1);
-		fs.writeFileSync(client.dirConfigCommands, JSON.stringify(configCommands, null, 2));
-
-
-		if (command.onChat)
-			allOnChat.push(scriptName);
-
-		if (command.onFirstChat)
-			allOnFirstChat.push({ commandName: scriptName, threadIDsChattedFirstTime: oldOnFirstChat?.threadIDsChattedFirstTime || [] });
-
-		if (command.onEvent)
-			allOnEvent.push(scriptName);
-
-		if (command.onAnyEvent)
-			allOnAnyEvent.push(scriptName);
-
-		const indexStorageCommandFilesPath = storageCommandFilesPath.findIndex(item => item.filePath == pathCommand);
-		if (indexStorageCommandFilesPath != -1)
-			storageCommandFilesPath.splice(indexStorageCommandFilesPath, 1);
-		storageCommandFilesPath.push({
+		for (const alias of keptAliases)
+			GoatBot.aliases.set(alias, scriptName);
+		if (command.onChat && !GoatBot.onChat.includes(scriptName))
+			GoatBot.onChat.push(scriptName);
+		if (command.onFirstChat && !GoatBot.onFirstChat.some(item => item && item.commandName == scriptName))
+			GoatBot.onFirstChat.push({ commandName: scriptName, threadIDsChattedFirstTime: firstChatThreads || [] });
+		if (command.onEvent && !GoatBot.onEvent.includes(scriptName))
+			GoatBot.onEvent.push(scriptName);
+		if (command.onAnyEvent && !GoatBot.onAnyEvent.includes(scriptName))
+			GoatBot.onAnyEvent.push(scriptName);
+		GoatBot[filesPathKey] = GoatBot[filesPathKey].filter(item => !item || item.filePath != pathCommand);
+		GoatBot[filesPathKey].push({
 			filePath: pathCommand,
-			commandName: [scriptName, ...configCommand.aliases || []]
+			commandName: [scriptName, ...keptAliases]
 		});
+
+		if (configCommands) {
+			const keyUnloadCommand = folder == "cmds" ? "commandUnload" : "commandEventUnload";
+			if (Array.isArray(configCommands[keyUnloadCommand]))
+				configCommands[keyUnloadCommand] = configCommands[keyUnloadCommand]
+					.filter(file => String(file).toLowerCase() != `${fileName}.js`.toLowerCase());
+			saveConfigCommands(configCommands);
+		}
 
 		return {
 			status: "success",
 			name: fileName,
+			commandName: scriptName,
+			aliases: keptAliases,
+			droppedAliases,
+			adapted: normalized.adapted,
 			command
 		};
-	}
-	catch (err) {
-		const defaultError = new Error();
-		defaultError.name = err.name;
-		defaultError.message = err.message;
-		defaultError.stack = err.stack;
-
-		err.stack ? err.stack = removeHomeDir(err.stack || "") : "";
-		fs.writeFileSync(global.client.dirConfigCommands, JSON.stringify(configCommands, null, 2));
+	} catch (err) {
+		const error = err instanceof Error ? err : new Error(String(err));
+		const errorWithThoutRemoveHomeDir = new Error(error.message);
+		errorWithThoutRemoveHomeDir.name = error.name;
+		errorWithThoutRemoveHomeDir.stack = error.stack;
+		try { error.stack = removeHomeDir(error.stack || ""); } catch (_) { /* keep stack */ }
 		return {
 			status: "failed",
 			name: fileName,
-			error: err,
-			errorWithThoutRemoveHomeDir: defaultError
+			error,
+			errorWithThoutRemoveHomeDir
 		};
 	}
 }
 
 function unloadScripts(folder, fileName, configCommands, getLang) {
-	const pathCommand = `${process.cwd()}/scripts/${folder}/${fileName}.js`;
-	if (!fs.existsSync(pathCommand)) {
-		const err = new Error(getLang("missingFile", `${fileName}.js`));
+	const { GoatBot } = global;
+	const setMap = folder == "cmds" ? "commands" : "eventCommands";
+	fileName = path.basename(String(fileName || "")).replace(/\.js$/i, "");
+	const pathCommand = path.normalize(`${process.cwd()}/scripts/${folder}/${fileName}.js`);
+
+	// Find the registration by location first, then by
+	// name — unloading must work even when the file is
+	// missing or broken (requiring it to learn its name
+	// was why removed commands lingered in memory).
+	let commandName = null;
+	if (GoatBot[setMap]) {
+		for (const [key, value] of GoatBot[setMap].entries()) {
+			if (value && value.location && path.normalize(value.location) == pathCommand) {
+				commandName = key;
+				break;
+			}
+		}
+		if (!commandName && GoatBot[setMap].has(fileName.toLowerCase()))
+			commandName = fileName.toLowerCase();
+	}
+	if (!commandName && fs.existsSync(pathCommand)) {
+		try {
+			const command = require(pathCommand);
+			commandName = command && command.config && command.config.name
+				? String(command.config.name).toLowerCase()
+				: fileName.toLowerCase();
+		} catch (_) {
+			commandName = fileName.toLowerCase();
+		}
+	}
+	if (!commandName) {
+		const err = new Error(typeof getLang == "function" ? getLang("missingFile", `${fileName}.js`) : `File "${fileName}.js" not found`);
 		err.name = "FileNotFound";
 		throw err;
 	}
-	const command = require(pathCommand);
-	const commandName = command.config?.name;
-	if (!commandName)
-		throw new Error(getLang("invalidFileName", `${fileName}.js`));
-	const { GoatBot } = global;
-	const { onChat: allOnChat, onEvent: allOnEvent, onAnyEvent: allOnAnyEvent } = GoatBot;
-	const indexOnChat = allOnChat.findIndex(item => item == commandName);
-	if (indexOnChat != -1)
-		allOnChat.splice(indexOnChat, 1);
-	const indexOnEvent = allOnEvent.findIndex(item => item == commandName);
-	if (indexOnEvent != -1)
-		allOnEvent.splice(indexOnEvent, 1);
-	const indexOnAnyEvent = allOnAnyEvent.findIndex(item => item == commandName);
-	if (indexOnAnyEvent != -1)
-		allOnAnyEvent.splice(indexOnAnyEvent, 1);
-	// ————————————————— CHECK ALIASES ————————————————— //
-	if (command.config.aliases) {
-		let aliases = command.config?.aliases || [];
-		if (typeof aliases == "string")
-			aliases = [aliases];
-		for (const alias of aliases)
-			GoatBot.aliases.delete(alias);
+
+	compat.unregisterCommand(commandName, folder == "cmds" ? "command" : "event", GoatBot);
+	try { delete require.cache[require.resolve(pathCommand)]; } catch (_) { /* not cached */ }
+	try { log.master("UNLOADED", typeof getLang == "function" ? getLang("unloaded", commandName) : `Unloaded ${commandName}`); } catch (_) { /* log only */ }
+
+	if (configCommands) {
+		const keyUnload = folder == "cmds" ? "commandUnload" : "commandEventUnload";
+		if (!Array.isArray(configCommands[keyUnload]))
+			configCommands[keyUnload] = [];
+		if (!configCommands[keyUnload].includes(`${fileName}.js`))
+			configCommands[keyUnload].push(`${fileName}.js`);
+		saveConfigCommands(configCommands);
 	}
-	const setMap = folder == "cmds" ? "commands" : "eventCommands";
-	delete require.cache[require.resolve(pathCommand)];
-	GoatBot[setMap].delete(commandName);
-	log.master("UNLOADED", getLang("unloaded", commandName));
-	const commandUnload = configCommands[folder == "cmds" ? "commandUnload" : "commandEventUnload"] || [];
-	if (!commandUnload.includes(`${fileName}.js`))
-		commandUnload.push(`${fileName}.js`);
-	configCommands[folder == "cmds" ? "commandUnload" : "commandEventUnload"] = commandUnload;
-	fs.writeFileSync(global.client.dirConfigCommands, JSON.stringify(configCommands, null, 2));
 	return {
 		status: "success",
-		name: fileName
+		name: fileName,
+		commandName
 	};
 }
 

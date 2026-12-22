@@ -1,4 +1,4 @@
-const { httpPostJson, httpGetBuffer } = require("./assets/zkFca.js");
+const { httpPostJson, httpGetBuffer, fireReaction } = require("./assets/zkFca.js");
 const fs = require("fs-extra");
 const path = require("path");
 
@@ -86,7 +86,7 @@ module.exports = {
 		}
 	},
 
-	onStart: async function ({ message, args, getLang }) {
+	onStart: async function ({ message, args, getLang, event, api }) {
 		const prompt = args.join(" ").trim();
 		if (!prompt)
 			return message.reply(getLang("syntaxError"));
@@ -104,7 +104,9 @@ module.exports = {
 				attachment: fs.createReadStream(tmpPath)
 			});
 		} catch (err) {
-			await message.reply(getLang("error", err.message || err));
+			// Media failure = ❌ reaction only, no error text
+			// (the wait message is unsent in finally).
+			await fireReaction(message, api, event, "❌");
 		} finally {
 			await fs.remove(tmpPath).catch(() => {});
 			if (waitMsg?.messageID) message.unsend(waitMsg.messageID).catch(() => {});

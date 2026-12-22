@@ -56,15 +56,20 @@
  *   - no exfiltration hosts (webhooks, request bins,
  *     Telegram bot API) and no process.env + POST combo
  *   - no writes to account/config/.env/session files
- *   - no npm packages outside the bot's own dependencies
- *     (the loader auto-installs missing packages, so an
- *     unknown package is refused before it can run)
+ *   - npm packages must be valid names (no git/file/
+ *     shell specifiers) and not blocked session-stealing
+ *     FCA packages; valid missing packages are installed
+ *     bounded (count + timeout, --ignore-scripts) before
+ *     hot-load, so a command needing e.g. jimp works
  *   - no long obfuscated hex-escape runs
  *
  * Installed commands are tracked in
- * database/zk-goatstore-installed.json. Hot-load uses
- * the framework loader (global.utils.loadScripts, the
- * same one _cmd load uses); when it is unavailable the
+ * database/zk-goatstore-installed.json. Install is
+ * transactional: scan + dependency install + hot-load
+ * (global.utils.loadScripts, the same loader _cmd load
+ * uses, with the zkCommandCompat shape normalization)
+ * must all pass, otherwise the previous file/registry
+ * state is restored. When the loader is unavailable the
  * file is kept and a restart is reported instead.
  */
 
@@ -72,6 +77,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { builtinModules } = require("node:module");
+const compat = require("./zkCommandCompat.js");
 
 const ROOT = path.resolve(__dirname, "..", "..", "..");
 const DEFAULT_INDEX_PATH = path.join(ROOT, "database", "zk-goatstore-index.json");
@@ -84,10 +90,16 @@ const DOWNLOAD_TIMEOUT_MS = 15000;
 const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/;
 
 function indexPath(deps = {}) {
-  return deps.indexPath || process.env.ZK_GOATSTORE_INDEX_PATH || DEFAULT_INDEX_PATH;
+  return deps.indexPath || process.env.ZK_GOATSTORE_INDEX_PATH ||
+    (deps.rootDir ? path.join(deps.rootDir, "database", "zk-goatstore-index.json") : DEFAULT_INDEX_PATH);
 }
 function installedPath(deps = {}) {
-  return deps.installedPath || process.env.ZK_GOATSTORE_INSTALLED_PATH || DEFAULT_INSTALLED_PATH;
+  // rootDir must win over the fork default: the boot
+  // loader passes only { rootDir } and previously read
+  // the registry from the wrong tree whenever cwd/root
+  // differed from the module location.
+  return deps.installedPath || process.env.ZK_GOATSTORE_INSTALLED_PATH ||
+    (deps.rootDir ? path.join(deps.rootDir, "database", "zk-goatstore-installed.json") : DEFAULT_INSTALLED_PATH);
 }
 function cmdsDir(deps = {}) {
   return deps.cmdsDir || path.join(deps.rootDir || ROOT, "scripts", "cmds");
@@ -1119,6 +1131,8 @@ async function reportCloudInstall(id, deps = {}) {
 
 function detectFramework(code) {
   const text = String(code || "");
+  if (/require\s*\(\s*["'`](?:discord\.js|telegraf|node-telegram-bot-api)["'`]\s*\)|SlashCommandBuilder/.test(text))
+    return "discord";
   const configAt = text.search(/\bconfig\s*[:=]\s*\{/);
   const block = configAt >= 0 ? text.slice(configAt, configAt + 4000) : text.slice(0, 4000);
   if (/\bcredits\s*:/.test(block) && /\bhasPerm(?:i)?ssion\s*[:(]/i.test(block)) return "mirai";
@@ -1469,9 +1483,12 @@ function inertProxy() {
   });
 }
 
-function extractConfig(code) {
-  // Run only the module top level inside a locked-down vm
-  // sandbox (no real require/process/fs) to read config.
+// Run only the module top level inside a locked-down vm
+// sandbox (no real require/process/fs) to read config +
+// which handlers exist. Older shapes are recognised:
+// split exports.config/exports.run, config fields at the
+// top level, credits/hasPermission/cooldowns/usages.
+function extractModuleInfo(code) {
   const sandbox = {
     module: { exports: {} },
     console: { log() {}, warn() {}, error() {}, info() {} },
@@ -1491,10 +1508,29 @@ function extractConfig(code) {
   sandbox.GoatBot = inertProxy();
   sandbox.utils = inertProxy();
   sandbox.client = inertProxy();
+  sandbox.config = inertProxy();
+  sandbox.data = inertProxy();
   try {
     vm.runInNewContext(String(code), sandbox, { timeout: 250, filename: "command.js" });
-    const config = sandbox.module.exports && sandbox.module.exports.config;
-    if (config && typeof config === "object") return config;
+    const exported = sandbox.module.exports;
+    if (exported && typeof exported === "object") {
+      let config = exported.config && typeof exported.config === "object" ? exported.config : null;
+      if (!config && (exported.name || exported.run || exported.onStart)) {
+        config = {};
+        for (const key of ["name", "aliases", "author", "credits", "version", "category",
+          "commandCategory", "role", "hasPermission", "hasPermssion", "countDown",
+          "cooldowns", "description", "shortDescription", "guide", "usages",
+          "dependencies", "envConfig", "envGlobal"]) {
+          if (exported[key] !== undefined) config[key] = exported[key];
+        }
+      }
+      const handlers = {};
+      for (const hook of ["onStart", "run", "onChat", "handleEvent", "onEvent",
+        "onAnyEvent", "onFirstChat", "onReply", "handleReply", "onReaction", "handleReaction"]) {
+        handlers[hook] = typeof exported[hook] === "function";
+      }
+      if (config) return { config, handlers };
+    }
   } catch {
     // fall through to regex extraction
   }
@@ -1503,18 +1539,38 @@ function extractConfig(code) {
     const m = text.match(re);
     return m ? m[1] : "";
   };
-  const name = pick(/config\s*:\s*\{[^}]*?name\s*:\s*["']([^"']+)["']/s) || pick(/\bname\s*:\s*["']([a-zA-Z0-9_-]+)["']/);
-  if (!name) return null;
-  return {
-    name,
-    author: pick(/\bauthor\s*:\s*["']([^"']+)["']/),
-    version: pick(/\bversion\s*:\s*["']([^"']+)["']/),
-    category: pick(/\bcategory\s*:\s*["']([^"']+)["']/),
-    aliases: (() => {
-      const m = text.match(/aliases\s*:\s*\[([^\]]*)\]/);
-      return m ? [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1].toLowerCase()) : [];
-    })()
+  const name = pick(/config\s*[:=]\s*\{[^}]*?name\s*:\s*["']([^"']+)["']/s) || pick(/\bname\s*:\s*["']([a-zA-Z0-9_-]+)["']/);
+  const handlers = {
+    onStart: /\bonStart\s*[:(]/.test(text),
+    run: /\brun\s*[:(]/.test(text) || /module\.exports\.run\s*=/.test(text),
+    onChat: /\bonChat\s*[:(]/.test(text),
+    handleEvent: /\bhandleEvent\s*[:(]/.test(text),
+    onEvent: /\bonEvent\s*[:(]/.test(text),
+    onAnyEvent: /\bonAnyEvent\s*[:(]/.test(text),
+    onFirstChat: /\bonFirstChat\s*[:(]/.test(text),
+    onReply: /\bonReply\s*[:(]/.test(text),
+    handleReply: /\bhandleReply\s*[:(]/.test(text),
+    onReaction: /\bonReaction\s*[:(]/.test(text),
+    handleReaction: /\bhandleReaction\s*[:(]/.test(text)
   };
+  if (!name) return { config: null, handlers };
+  return {
+    config: {
+      name,
+      author: pick(/\bauthor\s*:\s*["']([^"']+)["']/) || pick(/\bcredits\s*:\s*["']([^"']+)["']/),
+      version: pick(/\bversion\s*:\s*["']([^"']+)["']/),
+      category: pick(/\bcategory\s*:\s*["']([^"']+)["']/) || pick(/\bcommandCategory\s*:\s*["']([^"']+)["']/),
+      aliases: (() => {
+        const m = text.match(/aliases\s*:\s*\[([^\]]*)\]/);
+        return m ? [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1].toLowerCase()) : [];
+      })()
+    },
+    handlers
+  };
+}
+
+function extractConfig(code) {
+  return extractModuleInfo(code).config;
 }
 
 // v2.9.72 install guard (Ohio live: store tiktok.js
@@ -1567,10 +1623,13 @@ function refuseBuiltin(name) {
   return err;
 }
 
-// Boot: registry entries whose file config name/alias
+// Boot: registry entries whose file config NAME
 // collides with a built-in are ignored (never loaded),
 // so a shadow installed before the guard cannot win
-// by sorting earlier than the built-in file.
+// by sorting earlier than the built-in file. An alias
+// collision no longer kills the whole command: the
+// boot loader drops the colliding alias for
+// store-installed files (see installedFileNames).
 function bootIgnoreFiles(kind, deps = {}) {
   const dir = kindDir(kind, deps);
   const registry = loadInstalled(deps);
@@ -1582,7 +1641,7 @@ function bootIgnoreFiles(kind, deps = {}) {
     let candidates = [record.name];
     try {
       const config = extractConfig(fs.readFileSync(path.join(dir, file), "utf8"));
-      if (config) candidates = [config.name, ...parseAliases(config.aliases)];
+      if (config) candidates = [config.name];
     } catch { /* missing file: nothing to load */ continue; }
     if (candidates.some((c) => c && builtins.has(String(c).trim().toLowerCase()))) {
       ignore.add(file);
@@ -1590,6 +1649,21 @@ function bootIgnoreFiles(kind, deps = {}) {
     }
   }
   return ignore;
+}
+
+// File names (lowercase, with .js) of store-installed
+// commands/events. The boot loader uses this to apply
+// lenient compat normalization (drop bad hooks /
+// colliding aliases) to store files while built-ins
+// stay strict.
+function installedFileNames(kind, deps = {}) {
+  const registry = loadInstalled(deps);
+  const names = new Set();
+  for (const record of Object.values(registry.installed || {})) {
+    if ((record.kind === "event" ? "event" : "command") !== kind) continue;
+    if (record.name) names.add(`${String(record.name).toLowerCase()}.js`);
+  }
+  return names;
 }
 
 function allowedPackages(deps = {}) {
@@ -1606,17 +1680,7 @@ function allowedPackages(deps = {}) {
 }
 
 function requiredPackages(code) {
-  const found = new Set();
-  const re = /require\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g;
-  let m;
-  while ((m = re.exec(code)) !== null) {
-    const id = m[1];
-    if (id.startsWith(".") || id.startsWith("/") || id.startsWith("node:")) continue;
-    const root = id.startsWith("@") ? id.split("/").slice(0, 2).join("/") : id.split("/")[0];
-    if (builtinModules.includes(root)) continue;
-    found.add(root);
-  }
-  return [...found];
+  return compat.requiredPackages(code).packages;
 }
 
 const BLOCK_RULES = [
@@ -1641,13 +1705,13 @@ function scanCode(code, deps = {}) {
   const reasons = [];
   if (Buffer.byteLength(text, "utf8") > MAX_CODE_BYTES) {
     reasons.push("file is too large (over 512KB)");
-    return { ok: false, reasons, config: null };
+    return { ok: false, reasons, config: null, packages: [], missingPackages: [] };
   }
   try {
     new vm.Script(text, { filename: "command.js" });
   } catch (err) {
     reasons.push(`not valid JavaScript (${String(err.message || err).slice(0, 80)})`);
-    return { ok: false, reasons, config: null };
+    return { ok: false, reasons, config: null, packages: [], missingPackages: [] };
   }
 
   for (const rule of BLOCK_RULES) {
@@ -1658,47 +1722,75 @@ function scanCode(code, deps = {}) {
   const hasPost = /\.post\s*\(|method\s*:\s*["'`](POST|PUT|PATCH)["'`]/i.test(text);
   if (hasEnv && hasPost) reasons.push("reads process.env and sends POST data (possible secret exfiltration)");
 
-  const allowed = allowedPackages(deps);
-  for (const pkg of requiredPackages(text)) {
-    if (!allowed.has(pkg)) reasons.push(`requires unknown package "${pkg}" (not in bot dependencies)`);
+  const { config: rawConfig, handlers } = extractModuleInfo(text);
+
+  // Packages: bare require()s + declared
+  // config.dependencies. Valid missing packages are
+  // auto-installed (bounded) at install time — they are
+  // NOT a scan failure. Invalid specifiers (git/file/
+  // shell) and blocked session-stealing FCA packages are.
+  const required = compat.requiredPackages(text);
+  const declaredDeps = compat.declaredDependencies(rawConfig || {});
+  const packages = [...new Set([...required.packages, ...declaredDeps.packages])];
+  for (const bad of [...required.invalid, ...declaredDeps.invalid]) {
+    reasons.push(`invalid package specifier "${bad}"`);
+  }
+  for (const pkg of packages) {
+    if (compat.BLOCKED_PACKAGES.has(pkg)) {
+      reasons.push(`requires blocked package "${pkg}" (session-stealing FCA)`);
+    }
+  }
+  const declared = allowedPackages(deps);
+  const missing = compat.missingPackages(packages, {
+    rootDir: deps.rootDir || ROOT,
+    declared
+  });
+  if (missing.length > (deps.maxPackages ?? compat.MAX_PACKAGES)) {
+    reasons.push(`too many missing packages (${missing.length}): ${missing.join(", ")}`);
   }
 
-  const rawConfig = extractConfig(text);
+  const hasHandler = handlers.onStart || handlers.run || handlers.onChat ||
+    handlers.handleEvent || handlers.onEvent || handlers.onAnyEvent || handlers.onFirstChat;
+  if (!hasHandler) reasons.push("missing onStart/run handler");
+
   let config = null;
-  if (!rawConfig || !rawConfig.name) {
+  const rawName = (rawConfig && rawConfig.name) || deps.fallbackName || "";
+  if (!rawName) {
     reasons.push("missing module.exports.config.name");
   } else {
-    const name = String(rawConfig.name).trim().toLowerCase();
+    const name = String(rawName).trim().toLowerCase();
     if (!NAME_RE.test(name)) {
-      reasons.push(`invalid command name "${rawConfig.name}"`);
+      reasons.push(`invalid command name "${rawName}"`);
     } else {
       const desc =
-        (rawConfig.description && (rawConfig.description.en || rawConfig.description)) ||
-        rawConfig.shortDescription ||
+        (rawConfig && rawConfig.description && (rawConfig.description.en || rawConfig.description)) ||
+        (rawConfig && rawConfig.shortDescription) ||
         "";
       config = {
         name,
-        author: String(rawConfig.author || "Unknown"),
-        version: String(rawConfig.version || "1.0"),
-        category: String(rawConfig.category || "utility").toLowerCase(),
-        desc: String(desc).slice(0, 200),
-        // Array.from: config may come from the vm realm;
-        // copy into a host-realm array.
-        aliases: Array.from(
-          Array.isArray(rawConfig.aliases)
-            ? rawConfig.aliases
-            : rawConfig.aliases
-              ? [rawConfig.aliases]
-              : [],
-          (a) => String(a).toLowerCase()
-        ),
-        role: Number(rawConfig.role) || 0
+        author: String((rawConfig && (rawConfig.author || rawConfig.credits)) || "Unknown"),
+        version: String((rawConfig && rawConfig.version) || "1.0"),
+        category: String((rawConfig && (rawConfig.category || rawConfig.commandCategory)) || "utility").toLowerCase(),
+        desc: String(typeof desc === "string" ? desc : "").slice(0, 200),
+        // Normalized exactly as the loaders will register
+        // them: lowercase, deduped, invalid/self dropped.
+        aliases: compat.normalizeAliases(rawConfig && rawConfig.aliases, name),
+        role: compat.normalizeRole(rawConfig || {}),
+        countDown: compat.normalizeCountDown(rawConfig || {})
       };
-      if (config.role < 0 || config.role > 2) reasons.push("config.role must be 0, 1 or 2");
     }
   }
 
-  return { ok: reasons.length === 0, reasons, config };
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    config,
+    packages,
+    missingPackages: missing,
+    declaredPackages: declaredDeps.packages,
+    missingDeclaredPackages: missing.filter((pkg) => declaredDeps.packages.includes(pkg)),
+    handlers
+  };
 }
 
 // ————————————————— install / remove / publish —————————————————
@@ -1776,62 +1868,99 @@ async function fetchEntryCode(entry, deps = {}) {
   return downloadCode(url, deps);
 }
 
-function defaultHotLoad(name, deps = {}, kind = "command") {
+function defaultHotLoad(name, deps = {}, kind = "command", droppedAliases = []) {
   const ctx = deps.loadCtx || {};
   const loadScripts = deps.loadScriptsImpl || (global.utils && global.utils.loadScripts);
   if (typeof loadScripts !== "function") return { hotLoaded: false, restartNeeded: true };
-  const result = loadScripts(
-    kind === "event" ? "events" : "cmds",
-    name,
-    ctx.log || (global.utils && global.utils.log),
-    ctx.configCommands || (global.GoatBot && global.GoatBot.configCommands),
-    ctx.api,
-    ctx.threadModel,
-    ctx.userModel,
-    ctx.dashBoardModel,
-    ctx.globalModel,
-    ctx.threadsData,
-    ctx.usersData,
-    ctx.dashBoardData,
-    ctx.globalData,
-    ctx.getLang
-  );
-  if (result && result.status === "success") return { hotLoaded: true, restartNeeded: false };
+  let result;
+  try {
+    result = loadScripts(
+      kind === "event" ? "events" : "cmds",
+      name,
+      ctx.log || (global.utils && global.utils.log),
+      ctx.configCommands || (global.GoatBot && global.GoatBot.configCommands),
+      ctx.api,
+      ctx.threadModel,
+      ctx.userModel,
+      ctx.dashBoardModel,
+      ctx.globalModel,
+      ctx.threadsData,
+      ctx.usersData,
+      ctx.dashBoardData,
+      ctx.globalData,
+      ctx.getLang,
+      undefined, // rawCode: file already written by installEntry
+      // Store files get lenient compat normalization
+      // (shape variants, dropped bad hooks/aliases).
+      { storeInstalled: true, fallbackName: name, droppedAliases }
+    );
+  } catch (err) {
+    // A throwing loader must become a load failure with
+    // rollback, never an orphan file + no registry row.
+    return { hotLoaded: false, restartNeeded: false, loadError: `${err.name || "Error"}: ${err.message || err}` };
+  }
+  if (result && result.status === "success") {
+    // With the REAL loader, verify the registration the
+    // handler will look up actually exists under the
+    // normalized name — "success" without registration
+    // was the classic installed-but-doesn't-work state.
+    if (!deps.loadScriptsImpl && global.GoatBot) {
+      const map = kind === "event" ? global.GoatBot.eventCommands : global.GoatBot.commands;
+      if (map && typeof map.has === "function" && !map.has(name)) {
+        return { hotLoaded: false, restartNeeded: false, loadError: `loader reported success but "${name}" is not registered` };
+      }
+    }
+    return {
+      hotLoaded: true,
+      restartNeeded: false,
+      droppedAliases: (result && result.droppedAliases) || [],
+      aliases: (result && result.aliases) || null
+    };
+  }
   const message =
     result && result.error
       ? `${result.error.name || "Error"}: ${result.error.message || result.error}`
       : "loader returned no result";
-  return { hotLoaded: false, restartNeeded: false, loadError: message };
+  const missingMatch = /missing package "([^"]+)"/.exec(message) ||
+    /Cannot find module '([^']+)'/.exec(message);
+  return {
+    hotLoaded: false,
+    restartNeeded: false,
+    loadError: message,
+    missingPackage: missingMatch ? missingMatch[1] : null
+  };
 }
 
-async function installEntry(entry, deps = {}) {
+// Installs are serialized: two admins (or a double-tap
+// reply) installing the same file concurrently must not
+// race the file write / registry / hot-load.
+let installChain = Promise.resolve();
+function installEntry(entry, deps = {}) {
+  const run = installChain.then(() => installEntryInner(entry, deps));
+  installChain = run.then(() => {}, () => {});
+  return run;
+}
+
+async function installEntryInner(entry, deps = {}) {
   const kind = deps.kind === "event" || entry.kind === "event" ? "event" : "command";
-  if (entry.framework && entry.framework !== "goat") {
-    const err = new Error(`"${entry.name}" is a ${entry.framework} file — only GoatBot files can be installed here.`);
+  // GoatBot + Mirai shapes both install (zkCommandCompat
+  // adapts run/handle*/credits/hasPermission/...).
+  // Discord/Telegram files have no compatible handler.
+  if (entry.framework && !["goat", "mirai"].includes(entry.framework)) {
+    const err = new Error(`"${entry.name}" is a ${entry.framework} file — only GoatBot/Mirai files can be installed here.`);
     err.code = "ZK_STORE_FRAMEWORK";
     throw err;
   }
 
   const dir = kindDir(kind, deps);
-  const registry = loadInstalled(deps);
-  const entryCollision = builtinCollision(kind, [entry.name, ...(entry.aliases || [])], deps);
-  if (entryCollision) throw refuseBuiltin(entryCollision);
-  const guessKey = registryKey(entry.name, kind);
-  const targetGuess = path.join(dir, `${entry.name}.js`);
-  if (fs.existsSync(targetGuess) && !registry.installed[guessKey]) {
-    const err = new Error(`"${entry.name}" is already built into ZK Bot.`);
-    err.code = "ZK_STORE_EXISTS";
-    throw err;
-  }
-
   const code = await fetchEntryCode(entry, deps);
   const framework = detectFramework(code);
-  if (framework !== "goat") {
-    const err = new Error(`"${entry.name}" looks like a ${framework} file — only GoatBot files can be installed here.`);
+  if (framework === "discord") {
+    const err = new Error(`"${entry.name}" looks like a ${framework} file — only GoatBot/Mirai files can be installed here.`);
     err.code = "ZK_STORE_FRAMEWORK";
     throw err;
   }
-  const scan = scanCode(code, deps);
+  const scan = scanCode(code, { ...deps, fallbackName: entry.name });
   if (!scan.ok) {
     const err = new Error(`Safety scan blocked "${entry.name}": ${scan.reasons.join("; ")}`);
     err.code = "ZK_STORE_BLOCKED";
@@ -1840,27 +1969,106 @@ async function installEntry(entry, deps = {}) {
   }
 
   const name = scan.config.name;
-  const configCollision = builtinCollision(kind, [name, ...(scan.config.aliases || [])], deps);
-  if (configCollision) throw refuseBuiltin(configCollision);
+  const registry = loadInstalled(deps);
+  // Duplicate NAME of a built-in: refused (never shadow
+  // a built-in). Duplicate alias: the alias is dropped
+  // at load, the command installs and works by name.
+  const builtins = builtinNames(kind, deps);
   const key = registryKey(name, kind);
+  const previousRecord = registry.installed[key] || null;
+  if (builtins.has(name) && !previousRecord) throw refuseBuiltin(name);
   const target = path.join(dir, `${name}.js`);
-  if (fs.existsSync(target) && !registry.installed[key]) {
+  const previousCode = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
+  if (previousCode !== null && !previousRecord) {
     const err = new Error(`"${name}" already exists in the bot and is not store-installed.`);
     err.code = "ZK_STORE_EXISTS";
     throw err;
+  }
+  const droppedAliases = scan.config.aliases.filter((alias) => builtins.has(alias));
+
+  // Declared config.dependencies install first
+  // (bounded): the author declared them, so a failure
+  // here fails the install with the previous version
+  // still intact. Undeclared require()s install on
+  // require failure below — an optional try/catch
+  // require must not force a huge package install or
+  // fail an otherwise working command.
+  let installedPackages = [];
+  const ensureDeps = async (pkgs) => {
+    const ensured = await compat.ensurePackages(pkgs, {
+      rootDir: deps.rootDir || ROOT,
+      declared: allowedPackages(deps),
+      npmExecImpl: deps.npmExecImpl,
+      timeoutMs: deps.npmTimeoutMs,
+      maxPackages: deps.maxPackages
+    });
+    installedPackages = [...new Set([...installedPackages, ...ensured.installed])];
+  };
+  if (scan.missingDeclaredPackages.length) {
+    try {
+      await ensureDeps(scan.missingDeclaredPackages);
+    } catch (err) {
+      const wrapped = new Error(`"${name}" needs package(s) ${scan.missingDeclaredPackages.join(", ")}: ${err.message || err}`);
+      wrapped.code = err.code || "ZK_STORE_DEPS_FAILED";
+      throw wrapped;
+    }
   }
 
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${target}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, code, "utf8");
   fs.renameSync(tmp, target);
+  // A fresh install must not stay on the unload list
+  // (left there by an earlier remove/unload), or the
+  // boot loader would skip it after a restart.
+  clearUnloadEntry(name, kind, deps);
 
-  const load = defaultHotLoad(name, deps, kind);
+  let load = defaultHotLoad(name, deps, kind, droppedAliases);
+  const triedPackages = new Set();
+  while (load.loadError && load.missingPackage) {
+    const spec = load.missingPackage;
+    const root = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
+    if (spec.startsWith(".") || spec.startsWith("/") || !compat.isValidPackageName(root) ||
+        triedPackages.has(root) || triedPackages.size >= (deps.maxPackages ?? compat.MAX_PACKAGES))
+      break;
+    triedPackages.add(root);
+    try {
+      await ensureDeps([root]);
+    } catch (err) {
+      load = { ...load, loadError: `"${name}" needs package "${root}": ${err.message || err}` };
+      break;
+    }
+    load = defaultHotLoad(name, deps, kind, droppedAliases);
+  }
   if (load.loadError) {
-    try { fs.unlinkSync(target); } catch { /* already gone */ }
+    // Roll back to the previous working version (file +
+    // registration); a first install leaves nothing.
+    if (previousCode !== null) {
+      fs.writeFileSync(tmp, previousCode, "utf8");
+      fs.renameSync(tmp, target);
+      if (previousRecord) defaultHotLoad(name, deps, kind);
+    } else {
+      try { fs.unlinkSync(target); } catch { /* already gone */ }
+      compat.unregisterCommand(name, kind);
+    }
     const err = new Error(`"${name}" passed the scan but failed to load: ${load.loadError}`);
     err.code = "ZK_STORE_LOAD_FAILED";
     throw err;
+  }
+  const allDroppedAliases = [...new Set([...droppedAliases, ...(load.droppedAliases || [])])];
+  const keptAliases = (load.aliases || scan.config.aliases).filter((a) => !allDroppedAliases.includes(a));
+
+  // Same store id reinstalled under a NEW config name:
+  // remove the old file/registration so the old name
+  // does not linger as a stale duplicate.
+  if (entry.id) {
+    for (const [oldKey, record] of Object.entries(registry.installed)) {
+      if (oldKey !== key && record && String(record.id) === String(entry.id) &&
+          (record.kind === "event" ? "event" : "command") === kind) {
+        try { removeInstalled(record.name, { ...deps, kind }); } catch { /* best effort */ }
+        delete registry.installed[oldKey];
+      }
+    }
   }
 
   const url = resolveRawUrl(entry, deps) || entry.url || "";
@@ -1870,15 +2078,46 @@ async function installEntry(entry, deps = {}) {
     id: entry.id || "",
     author: scan.config.author,
     version: scan.config.version,
+    aliases: keptAliases,
+    droppedAliases: allDroppedAliases,
+    packages: scan.packages,
+    framework: entry.framework || framework,
     url,
     source: entry.source || "local",
     installedAt: new Date(nowMs(deps)).toISOString(),
     hotLoaded: load.hotLoaded
   };
   saveInstalled(registry, deps);
+  builtinNamesCache.delete(dir);
   if (entry.id && cloudEnabled(deps)) await reportCloudInstall(entry.id, deps);
-  console.log(`[ZK GoatStore] installed name=${name} kind=${kind} id=${entry.id || "-"} hotLoaded=${load.hotLoaded}`);
-  return { name, kind, id: entry.id || "", config: scan.config, hotLoaded: load.hotLoaded, restartNeeded: load.restartNeeded };
+  console.log(`[ZK GoatStore] installed name=${name} kind=${kind} id=${entry.id || "-"} hotLoaded=${load.hotLoaded}` +
+    (installedPackages.length ? ` packages=${installedPackages.join(",")}` : "") +
+    (allDroppedAliases.length ? ` droppedAliases=${allDroppedAliases.join(",")}` : ""));
+  return {
+    name,
+    kind,
+    id: entry.id || "",
+    config: { ...scan.config, aliases: keptAliases },
+    hotLoaded: load.hotLoaded,
+    restartNeeded: load.restartNeeded,
+    replaced: Boolean(previousRecord),
+    droppedAliases: allDroppedAliases,
+    installedPackages
+  };
+}
+
+function clearUnloadEntry(name, kind, deps = {}) {
+  try {
+    const ctx = deps.loadCtx || {};
+    const configCommands = ctx.configCommands || (global.GoatBot && global.GoatBot.configCommands);
+    if (!configCommands) return;
+    const key = kind === "event" ? "commandEventUnload" : "commandUnload";
+    if (Array.isArray(configCommands[key])) {
+      configCommands[key] = configCommands[key].filter(
+        (file) => String(file).toLowerCase() !== `${name}.js`
+      );
+    }
+  } catch { /* best effort */ }
 }
 
 async function installCloudId(id, deps = {}) {
@@ -1925,10 +2164,24 @@ function removeInstalled(name, deps = {}) {
   } catch {
     unloaded = false;
   }
+  // Whatever the unload path did (or failed to do —
+  // missing/broken file, loader unavailable), purge the
+  // live registration so the removed command cannot
+  // keep answering, and drop its require cache.
+  const purged = compat.unregisterCommand(fileName, kind);
+  unloaded = unloaded || purged;
+  try {
+    const targetPath = path.join(kindDir(kind, deps), `${fileName}.js`);
+    delete require.cache[require.resolve(targetPath)];
+  } catch { /* not cached / already gone */ }
   const target = path.join(kindDir(kind, deps), `${fileName}.js`);
   try { fs.unlinkSync(target); } catch { /* file already gone */ }
+  // The file is gone; leaving it on the unload list
+  // would silently skip a future reinstall at boot.
+  clearUnloadEntry(fileName, kind, deps);
   delete registry.installed[key];
   saveInstalled(registry, deps);
+  builtinNamesCache.delete(kindDir(kind, deps));
   console.log(`[ZK GoatStore] removed name=${fileName} kind=${kind} unloaded=${unloaded}`);
   return { name: fileName, kind, unloaded };
 }
@@ -2018,6 +2271,8 @@ module.exports = {
   builtinNames,
   builtinCollision,
   bootIgnoreFiles,
+  installedFileNames,
+  extractModuleInfo,
   removeInstalled,
   loadInstalled,
   publishCommand,

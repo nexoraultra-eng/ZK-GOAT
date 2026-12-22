@@ -251,7 +251,22 @@ function drawMainText(ctx, text, box, style) {
 
 function initials(text) {
   const words = text.split(" ").filter(Boolean);
-  return ((words[0] || "Z")[0] + ((words[1] || "")[0] || "")).toUpperCase();
+  // Code points, not UTF-16 units: an emoji first letter
+  // must not become a lone surrogate in the avatar.
+  const first = [...(words[0] || "Z")][0] || "Z";
+  const second = [...(words[1] || "")][0] || "";
+  return (first + second).toUpperCase();
+}
+
+// Shrink the font until one line fits maxWidth (labels).
+function fitFont(ctx, text, maxWidth, size, family) {
+  let s = size;
+  ctx.font = `${s}px ${family}`;
+  while (s > 16 && ctx.measureText(text).width > maxWidth) {
+    s -= 2;
+    ctx.font = `${s}px ${family}`;
+  }
+  return s;
 }
 
 function drawAvatar(ctx, cx, cy, r, text, style) {
@@ -374,9 +389,10 @@ function renderClock(ctx, w, h, label, style) {
   ctx.fillStyle = style.fg;
   ctx.font = `72px ${FONT.bold}`;
   ctx.fillText(`${pad(t.hour)}:${pad(t.minute)}:${pad(t.second)}`, cx, h * 0.82);
-  ctx.font = `36px ${FONT.semi}`;
   ctx.fillStyle = style.accent;
-  ctx.fillText(label || `${t.weekday} · Asia/Dhaka`, cx, h * 0.9);
+  const clockLabel = label || `${t.weekday} · Asia/Dhaka`;
+  fitFont(ctx, clockLabel, w - 80, 36, FONT.semi);
+  ctx.fillText(clockLabel, cx, h * 0.9);
   ctx.restore();
 }
 
@@ -406,8 +422,10 @@ function renderCalendar(ctx, w, h, label, style) {
     } else ctx.fillStyle = style.fg;
     ctx.fillText(String(d), x, y);
   }
-  ctx.font = `38px ${FONT.semi}`; ctx.fillStyle = style.fg;
-  ctx.fillText(label || `${t.weekday} ${t.day}/${t.month}/${t.year} · Asia/Dhaka`, w / 2, h - 56);
+  ctx.fillStyle = style.fg;
+  const calLabel = label || `${t.weekday} ${t.day}/${t.month}/${t.year} · Asia/Dhaka`;
+  fitFont(ctx, calLabel, w - 80, 38, FONT.semi);
+  ctx.fillText(calLabel, w / 2, h - 56);
   ctx.restore();
 }
 
@@ -488,10 +506,14 @@ function render(name, text) {
       ctx.quadraticCurveTo(bx - 24, by + 140, bx + 8, by + 210); ctx.stroke();
     }
   }
-  if (name === "lovecard") heart(ctx, w / 2, 128, 62, "rgba(255,255,255,0.9)");
+  // Below the text, clear of the LOVE title.
+  if (name === "lovecard") heart(ctx, w / 2, h - 72, 46, "rgba(255,255,255,0.9)");
 
   // Title.
   let textBox = { x: 90, y: 150, w: w - 180, h: h - 250 };
+  // Keep long text on the tombstone / clear of the seal.
+  if (style.tombstone) textBox = { x: w * 0.22, y: 240, w: w * 0.56, h: h - 420 };
+  if (style.seal) textBox = { x: 90, y: 150, w: w - 180, h: h - 350 };
   if (style.title && !style.avatar && !style.silhouette && !style.idcard) {
     ctx.save();
     ctx.fillStyle = style.accent;
@@ -587,6 +609,15 @@ function render(name, text) {
     }
     ctx.fillStyle = "#2c3038"; ctx.fillRect(0, 60, w, 34); ctx.fillRect(0, h - 94, w, 34);
     ctx.restore();
+    // The top rail covers the title: redraw it on a plate.
+    ctx.save();
+    ctx.fillStyle = "rgba(34,38,45,0.92)";
+    roundRect(ctx, w / 2 - 150, 58, 300, 76, 14); ctx.fill();
+    ctx.fillStyle = style.accent;
+    ctx.font = `64px ${FONT.bold}`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(style.title.toUpperCase(), w / 2, 98);
+    ctx.restore();
   }
   if (name === "firetext") {
     ctx.save();
@@ -619,16 +650,31 @@ async function run(name, ctx) {
     os.tmpdir(),
     `zkpack_${name}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.png`
   );
-  let stream = null;
+  await fs.promises.writeFile(tmpPath, buffer);
+  const stream = fs.createReadStream(tmpPath);
+  stream.on("error", () => {}); // a failed send must not crash on cleanup
+  // Delete the temp file only once the stream is done:
+  // a sender may read the attachment after reply()
+  // resolves, and unlinking first breaks that read
+  // (ENOENT). A stream nobody reads is cleaned up by
+  // the timer instead of leaking.
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return Promise.resolve();
+    cleaned = true;
+    return fs.promises.unlink(tmpPath).catch(() => {});
+  };
+  stream.once("close", cleanup);
+  const timer = setTimeout(() => { stream.destroy(); cleanup(); }, 60000);
+  if (timer.unref) timer.unref();
   try {
-    await fs.promises.writeFile(tmpPath, buffer);
-    stream = fs.createReadStream(tmpPath);
-    stream.on("error", () => {}); // a failed send must not crash on cleanup
     await ctx.message.reply({ attachment: stream });
-  } finally {
-    if (stream) stream.destroy();
-    await fs.promises.unlink(tmpPath).catch(() => {});
+  } catch (err) {
+    stream.destroy();
+    await cleanup();
+    throw err;
   }
+  if (stream.readableEnded || stream.destroyed) await cleanup();
 }
 
 function command(name) {

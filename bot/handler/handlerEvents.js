@@ -36,6 +36,72 @@ function fireFailureReaction(message, event) {
 	} catch (_) { /* cosmetic only */ }
 }
 
+// v3.4.5 batch A: sent-message ack ids can be numeric while
+// reply/reaction targets arrive as strings (or vice versa).
+// Every onReply/onReaction lookup and delete tries the raw
+// key, its String form, and its numeric form for digit ids.
+function mapKeyVariants(key) {
+	if (key == null)
+		return [];
+	const variants = [key, String(key)];
+	if (/^\d+$/.test(String(key)))
+		variants.push(Number(key));
+	return [...new Set(variants)];
+}
+function mapGetAny(map, key) {
+	if (!map || typeof map.get !== "function")
+		return undefined;
+	for (const variant of mapKeyVariants(key)) {
+		const value = map.get(variant);
+		if (value !== undefined)
+			return value;
+	}
+	return undefined;
+}
+function mapDeleteAny(map, key) {
+	if (!map || typeof map.delete !== "function")
+		return false;
+	let deleted = false;
+	for (const variant of mapKeyVariants(key))
+		deleted = map.delete(variant) || deleted;
+	return deleted;
+}
+
+// v3.4.5 install fix: Mirai/older-Goat store commands
+// register reply/reaction flows by pushing
+// { name, messageID, author, ... } onto
+// global.client.handleReply / handleReaction instead of
+// the GoatBot maps. Bridge those arrays into the same
+// dispatch shape (commandName from name) so an installed
+// command's number-reply flow works. Entries are consumed
+// on use; the array is capped so a leaky command cannot
+// grow it without bound.
+function takeLegacyFlow(listName, messageID) {
+	try {
+		const list = global.client && global.client[listName];
+		if (!Array.isArray(list) || messageID == null)
+			return undefined;
+		if (list.length > 500)
+			list.splice(0, list.length - 500);
+		const idx = list.findIndex(item => item && String(item.messageID) === String(messageID));
+		if (idx === -1)
+			return undefined;
+		const [entry] = list.splice(idx, 1);
+		const commandName = String(entry.commandName || entry.name || "").toLowerCase();
+		if (!commandName)
+			return undefined;
+		return { ...entry, commandName, messageID: String(messageID) };
+	} catch (_) {
+		return undefined;
+	}
+}
+
+// v3.4.5 batch A: reaction-driven thread-info refresh is
+// capped per thread (see onReaction) so reaction spam in a
+// thread with stale adminIDs cannot hammer Facebook.
+const REACTION_REFRESH_TTL_MS = 10 * 60 * 1000;
+const reactionRefreshAt = new Map(); // threadID -> last refresh attempt ms
+
 function fireProgressReaction(message, event, commandName) {
 	try {
 		if (!zkAntiSuspend || !zkAntiSuspend.isSlowCommand(commandName))
@@ -112,9 +178,12 @@ function getRoleConfig(utils, command, isGroup, threadData, commandName) {
 		};
 	}
 	else if (typeof command.config.role == "object" && !Array.isArray(command.config.role)) {
-		if (!command.config.role.onStart)
-			command.config.role.onStart = 0;
-		roleConfig = command.config.role;
+		// v3.4.5 batch A: clone per call — the thread setRole
+		// override and the defaults below must never mutate
+		// command.config.role (it leaked across threads/calls).
+		roleConfig = { ...command.config.role };
+		if (!roleConfig.onStart)
+			roleConfig.onStart = 0;
 	}
 	else {
 		roleConfig = {
@@ -139,16 +208,22 @@ function getRoleConfig(utils, command, isGroup, threadData, commandName) {
 	// }
 }
 
-function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, lang) {
+function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, lang, opts = {}) {
 	const config = global.GoatBot.config;
 	const { adminBot, hideNotiMessage } = config;
+	// v3.4.5 batch A: silent mode for the onChat pre-gate —
+	// onChat runs on every message, so a blocked sender must
+	// be stopped without a banned/only-admin reply per message
+	// (and per onChat command). onStart still notifies.
+	const silent = opts && opts.silent === true;
+	const notify = (text) => { if (!silent) message.reply(text); };
 
 	// check if user banned
-	const infoBannedUser = userData.banned;
+	const infoBannedUser = (userData && userData.banned) || {};
 	if (infoBannedUser.status == true) {
 		const { reason, date } = infoBannedUser;
 		if (hideNotiMessage.userBanned == false)
-			message.reply(getText("userBanned", reason, date, senderID, lang));
+			notify(getText("userBanned", reason, date, senderID, lang));
 		return true;
 	}
 
@@ -159,29 +234,30 @@ function isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, 
 		&& !config.adminOnly.ignoreCommand.includes(commandName)
 	) {
 		if (hideNotiMessage.adminOnly == false)
-			message.reply(getText("onlyAdminBot", null, null, null, lang));
+			notify(getText("onlyAdminBot", null, null, null, lang));
 		return true;
 	}
 
 	// ==========    Check Thread    ========== //
-	if (isGroup == true) {
+	if (isGroup == true && threadData) {
+		const threadDataData = threadData.data || {};
 		if (
-			threadData.data.onlyAdminBox === true
-			&& !threadData.adminIDs.includes(senderID)
-			&& !(threadData.data.ignoreCommanToOnlyAdminBox || []).includes(commandName)
+			threadDataData.onlyAdminBox === true
+			&& !(threadData.adminIDs || []).includes(senderID)
+			&& !(threadDataData.ignoreCommanToOnlyAdminBox || []).includes(commandName)
 		) {
 			// check if only admin box
-			if (!threadData.data.hideNotiMessageOnlyAdminBox)
-				message.reply(getText("onlyAdminBox", null, null, null, lang));
+			if (!threadDataData.hideNotiMessageOnlyAdminBox)
+				notify(getText("onlyAdminBox", null, null, null, lang));
 			return true;
 		}
 
 		// check if thread banned
-		const infoBannedThread = threadData.banned;
+		const infoBannedThread = threadData.banned || {};
 		if (infoBannedThread.status == true) {
 			const { reason, date } = infoBannedThread;
 			if (hideNotiMessage.threadBanned == false)
-				message.reply(getText("threadBanned", reason, date, threadID, lang));
+				notify(getText("threadBanned", reason, date, threadID, lang));
 			return true;
 		}
 	}
@@ -316,6 +392,18 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				bareRoute = bareCommand.config.name;
 		}
 
+		// v3.4.5 batch A: a reply to a registered list/flow
+		// (GoatBot.onReply has the target) with a prefixed (or
+		// bare-routed) body belongs to onReply alone — onStart
+		// and onChat must not also run on the same message
+		// (double-run). Plain replies keep the old flow, so
+		// number-reply + onChat fallbacks still work.
+		const replyTargetID = event.messageReply?.messageID || event.replyToMessageId;
+		const hasRegisteredReply = !!replyTargetID && !!mapGetAny(GoatBot.onReply, replyTargetID);
+		const replyOwnsMessage = hasRegisteredReply
+			&& typeof body == "string" && !!body
+			&& (!!bareRoute || (!!prefix && body.startsWith(prefix)));
+
 		const parameters = {
 			api, usersData, threadsData, message, event,
 			userModel, threadModel, prefix, dashBoardModel,
@@ -353,6 +441,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		async function onStart() {
 			// —————————————— CHECK USE BOT —————————————— //
 			if (!body)
+				return;
+			// v3.4.5 batch A: registered-reply flow owns a
+			// prefixed reply body; do not double-run onStart.
+			if (replyOwnsMessage)
 				return;
 			// Prefixed path for everyone; bare path only when
 			// the precomputed no-prefix route matched (global
@@ -446,6 +538,12 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					return await message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "waitingForCommand", ((expirationTime - dateNow) / 1000).toString().slice(0, 3)));
 			}
 			// ——————————————— RUN COMMAND ——————————————— //
+			// v3.4.5 batch A: stamp the cooldown at acceptance,
+			// before the command runs — a slow or throwing
+			// command must still cool down (stamping after the
+			// await let repeats slip through during the run
+			// and after every throw).
+			timestamps[senderID] = dateNow;
 			const time = getTime("DD/MM/YYYY HH:mm:ss");
 			isUserCallCommand = true;
 			try {
@@ -472,7 +570,6 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 					getLang: getText2,
 					removeCommandNameFromBody
 				}));
-				timestamps[senderID] = dateNow;
 				log.info("CALL COMMAND", `${commandName} | ${userData.name} | ${senderID} | ${threadID} | ${args.join(" ")}`);
 			}
 			catch (err) {
@@ -494,6 +591,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// "prefix") while WL is on.
 			if (zkWhitelist.shouldBlock(role))
 				return;
+			// v3.4.5 batch A: registered-reply flow owns a
+			// prefixed reply body; do not double-run onChat.
+			if (replyOwnsMessage)
+				return;
 			const allOnChat = GoatBot.onChat || [];
 			const args = body ? body.split(/ +/) : [];
 			for (const key of allOnChat) {
@@ -512,6 +613,16 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				const roleConfig = getRoleConfig(utils, command, isGroup, threadData, commandName);
 				const needRole = roleConfig.onChat;
 				if (needRole > role)
+					continue;
+
+				// v3.4.5 batch A: banned / only-admin gate
+				// BEFORE invoking onChat. Direct-work onChat
+				// handlers (work done inline, no returned
+				// handler) previously bypassed this check
+				// entirely; only returned handlers were gated.
+				// Silent: onChat sees every message, so no
+				// per-message banned/only-admin reply spam.
+				if (isBannedOrOnlyAdmin(userData, threadData, senderID, threadID, isGroup, commandName, message, langCode, { silent: true }))
 					continue;
 
 				const getText2 = createGetText2(langCode, `${process.cwd()}/languages/cmds/${langCode}.js`, prefix, command);
@@ -560,6 +671,12 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function onAnyEvent() {
+			// v3.4.5 batch A: whitelist gate — while WL is on,
+			// non-admins trigger no event handlers either.
+			// WL off: shouldBlock is false, members unaffected
+			// (welcome etc. keep working).
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			const allOnAnyEvent = GoatBot.onAnyEvent || [];
 			let args = [];
 			if (typeof event.body == "string" && (event.body.startsWith(prefix) || bareRoute))
@@ -679,18 +796,23 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// messageReply first, flat accessor as fallback,
 			// so a spelling miss cannot strand sing/tiktok/
 			// ytb number replies.
-			const replyTargetID = event.messageReply?.messageID || event.replyToMessageId;
 			if (!replyTargetID)
 				return;
 			const { onReply } = GoatBot;
-			const Reply = onReply.get(replyTargetID);
+			// v3.4.5: ack messageIDs can be numeric while the
+			// reply target is a string — try raw + String +
+			// numeric key forms.
+			const Reply = mapGetAny(onReply, replyTargetID) || takeLegacyFlow("handleReply", replyTargetID);
 			if (!Reply)
 				return;
 			// v2.9.13 whitelist: reply-choose flows are command
 			// use too — silently drop non-admin replies.
 			if (zkWhitelist.shouldBlock(role))
 				return;
-			Reply.delete = () => onReply.delete(messageID);
+			// v3.4.5 batch A: delete the reply TARGET entry
+			// (the registered list message, both key types),
+			// not this replying message's own id.
+			Reply.delete = () => mapDeleteAny(onReply, replyTargetID);
 			const commandName = Reply.commandName;
 			if (!commandName) {
 				message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "cannotFindCommandName"));
@@ -766,11 +888,29 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			// BOTH ids; zkAngryUnsend accepts the admin proof
 			// from either field (member 😡 still does nothing).
 			let senderRole = getRole(threadData, event.senderID);
-			if (Math.max(reactorRole, senderRole) < 1 && threadsData && typeof threadsData.refreshInfo === "function") {
+			// v3.4.5 batch A: only an angry reaction (admin
+			// unsend proof) or a registered reaction flow can
+			// need fresh adminIDs — every other reaction (the
+			// common case: members reacting with ❤️/👍) must
+			// not trigger a Facebook getThreadInfo call. Even
+			// then, at most once per thread per TTL window.
+			const isAngryReaction = typeof zkAngryUnsend.isAngry === "function"
+				? zkAngryUnsend.isAngry(event)
+				: (Number(event.reactionID) === 5 || String(event.reaction || "").replace(/\uFE0F/g, "").trim() === "\u{1F621}");
+			const registeredReaction = mapGetAny(GoatBot.onReaction, messageID);
+			if ((isAngryReaction || registeredReaction)
+				&& Math.max(reactorRole, senderRole) < 1
+				&& threadsData && typeof threadsData.refreshInfo === "function"
+				&& Date.now() - (reactionRefreshAt.get(String(threadID)) || 0) >= REACTION_REFRESH_TTL_MS) {
 				// threadData.adminIDs can be stale/empty right
 				// after a restart (fresh instance, thread row
 				// just created) — refresh once and recompute so
 				// a real thread admin is not read as role 0.
+				reactionRefreshAt.set(String(threadID), Date.now());
+				if (reactionRefreshAt.size > 1000) {
+					for (const [tid, at] of reactionRefreshAt)
+						if (Date.now() - at >= REACTION_REFRESH_TTL_MS) reactionRefreshAt.delete(tid);
+				}
 				try {
 					const fresh = await threadsData.refreshInfo(threadID);
 					if (fresh) {
@@ -794,10 +934,12 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			if (zkWhitelist.shouldBlock(reactorRole))
 				return;
 			const { onReaction } = GoatBot;
-			const Reaction = onReaction.get(messageID);
+			// v3.4.5 batch A: raw + String + numeric key forms
+			// (ack ids can be numeric, reaction targets string).
+			const Reaction = registeredReaction || mapGetAny(onReaction, messageID) || takeLegacyFlow("handleReaction", messageID);
 			if (!Reaction)
 				return;
-			Reaction.delete = () => onReaction.delete(messageID);
+			Reaction.delete = () => mapDeleteAny(onReaction, messageID);
 			const commandName = Reaction.commandName;
 			if (!commandName) {
 				message.reply(utils.getText({ lang: langCode, head: "handlerEvents" }, "cannotFindCommandName"));
@@ -857,6 +999,9 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function handlerEvent() {
+			// v3.4.5 batch A: whitelist gate (see onAnyEvent).
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			const { author } = event;
 			const allEventCommand = GoatBot.eventCommands.entries();
 			for (const [key] of allEventCommand) {
@@ -891,6 +1036,9 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		 +------------------------------------------------+
 		*/
 		async function onEvent() {
+			// v3.4.5 batch A: whitelist gate (see onAnyEvent).
+			if (zkWhitelist.shouldBlock(role))
+				return;
 			const allOnEvent = GoatBot.onEvent || [];
 			const args = [];
 			const { author } = event;
@@ -966,6 +1114,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 		}
 
 		return {
+			// v3.4.5 batch A: handlerAction sequences on these
+			// (registered reply + prefixed body -> onReply only).
+			hasRegisteredReply,
+			replyOwnsMessage,
 			onAnyEvent,
 			onFirstChat,
 			onChat,

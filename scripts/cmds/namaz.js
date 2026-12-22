@@ -144,7 +144,7 @@ module.exports = {
         ]
       }));
     } catch (err) {
-      return message.reply(simpleBox("Prayer Times", [`Could not fetch prayer times: ${err.message || err}`], "❌"));
+      return message.reply(simpleBox("Prayer Times", ["Could not fetch prayer times. Try again in a bit."], "❌"));
     }
   }
 };

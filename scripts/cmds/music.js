@@ -546,8 +546,10 @@ module.exports = {
     };
     const replyError = async (err) => {
       if (guard.fired) return;
-      // v2.9.78: ❌ reaction only, no error text.
-      await musicFailReact({ message, event, api }, err);
+      // v2.9.78: ❌ reaction only, no error text. The
+      // rethrow makes withReactionFeedback fire that ❌ —
+      // firing here too would double-react, so log only.
+      mlog(`fail react=❌ reason=${String((err && (err.code || err.message)) || err || "error").slice(0, 80)}`);
       guard.markReplied();
     };
 
@@ -575,7 +577,7 @@ module.exports = {
         if (!tracks.length) {
           mlog(`timing query="${query}" searchMs=${searchMs} sendMs=0 totalMs=${Date.now() - startedAt} via=no-result`);
           if (isRateLimited(null, found)) {
-            await musicFailReact({ message, event, api }, new Error("rate limited"));
+            mlog(`fail react=❌ reason=rate limited`);
             guard.markReplied();
             // Throw so the reaction feedback settles on
             // ❌, not ✅.
@@ -583,7 +585,7 @@ module.exports = {
             rlErr.code = "RATE_LIMITED";
             throw rlErr;
           }
-          await musicFailReact({ message, event, api }, new Error(`no song found for "${query}"`));
+          mlog(`fail react=❌ reason=no song found`);
           guard.markReplied();
           const noResultErr = new Error(`no song found for "${query}"`);
           noResultErr.code = "ZK_NO_RESULT";
@@ -642,15 +644,14 @@ module.exports = {
   onReplyInner: async function ({ event, message, Reply, api }) {
     const tracks = (Reply && (Reply.tracks || Reply.results)) || [];
     const at = (Reply && Reply.at) || 0;
-    if (!tracks.length) return;
+    // Expired/invalid list reply = ❌ reaction only, no text.
+    if (!tracks.length) return musicFailReact({ message, event, api }, new Error("music list empty/expired"));
     if (at && Date.now() - at > LIST_TTL_MS) {
-      return message.reply(simpleBox("Music", [
-        "This list has expired — search again with _music -c."
-      ], "⏳"));
+      return musicFailReact({ message, event, api }, new Error("music list expired"));
     }
     const choice = parseInt(String(event.body || "").trim(), 10);
     if (Number.isNaN(choice) || choice < 1 || choice > tracks.length) {
-      return message.reply(simpleBox("Music", [INVALID_CHOICE_TEXT], "❌"));
+      return musicFailReact({ message, event, api }, new Error("music invalid choice"));
     }
     // The choice is made — take the list down (best-effort;
     // a failed unsend never blocks the audio send).
@@ -671,7 +672,9 @@ module.exports = {
           mlog(`timing query="reply:${choice}" searchMs=0 streamMs=${sentTrack && sentTrack.streamMs != null ? sentTrack.streamMs : 0} uploadMs=${sentTrack && sentTrack.uploadMs != null ? sentTrack.uploadMs : 0} sendMs=${Date.now() - startedAt} totalMs=${Date.now() - startedAt} via=${(sentTrack && sentTrack.via) || "unknown"}${sentTrack && sentTrack.fromCache ? " winner=cache" : ""}`);
         } catch (err) {
           if (!guard.fired) {
-            await musicFailReact({ message, event, api }, err);
+            // withReactionFeedback fires the ❌ on rethrow;
+            // log only here so it does not double-react.
+            mlog(`fail react=❌ reason=${String((err && (err.code || err.message)) || err || "error").slice(0, 80)}`);
             guard.markReplied();
           }
           throw err;

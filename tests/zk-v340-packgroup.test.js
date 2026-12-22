@@ -431,21 +431,35 @@ test("animepic/waifu/neko: image attachment, bad category usage, failure throws"
   const seen = [];
   const fetchOk = async (url) => {
     seen.push(url);
-    if (url.startsWith("https://api.waifu.pics/"))
-      return jsonRes({ url: "https://i.waifu.pics/test.png" });
+    if (url.startsWith("https://nekos.best/api/v2/"))
+      return jsonRes({ results: [{ url: "https://cdn.example/test.png" }] });
     return bufRes(PNG);
   };
-  for (const [name, cat] of [["waifu", "waifu"], ["neko", "neko"], ["animepic", "shinobu"]]) {
+  // nekos.best primary (waifu.pics dead 2026-12-22); shinobu
+  // maps to its kitsune route.
+  for (const [name, cat] of [["waifu", "waifu"], ["neko", "neko"], ["animepic", "kitsune"]]) {
     const ctx = makeCtx();
     await run(name, ctx, { fetch: fetchOk });
-    assert.ok(seen.includes(`https://api.waifu.pics/sfw/${cat}`), name);
+    assert.ok(seen.includes(`https://nekos.best/api/v2/${cat}`), name);
     const sent = ctx._replies[0];
     assert.ok(sent.attachment, `${name} attachment`);
     assert.equal(typeof sent.attachment.pipe, "function");
   }
   const ctx = makeCtx({ args: ["hug"] });
   await run("animepic", ctx, { fetch: fetchOk });
-  assert.ok(seen.includes("https://api.waifu.pics/sfw/hug"));
+  assert.ok(seen.includes("https://nekos.best/api/v2/hug"));
+
+  // nekos.best down -> waifu.pics fallback shape still works
+  const fbCtx = makeCtx();
+  await run("waifu", fbCtx, {
+    fetch: async (url) => {
+      if (url.startsWith("https://nekos.best/")) throw new Error("network down");
+      if (url.startsWith("https://api.waifu.pics/"))
+        return jsonRes({ url: "https://i.waifu.pics/test.png" });
+      return bufRes(PNG);
+    }
+  });
+  assert.ok(fbCtx._replies[0].attachment, "waifu.pics fallback attachment");
 
   const bad = makeCtx({ args: ["nsfwthing"] });
   await run("animepic", bad, { fetch: fetchOk });
@@ -454,8 +468,8 @@ test("animepic/waifu/neko: image attachment, bad category usage, failure throws"
   await assert.rejects(run("waifu", makeCtx(), { fetch: failFetch }), /network down/);
   await assert.rejects(
     run("neko", makeCtx(), {
-      fetch: async (url) => url.startsWith("https://api.waifu.pics/")
-        ? jsonRes({ url: "https://x/y.png" })
+      fetch: async (url) => url.startsWith("https://nekos.best/api/v2/")
+        ? jsonRes({ results: [{ url: "https://x/y.png" }] })
         : bufRes(Buffer.alloc(2048, 1))
     }),
     /invalid image/);
@@ -614,6 +628,15 @@ test("expandurl: follows redirects, HEAD 405 -> GET, loop throws, usage", async 
       : { ok: true, status: 200, headers: { get: () => null } }
   });
   assert.match(ctx._body(), /example\.com\/direct/);
+
+  // destination page 404s: the expanded URL is still the answer
+  ctx = makeCtx({ args: ["https://is.gd/abc"] });
+  await run("expandurl", ctx, {
+    fetch: async (url) => url.includes("is.gd")
+      ? redirect("https://example.com/gone")
+      : { ok: false, status: 404, headers: { get: () => null } }
+  });
+  assert.match(ctx._body(), /https:\/\/example\.com\/gone/);
 
   await assert.rejects(
     run("expandurl", makeCtx({ args: ["https://loop.example/x"] }), {

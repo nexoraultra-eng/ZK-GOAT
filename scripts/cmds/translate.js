@@ -304,7 +304,7 @@ async function translateAndSendMessage(content, langCodeTrans, message, getLang,
 	} catch (err) {
 		const reason = err?.code === "ZK_TIMEOUT"
 			? "Translate server took too long to respond (timeout). Try again in a bit."
-			: `Could not translate (${err?.message || err}). The server may be busy/blocking — try again in a bit.`;
+			: "Could not translate. The server may be busy/blocking — try again in a bit.";
 		return message.reply(errorBox("Translate", reason));
 	}
 }
