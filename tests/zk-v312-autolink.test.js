@@ -140,7 +140,7 @@ const NON_VIDEO_URLS = [
 ];
 
 test("v3.1.2: version pins", () => {
-  assert.equal(require("../package.json").version, "3.4.0");
+  assert.equal(require("../package.json").version, "3.4.1");
   assert.equal(autolink.config.version, "2.2");
   assert.equal(autolink.config.author, "Zihad");
 });

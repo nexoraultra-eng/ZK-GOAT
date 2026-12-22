@@ -1,5 +1,12 @@
 # ZK Bot Changelog
 
+## v3.4.1 — _tiktok subcommand system (menu/profile/search/users/video/follow/like)
+
+- User screenshot spec (2026-12-22 09:45 +06): TikTok speed/design/list stay exactly (real titles, preview collage, react/next page edit, title-only caption); only the subcommand system is added. Bare `_tiktok` → menu with the current prefix. `_tiktok profile @username` → profile info (name, followers, following, likes, videos, bio) via TikWM `/user/info`. `_tiktok search <keyword>` → existing search list, number reply downloads. `_tiktok users <keyword>` → numbered user list (name + @username + followers) via TikWM `/user/search`. `_tiktok video <link>` → existing download path. Old bare `_tiktok <keyword>` still searches.
+- `_tiktok follow @username` / `_tiktok like <link>` (admin): no working route exists without a logged-in TikTok account session, so they honestly reply ❌ only (admin gate first) — never fake success. Menu lines kept per his spec.
+- Commands stay 334. LOADED 334.
+- **Loader fix (live v3.4.0 showed LOADED 332, no errors):** the boot filter excluded any file ending `eg.js` / `dev.js`, silently skipping the real commands `_beg` (`beg.js`) and `_stddev` (`stddev.js`). Filter now requires the dotted suffixes `.eg.js` / `.dev.js` (boot loader + `cmd`/`event` loadall reload paths), pinned by a loader-simulation test asserting every `scripts/cmds/*.js` registers.
+
 ## v3.4.0 — 300+ commands (107 → 334) + _gcadmin self-promote
 
 - User orders (2026-12-22 09:23–09:30 +06): many types of commands, 300+ total, all working, all in ONE final deploy; where API links/tokens are needed Muse sets them up (free no-key APIs; keys env-only, never hardcoded); bare `_gcadmin` by the bot admin promotes him to GC admin.

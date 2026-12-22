@@ -31,8 +31,13 @@
  *     only (no hashtags/mentions/URLs, no links).
  *
  * Usage:
- *   _tiktok <tiktok url>   → direct download
- *   _tiktok <word>         → search list (10), number reply = download
+ *   _tiktok                → menu
+ *   _tiktok profile @user  → profile info
+ *   _tiktok search <word>  → search list (10), number reply = download
+ *   _tiktok users <word>   → user list
+ *   _tiktok video <link>   → direct download
+ *   _tiktok follow/like    → admin (needs TikTok login, ❌ only)
+ *   _tiktok <word>         → search list (backward compat)
  *   reply "next"           → next 10
  */
 
@@ -1177,27 +1182,174 @@ async function runSearch(ctx, keyword, deps) {
   }
 }
 
+// v3.4.1 subcommand system (user screenshot 2026-12-22
+// 09:45 +06): bare _tiktok shows the menu; profile /
+// search / users / video / follow / like dispatch.
+// Search list, design, speed and download flow above
+// are untouched. Old bare keyword search still works.
+function resolvePrefix(ctx) {
+  if (typeof ctx?.prefix === "string" && ctx.prefix) return ctx.prefix;
+  try {
+    const p = ctx?.utils?.getPrefix?.(ctx?.event?.threadID);
+    if (typeof p === "string" && p) return p;
+  } catch (_) {}
+  return global.GoatBot?.config?.prefix || "_";
+}
+
+function tiktokMenu(prefix) {
+  const p = prefix || "_";
+  return [
+    "🎵 TikTok command:",
+    `${p}tiktok profile @username`,
+    `${p}tiktok search <keyword> (number reply = download)`,
+    `${p}tiktok users <keyword>`,
+    `${p}tiktok video <link>`,
+    `${p}tiktok follow @username (admin)`,
+    `${p}tiktok like <link> (admin)`
+  ].join("\n");
+}
+
+function formatCount(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return "—";
+  if (num >= 1e9) return `${(num / 1e9).toFixed(1).replace(/\.0$/, "")}B`;
+  if (num >= 1e6) return `${(num / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
+  if (num >= 1e3) return `${(num / 1e3).toFixed(1).replace(/\.0$/, "")}K`;
+  return String(num);
+}
+
+function cleanUsername(raw) {
+  const m = String(raw || "").trim().match(/@?([A-Za-z0-9_.]+)/);
+  return m ? m[1] : "";
+}
+
+async function fetchUserProfile(username, deps = {}) {
+  const data = await tikwmCall("GET", "/user/info", { unique_id: username }, {
+    ...deps, timeoutMs: deps.timeoutMs ?? 8000, label: "TikTok profile"
+  });
+  const user = data?.data?.user || data?.data?.userInfo?.user || data?.data;
+  const stats = data?.data?.stats || data?.data?.userInfo?.stats || user?.stats || {};
+  if (!user || !(user.uniqueId || user.unique_id || user.nickname)) {
+    throw new Error("TikTok profile not found");
+  }
+  return {
+    nickname: user.nickname || "",
+    uniqueId: user.uniqueId || user.unique_id || username,
+    signature: user.signature || "",
+    followers: stats.followerCount ?? stats.follower_count,
+    following: stats.followingCount ?? stats.following_count,
+    likes: stats.heartCount ?? stats.heart ?? stats.diggCount,
+    videos: stats.videoCount ?? stats.video_count
+  };
+}
+
+function formatProfile(profile) {
+  const lines = [
+    `👤 ${profile.nickname || `@${profile.uniqueId}`}`,
+    `@${profile.uniqueId}`,
+    `👥 Followers: ${formatCount(profile.followers)}`,
+    `➡️ Following: ${formatCount(profile.following)}`,
+    `❤️ Likes: ${formatCount(profile.likes)}`,
+    `🎬 Videos: ${formatCount(profile.videos)}`
+  ];
+  if (profile.signature) lines.push(`📝 ${truncate(profile.signature, 120)}`);
+  return simpleBox("TikTok Profile", lines, "🎵");
+}
+
+async function runProfile(ctx, rawUsername, deps) {
+  const username = cleanUsername(rawUsername);
+  if (!username) return ttFailReact(ctx, new Error("profile username missing"), deps);
+  try {
+    const profile = await fetchUserProfile(username, deps);
+    return ctx.message.reply(formatProfile(profile));
+  } catch (err) {
+    return ttFailReact(ctx, err, deps);
+  }
+}
+
+function normalizeUserRow(row) {
+  const user = row?.user || row?.user_info || row || {};
+  const stats = row?.stats || user?.stats || {};
+  return {
+    nickname: user.nickname || "",
+    uniqueId: user.uniqueId || user.unique_id || "",
+    followers: stats.followerCount ?? stats.follower_count ?? row?.follower_count
+  };
+}
+
+async function searchUsers(keyword, deps = {}) {
+  const data = await tikwmCall("GET", "/user/search", { keywords: keyword, count: "10", cursor: "0" }, {
+    ...deps, timeoutMs: deps.timeoutMs ?? 8000, label: "TikTok users"
+  });
+  const list = data?.data?.user_list || data?.data?.users || data?.data?.list
+    || (Array.isArray(data?.data) ? data.data : []);
+  return list.map(normalizeUserRow).filter((u) => u.uniqueId).slice(0, PAGE_SIZE);
+}
+
+function formatUserResults(keyword, users, prefix) {
+  const lines = users.map((u, i) =>
+    `${i + 1}. ${truncate(u.nickname || `@${u.uniqueId}`, 40)} (@${u.uniqueId}) — ${formatCount(u.followers)} followers`
+  );
+  return zkBox({
+    title: `TikTok Users: ${truncate(keyword, 40)}`,
+    icon: "👥",
+    sections: [{ lines }, { lines: [`👉 ${prefix || "_"}tiktok profile @username — profile info`] }]
+  });
+}
+
+async function runUsers(ctx, keyword, deps) {
+  if (!keyword) return ttFailReact(ctx, new Error("users keyword missing"), deps);
+  try {
+    const users = await searchUsers(keyword, deps);
+    if (!users.length) return ttFailReact(ctx, new Error(`no users found for "${keyword}"`), deps);
+    return ctx.message.reply(formatUserResults(keyword, users, resolvePrefix(ctx)));
+  } catch (err) {
+    return ttFailReact(ctx, err, deps);
+  }
+}
+
+// follow/like need a logged-in TikTok account session;
+// no free route exists without one. Admin-only, and
+// honestly ❌ only — never fake success.
+async function runFollowLike(ctx, action, deps) {
+  if (!(Number(ctx.role) >= 2)) {
+    return ttFailReact(ctx, new Error(`${action} admin only`), deps);
+  }
+  return ttFailReact(ctx, new Error(`${action} needs a TikTok account login — no free route`), deps);
+}
+
 async function run(ctx, deps = {}) {
   const { args = [], message, event } = ctx;
   const input = args.join(" ").trim();
 
   try {
     if (!input) {
-      return message.reply(simpleBox("TikTok", [
-        "Usage:",
-        "_tiktok <tiktok video link> — download",
-        "_tiktok <word> — search list (number reply = download)"
-      ], "🎵"));
+      return message.reply(tiktokMenu(resolvePrefix(ctx)));
+    }
+
+    const sub = String(args[0] || "").toLowerCase();
+    const rest = args.slice(1).join(" ").trim();
+
+    if (sub === "profile") return runProfile(ctx, rest, deps);
+    if (sub === "users") return runUsers(ctx, rest, deps);
+    if (sub === "follow") return runFollowLike(ctx, "follow", deps);
+    if (sub === "like") return runFollowLike(ctx, "like", deps);
+    if (sub === "video") {
+      const videoUrl = extractTikTokUrl(rest);
+      if (!videoUrl) return ttFailReact(ctx, new Error("video link missing"), deps);
+      return await runDownload(videoUrl, ctx, deps);
+    }
+    if (sub === "search") {
+      if (!rest) return ttFailReact(ctx, new Error("search keyword missing"), deps);
+      return runSearch(ctx, rest, deps);
     }
 
     // TikTok URL (args ba replied message e) → direct download.
     const url = extractTikTokUrl(input) || extractTikTokUrl(event?.messageReply?.body || "");
     if (url) return await runDownload(url, ctx, deps);
 
-    // Plain text = search ("search" keyword thakleo chole).
-    const keyword = input.replace(/^search\b/i, "").trim();
-    if (!keyword) return message.reply(simpleBox("TikTok Search", ["Enter a search word: _tiktok cat"], "🔎"));
-    return runSearch(ctx, keyword, deps);
+    // Plain text = search (backward compat).
+    return runSearch(ctx, input, deps);
   } catch (err) {
     return ttFailReact(ctx, err, deps);
   }
@@ -1275,7 +1427,7 @@ module.exports = {
   config: {
     name: "tiktok",
     aliases: ["tt", "ttdl", "tiktokdl"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 10,
     role: 0,
@@ -1287,7 +1439,7 @@ module.exports = {
       "Download a TikTok video from its link using the free TikWM API (HD/no-watermark preferred, direct-link fallback for oversized files), or search TikTok videos by keyword.",
     category: "download",
     guide: {
-      en: "{pn} <tiktok link> — video download\n{pn} <word> — search list, number reply = download, \"next\"/react = next page"
+      en: "{pn} — menu\n{pn} profile @username\n{pn} search <keyword> — number reply = download, \"next\"/react = next page\n{pn} users <keyword>\n{pn} video <link>\n{pn} follow @username (admin)\n{pn} like <link> (admin)"
     }
   },
 
@@ -1353,6 +1505,14 @@ module.exports = {
     TIKWM_HOSTS,
     BING_POOL_MAX,
     run,
+    tiktokMenu,
+    resolvePrefix,
+    fetchUserProfile,
+    formatProfile,
+    searchUsers,
+    formatUserResults,
+    formatCount,
+    cleanUsername,
     runDownload,
     runSearch,
     ttFailReact,

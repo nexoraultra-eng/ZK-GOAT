@@ -109,8 +109,8 @@ module.exports = {
 				fs.readdirSync(path.join(__dirname, "..", "events"))
 					.filter(file =>
 						file.endsWith(".js") &&
-						!file.match(/(eg)\.js$/g) &&
-						(process.env.NODE_ENV == "development" ? true : !file.match(/(dev)\.js$/g)) &&
+						!file.endsWith(".eg.js") &&
+						(process.env.NODE_ENV == "development" ? true : !file.endsWith(".dev.js")) &&
 						!configCommands.commandEventUnload?.includes(file)
 					)
 					.map(item => item = item.split(".")[0]) :

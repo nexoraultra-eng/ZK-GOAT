@@ -71,8 +71,8 @@ module.exports = async function (api, threadModel, userModel, dashBoardModel, gl
 			.filter(file =>
 				!zkBootIgnore.has(file.toLowerCase()) &&
 				file.endsWith(".js") &&
-				!file.endsWith("eg.js") && // ignore example file
-				(process.env.NODE_ENV == "development" ? true : !file.match(/(dev)\.js$/g)) && // ignore dev file in production mode
+				!file.endsWith(".eg.js") && // ignore example file (v3.4.1: dot required — beg.js is a real command)
+				(process.env.NODE_ENV == "development" ? true : !file.endsWith(".dev.js")) && // ignore dev file in production mode (v3.4.1: dot required — stddev.js is a real command)
 				!configCommands[folderModules == "cmds" ? "commandUnload" : "commandEventUnload"]?.includes(file) // ignore unload command
 			);
 
