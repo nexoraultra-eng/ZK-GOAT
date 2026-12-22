@@ -572,9 +572,8 @@ function render(name, text) {
     ctx.fillStyle = "#c99600"; ctx.fill();
     ctx.beginPath(); ctx.arc(w - 150, h - 130, 46, 0, Math.PI * 2);
     ctx.strokeStyle = "#fff3b0"; ctx.lineWidth = 4; ctx.stroke();
-    ctx.fillStyle = "#fff8cc"; ctx.font = `40px ${FONT.bold}`;
-    ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText("ZK", w - 150, h - 128);
+    // v3.4.2: no watermark/branding text on generated
+    // cards (user order) — seal stays a plain gold seal.
     ctx.strokeStyle = "rgba(74,52,16,0.5)"; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.moveTo(120, h - 110); ctx.lineTo(430, h - 110); ctx.stroke();
     ctx.restore();

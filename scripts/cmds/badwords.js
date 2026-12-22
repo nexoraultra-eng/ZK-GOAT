@@ -187,6 +187,8 @@ module.exports = {
 				const userName = await usersData.getName(userID);
 				message.reply(getLang("unwarned", userID, userName));
 			}
+			default:
+				return message.reply("Usage: _badwords add|del|list|on|off|unwarn");
 		}
 	},
 

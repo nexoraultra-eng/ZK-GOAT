@@ -59,18 +59,22 @@ function fakeCommands() {
 
 async function runHelp(help, role = 0) {
   const replies = [];
-  await help.onStart({
-    message: {
-      reply: async (payload) => {
-        replies.push(payload);
-        return { messageID: "help-1" };
-      }
-    },
-    args: [],
-    event: { threadID: "123" },
-    role
-  });
-  assert.ok(replies.length >= 1, "v3.4.0: 334 commands split help into 2 messages (3500-char cap)");
+  // v3.4.2: _help = page 1, _help2 = page 2, one
+  // message each; join both pages for assertions.
+  for (const body of ["_help", "_help2"]) {
+    await help.onStart({
+      message: {
+        reply: async (payload) => {
+          replies.push(payload);
+          return { messageID: "help-1" };
+        }
+      },
+      args: [],
+      event: { threadID: "123", body },
+      role
+    });
+  }
+  assert.equal(replies.length, 2, "v3.4.2: one message per help page");
   return replies.join("\n");
 }
 
@@ -112,11 +116,14 @@ test("help list: one box per category, names joined with •", async () => {
   const text = await runHelp(help, 2);
 
   const boxes = text.split("\n\n");
-  // ZK BOT header + 4 category boxes
-  assert.equal(boxes.length, 5, text);
+  // v3.4.2: two pages joined with one newline — the
+  // page-1 footer and page-2 header share a block
+  // (2 headers, 4 category boxes, 2 footers = 7 blocks)
+  assert.equal(boxes.length, 7, text);
   assert.equal(boxes[0], "╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 13\n╰─◇");
-  for (const box of boxes.slice(1)) {
-    assert.match(box, /^╭─『 [A-Z ]+ 』\n│ [\s\S]+\n╰─◇$/, `box shape: ${box}`);
+  for (const box of boxes) {
+    if (box.startsWith("Page ")) continue; // footer (+ page-2 header when joined)
+    assert.match(box, /^╭─[『「] [A-Z ]+ [』」]\n│ [\s\S]+\n╰─◇$/, `box shape: ${box}`);
   }
   assert.match(text, /╭─『 OWNER 』\n│ antichangeinfobox • guard\n╰─◇/);
   assert.doesNotMatch(text, /Total commands:/);
@@ -152,5 +159,5 @@ test("help list contains every real command in category boxes", async () => {
     assert.ok(text.includes(`╭─『 ${cat} 』`), `missing box for ${cat}`);
   }
   const footers = text.split("\n").filter(line => line === "╰─◇").length;
-  assert.equal(footers, cats.size + 1, "one ╰─◇ footer per category box + the ZK BOT header");
+  assert.equal(footers, cats.size + 2, "one ╰─◇ footer per category box + ZK BOT header on both pages (v3.4.2)");
 });

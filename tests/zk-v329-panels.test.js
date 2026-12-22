@@ -245,7 +245,7 @@ test("settings [5] auto-restart shows OFF and cannot be enabled", async () => {
 test("settings [6] updates, [7]/[8] ban lists unban by number", async () => {
   resetConfig();
   let ctx = await drive(settings, makeCtx(), ["6"]);
-  assert.match(ctx._replies.at(-1), /ZK Bot v3\.4\.1/);
+  assert.match(ctx._replies.at(-1), /ZK Bot v3\.4\.2/);
   assert.match(ctx._replies.at(-1), /GoatStore commands: 4516/);
 
   ctx = await drive(settings, makeCtx(), ["7", "1"]);
@@ -370,13 +370,13 @@ test("gcadmin list/add/remove, gate, bot-not-admin, failure ❌", async () => {
   assert.ok(!ctx._replies.some((r) => r.includes("✅")));
 });
 
-test("version pins: 3.4.0, 334 commands, help categories exist", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.1");
+test("version pins: 3.4.0, 358 commands, help categories exist", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.2");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-  assert.match(readme, /Bot-v3\.4\.1/);
-  assert.match(readme, /Commands-334/);
+  assert.match(readme, /Bot-v3\.4\.2/);
+  assert.match(readme, /Commands-358/);
   const cmds = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
-  assert.equal(cmds.length, 334, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");
+  assert.equal(cmds.length, 358, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");
   for (const name of ["settings", "config", "boxinfo", "listbox", "join", "gcadmin"]) {
     const cmd = require(path.join(FORK, "scripts/cmds", `${name}.js`));
     assert.equal(cmd.config.name, name);

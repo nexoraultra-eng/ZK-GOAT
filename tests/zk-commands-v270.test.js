@@ -245,11 +245,15 @@ test("help: list uses tree box; details show the real prefix (v3.1.7)", async ()
   });
 
   const message = fakeMessage();
-  await help.onStart({ message, args: [], event: EVENT, role: 0 });
+  await help.onStart({ message, args: [], event: { ...EVENT, body: "_help" }, role: 0 });
+  assert.equal(message.replies.length, 1); // v3.4.2: page 1 only
   const text = replyText(message);
   assert.match(text, /^╭─「 ZK BOT 」\n│ Prefix: .* • Commands: \d+\n╰─◇\n\n╭─『 INFO 』\n│ ping\n╰─◇/);
-  assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇/); // v2.9.40: full list for role 0 too
+  assert.match(text, /Page 1\/2 — type _help2$/);
   assert.match(text, /Prefix: .* • Commands: 2\n/);
+  const page2 = fakeMessage();
+  await help.onStart({ message: page2, args: [], event: { ...EVENT, body: "_help2" }, role: 0 });
+  assert.match(replyText(page2), /╭─『 OWNER 』\n│ guard\n╰─◇/); // v2.9.40: full list for role 0 too
 
   // Details show the real prefix (thread prefix is always
   // real since v3.1.7; legacy noPrefix data is ignored).

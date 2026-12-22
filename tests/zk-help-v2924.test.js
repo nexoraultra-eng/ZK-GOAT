@@ -59,18 +59,22 @@ function fakeCommands() {
 
 async function runHelp(help, role = 0) {
   const replies = [];
-  await help.onStart({
-    message: {
-      reply: async (payload) => {
-        replies.push(payload);
-        return { messageID: "help-1" };
-      }
-    },
-    args: [],
-    event: { threadID: "123" },
-    role
-  });
-  assert.ok(replies.length >= 1, "v3.4.0: 334 commands split help into 2 messages (3500-char cap)");
+  // v3.4.2: _help = page 1, _help2 = page 2, one
+  // message each; join both pages for assertions.
+  for (const body of ["_help", "_help2"]) {
+    await help.onStart({
+      message: {
+        reply: async (payload) => {
+          replies.push(payload);
+          return { messageID: "help-1" };
+        }
+      },
+      args: [],
+      event: { threadID: "123", body },
+      role
+    });
+  }
+  assert.equal(replies.length, 2, "v3.4.2: one message per help page");
   return replies.join("\n");
 }
 

@@ -36,12 +36,12 @@ function loadHelp(commands, prefix = "_") {
   return require(p);
 }
 
-async function runHelp(help, args = [], role = 0) {
+async function runHelp(help, args = [], role = 0, body = "_help") {
   const replies = [];
   const message = {
     reply: async (text) => { replies.push(text); return { messageID: `m${replies.length}` }; }
   };
-  await help.onStart({ message, args, event: { threadID: "t1" }, role });
+  await help.onStart({ message, args, event: { threadID: "t1", body }, role });
   return replies;
 }
 
@@ -63,28 +63,35 @@ test("header: exact ZK BOT box with prefix and total", () => {
 
 test("list: header is the first lines, thread prefix used, no end total", async () => {
   const help = loadHelp(fakeCommands(), "!");
-  const replies = await runHelp(help);
+  const replies = await runHelp(help, [], 0, "!help");
   assert.equal(replies.length, 1);
   const text = replies[0];
   assert.ok(text.startsWith("╭─「 ZK BOT 」\n│ Prefix: ! • Commands: 3\n╰─◇\n\n╭─『 INFO 』"), text);
   assert.doesNotMatch(text, /Total commands:/);
-  assert.match(text, /╭─『 OWNER 』\n│ guard\n╰─◇$/);
+  // v3.4.2: page 1 footer points at help2; OWNER is page 2
+  assert.match(text, /Page 1\/2 — type !help2$/);
+  const page2 = (await runHelp(help, [], 0, "!help2"))[0];
+  assert.match(page2, /╭─『 OWNER 』\n│ guard\n╰─◇\n\nPage 2\/2 — type !help$/);
 });
 
-test("list: header appears once, only in the first message of a split list", async () => {
+test("list: header on both pages, one message per page (v3.4.2)", async () => {
   const commands = new Map();
-  for (let c = 0; c < 60; c++) {
+  for (let c = 0; c < 20; c++) {
     for (let i = 0; i < 8; i++) {
       const name = `cmd${c}x${i}`;
       commands.set(name, mk(name, `cat${String(c).padStart(2, "0")}`));
     }
   }
   const help = loadHelp(commands);
-  const replies = await runHelp(help);
-  assert.ok(replies.length >= 2);
-  assert.match(replies[0], /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 480\n╰─◇/);
-  for (const reply of replies.slice(1))
-    assert.doesNotMatch(reply, /ZK BOT/);
+  const replies = [
+    ...(await runHelp(help)),
+    ...(await runHelp(help, [], 0, "_help2"))
+  ];
+  assert.equal(replies.length, 2);
+  assert.match(replies[0], /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 160\n╰─◇/);
+  assert.match(replies[1], /^╭─「 ZK BOT 」\n│ Prefix: _ • Commands: 160\n╰─◇/);
+  assert.match(replies[0], /Page 1\/2 — type _help2$/);
+  assert.match(replies[1], /Page 2\/2 — type _help$/);
   for (const reply of replies)
     assert.ok(reply.length <= help._test.MAX_HELP_MESSAGE_CHARS);
 });

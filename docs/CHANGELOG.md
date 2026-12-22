@@ -1,5 +1,17 @@
 # ZK Bot Changelog
 
+## v3.4.2 — help pages (_help/_help2) + many AI commands (334 → 358)
+
+- User order (2026-12-22 10:17 +06): with 334 commands _help sent two messages; now _help = page 1 only and _help2 = page 2 (alias of help, no extra LOADED command). Same design (ZK BOT header, one box per category); categories split evenly by size, page footers "Page 1/2 — type _help2" / "Page 2/2 — type _help" with the thread prefix. _help <command> detail unchanged. Help command v3.0.
+- User order (2026-12-22 10:19 +06, last deploy then 10+ day running): many AI commands, all original (author ZK Zihad, category ai, failure ❌ only).
+- **Picture styles (13)** via the Pollinations/Flux pipeline with per-style prompt enhancement: `_aianime`, `_aiphoto` (realistic), `_ailogo`, `_aiwallpaper` (720×1280), `_aiavatar`, `_aiposter` (832×1216), `_aicartoon`, `_ai3d`, `_aipixel`, `_aisketch`, `_aiwatercolor`, `_aicyberpunk`, `_aifantasy`.
+- **_aivideo:** no free AI-video route exists without an account/key, so it is honest — a Flux AI image animated with ffmpeg zoom/pan motion into a 5s 720×720 MP4; guide and caption say "animated video", never fake AI video.
+- **AI text types (10)** via the _gpt Gemini/Pollinations ladder with per-type system prompts: `_story`, `_poem`, `_essay`, `_codeai`, `_translateai`, `_summarize`, `_rewrite`, `_captionai`, `_nameai`, `_explainai`.
+- **No watermark anywhere** (user order 2026-12-22 10:23 +06): Pollinations images already carry `nologo=true` (flux/aiimage/styles/aivideo/texttoimage/gpt); TikTok downloads never pick the `wmplay` watermarked file anymore (only-watermarked = ❌); autolink already used hdplay/play only; certificate card "ZK" seal text removed; direct-image APIs serve source images with no overlay.
+- **Full command check** (10:23 order): loader simulation registers all 358 files; smoke test of every command's onStart with mocked ctx — 344 reply/react, 12 network commands timed out on live APIs (no crash), restart/update excluded (process.exit), 0 throws, 0 silent after fixing bare `_badwords`/`_eval`/`_setname` usage replies and `_setlang` SyntaxError never being called.
+- **Final clear-up** (user order 2026-12-22 10:26 +06): removed provably unused deps (node-cron, sharp, form-data, request-promise, tinyurl, prompt-checkbox, npm-size, terser, javascript-obfuscator, eslint + configs/plugins, prettier, os shim — GoatStore commands auto-install their own deps; pm2/jsonlint/sqlite3 kept, they are used), dead duplicate `dashboard/views/dashboard-welcome copy.eta` and `.eslintrc.json` deleted, local tmp/cache artifacts cleaned. package-lock 959KB → 536KB.
+- Commands 334 → 358. LOADED 358. **Live test:** `_help`, `_help2`, `_aianime sigma boy`, `_aiwallpaper sunset`, `_aivideo sigma boy`, `_story a brave cat`, `_poem rain`.
+
 ## v3.4.1 — _tiktok subcommand system (menu/profile/search/users/video/follow/like)
 
 - User screenshot spec (2026-12-22 09:45 +06): TikTok speed/design/list stay exactly (real titles, preview collage, react/next page edit, title-only caption); only the subcommand system is added. Bare `_tiktok` → menu with the current prefix. `_tiktok profile @username` → profile info (name, followers, following, likes, videos, bio) via TikWM `/user/info`. `_tiktok search <keyword>` → existing search list, number reply downloads. `_tiktok users <keyword>` → numbered user list (name + @username + followers) via TikWM `/user/search`. `_tiktok video <link>` → existing download path. Old bare `_tiktok <keyword>` still searches.

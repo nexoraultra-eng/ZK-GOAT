@@ -730,8 +730,10 @@ const SD_TARGET_BYTES = 8 * 1024 * 1024;
 function pickDownload(info) {
   const sd = info.play ? { url: info.play, size: Number(info.size) || 0, label: "No watermark" } : null;
   const hd = info.hdplay ? { url: info.hdplay, size: Number(info.hd_size) || 0, label: "HD no watermark" } : null;
-  const wm = info.wmplay ? { url: info.wmplay, size: Number(info.wm_size) || 0, label: "Watermark" } : null;
-  const candidates = [sd, hd, wm].filter(Boolean);
+  // v3.4.2: NO watermark anywhere (user order) — the
+  // wmplay file is never a candidate; if only a
+  // watermarked file exists the download fails ❌.
+  const candidates = [sd, hd].filter(Boolean);
   if (!candidates.length) return null;
   if (sd && (!sd.size || sd.size <= SD_TARGET_BYTES)) return sd;
   if (hd && (!hd.size || hd.size <= SD_TARGET_BYTES)) return hd;

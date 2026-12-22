@@ -74,6 +74,55 @@ function buildHelpMessages(categories, prefix = "_") {
 	return messages;
 }
 
+// v3.4.2: with 334 commands the list no longer fits one
+// message, and ZK Zihad does not want _help sending two
+// messages (2026-12-22 10:17 +06). The list is two
+// pages instead: _help sends page 1 only, _help2 sends
+// page 2. Same design (ZK BOT header, one box per
+// category); categories split contiguously in
+// alphabetical order at the point closest to half the
+// total box size, so both pages are even and each fits
+// one message. A page footer points at the other page.
+function buildHelpPages(categories, prefix = "_") {
+	const catNames = Object.keys(categories).sort();
+	let total = 0;
+	const boxes = catNames.map(cat => {
+		total += categories[cat].length;
+		return formatCategoryBox(cat, categories[cat]);
+	});
+	const header = formatHelpHeader(prefix, total);
+
+	if (boxes.length < 2)
+		return [[header, ...boxes].join("\n\n")];
+
+	// Split point (boxes[0..split) on page 1) minimizing
+	// the size difference between the two pages; page
+	// size counts the header, boxes, blank lines and the
+	// footer, so the cap check below is the real length.
+	const footer1 = `Page 1/2 — type ${prefix}help2`;
+	const footer2 = `Page 2/2 — type ${prefix}help`;
+	const pageLength = (pageBoxes, footer) =>
+		[header, ...pageBoxes, footer].join("\n\n").length;
+
+	let split = 1;
+	let bestDiff = Infinity;
+	for (let i = 1; i < boxes.length; i++) {
+		const diff = Math.abs(
+			pageLength(boxes.slice(0, i), footer1) -
+			pageLength(boxes.slice(i), footer2)
+		);
+		if (diff < bestDiff) {
+			bestDiff = diff;
+			split = i;
+		}
+	}
+
+	return [
+		[header, ...boxes.slice(0, split), footer1].join("\n\n"),
+		[header, ...boxes.slice(split), footer2].join("\n\n")
+	];
+}
+
 const ROLE_LABELS = ["Everyone", "Group admin", "Bot admin"];
 
 function roleLabel(role) {
@@ -132,7 +181,8 @@ function formatCommandDetails(cfg, prefix) {
 module.exports = {
 	config: {
 		name: "help",
-		version: "2.9",
+		aliases: ["help2"],
+		version: "3.0",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -141,7 +191,7 @@ module.exports = {
 		},
 		category: "info",
 		guide: {
-			en: "{pn} [empty | <command name>]"
+			en: "{pn} [empty | <command name>]\n{pn}2 — command list page 2"
 		},
 		priority: 1
 	},
@@ -164,13 +214,18 @@ module.exports = {
 				categories[cat].push(name);
 			}
 
-			// One box per category; a long list splits into a
-			// few messages at box boundaries, sent in order.
-			const messages = buildHelpMessages(categories, prefix);
-			let last;
-			for (const text of messages)
-				last = await message.reply(text);
-			return last;
+			// v3.4.2: one page per call — _help is page 1,
+			// _help2 (alias) is page 2; never two messages.
+			// The handler normalizes commandName to "help",
+			// so the typed word comes from the message body
+			// (prefix stripped when present; bare help2 also
+			// works in admin no-prefix mode).
+			const typed = String(event.body || "").trim()
+				.replace(new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), "")
+				.split(/\s+/)[0]?.toLowerCase();
+			const pages = buildHelpPages(categories, prefix);
+			const page = typed === "help2" && pages[1] ? pages[1] : pages[0];
+			return message.reply(page);
 		}
 
 		// ===== নির্দিষ্ট কমান্ডের ডিটেইলস =====
@@ -183,5 +238,5 @@ module.exports = {
 		return message.reply(formatCommandDetails(command.config, prefix));
 	},
 
-	_test: { formatCategoryBox, formatHelpHeader, buildHelpMessages, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, MAX_HELP_MESSAGE_CHARS }
+	_test: { formatCategoryBox, formatHelpHeader, buildHelpMessages, buildHelpPages, formatCommandDetails, roleLabel, MAX_HELP_LINE_WIDTH, MAX_HELP_MESSAGE_CHARS }
 };

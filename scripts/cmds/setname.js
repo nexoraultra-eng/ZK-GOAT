@@ -61,6 +61,8 @@ module.exports = {
 	},
 
 	onStart: async function ({ args, message, event, api, usersData, getLang }) {
+		if (!args.length)
+			return message.reply("Usage: _setname <nickname> | @mention <nickname> | all <nickname>");
 		const mentions = Object.keys(event.mentions);
 		let uids = [];
 		let nickname = args.join(" ");

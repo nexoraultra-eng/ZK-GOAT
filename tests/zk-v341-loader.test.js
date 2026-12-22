@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK Bot v3.4.1 — boot loader simulation pin.
+ * ZK Bot v3.4.2 — boot loader simulation pin.
  *
  * Live v3.4.0 showed LOADED 332 of 334 with no load errors: the boot
  * filter in bot/login/loadScripts.js excluded any file ending "eg.js"
@@ -67,7 +67,7 @@ function installGlobals() {
 	return configCommands;
 }
 
-test("v3.4.1 loader: every scripts/cmds/*.js registers (LOADED = file count)", () => {
+test("v3.4.2 loader: every scripts/cmds/*.js registers (LOADED = file count)", () => {
 	const configCommands = installGlobals();
 	const dir = path.join(FORK, "scripts/cmds");
 
@@ -110,13 +110,13 @@ test("v3.4.1 loader: every scripts/cmds/*.js registers (LOADED = file count)", (
 	}
 
 	assert.equal(names.size, all.length, "LOADED must equal the command file count");
-	assert.equal(names.size, 334, "LOADED expect 334");
+	assert.equal(names.size, 358, "LOADED expect 358");
 	// The two commands v3.4.0 silently skipped:
 	assert.equal(names.get("beg"), "beg.js");
 	assert.equal(names.get("stddev"), "stddev.js");
 });
 
-test("v3.4.1 loader: example/dev suffixes still excluded, real names not", () => {
+test("v3.4.2 loader: example/dev suffixes still excluded, real names not", () => {
 	const isExample = file => file.endsWith(".eg.js");
 	const isDev = file => file.endsWith(".dev.js");
 	assert.ok(isExample("newcommand.eg.js"));

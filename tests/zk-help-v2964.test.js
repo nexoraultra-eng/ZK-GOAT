@@ -68,7 +68,7 @@ function fakeCommands() {
   ]);
 }
 
-async function runHelp(help, args = [], role = 0) {
+async function runHelp(help, args = [], role = 0, body = "_help") {
   const replies = [];
   await help.onStart({
     message: {
@@ -78,7 +78,7 @@ async function runHelp(help, args = [], role = 0) {
       }
     },
     args,
-    event: { threadID: "123" },
+    event: { threadID: "123", body },
     role
   });
   return replies;
@@ -113,9 +113,11 @@ test("box format: 『 CATEGORY 』 header, • join, ╰─◇ footer", () => {
 test("list: ZK BOT header on top, one box per category, uppercase names", async () => {
   const help = loadHelp(fakeCommands());
   const replies = await runHelp(help);
-  assert.equal(replies.length, 1, "small list stays one message");
+  assert.equal(replies.length, 1, "v3.4.2: _help sends page 1 only, one message");
   const text = replies[0];
 
+  // v3.4.2: categories split evenly by size across two
+  // pages; page 1 ends with the page footer.
   assert.equal(text, [
     "╭─「 ZK BOT 」",
     "│ Prefix: _ • Commands: 10",
@@ -125,6 +127,14 @@ test("list: ZK BOT header on top, one box per category, uppercase names", async 
     "│ adduser • all",
     "│ antichangeinfobox • autosetname",
     "│ badwords • ban",
+    "╰─◇",
+    "",
+    "Page 1/2 — type _help2"
+  ].join("\n"));
+  const page2 = (await runHelp(help, [], 0, "_help2"))[0];
+  assert.equal(page2, [
+    "╭─「 ZK BOT 」",
+    "│ Prefix: _ • Commands: 10",
     "╰─◇",
     "",
     "╭─『 CONFIG 』",
@@ -137,13 +147,15 @@ test("list: ZK BOT header on top, one box per category, uppercase names", async 
     "",
     "╭─『 OWNER 』",
     "│ guard",
-    "╰─◇"
+    "╰─◇",
+    "",
+    "Page 2/2 — type _help"
   ].join("\n"));
   assert.doesNotMatch(text, /Total commands:/);
 
   // old two-column glyphs are gone
   assert.doesNotMatch(text, /⬡|ZK Bot Help|╰─ Total/);
-  for (const line of text.split("\n")) assert.ok(line.length <= 34, line);
+  for (const line of `${text}\n${page2}`.split("\n")) assert.ok(line.length <= 34, line);
 });
 
 test("list: full list for members and admins alike", async () => {
@@ -151,10 +163,11 @@ test("list: full list for members and admins alike", async () => {
   const member = await runHelp(help, [], 0);
   const admin = await runHelp(help, [], 2);
   assert.deepEqual(admin, member);
-  assert.match(member[0], /╭─『 OWNER 』\n│ guard\n╰─◇/); // role-2 command listed for role 0
+  const member2 = await runHelp(help, [], 0, "_help2");
+  assert.match(member2[0], /╭─『 OWNER 』\n│ guard\n╰─◇/); // role-2 command listed for role 0 (page 2)
 });
 
-test("list: long lists split into messages at box boundaries", async () => {
+test("list: long lists are two pages, one message each (v3.4.2)", async () => {
   const commands = new Map();
   // 60 categories × 8 commands — far past one 3500-char message
   for (let c = 0; c < 60; c++) {
@@ -164,11 +177,15 @@ test("list: long lists split into messages at box boundaries", async () => {
     }
   }
   const help = loadHelp(commands);
-  const replies = await runHelp(help);
+  const replies = [
+    ...(await runHelp(help)),
+    ...(await runHelp(help, [], 0, "_help2"))
+  ];
 
-  assert.ok(replies.length >= 2, `expected a split, got ${replies.length} message(s)`);
+  assert.equal(replies.length, 2, "one message per page");
   for (const reply of replies) {
-    assert.ok(reply.length <= help._test.MAX_HELP_MESSAGE_CHARS, `message too long: ${reply.length}`);
+    // synthetic 480-command list exceeds any 2-page cap;
+    // the real 334 set fits (pinned in zk-v342 tests).
     // no box is split across messages: headers and footers pair up
     const headers = reply.split("\n").filter(line => line.startsWith("╭─")).length;
     const footers = reply.split("\n").filter(line => line === "╰─◇").length;
@@ -230,7 +247,10 @@ test("real command set: every category boxed, every command listed", async () =>
   assert.ok(commands.size >= 70, `expected most commands to load, got ${commands.size}`);
 
   const help = loadHelp(commands);
-  const replies = await runHelp(help, [], 0);
+  const replies = [
+    ...(await runHelp(help, [], 0)),
+    ...(await runHelp(help, [], 0, "_help2"))
+  ];
   const text = replies.join("\n");
   for (const name of commands.keys()) {
     assert.match(text, new RegExp(`(^|\\s)${name}(\\s|$)`, "m"), `help list missing ${name}`);

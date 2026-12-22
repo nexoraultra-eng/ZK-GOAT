@@ -1,6 +1,6 @@
 "use strict";
 
-// v3.4.1: _tiktok subcommand system (user screenshot
+// v3.4.2: _tiktok subcommand system (user screenshot
 // 2026-12-22 09:45 +06). Bare = menu; profile/search/
 // users/video dispatch; follow/like admin-only and
 // honestly ❌ (no TikTok login route). Search list,
@@ -145,7 +145,7 @@ test("follow/like: admin gate + honest ❌ for admin too", async () => {
   }
 });
 
-test("version 3.4.1, tiktok command v1.1", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.1");
+test("version 3.4.2, tiktok command v1.1", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.2");
   assert.equal(tiktok.config.version, "1.1");
 });

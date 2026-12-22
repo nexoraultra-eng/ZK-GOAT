@@ -42,14 +42,19 @@ function mk(name, category, extra = {}) {
 
 async function runHelp(help, args, role = 0) {
   const replies = [];
-  await help.onStart({
-    message: { reply: async (payload) => { replies.push(payload); return { messageID: "h1" }; } },
-    args,
-    event: { threadID: "123" },
-    role
-  });
-  assert.equal(replies.length, 1);
-  return replies[0];
+  // v3.4.2: bare list is two pages (_help + _help2), one
+  // message each; join both pages for assertions.
+  const bodies = args.length ? ["_help"] : ["_help", "_help2"];
+  for (const body of bodies) {
+    await help.onStart({
+      message: { reply: async (payload) => { replies.push(payload); return { messageID: "h1" }; } },
+      args,
+      event: { threadID: "123", body },
+      role
+    });
+  }
+  assert.equal(replies.length, bodies.length);
+  return replies.join("\n");
 }
 
 test("details: exact emoji render for a full config", async () => {
