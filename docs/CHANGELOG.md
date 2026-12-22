@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v3.3.0 — _acp accept friend requests
+
+- User order (2026-12-22 09:00 +06, corrected 09:01): _acp is NOT a control panel — _acp = accept friend requests. gcadmin/settings/config/join/acp are admin commands.
+- **_acp** (bot admin only): lists who sent friend requests (numbered name + UID); reply with a number to accept that request, "reject <number>" (or `_acp reject <number>`) to reject. Empty list says so; failure is ❌ only, never fake success.
+- **FCA ZK:** `getFriendRequests` + `handleFriendRequest` built original on the legacy ajax wire (requests page parse + POST /ajax/friends/requests/response/ confirm/delete), replacing the notImplemented stub. Non-JSON/checkpoint responses are classified failures.
+- Commands 103 → 104. Proven with mock tests at command + FCA layers (`tests/zk-v330-acp.test.js`).
+- **Live test (after deploy):** `_acp` → list; reply a number → accepted. LOADED 104.
+
 ## v3.2.9 — _settings + _config panels, _boxinfo, _listbox, _join, _gcadmin
 
 - User screenshots + orders (2026-12-22 08:51–08:54 +06): other bots' panel systems, built original — and "Jeno sob kisu kaj Kore": every menu item must actually work, anything that cannot is left out entirely.

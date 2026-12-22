@@ -9,9 +9,9 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v3.2.9-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.3.0-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
-[![Commands](https://img.shields.io/badge/Commands-103-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Commands](https://img.shields.io/badge/Commands-104-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
 </div>
 

@@ -852,7 +852,92 @@ function createActions(session, http, graphql, sendHelpers) {
     }, cb);
   }
 
+  // ---------- friend requests (v3.3.0, _acp) ----------
+  // Original implementation on the legacy ajax wire (same
+  // family as the proven Mercury routes). List: the friend
+  // requests page embeds its Relay store; requesters are the
+  // user nodes carrying friending markers. Accept/reject:
+  // POST /ajax/friends/requests/response/ with to_friend +
+  // action confirm/delete. A non-JSON 200 (login/checkpoint
+  // HTML) is a failure, never fake success; hard classes
+  // (auth/checkpoint/rate-limit) never retry.
+
+  function parseFriendRequests(html, selfID) {
+    const text = String(html || "");
+    if (!/friend/i.test(text)) {
+      const err = new Error("Friend requests page carried no friending data");
+      err.zkErrorClass = "unknown";
+      throw classifiedError(err);
+    }
+    const found = new Map();
+    const nodeRe = /"id":"(\d{5,})","name":"((?:[^"\\]|\\.)*)"/g;
+    let match;
+    while ((match = nodeRe.exec(text)) !== null) {
+      const uid = match[1];
+      if (uid === String(selfID || "") || found.has(uid)) continue;
+      // Marker must sit inside this user node (after the
+      // name), not in a neighbouring node.
+      const around = text.slice(
+        match.index,
+        match.index + match[0].length + 300
+      );
+      if (!/friending|friend_request|friendRequest/i.test(around)) continue;
+      let name = match[2];
+      try { name = JSON.parse(`"${name}"`); } catch (_) { /* keep raw */ }
+      found.set(uid, { userID: uid, name: name || "Facebook user" });
+    }
+    return [...found.values()];
+  }
+
+  function getFriendRequests(callback) {
+    return run(async () => {
+      if (!http || typeof http.get !== "function") {
+        const err = new Error("HTTP layer unavailable (get missing)");
+        err.zkErrorClass = "network";
+        throw err;
+      }
+      const res = await http.get(`${BASE}/friends/requests/`);
+      const status =
+        res && typeof res.status === "number" ? res.status : null;
+      if (status != null && status >= 400) {
+        const err = new Error(`HTTP ${status} from Facebook friend requests page`);
+        err.statusCode = status;
+        throw classifiedError(err);
+      }
+      const html =
+        res && typeof res.text === "string"
+          ? res.text
+          : res && typeof res.body === "string"
+            ? res.body
+            : "";
+      if (/checkpoint|login/i.test(String(res && res.finalUrl || ""))) {
+        const err = new Error("Friend requests page redirected to login/checkpoint");
+        err.zkErrorClass = "checkpoint";
+        throw classifiedError(err);
+      }
+      return parseFriendRequests(html, currentUserID());
+    }, callback);
+  }
+
+  function handleFriendRequest(userID, accept, callback) {
+    return run(async () => {
+      const uid = assertId(userID, "userID");
+      await postThreadSetting("handleFriendRequest", [
+        [
+          `${BASE}/ajax/friends/requests/response/`,
+          commonForm({
+            to_friend: uid,
+            action: accept ? "confirm" : "delete",
+            how_found: "friend_requests"
+          })
+        ]
+      ]);
+    }, callback);
+  }
+
   return {
+    getFriendRequests,
+    handleFriendRequest,
     setMessageReaction,
     unsendMessage,
     editMessage,

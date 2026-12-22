@@ -418,6 +418,8 @@ function buildApi(session, deps = {}) {
 		changeAvatar: actions.changeAvatar,
 		changeAdminStatus: actions.changeAdminStatus,
 		createNewGroup: actions.createNewGroup,
+		getFriendRequests: actions.getFriendRequests,
+		handleFriendRequest: actions.handleFriendRequest,
 
 		refreshFb_dtsg(callback) {
 			return dual(refreshFbDtsg(session, http, deps), callback);
@@ -490,7 +492,6 @@ function buildApi(session, deps = {}) {
 		forwardAttachment: notImplemented("forwardAttachment"),
 		deleteMessage: notImplemented("deleteMessage"),
 		createPoll: notImplemented("createPoll"),
-		handleFriendRequest: notImplemented("handleFriendRequest"),
 		muteThread: notImplemented("muteThread"),
 		unfriend: notImplemented("unfriend"),
 		changeBio: notImplemented("changeBio"),
