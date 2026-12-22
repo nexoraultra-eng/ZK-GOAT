@@ -51,11 +51,11 @@ test("uptime card: Running line shows days first, old fields kept", () => {
 	const start = Date.parse("2026-12-21T23:54:00+06:00");
 	const now = start + 10 * DAY + 3 * 3600000 + 25 * 60000;
 	const text = uptime._test.buildUptimeReport({}, now, {
-		uptimeSec: 613, commands: 97, users: 5, threads: 3, runStartedAtMs: start
+		uptimeSec: 10 * 86400 + 3 * 3600 + 25 * 60 + 13, commands: 97, users: 5, threads: 3, runStartedAtMs: start
 	});
-	assert.match(text, /Running: 10d 3h 25m/);
-	assert.match(text, /0d 0h 10m 13s/, "process uptime line kept");
-	assert.match(text, /Days: 0 \| Hours: 0/);
+	assert.match(text, /Running: 10d 3h 25m 13s/);
+	assert.doesNotMatch(text, /Running: 10d 3h 25m\n/, "no duplicate Running line (v3.2.7)");
+	assert.match(text, /Days: 10 \| Hours: 3/);
 	assert.match(text, /Commands: 97/);
 	assert.equal(runStart.formatRunning(start, start + 36 * 3600000), "1d 12h 0m");
 	assert.equal(runStart.formatRunning(start, start), "0d 0h 0m");
@@ -87,8 +87,8 @@ test("no auto-restart cron is registered at boot (v3.2.4)", () => {
 	assert.equal(config.autoRestart.time, null, "config auto-restart time is null (OFF)");
 });
 
-test("version pins: 3.2.6", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.6");
+test("version pins: 3.2.7", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.7");
 	const loginSrc = fs.readFileSync(path.join(FORK, "bot/login/login.js"), "utf8");
 	assert.match(loginSrc, /runStartFields/);
 });

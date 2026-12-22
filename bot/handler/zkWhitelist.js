@@ -3,11 +3,13 @@
 /**
  * zkWhitelist.js — ZK Bot whitelist gate (by ZK Zihad)
  *
- * Bot-wide (global) whitelist mode:
- *   ON  -> only admins can use the bot (bot admins from
- *          config.adminBot = role 2, thread admins = role 1).
- *          Non-admin command attempts are silently ignored.
- *   OFF -> everyone can use the bot (default).
+ * ONE GLOBAL admin switch (like _noprefix; user order
+ * 2026-12-22 08:04 +06, replaces the thread-admin pass):
+ *   ON  -> everywhere the bot is, ONLY the bot admin
+ *          (config.adminBot = role >= 2) can use commands.
+ *          Members and thread admins get nothing (no reply,
+ *          no reaction).
+ *   OFF -> admin + everyone can use the bot (default).
  *
  * Persistence: the existing globalData store (database/
  * controller/globalData.js — JSON/SQLite/Mongo per config),
@@ -45,12 +47,12 @@ function isEnabled() {
 
 /**
  * Gate decision for command dispatch: block when the
- * whitelist is ON and the sender is not an admin
- * (role 1 = thread admin, role 2 = bot admin; see
- * getRole() in handlerEvents.js).
+ * whitelist is ON and the sender is not the bot admin
+ * (role >= 2; thread admins role 1 are blocked too).
+ * The state is global — the same in every thread.
  */
 function shouldBlock(role) {
-  return isEnabled() && !(Number(role) >= 1);
+  return isEnabled() && !(Number(role) >= 2);
 }
 
 /** Full state (async; seeds the DB row on first use). */

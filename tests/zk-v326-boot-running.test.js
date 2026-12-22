@@ -50,9 +50,9 @@ test("boot resets the count (restart and deploy alike)", () => {
 test("uptime card format unchanged", () => {
 	const start = Date.parse("2026-12-22T08:00:00+06:00");
 	const text = uptime._test.buildUptimeReport({}, start + 10 * DAY + 3 * 3600000 + 25 * MIN, {
-		uptimeSec: 613, commands: 97, users: 5, threads: 3, runStartedAtMs: start
+		uptimeSec: 10 * 86400 + 3 * 3600 + 25 * 60 + 13, commands: 97, users: 5, threads: 3, runStartedAtMs: start
 	});
-	assert.match(text, /Running: 10d 3h 25m/);
+	assert.match(text, /Running: 10d 3h 25m 13s/);
 	assert.match(text, /Commands: 97/);
 });
 
@@ -137,7 +137,7 @@ test("no auto-restart pin still green", () => {
 	assert.equal(config.autoRestart.time, null);
 });
 
-test("version pins: 3.2.6", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.6");
-	assert.match(fs.readFileSync(path.join(FORK, "README.md"), "utf8"), /Bot-v3\.2\.6/);
+test("version pins: 3.2.7", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.7");
+	assert.match(fs.readFileSync(path.join(FORK, "README.md"), "utf8"), /Bot-v3.2.7/);
 });

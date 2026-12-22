@@ -363,9 +363,10 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 			if (command)
 				commandName = command.config.name;
 			// ————— v2.9.13 WHITELIST GATE ————— //
-			// WL on + non-admin: silently ignore the attempt
-			// (no reply, no command-not-found notice). Admins
-			// (role >= 1) pass, so _wl off always works for them.
+			// WL on (one global switch): only the bot admin
+			// (role >= 2) passes, in every thread; everyone
+			// else is silently ignored (no reply, no reaction),
+			// so _wl off always works for the bot admin.
 			if (zkWhitelist.shouldBlock(role))
 				return;
 			// ——————— FUNCTION REMOVE COMMAND NAME ———————— //

@@ -106,8 +106,7 @@ test("uptime: report matches the reference design exactly (mock data)", () => {
 	});
 	assert.equal(report, [
 		"┌───── ⏱️ UPTIME ⬤",
-		"│ Running: 10d 3h 25m",
-		"│ 0d 0h 10m 13s",
+		"│ Running: 0d 0h 10m 13s",
 		"│ Days: 0 | Hours: 0",
 		"│ Minutes: 10 | Seconds: 13",
 		"├───── 💻 SYSTEM ⬡",
@@ -138,7 +137,7 @@ test("uptime: live report has runtime, system and bot sections (regex for dynami
 	const text = typeof reply === "string" ? reply : reply.body;
 	assert.equal(typeof reply === "object" ? reply.effect : undefined, undefined, "uptime sends no effect");
 	assert.match(text, /^┌───── ⏱️ UPTIME ⬤/);
-	assert.match(text, /│ \d+d \d+h \d+m \d+s/);
+	assert.match(text, /│ Running: \d+d \d+h \d+m \d+s/);
 	assert.match(text, /│ Days: \d+ \| Hours: \d+/);
 	assert.match(text, /│ Minutes: \d+ \| Seconds: \d+/);
 	assert.match(text, /├───── 💻 SYSTEM ⬡/);

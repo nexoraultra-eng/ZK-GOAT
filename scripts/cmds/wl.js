@@ -2,20 +2,17 @@
 
 /**
  * Whitelist (wl) — ZK Bot (by ZK Zihad)
- * Bot-wide whitelist mode:
- *   _wl on    -> only admins can use the bot (bot admins +
- *                thread admins); non-admin command attempts
- *                are silently ignored.
- *   _wl off   -> everyone can use the bot again (default).
+ * ONE GLOBAL admin switch (like _noprefix):
+ *   _wl on    -> everywhere, only the bot admin (role >= 2)
+ *                can use commands; members get nothing.
+ *   _wl off   -> admin + everyone can use the bot (default).
  *   _wl       -> show current status.
  *
- * Changing the mode requires an admin (role >= 1). The gate
- * itself lives in bot/handler/handlerEvents.js and reads
+ * _wl itself is bot-admin only (role 2). The gate lives in
+ * bot/handler/handlerEvents.js and reads
  * bot/handler/zkWhitelist.js, which persists the state in
  * the globalData store (key "zkWhitelist") so it survives
- * restarts. This command is role 0 so anyone can view the
- * status while the whitelist is off; while it is on, the
- * gate silently drops non-admin attempts (including _wl).
+ * restarts.
  */
 
 const { simpleBox, errorBox } = require("./assets/zkBox.js");
@@ -49,8 +46,8 @@ async function run({ event, args = [], message, role, globalData, prefix } = {})
     if (choice === null)
       return message.reply(errorBox("Whitelist", `Use: ${usagePrefix}wl on/off`));
 
-    if (!(Number(role) >= 1))
-      return message.reply(errorBox("Whitelist", "Only admins can turn WL on/off."));
+    if (!(Number(role) >= 2))
+      return message.reply(errorBox("Whitelist", "Only the bot admin can turn WL on/off."));
 
     if (choice === state.enabled)
       return message.reply(statusBox(state.enabled));
@@ -67,19 +64,19 @@ module.exports = {
   config: {
     name: "wl",
     aliases: ["whitelist"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
-    role: 0,
+    role: 2,
     description: {
-      en: "Whitelist mode: when ON, only admins can use the bot (toggle: admin only)"
+      en: "Global whitelist: when ON, only the bot admin can use commands (bot admin only)"
     },
-    shortDescription: "Whitelist on/off (admin only mode)",
+    shortDescription: "Global whitelist on/off (bot admin only)",
     longDescription:
-      "Turn the bot-wide whitelist on or off. When ON, only bot admins and thread admins can use commands; non-admin attempts are silently ignored. When OFF (default), everyone can use the bot. Changing the mode requires an admin; anyone can view the status.",
+      "One global switch: when ON, only the bot admin can use commands in every group; members get no reply. When OFF (default), everyone can use the bot. Bot admin only.",
     category: "config",
     guide: {
-      en: "{pn} on — admins only\n{pn} off — everyone can use the bot\n{pn} status — current mode"
+      en: "{pn} on — bot admin only, everywhere\n{pn} off — everyone can use the bot\n{pn} status — current mode"
     }
   },
 

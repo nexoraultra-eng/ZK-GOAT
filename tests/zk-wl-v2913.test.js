@@ -79,7 +79,7 @@ test("whitelist: default OFF, shouldBlock matrix follows role", () => {
   global.db.allGlobalData.push({ key: "zkWhitelist", data: { enabled: true } });
   assert.equal(zkWhitelist.isEnabled(), true);
   assert.equal(zkWhitelist.shouldBlock(0), true); // regular user blocked
-  assert.equal(zkWhitelist.shouldBlock(1), false); // thread admin passes
+  assert.equal(zkWhitelist.shouldBlock(1), true); // thread admin blocked too (v3.2.7 global admin switch)
   assert.equal(zkWhitelist.shouldBlock(2), false); // bot admin passes
 
   global.db.allGlobalData[0].data.enabled = false;
@@ -109,10 +109,10 @@ test("whitelist: setEnabled persists via globalData and getState seeds default",
 
 // ---------- _wl command ----------
 
-test("wl config: ZK Zihad, role 0 (status for all), whitelist alias", () => {
+test("wl config: ZK Zihad, role 2 (bot admin only), whitelist alias", () => {
   assert.equal(wl.config.name, "wl");
   assert.equal(wl.config.author, "ZK Zihad");
-  assert.equal(wl.config.role, 0);
+  assert.equal(wl.config.role, 2);
   assert.deepEqual(wl.config.aliases, ["whitelist"]);
   assert.equal(wl.config.category, "config");
 });
@@ -126,25 +126,29 @@ test("wl: status shows OFF by default; non-admin cannot toggle", async () => {
   assert.match(message.replies[0], /Whitelist OFF/);
 
   await wl._test.run({ event: { senderID: "u0" }, args: ["on"], message, role: 0, globalData, prefix: "_" });
-  assert.match(message.replies[1], /Only admins can turn WL on\/off/);
+  assert.match(message.replies[1], /Only the bot admin can turn WL on\/off/);
   assert.equal((await zkWhitelist.getState(globalData)).enabled, false);
 });
 
-test("wl: thread admin turns ON, bot admin turns OFF, bad arg errors", async () => {
+test("wl: thread admin cannot toggle, bot admin turns ON/OFF, bad arg errors", async () => {
   const store = [];
   const globalData = fakeGlobalData(store);
   const message = fakeMessage();
 
   await wl._test.run({ event: { senderID: "tadmin" }, args: ["on"], message, role: 1, globalData, prefix: "_" });
-  assert.match(message.replies[0], /Whitelist ON/);
+  assert.match(message.replies[0], /Only the bot admin can turn WL on\/off/);
+  assert.equal((await zkWhitelist.getState(globalData)).enabled, false);
+
+  await wl._test.run({ event: { senderID: "botadmin" }, args: ["on"], message, role: 2, globalData, prefix: "_" });
+  assert.match(message.replies[1], /Whitelist ON/);
   assert.equal((await zkWhitelist.getState(globalData)).enabled, true);
 
   await wl._test.run({ event: { senderID: "botadmin" }, args: ["off"], message, role: 2, globalData, prefix: "_" });
-  assert.match(message.replies[1], /Whitelist OFF/);
+  assert.match(message.replies[2], /Whitelist OFF/);
   assert.equal((await zkWhitelist.getState(globalData)).enabled, false);
 
   await wl._test.run({ event: { senderID: "botadmin" }, args: ["maybe"], message, role: 2, globalData, prefix: "_" });
-  assert.match(message.replies[2], /wl on\/off/);
+  assert.match(message.replies[3], /wl on\/off/);
 });
 
 // ---------- angry unsend unit ----------
@@ -450,15 +454,17 @@ test("handler: WL ON silently blocks non-admin _ping (no call, no reply)", async
   assert.deepEqual(message.replies, []);
 });
 
-test("handler: WL ON lets thread admin and bot admin use _ping", async () => {
+test("handler: WL ON blocks thread admin too; only bot admin uses _ping (v3.2.7)", async () => {
   const { handler, calls } = setupHandler({ wlOn: true });
-  for (const senderID of ["tadmin", "botadmin"]) {
-    const message = fakeMessage();
-    const h = await handler(msgEvent({ senderID, messageID: `e-${senderID}` }), message);
-    await h.onStart();
-    assert.deepEqual(message.replies, ["pong"]);
-  }
-  assert.equal(calls.ping, 2);
+  const mT = fakeMessage();
+  const hT = await handler(msgEvent({ senderID: "tadmin", messageID: "e-tadmin" }), mT);
+  await hT.onStart();
+  assert.deepEqual(mT.replies, []); // thread admin: nothing
+  const message = fakeMessage();
+  const h = await handler(msgEvent({ senderID: "botadmin", messageID: "e-botadmin" }), message);
+  await h.onStart();
+  assert.deepEqual(message.replies, ["pong"]);
+  assert.equal(calls.ping, 1);
 });
 
 test("handler: WL OFF allows everyone; unknown command still notified", async () => {
@@ -496,7 +502,7 @@ test("handler: WL ON blocks non-admin onReply and onChat; admin _wl off reopens"
 
   // admin turns WL off through the real command path
   const m3 = fakeMessage();
-  const h3 = await handler(msgEvent({ body: "_wl off", senderID: "tadmin", messageID: "e5" }), m3);
+  const h3 = await handler(msgEvent({ body: "_wl off", senderID: "botadmin", messageID: "e5" }), m3);
   await h3.onStart();
   assert.match(m3.replies[0], /Whitelist OFF/);
   assert.equal(store[0].data.enabled, false);

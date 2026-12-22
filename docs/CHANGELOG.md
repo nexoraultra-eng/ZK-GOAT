@@ -1,5 +1,12 @@
 # ZK Bot Changelog
 
+## v3.2.7 — _uptime one Running line, _wl global admin switch, clear-up
+
+- User screenshot spec (2026-12-22 07:59 +06): the card showed two lines, "Running: 0d 0h 8m" then "0d 0h 8m 58s". The first line is removed and "Running:" now fronts the full breakdown — one line: "Running: 0d 0h 8m 58s". Everything else in the card stays exactly (Days/Hours, Minutes/Seconds, SYSTEM block, Bot/Commands/Users/Threads). Uptime command 2.3 → 2.4.
+- **_wl one global admin switch** (user order 2026-12-22 08:04 +06, like _noprefix; replaces the thread-admin pass): `_wl on` in any group → everywhere only the bot admin (role >= 2) can use commands; members and thread admins get nothing (no reply, no reaction). `_wl off` → everyone again. Persisted in globalData (`zkWhitelist`) across restarts; `_wl` itself is bot-admin only (role 2, command v1.1).
+- **Clear-up** (user order 2026-12-22 08:02 +06): dead-file sweep removed `database/zk-avatar-catalog.json` (empty; avatar removed v3.1.0, zero references) and `assets/banner.png` (470 KB, unreferenced — README uses `assets/banner.svg`). Everything else is referenced or auto-loaded (97 command files = LOADED 97; deploy configs, shell/test scripts, dashboard, FCA ZK all kept). Speed audit: no cloneDeep/getAll or sync writes on the per-message path (sync writes only in rare admin commands; uptime counts O(1)); prewarm and pacing buckets (2000 ms/thread, 8/min messages, 30/min actions) intact. Session audit: login budget (cold only), 24h checkpoint quiet, encrypted mirror, instance lock, warm continuation, no auto-restart — all default-on and pinned; no gap found.
+- **Live test (after deploy):** `_uptime` single "Running: Xd Yh Zm Ws" line; `_wl on` → member command in another group gets nothing, bot admin works; `_wl off` → everyone works. LOADED 97.
+
 ## v3.2.6 — Running counts from process boot (restart/deploy reset, install does not)
 
 - User rules (2026-12-22 07:34 +06, supersede the v3.2.4 never-reset and v3.2.5 manual-restart-detection rules; other forks work this way): `_restart` = FULL process restart (any problem clears) and uptime/Running resets fresh; a GitHub push/deploy also resets Running; installing a command file from GoatStore hot-loads with NO restart and does NOT reset Running; no auto-restart (removed v3.2.4, stays removed).

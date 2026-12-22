@@ -51,9 +51,9 @@ test("every boot starts fresh: deploy and restart both reset", () => {
 
 test("uptime card format unchanged; no-auto-restart pin still green", () => {
 	const text = uptime._test.buildUptimeReport({}, START + 10 * DAY + 3 * 3600000 + 25 * MIN, {
-		uptimeSec: 613, commands: 97, users: 5, threads: 3, runStartedAtMs: START
+		uptimeSec: 10 * 86400 + 3 * 3600 + 25 * 60 + 13, commands: 97, users: 5, threads: 3, runStartedAtMs: START
 	});
-	assert.match(text, /Running: 10d 3h 25m/);
+	assert.match(text, /Running: 10d 3h 25m 13s/);
 	const goatSrc = fs.readFileSync(path.join(FORK, "Goat.js"), "utf8");
 	assert.doesNotMatch(goatSrc, /cron\.schedule/);
 	assert.doesNotMatch(goatSrc, /config\.autoRestart\.time/);
@@ -61,6 +61,6 @@ test("uptime card format unchanged; no-auto-restart pin still green", () => {
 	assert.equal(config.autoRestart.time, null);
 });
 
-test("version pins: 3.2.6", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.6");
+test("version pins: 3.2.7", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.7");
 });

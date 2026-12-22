@@ -77,8 +77,8 @@ async function withCleanEnvAsync(fn) {
 }
 
 test("v3.1.3: version pins", () => {
-  assert.equal(require("../package.json").version, "3.2.6");
-  assert.match(read("README.md"), /Bot-v3.2.6/);
+  assert.equal(require("../package.json").version, "3.2.7");
+  assert.match(read("README.md"), /Bot-v3.2.7/);
   assert.match(read("docs/CHANGELOG.md"), /## v3\.1\.3/);
 });
 

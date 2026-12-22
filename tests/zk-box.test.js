@@ -255,7 +255,7 @@ test("uptime: reference-design report uses the tree box (runtime, system, bot)",
     threads: 17
   });
   assert.match(text, /^┌───── ⏱️ UPTIME ⬤/);
-  assert.match(text, /│ 0d 0h 10m 13s/);
+  assert.match(text, /│ Running: 0d 0h 10m 13s/);
   assert.match(text, /│ Days: 0 \| Hours: 0/);
   assert.match(text, /│ Minutes: 10 \| Seconds: 13/);
   assert.match(text, /├───── 💻 SYSTEM ⬡/);
