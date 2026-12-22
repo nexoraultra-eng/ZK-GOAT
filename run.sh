@@ -14,14 +14,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# --- Node check (>= 18) ---------------------------------------------------
+# --- Node check (>= 20; undici 7 needs >= 20.18.1) ---------------------------------------------------
 if ! command -v node >/dev/null 2>&1; then
   echo "ERROR: Node.js is not installed. Install Node 20 first (see install-vps.sh)." >&2
   exit 1
 fi
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [ "$NODE_MAJOR" -lt 18 ]; then
-  echo "ERROR: ZK Bot needs Node >= 18 (found $(node -v)). Install Node 20." >&2
+if [ "$NODE_MAJOR" -lt 20 ]; then
+  echo "ERROR: ZK Bot needs Node >= 20 (found $(node -v)). Install Node 20." >&2
   exit 1
 fi
 if ! command -v npm >/dev/null 2>&1; then

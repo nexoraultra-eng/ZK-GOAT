@@ -137,7 +137,7 @@ test("no auto-restart pin still green", () => {
 	assert.equal(config.autoRestart.time, null);
 });
 
-test("version pins: 3.2.7", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.7");
-	assert.match(fs.readFileSync(path.join(FORK, "README.md"), "utf8"), /Bot-v3.2.7/);
+test("version pins: 3.2.8", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.2.8");
+	assert.match(fs.readFileSync(path.join(FORK, "README.md"), "utf8"), /Bot-v3.2.8/);
 });

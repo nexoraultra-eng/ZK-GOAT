@@ -41,12 +41,21 @@ NODE_MAJOR=0
 if command -v node >/dev/null 2>&1; then
   NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 fi
-if [ "$NODE_MAJOR" -lt 18 ]; then
+if [ "$NODE_MAJOR" -lt 20 ]; then
   echo "-- Installing Node.js 20 (NodeSource)..."
   curl -fsSL https://deb.nodesource.com/setup_20.x | $SUDO -E bash -
   $SUDO apt-get install -y nodejs
 fi
 echo "Node: $(node -v)  npm: $(npm -v)"
+
+# --- yt-dlp (video/audio downloads; Dockerfile parity) ----------------------
+if ! command -v yt-dlp >/dev/null 2>&1; then
+  echo "-- Installing yt-dlp..."
+  $SUDO curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
+    -o /usr/local/bin/yt-dlp
+  $SUDO chmod +x /usr/local/bin/yt-dlp
+fi
+echo "yt-dlp: $(yt-dlp --version 2>/dev/null || echo missing)"
 
 # --- PM2 ----------------------------------------------------------------------
 if ! command -v pm2 >/dev/null 2>&1; then

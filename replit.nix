@@ -6,6 +6,8 @@
 { pkgs }: {
   deps = [
     pkgs.nodejs_20
+    pkgs.ffmpeg # autolink/video mux (Dockerfile parity)
+    pkgs.yt-dlp # video/audio downloads
 
     # canvas runtime + build dependencies
     pkgs.cairo

@@ -228,7 +228,7 @@ function startHealthServer(options = {}) {
 	server.on("error", (err) => {
 		log.err("HEALTH", `Health server error: ${err && err.message ? err.message : err} (ZK Bot)`);
 	});
-	server.listen(port, () => {
+	server.listen(port, "0.0.0.0", () => {
 		log.info("HEALTH", `Health server listening on port ${port} (/healthz, /uptime) (ZK Bot)`);
 	});
 

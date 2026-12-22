@@ -153,7 +153,7 @@ function captureLogs(fn) {
 }
 
 test("v3.2.0: version pins", () => {
-  assert.equal(require("../package.json").version, "3.2.7");
+  assert.equal(require("../package.json").version, "3.2.8");
   assert.equal(goatCmd.config.version, "2.5");
   assert.equal(core.CATALOG_WAKE_BUDGET_MS, 75000);
   assert.equal(core.CATALOG_WAKE_MAX_ATTEMPTS, 8);

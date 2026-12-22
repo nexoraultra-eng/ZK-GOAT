@@ -8,7 +8,9 @@
 #   journalctl -u zk-bot -f
 #
 # Adjust WorkingDirectory / User / ExecStart if your install differs.
-# Secrets live in /opt/zk-bot/.env (copy from .env.example, chmod 600).
+# Zero-env fork (v3.1.3): account.txt + config.json is enough.
+# Optional overrides may live in /opt/zk-bot/.env (see .env.example,
+# chmod 600) — the "-" prefix makes the file optional.
 
 [Unit]
 Description=ZK Bot v2.1 (Messenger chatbot, Goat-Bot-V2 fork)
@@ -23,7 +25,7 @@ Type=simple
 User=zkbot
 Group=zkbot
 WorkingDirectory=/opt/zk-bot
-EnvironmentFile=/opt/zk-bot/.env
+EnvironmentFile=-/opt/zk-bot/.env
 # NodeSource installs node at /usr/bin/node. Check with: which node
 ExecStart=/usr/bin/node index.js
 Restart=always

@@ -22,7 +22,7 @@ const { createActions } = require("../fb-chat-api/fca-zk/actions");
 const zkErrors = require("../fb-chat-api/src/zkErrors");
 
 test("v3.1.1 version", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.2.7");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.2.8");
 });
 
 // ---------------- welcome handler ----------------

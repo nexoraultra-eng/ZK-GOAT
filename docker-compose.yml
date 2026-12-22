@@ -32,10 +32,10 @@ services:
       - zk-bot-data:/app/database/data
       - zk-bot-backups:/app/database/zk-session-backups
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3001/"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3001/healthz"]
       interval: 30s
       timeout: 10s
-      start_period: 180s
+      start_period: 60s
       retries: 3
 
 volumes:

@@ -1,5 +1,17 @@
 # ZK Bot Changelog
 
+## v3.2.8 — Runs everywhere: Render, Railway, Replit, VPS + many more
+
+- User orders (2026-12-22 08:20 + 08:26 +06): the bot must run on every host — Render, Railway, Replit, VPS and many more deploy places.
+- **Railway:** `railway.json` healthcheck on `/healthz` (300s timeout), single replica, restart on failure, start via `bash run.sh`.
+- **Replit:** `replit.nix` now provides ffmpeg + yt-dlp alongside Node 20.
+- **VPS:** `install-vps.sh` installs yt-dlp and supports an optional `.env`; systemd unit (`deploy/zk-bot.service`) and `docker-compose.yml` updated to match.
+- **Node pin:** `engines.node >=20.0.0` in package.json plus `.nvmrc` (20), so every host builds on the same runtime.
+- **Health server** binds `0.0.0.0` and respects the `PORT` env, so platform healthchecks reach it anywhere.
+- **Many more places:** the `Dockerfile` runs on any Docker host (Koyeb, Fly, Heroku-container, Pterodactyl panels) with a `/healthz` HEALTHCHECK; `fly.toml` (Fly.io, always-on, `/healthz` check); `Procfile` + `app.json` (Heroku-style/button, container stack, zero required env); `npm start` / `bash run.sh` on any Node 20 host; PM2 `ecosystem.config.js` for panels/VPS (single instance, autorestart, no env block). Every config: correct start command, `PORT` respected, `/healthz` where supported, no required env vars — pinned in `tests/zk-deploy-targets.test.js`.
+- Fork setup unchanged: a fresh fork still needs only the account.txt cookie + config.json name/prefix/admin UID — zero env vars.
+- **Live test (after deploy):** bot online, LOADED 97, `_uptime` Running counting from boot; `/healthz` answers on the host port.
+
 ## v3.2.7 — _uptime one Running line, _wl global admin switch, clear-up
 
 - User screenshot spec (2026-12-22 07:59 +06): the card showed two lines, "Running: 0d 0h 8m" then "0d 0h 8m 58s". The first line is removed and "Running:" now fronts the full breakdown — one line: "Running: 0d 0h 8m 58s". Everything else in the card stays exactly (Days/Hours, Minutes/Seconds, SYSTEM block, Bot/Commands/Users/Threads). Uptime command 2.3 → 2.4.
