@@ -13,6 +13,7 @@
  */
 
 const { callApi } = require("./assets/zkPanel.js");
+const { groupAdminsText } = require("./assets/zkGroupInfo.js");
 
 async function fail(ctx) {
   try {
@@ -33,7 +34,7 @@ function targetUid(ctx) {
 }
 
 async function run(ctx) {
-  const { event, message, threadsData, usersData } = ctx;
+  const { event, message, threadsData } = ctx;
   if (!event.isGroup) return message.reply("⚠️ Use this in a group.");
 
   const data = await threadsData.get(event.threadID);
@@ -44,20 +45,8 @@ async function run(ctx) {
 
   const action = String((ctx.args || [])[0] || "").toLowerCase();
 
-  if (!action || action === "list") {
-    if (!adminIDs.length) return message.reply("No group admins found.");
-    const lines = [];
-    for (let i = 0; i < adminIDs.length; i++) {
-      let name = "Facebook user";
-      const member = (data.members || []).find((m) => String(m.userID) === adminIDs[i]);
-      if (member && member.name) name = member.name;
-      else {
-        try { name = (await usersData.getName(adminIDs[i])) || name; } catch (_) { /* keep */ }
-      }
-      lines.push(`${i + 1}. ${name} (${adminIDs[i]})`);
-    }
-    return message.reply(`Group admins (${adminIDs.length}):\n${lines.join("\n")}`);
-  }
+  if (!action || action === "list")
+    return message.reply(await groupAdminsText(ctx, event.threadID));
 
   if (action !== "add" && action !== "remove") return fail(ctx);
 

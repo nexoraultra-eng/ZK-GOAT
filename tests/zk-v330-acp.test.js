@@ -243,15 +243,15 @@ test("FCA ZK getFriendRequests: checkpoint redirect is a classified failure", as
   });
 });
 
-test("v3.3.0: version pins, LOADED expect 104", () => {
+test("v3.3.1: version pins, LOADED expect 107", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(FORK, "package.json"), "utf8"));
-  assert.equal(pkg.version, "3.3.0");
+  assert.equal(pkg.version, "3.3.1");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-  assert.ok(readme.includes("Bot-v3.3.0"), "README version badge");
-  assert.ok(readme.includes("Commands-104"), "README commands badge");
+  assert.ok(readme.includes("Bot-v3.3.1"), "README version badge");
+  assert.ok(readme.includes("Commands-107"), "README commands badge");
   const changelog = fs.readFileSync(path.join(FORK, "docs/CHANGELOG.md"), "utf8");
-  assert.ok(changelog.includes("3.3.0"), "CHANGELOG entry");
+  assert.ok(changelog.includes("3.3.1"), "CHANGELOG entry");
   const cmdFiles = fs.readdirSync(path.join(FORK, "scripts/cmds"))
     .filter((f) => f.endsWith(".js"));
-  assert.equal(cmdFiles.length, 104, "LOADED expect 104");
+  assert.equal(cmdFiles.length, 107, "LOADED expect 107");
 });

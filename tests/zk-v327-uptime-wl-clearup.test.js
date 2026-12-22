@@ -86,7 +86,7 @@ test("clear-up: provably dead files removed", () => {
   assert.equal(fs.existsSync(path.join(FORK, "assets/banner.svg")), true, "README banner kept");
 });
 
-test("version pins: 3.3.0", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.3.0");
-  assert.match(fs.readFileSync(path.join(FORK, "README.md"), "utf8"), /Bot-v3\.3\.0/);
+test("version pins: 3.3.1", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.3.1");
+  assert.match(fs.readFileSync(path.join(FORK, "README.md"), "utf8"), /Bot-v3\.3\.1/);
 });

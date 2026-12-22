@@ -410,6 +410,7 @@ function buildApi(session, deps = {}) {
 		handleMessageRequest: actions.handleMessageRequest,
 		addUserToGroup: actions.addUserToGroup,
 		removeUserFromGroup: actions.removeUserFromGroup,
+		leaveThread: actions.leaveThread,
 		changeNickname: actions.changeNickname,
 		setTitle: actions.setTitle,
 		changeThreadColor: actions.changeThreadColor,

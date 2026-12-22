@@ -19,16 +19,16 @@ module.exports = {
   config: {
     name: "boxinfo",
     aliases: ["groupinfo"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,
     description: {
-      en: "Show this group's info: name, ID, members, admins, prefix, emoji"
+      en: "Show this group's info: name, ID, approval, emoji, members, admins, messages"
     },
     shortDescription: "Group info",
     longDescription:
-      "Show this group's name, ID, member count, admin count, prefix, emoji and language.",
+      "Show this group's name, ID, approval mode, emoji, members (male/female), admins and total messages.",
     category: "info",
     guide: {
       en: "{pn} — this group's info"

@@ -585,7 +585,11 @@ function createActions(session, http, graphql, sendHelpers) {
       ids.forEach((id, i) => {
         form[`participant_ids[${i}]`] = id;
       });
-      await postForm(`${BASE}/ajax/mercury/add_participants.php`, form);
+      // v3.3.1: non-JSON 200 (login/checkpoint HTML) is a
+      // failure here too — never report a fake add.
+      await postThreadSetting("addUserToGroup", [
+        [`${BASE}/ajax/mercury/add_participants.php`, form]
+      ]);
     }, callback);
   }
 
@@ -593,10 +597,32 @@ function createActions(session, http, graphql, sendHelpers) {
     return run(async () => {
       const uid = assertId(userID, "userID");
       const tid = assertId(threadID, "threadID");
-      await postForm(
-        `${BASE}/ajax/mercury/remove_participant.php`,
-        commonForm({ thread_fbid: tid, participant_id: uid })
-      );
+      // v3.3.1: non-JSON 200 (login/checkpoint HTML) is a
+      // failure here too — never report a fake removal.
+      await postThreadSetting("removeUserFromGroup", [
+        [
+          `${BASE}/ajax/mercury/remove_participant.php`,
+          commonForm({ thread_fbid: tid, participant_id: uid })
+        ]
+      ]);
+    }, callback);
+  }
+
+  // v3.3.1: leave a group = remove self on the same
+  // Mercury wire. Strict response handling via
+  // postThreadSetting, so a checkpoint/login HTML 200 or an
+  // FB error payload rejects instead of faking success.
+  function leaveThread(threadID, callback) {
+    return run(async () => {
+      const tid = assertId(threadID, "threadID");
+      const uid = currentUserID();
+      if (!uid) throw validationError("Please pass a valid userID");
+      await postThreadSetting("leaveThread", [
+        [
+          `${BASE}/ajax/mercury/remove_participant.php`,
+          commonForm({ thread_fbid: tid, participant_id: uid })
+        ]
+      ]);
     }, callback);
   }
 
@@ -948,6 +974,7 @@ function createActions(session, http, graphql, sendHelpers) {
     handleMessageRequest,
     addUserToGroup,
     removeUserFromGroup,
+    leaveThread,
     changeNickname,
     setTitle,
     changeThreadColor,

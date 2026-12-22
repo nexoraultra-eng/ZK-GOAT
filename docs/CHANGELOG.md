@@ -1,5 +1,16 @@
 # ZK Bot Changelog
 
+## v3.3.1 — _listbox add/out, _join adds the admin, AI commands, boxinfo design
+
+- User refinements (2026-12-22 09:20 + 09:21 +06): _listbox lists every GC the bot is added in, with add/out options below and reply-number select; _join lists the bot's GCs, marks where the admin is not a member, and replying that number makes the bot add the admin.
+- **_listbox** (bot admin only, command v1.1): numbered list of every group the bot is in (name + member count). Reply a number → submenu [1] Box info [2] Out (leave group) [3] GC admins list. Reply "add" → pending group invites, reply a number to accept/join (same flow as _join pending). Reply "out <number>" → leave that group after a "yes" confirm (cancel sends nothing).
+- **_join** (bot admin only, command v1.2): lists the bot's groups; groups the admin already is in are marked ✅, the rest "(not joined)". Reply a number → the bot adds the admin to that group (already-joined number is info only, no add call). Pending invites kept as `_join pending` (or reply "pending").
+- **FCA ZK:** new `leaveThread` (remove self on the Mercury remove_participant wire); `addUserToGroup`/`removeUserFromGroup` now also treat a non-JSON 200 as failure — no fake add/remove/leave anywhere. Failure is ❌ only.
+- **AI commands** (user order 2026-12-22 09:23 +06, original, simple design): `_flux <prompt>` AI image with the Flux model and `_aiimage <prompt>` with the default model (Pollinations image API, free; timeout + size/magic checks; image attachment with short caption); `_aichat <message>` AI chat on the _gpt ladder (Gemini/OpenAI keys when set, Pollinations free fallback, no duplicate keys), `_aichat -m <model> <message>` picks that Pollinations text model honestly. Failure is ❌ only; empty prompt shows usage.
+- **_boxinfo design** (user screenshot 2026-12-22 09:24 +06): tree-box `╭─× Group Info ×─╮`, ♡ bot name, Name, Group id, Approval 🟢/🔴 from the real thread approvalMode, Emoji, 👥 Members, ♂️ Male / ♀️ Female (known gender only, unknown in neither), 👑 admins (N) bullet names, 💬 Total Message from the thread msgcount data. Missing data shows —, never fake numbers. Same card in _listbox submenu and _settings [14] (one source, `zkGroupInfo.js`); boxinfo command v1.1.
+- Commands 104 → 107. Proven with mock tests (`tests/zk-v331-listbox.test.js`, `tests/zk-v331-ai.test.js`).
+- **Live test (after deploy):** `_listbox` → reply 1 → reply 1; `_listbox` → "add"; `_join` → reply a (not joined) number → admin added; `_flux a sigma boy`; `_aiimage a red car`; `_aichat hello`; `_boxinfo`. LOADED 107.
+
 ## v3.3.0 — _acp accept friend requests
 
 - User order (2026-12-22 09:00 +06, corrected 09:01): _acp is NOT a control panel — _acp = accept friend requests. gcadmin/settings/config/join/acp are admin commands.

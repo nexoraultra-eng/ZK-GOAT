@@ -514,6 +514,18 @@ test("actions: message request, reaction, unsend, nickname, color forms", async 
 			status: 200,
 			headers: headers(),
 			text: async () => JSON.stringify({ payload: {} })
+		},
+		// v3.3.1: participant add/remove treat a non-JSON
+		// 200 as failure too.
+		"remove_participant": {
+			status: 200,
+			headers: headers(),
+			text: async () => JSON.stringify({ payload: {} })
+		},
+		"add_participants": {
+			status: 200,
+			headers: headers(),
+			text: async () => JSON.stringify({ payload: {} })
 		}
 	});
 	await api.handleMessageRequest("999", true);
