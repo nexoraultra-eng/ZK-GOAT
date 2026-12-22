@@ -13,6 +13,9 @@
 const os = require("os");
 const { zkBox } = require("./assets/zkBox.js");
 const { withReactionFeedback } = require("./assets/zkFca.js");
+// v3.2.4: continuous-run start (persisted via the session
+// mirror) — days running survives restarts/deploys.
+const zkRunStart = require("../../bot/login/zkRunStart.js");
 
 function durationParts(totalSeconds) {
   const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -48,6 +51,12 @@ function toCount(value) {
 function buildUptimeReport(event, now = Date.now(), stats = {}) {
   const uptimeSec = stats.uptimeSec != null ? stats.uptimeSec : process.uptime();
   const { d, h, m, s } = durationParts(uptimeSec);
+  // v3.2.4: continuous running time from the persisted run
+  // start — a restart never resets the day count.
+  const runStartedAtMs = stats.runStartedAtMs != null
+    ? zkRunStart.parseRunStartedAt(stats.runStartedAtMs)
+    : zkRunStart.getRunStartedAtMs();
+  const running = runStartedAtMs !== null ? zkRunStart.formatRunning(runStartedAtMs, now) : null;
 
   const cpus = os.cpus() || [];
   const cpuModel = String(stats.cpuModel ?? cpus[0]?.model ?? "")
@@ -84,6 +93,7 @@ function buildUptimeReport(event, now = Date.now(), stats = {}) {
     sections: [
       {
         lines: [
+          ...(running ? [`Running: ${running}`] : []),
           formatDuration(uptimeSec),
           `Days: ${d} | Hours: ${h}`,
           `Minutes: ${m} | Seconds: ${s}`
@@ -176,7 +186,7 @@ module.exports = {
   config: {
     name: "uptime",
     aliases: ["up"],
-    version: "2.2",
+    version: "2.3",
     author: "ZK Zihad",
     countDown: 5,
     role: 0,

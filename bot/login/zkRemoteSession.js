@@ -66,6 +66,7 @@ const fs = require("fs");
 const path = require("path");
 const zkSessionStore = require("./zkSessionStore.js");
 const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
+const zkRunStart = require("./zkRunStart.js");
 
 const DEFAULT_REPO = "ventronai/zk-session-private";
 const DEFAULT_REMOTE_PATH = "session/account.session.json";
@@ -299,11 +300,17 @@ async function restoreRemoteSession(options = {}) {
 		if (!parsed)
 			return { restored: false, reason: "remote-invalid", quietRestored: false };
 		const quietRestored = restoreQuietState(sessionObject.checkpointQuiet, options);
+		// v3.2.4: adopt the mirrored run start (earliest wins,
+		// never moves forward) so _uptime days survive restarts.
+		const runStartedAtMs = zkRunStart.adoptRunStartedAt(sessionObject.runStartedAtMs, {
+			file: options.runStartFile,
+			fsImpl: options.fsImpl
+		});
 		const local = zkSessionStore.readSessionFile(sessionFile, fsImpl);
 		const localSavedAt = local && Number.isFinite(local.savedAtMs) ? local.savedAtMs : null;
 		const remoteSavedAt = Number.isFinite(parsed.savedAtMs) ? parsed.savedAtMs : null;
 		if (local && localSavedAt !== null && remoteSavedAt !== null && remoteSavedAt <= localSavedAt)
-			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored };
+			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs };
 		// Merge login histories so a restore can never rewind
 		// the login budget.
 		const mergedHistory = zkSessionStore.mergeLoginHistory(
@@ -319,7 +326,7 @@ async function restoreRemoteSession(options = {}) {
 		zkSessionStore.writeSessionFileAtomicSync(sessionFile, text, fsImpl);
 		let enc = "none";
 		try { enc = JSON.parse(remote.text).enc || "none"; } catch (_) { /* keep default */ }
-		return { restored: true, reason: "remote-newer", savedAtMs: remoteSavedAt, enc, quietRestored };
+		return { restored: true, reason: "remote-newer", savedAtMs: remoteSavedAt, enc, quietRestored, runStartedAtMs };
 	} catch (err) {
 		return { restored: false, reason: `error:${String(err && err.message || err).slice(0, 80)}`, quietRestored: false };
 	}
@@ -356,11 +363,17 @@ async function pushRemoteSession(options = {}) {
 			? options.quietState
 			: zkCheckpointQuiet.readQuietState(options.quietFile || zkCheckpointQuiet.DEFAULT_QUIET_FILE, fsImpl);
 		const checkpointQuiet = zkCheckpointQuiet.sanitizeQuietState(quietRaw);
+		// v3.2.4: the continuous-run start rides the encrypted
+		// payload (options.runStartedAtMs overrides for tests).
+		const runStartedAtMs = options.runStartedAtMs !== undefined
+			? zkRunStart.parseRunStartedAt(options.runStartedAtMs)
+			: zkRunStart.getRunStartedAtMs();
 		const sessionObject = {
 			savedAt: Number.isFinite(local.savedAtMs) ? local.savedAtMs : nowMs,
 			appState: local.appState,
 			loginHistory: local.loginHistory,
-			...(checkpointQuiet ? { checkpointQuiet } : {})
+			...(checkpointQuiet ? { checkpointQuiet } : {}),
+			...(runStartedAtMs !== null ? { runStartedAtMs } : {})
 		};
 		const fingerprint = crypto.createHash("sha256").update(JSON.stringify(sessionObject)).digest("hex");
 		if (fingerprint === lastPushFingerprint)

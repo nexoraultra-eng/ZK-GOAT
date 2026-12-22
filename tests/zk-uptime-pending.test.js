@@ -87,7 +87,10 @@ test("uptime: formatDuration always shows the full d/h/m/s breakdown", () => {
 
 test("uptime: report matches the reference design exactly (mock data)", () => {
 	const GB = 1024 ** 3;
-	const report = uptime._test.buildUptimeReport(EVENT, Date.now(), {
+	// v3.2.4: fixed run start + now so the Running line is exact.
+	const runStartedAtMs = Date.parse("2026-12-21T23:54:00+06:00");
+	const report = uptime._test.buildUptimeReport(EVENT, runStartedAtMs + (10 * 86400 + 3 * 3600 + 25 * 60) * 1000, {
+		runStartedAtMs,
 		uptimeSec: 613,
 		cpuModel: "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
 		cpuCores: 2,
@@ -103,6 +106,7 @@ test("uptime: report matches the reference design exactly (mock data)", () => {
 	});
 	assert.equal(report, [
 		"┌───── ⏱️ UPTIME ⬤",
+		"│ Running: 10d 3h 25m",
 		"│ 0d 0h 10m 13s",
 		"│ Days: 0 | Hours: 0",
 		"│ Minutes: 10 | Seconds: 13",

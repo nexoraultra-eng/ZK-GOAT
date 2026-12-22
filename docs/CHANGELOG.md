@@ -1,5 +1,14 @@
 # ZK Bot Changelog
 
+## v3.2.4 — _uptime shows continuous running days (restart-proof)
+
+- User requirement (2026-12-22 06:41–06:42 +06): "_uptime koydin tao dekhay lage" — the card must show how many days the bot has run continuously (tana 10+ day), and a restart must never reset it. Process uptime resets on every Render restart, so the run start is now persisted.
+- **Persisted run start** (`bot/login/zkRunStart.js`): rides the encrypted session-mirror payload (`runStartedAtMs`), restored on boot, with a local copy beside the quiet file. Merge rule: earliest recorded value wins — restarts/deploys can never move it forward; nothing auto-resets it. `ZK_RUN_STARTED_AT` (ISO or epoch ms) is the explicit override. One-time seed when nothing is recorded: 2026-12-21T23:54:00+06:00 (session-mirror activation, the current run's start).
+- **Card:** `_uptime` gains a days-first `Running: Xd Yh Zm` line; every old field (process uptime breakdown, system, totals) is kept. Uptime command 2.2 → 2.3.
+- **Endpoint:** `/uptime` JSON gains `runStartedAt` (ISO) + `runningDays`; existing fields unchanged.
+- **Daily auto-restart REMOVED:** root cause of the 2026-12-22 06:00 +06 restart was the bot's own scheduled cron `"0 0 * * *"` ("AUTO RESTART: Restarting...") — not Render, not a crash. User order: no restarts. The cron registration code path in Goat.js is deleted (no config value can re-arm it) and `config.autoRestart.time` is `null`; pinned by test.
+- **Live test (after deploy):** `_uptime` shows `Running: 0d …` counting from 2026-12-21 23:54 +06 and keeps counting across any restart; `/uptime` carries `runStartedAt` + `runningDays`; no "AUTO RESTART" line at midnight. LOADED 97.
+
 ## v3.2.3 — Login budget gates cold logins only (warm-session continuation fix)
 
 - Live bug (2026-12-22 00:37 +06, instance hnrf7): the warm session restored from the mirror (`enc=aes-256-gcm`, session file valid, cookie keys present), then `[ZK LoginGuard] Login budget exhausted (1 full login per 6h; 1 in window) — deferring login by 317 minutes.` The bot sat offline holding a living session. Root cause: the budget bypass required the cookie pre-check to report "valid", but from a datacenter IP the pre-check routinely returns "unknown" (inconclusive) for healthy sessions — and every warm boot had been recorded as a full login, so the mirrored history itself kept the budget exhausted.

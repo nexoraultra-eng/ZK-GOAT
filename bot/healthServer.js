@@ -32,6 +32,8 @@
  */
 
 const http = require("http");
+// v3.2.4: continuous-run start fields for /uptime.
+const zkRunStart = require("./login/zkRunStart.js");
 
 let instance = null;
 
@@ -47,6 +49,7 @@ function uptimePayload() {
 			status: session.statusAccountBot === "online" ? "success" : "error",
 			uptime: process.uptime(),
 			unit: "seconds",
+			...zkRunStart.runStartFields(),
 			...session
 		};
 	}
@@ -54,6 +57,7 @@ function uptimePayload() {
 		status: "success",
 		uptime: process.uptime(),
 		unit: "seconds",
+		...zkRunStart.runStartFields(),
 		statusAccountBot: "recovery",
 		sessionState: "starting",
 		errorClass: null,

@@ -57,6 +57,7 @@ const zkCheckpointQuiet = require("./zkCheckpointQuiet.js");
 const zkLoginBudget = require("./zkLoginBudget.js");
 const zkRemoteSession = require("./zkRemoteSession.js");
 const zkInstanceLock = require("./zkInstanceLock.js");
+const zkRunStart = require("./zkRunStart.js");
 const { pendingAppState } = require("./zkPendingAppState.js");
 const { safeErrorMessage } = require("../../logger/zkSanitize.js");
 const { callbackListenTime, storage5Message } = global.GoatBot;
@@ -399,6 +400,7 @@ function responseUptimeSuccess(req, res) {
 		status: "success",
 		uptime: process.uptime(),
 		unit: "seconds",
+		...zkRunStart.runStartFields(),
 		...zkSessionStatus.getStatus()
 	});
 }
@@ -408,6 +410,7 @@ function responseUptimeError(req, res) {
 		status: "error",
 		uptime: process.uptime(),
 		unit: "seconds",
+		...zkRunStart.runStartFields(),
 		...zkSessionStatus.getStatus()
 	});
 }

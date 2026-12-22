@@ -230,25 +230,15 @@ global.GoatBot.envEvents = global.GoatBot.configCommands.envEvents;
 // ———————————————— LOAD LANGUAGE ———————————————— //
 const getText = global.utils.getText;
 
-// ———————————————— AUTO RESTART ———————————————— //
-if (config.autoRestart) {
-	const time = config.autoRestart.time;
-	if (!isNaN(time) && time > 0) {
-		utils.log.info("AUTO RESTART", getText("Goat", "autoRestart1", utils.convertTime(time, true)));
-		setTimeout(() => {
-			utils.log.info("AUTO RESTART", "Restarting...");
-			process.exit(2);
-		}, time);
-	}
-	else if (typeof time == "string" && time.match(/^((((\d+,)+\d+|(\d+(\/|-|#)\d+)|\d+L?|\*(\/\d+)?|L(-\d+)?|\?|[A-Z]{3}(-[A-Z]{3})?) ?){5,7})$/gmi)) {
-		utils.log.info("AUTO RESTART", getText("Goat", "autoRestart2", time));
-		const cron = require("node-cron");
-		cron.schedule(time, () => {
-			utils.log.info("AUTO RESTART", "Restarting...");
-			process.exit(2);
-		});
-	}
-}
+// ———————————————— AUTO RESTART: REMOVED (v3.2.4) ———————————————— //
+// ZK Zihad's order (2026-12-22): NO scheduled restarts — the
+// tana 10+ day run must never be interrupted by the bot
+// itself. Live evidence: the old daily cron "0 0 * * *"
+// fired at 2026-12-22 06:00 +06 ("AUTO RESTART:
+// Restarting...") and reset the process. The registration
+// code path is deleted, not just config-disabled, so no
+// config value can re-arm it. The autoRestart time is
+// null; the guard command reports it OFF.
 
 (async () => {
 	// ———————————————— SETUP MAIL ———————————————— //
