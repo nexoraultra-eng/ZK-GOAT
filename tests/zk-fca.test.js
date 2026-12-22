@@ -502,6 +502,18 @@ test("actions: message request, reaction, unsend, nickname, color forms", async 
 			status: 200,
 			headers: headers(),
 			text: async () => JSON.stringify({ payload: {} })
+		},
+		// v3.2.9: group name/emoji use the legacy thread-settings
+		// wire first; non-JSON answers count as failure there too.
+		"set_thread_name": {
+			status: 200,
+			headers: headers(),
+			text: async () => JSON.stringify({ payload: {} })
+		},
+		"save_thread_emoji": {
+			status: 200,
+			headers: headers(),
+			text: async () => JSON.stringify({ payload: {} })
 		}
 	});
 	await api.handleMessageRequest("999", true);
@@ -523,12 +535,16 @@ test("actions: message request, reaction, unsend, nickname, color forms", async 
 	assert.equal(params.get("thread_or_other_fbid"), "999");
 	assert.equal(params.get("nickname"), "Bee");
 	await api.setTitle("New Title", "999");
-	assert.ok(calls.some((c) => c.url.includes("set_thread_title")));
+	params = new URLSearchParams(calls.filter((c) => c.url.includes("set_thread_name")).pop().body);
+	assert.equal(params.get("thread_or_other_fbid"), "999");
+	assert.equal(params.get("thread_name"), "New Title");
 	await api.changeThreadColor("196241301102133", "999");
 	params = new URLSearchParams(calls.filter((c) => c.url.includes("set_thread_color")).pop().body);
 	assert.equal(params.get("theme_id"), "196241301102133");
 	await api.changeThreadEmoji("🔥", "999");
-	assert.ok(calls.some((c) => c.url.includes("set_thread_emoji")));
+	params = new URLSearchParams(calls.filter((c) => c.url.includes("save_thread_emoji")).pop().body);
+	assert.equal(params.get("thread_or_other_fbid"), "999");
+	assert.equal(params.get("emoji"), "🔥");
 	await api.removeUserFromGroup("222", "999");
 	assert.ok(calls.some((c) => c.url.includes("remove_participant")));
 	await api.stopListeningAsync();

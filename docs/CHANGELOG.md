@@ -1,5 +1,15 @@
 # ZK Bot Changelog
 
+## v3.2.9 — _settings + _config panels, _boxinfo, _listbox, _join, _gcadmin
+
+- User screenshots + orders (2026-12-22 08:51–08:54 +06): other bots' panel systems, built original — and "Jeno sob kisu kaj Kore": every menu item must actually work, anything that cannot is left out entirely.
+- **_settings** (bot admin only, reply-number menu, 14 items): prefix (group/global/reset), bot name, admin list add/remove, language (en — the only language pack), auto-restart shown OFF and impossible to re-enable from the panel, check updates (version + GoatStore total), banned users/groups with unban by number, announcement to all groups (confirm step, paced), find UID by username/link, find group ID by name, change group emoji, change group name, view group info.
+- **_config** (bot admin only, 4 items — only what FCA ZK can really do): edit bot nicknames in all groups, view pending messages (approve/reject by number), view unread messages, send a message by ID. Left out because the engine has no API: edit bio, block/unblock, friend add/accept/decline/delete, change avatar, avatar shield, create/delete/comment post, post feelings, spam view, external notes, log out.
+- **_boxinfo** (everyone): this group's name/ID/members/admins/prefix/emoji/language — one shared source with _settings [14] and _listbox. **_listbox** (bot admin): numbered group list with member counts, reply a number for that group's info. **_join** (bot admin): pending group invites, reply a number to accept and join (Facebook gives a bot no join-by-link/self-add API). **_gcadmin** (group admins + bot admin): admin list, add/remove group admin by mention/UID; bot must be group admin, failure is ❌ only.
+- **FCA ZK:** group name/emoji writes now use the legacy thread-settings wire first (`set_thread_name`, `save_thread_emoji`, same family as the proven nickname route) with fallback; admin-status change also treats a non-JSON 200 as failure — no fake success anywhere.
+- Commands 97 → 103. Every item proven end to end with mock tests (`tests/zk-v329-panels.test.js`).
+- **Live test (after deploy):** `_settings` → reply 1 → reply a prefix; `_config` → reply 3 (unread); `_boxinfo`; `_listbox` → reply 1; `_join`; `_gcadmin`. LOADED 103.
+
 ## v3.2.8 — Runs everywhere: Render, Railway, Replit, VPS + many more
 
 - User orders (2026-12-22 08:20 + 08:26 +06): the bot must run on every host — Render, Railway, Replit, VPS and many more deploy places.

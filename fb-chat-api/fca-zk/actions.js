@@ -604,14 +604,18 @@ function createActions(session, http, graphql, sendHelpers) {
     return run(async () => {
       const tid = assertId(threadID, "threadID");
       const uid = assertId(userID, "userID");
-      await postForm(
-        `${BASE}/messaging/change_admin_status/`,
-        commonForm({
-          thread_fbid: tid,
-          participant_id: uid,
-          admin: admin ? "true" : "false"
-        })
-      );
+      // v3.2.9: non-JSON 200 (login/checkpoint HTML) is a
+      // failure here too — never report a fake admin change.
+      await postThreadSetting("changeAdminStatus", [
+        [
+          `${BASE}/messaging/change_admin_status/`,
+          commonForm({
+            thread_fbid: tid,
+            participant_id: uid,
+            admin: admin ? "true" : "false"
+          })
+        ]
+      ]);
     }, callback);
   }
 
@@ -724,13 +728,51 @@ function createActions(session, http, graphql, sendHelpers) {
     }, callback);
   }
 
+  // v3.2.9: thread-settings writes use the legacy Mercury
+  // wire first (same family as save_thread_nickname, the
+  // proven nickname route) and fall back to the older
+  // set_thread_* shape. A 200 with a non-JSON body counts as
+  // failure, not success. Hard classes never fall back.
+  async function postThreadSetting(label, attempts) {
+    let primaryErr;
+    for (const [url, form] of attempts) {
+      try {
+        const parsed = await postForm(url, form);
+        if (parsed == null) {
+          const err = new Error(
+            `Facebook returned an empty/non-JSON response for ${label}`
+          );
+          err.zkErrorClass = "unknown";
+          throw err;
+        }
+        return;
+      } catch (err) {
+        if (!primaryErr) primaryErr = err;
+        if (isHardClass(err)) throw err;
+      }
+    }
+    const err = new Error(`${label} failed: ${errorText(primaryErr)}`);
+    err.code = primaryErr.code != null ? primaryErr.code : undefined;
+    err.error = err.code;
+    err.zkErrorClass = primaryErr.zkErrorClass || "unknown";
+    err.primaryError = primaryErr;
+    throw classifiedError(err);
+  }
+
   function setTitle(title, threadID, callback) {
     return run(async () => {
       const tid = assertId(threadID, "threadID");
-      await postForm(
-        `${BASE}/messaging/set_thread_title/`,
-        commonForm({ thread_fbid: tid, title: title == null ? "" : String(title) })
-      );
+      const value = title == null ? "" : String(title);
+      await postThreadSetting("setTitle", [
+        [
+          `${BASE}/messaging/set_thread_name/?source=thread_settings&dpr=1`,
+          commonForm({ thread_or_other_fbid: tid, thread_name: value })
+        ],
+        [
+          `${BASE}/messaging/set_thread_title/`,
+          commonForm({ thread_fbid: tid, title: value })
+        ]
+      ]);
     }, callback);
   }
 
@@ -749,10 +791,16 @@ function createActions(session, http, graphql, sendHelpers) {
     return run(async () => {
       const tid = assertId(threadID, "threadID");
       const value = emoji == null ? "" : String(emoji);
-      await postForm(
-        `${BASE}/messaging/set_thread_emoji/`,
-        commonForm({ thread_fbid: tid, emoji: value, thread_icon: value })
-      );
+      await postThreadSetting("changeThreadEmoji", [
+        [
+          `${BASE}/messaging/save_thread_emoji/?source=thread_settings&dpr=1`,
+          commonForm({ thread_or_other_fbid: tid, emoji: value })
+        ],
+        [
+          `${BASE}/messaging/set_thread_emoji/`,
+          commonForm({ thread_fbid: tid, emoji: value, thread_icon: value })
+        ]
+      ]);
     }, callback);
   }
 

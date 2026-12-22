@@ -255,13 +255,13 @@ test("v3.2.3: login.js gates cold logins only; refusal recorded; continuation un
 
 // ---------- version pins ----------
 
-test("v3.2.3: version pins (LOADED expect 97)", () => {
+test("v3.2.3: version pins (LOADED expect 103)", () => {
 	const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-	assert.equal(pkg.version, "3.2.8");
+	assert.equal(pkg.version, "3.2.9");
 	const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
-	assert.match(readme, /Bot-v3.2.8/);
+	assert.match(readme, /Bot-v3.2.9/);
 	const changelog = fs.readFileSync(path.join(ROOT, "docs/CHANGELOG.md"), "utf8");
 	assert.match(changelog, /## v3\.2\.3/);
 	const cmdFiles = fs.readdirSync(path.join(ROOT, "scripts/cmds")).filter(f => f.endsWith(".js"));
-	assert.equal(cmdFiles.length, 97, "LOADED expect 97");
+	assert.equal(cmdFiles.length, 103, "LOADED expect 103");
 });
