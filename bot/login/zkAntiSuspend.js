@@ -12,7 +12,7 @@
  *
  *   - replies carry a small random human-like delay instead of
  *     firing in the same millisecond every time
- *   - the scheduled MQTT listener restart runs every 6 hours
+ *   - the scheduled MQTT listener restart runs every 24 hours
  *     instead of hourly (each restart is a fresh getSeqId probe
  *     against Facebook)
  *
@@ -42,7 +42,7 @@ const { AsyncLocalStorage } = require("async_hooks");
 
 const HUMAN_JITTER_MIN_MS = 0;
 const HUMAN_JITTER_MAX_MS = 150;
-const MQTT_RESTART_FLOOR_MS = 6 * 60 * 60 * 1000; // 6 hours
+const MQTT_RESTART_FLOOR_MS = 24 * 60 * 60 * 1000; // v3.4.4: 24 hours — a healthy listener needs no scheduled restart; each one is a getSeqID probe + reconnect
 const MQTT_RESTART_MIN_OVERRIDE_MS = 30 * 60 * 1000; // sanity floor for explicit override
 
 // Fast local commands: answered from memory/config, no network

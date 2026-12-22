@@ -243,7 +243,19 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				&& !global.db.receivedTheFirstMessage[threadID]
 			) {
 				global.db.receivedTheFirstMessage[threadID] = true;
-				await threadsData.refreshInfo(threadID);
+				// v3.4.4: even when enabled, refresh thread info
+				// at most once per 24h per thread (persisted in
+				// thread data) — first-message-after-boot refresh
+				// was one getThreadInfo Facebook call per active
+				// thread on every deploy, and it blocked the reply.
+				const lastRefresh = Number(threadData.data?.zkInfoRefreshedAt) || 0;
+				if (Date.now() - lastRefresh >= 24 * 60 * 60 * 1000) {
+					const refreshedAt = Date.now();
+					threadData.data = { ...(threadData.data || {}), zkInfoRefreshedAt: refreshedAt };
+					threadsData.refreshInfo(threadID)
+						.then(() => threadsData.set(threadID, { data: { ...(threadData.data || {}), zkInfoRefreshedAt: refreshedAt } }))
+						.catch(() => { /* stale info beats a blocked reply */ });
+				}
 			}
 		}
 

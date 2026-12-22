@@ -45,7 +45,7 @@ function compareVersion(version1, version2) {
 
 const { writeFileSync, readFileSync, existsSync, watch } = require("fs-extra");
 const handlerWhenListenHasError = require("./handlerWhenListenHasError.js");
-const checkLiveCookie = require("./checkLiveCookie.js");
+// v3.4.4: checkLiveCookie pre-check probe removed from boot (extra FB hit, diagnostic only).
 const zkErrors = require("../../fb-chat-api/src/zkErrors.js");
 const { createSessionRecovery, nextRelistenDelayMs, shouldEscalateRelisten, MAX_RELISTEN_ATTEMPTS } = require("./zkRecovery.js");
 const { createCredentialFallback, hasCredentials, shouldTryWwwAfterMbasic } = require("./zkCredentialFallback.js");
@@ -795,12 +795,12 @@ async function getAppStateToLogin(loginWithEmail) {
 		log.info("LOGIN FACEBOOK", `Session source: ${sourceChoice.source} (${sourceChoice.reason}) — reusing the freshest saved session (values not logged). (ZK Bot)`);
 		const backupKeys = sourceChoice.appState.map(i => i.key).filter(Boolean);
 		log.info("LOGIN FACEBOOK", `Cookie keys present: ${backupKeys.join(", ") || "(none)"} (values not logged).`);
-		let backupPreCheck = { status: "unknown", detail: "pre-check skipped" };
-		try {
-			backupPreCheck = await checkLiveCookie(sourceChoice.appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
-		} catch (_) { /* pre-check must never block login */ }
-		log.info("LOGIN FACEBOOK", `Cookie pre-check: ${backupPreCheck.status} — ${backupPreCheck.detail}. Attempting real Facebook login anyway.`);
-		lastLoginChoice = { source: sourceChoice.source, probeStatus: backupPreCheck.status, freshCookie: currentBootFreshCookie };
+		// v3.4.4: no mbasic pre-check probe — it was diagnostic
+		// only (never blocked login) yet cost an extra Facebook
+		// hit on every boot. "unknown" is inconclusive and the
+		// warm-continuation gate already treats it that way;
+		// the real login + verify probe is the verdict.
+		lastLoginChoice = { source: sourceChoice.source, probeStatus: "unknown", freshCookie: currentBootFreshCookie };
 		return sourceChoice.appState;
 	}
 	if (!existsSync(dirAccount))
@@ -904,14 +904,10 @@ async function getAppStateToLogin(loginWithEmail) {
 			// the real FCA login attempt below.
 			const cookieKeys = appState.map(i => i.key).filter(Boolean);
 			log.info("LOGIN FACEBOOK", `Cookie keys present: ${cookieKeys.join(", ") || "(none)"} (values not logged).`);
-			let preCheck = { status: "unknown", detail: "pre-check skipped" };
-			try {
-				preCheck = await checkLiveCookie(appState.map(i => i.key + "=" + i.value).join("; "), zkFingerprint.ZK_USER_AGENT);
-			} catch (_) { /* pre-check must never block login */ }
-			log.info("LOGIN FACEBOOK", `Cookie pre-check: ${preCheck.status} — ${preCheck.detail}. Attempting real Facebook login anyway.`);
-			lastLoginChoice = { source: "account", probeStatus: preCheck.status, freshCookie: currentBootFreshCookie };
-			if (preCheck.status === "checkpoint")
-				log.warn("LOGIN FACEBOOK", "Pre-check saw a Facebook checkpoint. If login fails: open the Facebook app on the bot account, approve the login alert / clear the checkpoint ('This was me'), then redeploy. (ZK Bot)");
+			// v3.4.4: mbasic pre-check probe removed (see the
+			// session-source path above) — one less Facebook
+			// touch per boot; login itself reports checkpoint.
+			lastLoginChoice = { source: "account", probeStatus: "unknown", freshCookie: currentBootFreshCookie };
 		}
 	}
 	catch (err) {
@@ -1528,7 +1524,15 @@ async function startBot(loginWithEmail) {
 		let isSendNotiErrorMessage = false;
 
 		login({ appState }, global.GoatBot.config.optionsFca, async function (error, api) {
-			if (!isNaN(facebookAccount.intervalGetNewCookie) && facebookAccount.intervalGetNewCookie > 0)
+			// v3.4.4: the periodic cookie refresh is a full
+			// credential login — the single riskiest scheduled
+			// Facebook touch (daily at the old 1440m default).
+			// OFF unless explicitly opted in via
+			// config.antiSuspend.allowCookieRefresh === true;
+			// a stale session recovers through the fresh-cookie
+			// path instead of a scheduled password login.
+			const cookieRefreshAllowed = global.GoatBot.config.antiSuspend?.allowCookieRefresh === true;
+			if (cookieRefreshAllowed && !isNaN(facebookAccount.intervalGetNewCookie) && facebookAccount.intervalGetNewCookie > 0)
 				if (facebookAccount.email && facebookAccount.password) {
 					spin?._stop();
 					log.info("REFRESH COOKIE", getText('login', 'refreshCookieAfter', convertTime(facebookAccount.intervalGetNewCookie * 60 * 1000, true)));

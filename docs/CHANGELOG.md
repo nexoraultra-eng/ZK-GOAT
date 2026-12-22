@@ -1,5 +1,16 @@
 # ZK Bot Changelog
 
+## v3.4.4 — anti-checkpoint hardening (fewer Facebook touches)
+
+- **Context (2026-12-22):** checkpoints at 10:46, 11:25 and ~16:52 +06 despite warm-session continuation, after a day of many deploy logins. Audit of every scheduled/boot Facebook touch; the bot now talks to Facebook far less. No code can guarantee Facebook never checkpoints a datacenter-IP session — this removes the self-inflicted triggers.
+- **Daily credential cookie refresh OFF:** `intervalGetNewCookie` was 1440 (a full email/password login every 24h — the riskiest scheduled touch). Now 0 in config, and code requires explicit `config.antiSuspend.allowCookieRefresh === true` before it can ever schedule; recovery stays on the fresh-cookie path.
+- **Token/dtsg refresh 30m → 6h** (was 48 Facebook hits/day); failure-driven refresh still covers a stale token. Duplicate 48h `refreshFb_dtsg` interval in `bot/custom.js` removed — one refresher only.
+- **Scheduled MQTT restart floor 6h → 24h:** a healthy listener needs no scheduled restart; each restart is a getSeqID probe + reconnect. Death is still handled by the gentle re-listen ladder.
+- **Boot mbasic pre-check probe removed:** diagnostic only (never blocked login) yet an extra Facebook hit on every boot, on both session and account.txt paths. The real login + messaging verify probe is the verdict; warm-continuation gating unchanged ("unknown" stays inconclusive).
+- **Thread-info refresh:** `autoRefreshThreadInfoFirstTime` now false; even when enabled, at most once per 24h per thread (persisted) and never blocks the reply (was one awaited getThreadInfo per active thread per deploy).
+- Unchanged, audited clean: send pacing (≥2000ms/thread, ≤8/min, actions 30/min), typing gap 8s, presence only on connect, UA consistent (Chrome 131 everywhere), login budget 1/6h, checkpoint quiet 24h, getSeqID only on listen (verify probe hands its listener over — no double probe), autoSyncWhenStart already off.
+- Commands stay 358. LOADED 358. **Live test:** fresh cookie → login ok; `_uptime` reply; then leave it running — no deploy, no restart.
+
 ## v3.4.3 — fresh cookie wins boot + angry-react unsend fix
 
 - **Live bug (2026-12-22 11:04 +06):** operator pushed a fresh account.txt cookie, but boot reused the warm session file ("newer than account.txt" — the mirror restore rewrites it at boot, so mtime always favoured it), Facebook refused that session and login deferred 349 minutes behind the budget.

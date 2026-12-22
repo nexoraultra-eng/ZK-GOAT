@@ -60,7 +60,7 @@ try {
 	zkErrors = null;
 }
 
-const DEFAULT_TOKEN_REFRESH_MS = 30 * 60 * 1000; // config resolution default (gap ceiling)
+const DEFAULT_TOKEN_REFRESH_MS = 6 * 60 * 60 * 1000; // v3.4.4: 6h — a 30m dtsg refresh was 48 FB hits/day; failure-driven refresh still covers a stale token
 const MIN_TOKEN_REFRESH_MS = 60 * 1000; // sanity floor for positive overrides
 // v2.9.90: failure-driven refresh attempts are spaced at
 // least this far apart (a stale token needs one refresh, not
@@ -74,7 +74,7 @@ const PERSIST_KEYS = ["c_user", "xs", "datr", "fr", "sb", "i_user"];
 /**
  * Resolve the refresh interval from config:
  * config.antiSuspend.tokenRefreshMs (ms). 0 disables; missing or
- * invalid values fall back to the 30-minute default; positive
+ * invalid values fall back to the 6-hour default; positive
  * values are floored at 60s so a typo cannot turn the refresher
  * into a hammer.
  */

@@ -285,6 +285,6 @@ test("registry proves ownership for api.sendMessage sends (trackApi)", async () 
 	assert.equal(ok, true);
 });
 
-test("version pin 3.4.3", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.3");
+test("version pin 3.4.4", () => {
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.4");
 });
