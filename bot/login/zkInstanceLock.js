@@ -258,10 +258,16 @@ function startLockHeartbeat(options = {}) {
 	const setIntervalFn = options.setIntervalFn || setInterval;
 	const clearIntervalFn = options.clearIntervalFn || clearInterval;
 	const onLost = typeof options.onLost === "function" ? options.onLost : null;
+	const onHeartbeat = typeof options.onHeartbeat === "function" ? options.onHeartbeat : null;
 	let lost = false;
 	const timer = setIntervalFn(() => {
 		heartbeatInstanceLock(options)
 			.then((ok) => {
+				// v3.2.5: lets login.js refresh the mirror
+				// heartbeat (manual-restart detection).
+				if (ok && onHeartbeat) {
+					try { onHeartbeat(); } catch (_) { /* never disturb the session */ }
+				}
 				if (!ok && !lost) {
 					lost = true;
 					if (onLost) onLost();

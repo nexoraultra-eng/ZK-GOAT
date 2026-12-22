@@ -78,7 +78,7 @@ function setMode(enabled) {
 }
 
 test("version: package is 3.1.8", () => {
-  assert.equal(require("../package.json").version, "3.2.4");
+  assert.equal(require("../package.json").version, "3.2.5");
 });
 
 // ---------- zkNoPrefix unit ----------

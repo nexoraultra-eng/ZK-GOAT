@@ -285,8 +285,20 @@ function restoreQuietState(remoteQuiet, options = {}) {
  */
 async function restoreRemoteSession(options = {}) {
 	const { cfg, offReason } = resolveConfig(options);
-	if (!cfg)
-		return { restored: false, reason: offReason || "no-token", quietRestored: false };
+	if (!cfg) {
+		// v3.2.5: mirror off (zero-env fork) — the local
+		// run record still drives the manual-restart rule
+		// on same-disk restarts.
+		const localRecord = zkRunStart.readLocalRunRecord(options.runStartFile, options.fsImpl);
+		const decision = zkRunStart.applyBootDecision(localRecord, {
+			file: options.runStartFile, fsImpl: options.fsImpl,
+			env: options.env, current: options.currentBoot, nowMs: options.nowMs
+		});
+		return {
+			restored: false, reason: offReason || "no-token", quietRestored: false,
+			runStartedAtMs: decision.runStartedAtMs, runAction: decision.action
+		};
+	}
 	const sessionFile = options.sessionFile || zkSessionStore.DEFAULT_SESSION_FILE;
 	const fsImpl = options.fsImpl || fs;
 	try {
@@ -300,17 +312,29 @@ async function restoreRemoteSession(options = {}) {
 		if (!parsed)
 			return { restored: false, reason: "remote-invalid", quietRestored: false };
 		const quietRestored = restoreQuietState(sessionObject.checkpointQuiet, options);
-		// v3.2.4: adopt the mirrored run start (earliest wins,
-		// never moves forward) so _uptime days survive restarts.
-		const runStartedAtMs = zkRunStart.adoptRunStartedAt(sessionObject.runStartedAtMs, {
+		// v3.2.5: boot decision from the mirrored run record
+		// — deploy keeps the Running count, his manual
+		// restart (same commit, new instance, fresh
+		// heartbeat) resets it, >1h downtime resets it too.
+		const runDecision = zkRunStart.applyBootDecision({
+			runStartedAtMs: sessionObject.runStartedAtMs,
+			lastBootCommit: sessionObject.lastBootCommit,
+			lastInstanceId: sessionObject.lastInstanceId,
+			lastHeartbeatMs: sessionObject.lastHeartbeatMs
+		}, {
 			file: options.runStartFile,
-			fsImpl: options.fsImpl
+			fsImpl: options.fsImpl,
+			env: options.env,
+			current: options.currentBoot,
+			nowMs: options.nowMs
 		});
+		const runStartedAtMs = runDecision.runStartedAtMs;
+		const runAction = runDecision.action;
 		const local = zkSessionStore.readSessionFile(sessionFile, fsImpl);
 		const localSavedAt = local && Number.isFinite(local.savedAtMs) ? local.savedAtMs : null;
 		const remoteSavedAt = Number.isFinite(parsed.savedAtMs) ? parsed.savedAtMs : null;
 		if (local && localSavedAt !== null && remoteSavedAt !== null && remoteSavedAt <= localSavedAt)
-			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs };
+			return { restored: false, reason: "local-newer", savedAtMs: localSavedAt, quietRestored, runStartedAtMs, runAction };
 		// Merge login histories so a restore can never rewind
 		// the login budget.
 		const mergedHistory = zkSessionStore.mergeLoginHistory(
@@ -326,7 +350,7 @@ async function restoreRemoteSession(options = {}) {
 		zkSessionStore.writeSessionFileAtomicSync(sessionFile, text, fsImpl);
 		let enc = "none";
 		try { enc = JSON.parse(remote.text).enc || "none"; } catch (_) { /* keep default */ }
-		return { restored: true, reason: "remote-newer", savedAtMs: remoteSavedAt, enc, quietRestored, runStartedAtMs };
+		return { restored: true, reason: "remote-newer", savedAtMs: remoteSavedAt, enc, quietRestored, runStartedAtMs, runAction };
 	} catch (err) {
 		return { restored: false, reason: `error:${String(err && err.message || err).slice(0, 80)}`, quietRestored: false };
 	}
@@ -365,18 +389,31 @@ async function pushRemoteSession(options = {}) {
 		const checkpointQuiet = zkCheckpointQuiet.sanitizeQuietState(quietRaw);
 		// v3.2.4: the continuous-run start rides the encrypted
 		// payload (options.runStartedAtMs overrides for tests).
+		// v3.2.5: boot meta rides too — commit/instance/
+		// heartbeat (heartbeat = this push) so the next boot
+		// can tell deploy from his manual restart.
 		const runStartedAtMs = options.runStartedAtMs !== undefined
 			? zkRunStart.parseRunStartedAt(options.runStartedAtMs)
 			: zkRunStart.getRunStartedAtMs();
+		const bootMeta = options.bootMeta !== undefined
+			? options.bootMeta
+			: zkRunStart.getBootMetaForPush(nowMs);
 		const sessionObject = {
 			savedAt: Number.isFinite(local.savedAtMs) ? local.savedAtMs : nowMs,
 			appState: local.appState,
 			loginHistory: local.loginHistory,
 			...(checkpointQuiet ? { checkpointQuiet } : {}),
-			...(runStartedAtMs !== null ? { runStartedAtMs } : {})
+			...(runStartedAtMs !== null ? { runStartedAtMs } : {}),
+			...(bootMeta && bootMeta.lastBootCommit ? { lastBootCommit: bootMeta.lastBootCommit } : {}),
+			...(bootMeta && bootMeta.lastInstanceId ? { lastInstanceId: bootMeta.lastInstanceId } : {}),
+			...(bootMeta && bootMeta.lastHeartbeatMs ? { lastHeartbeatMs: bootMeta.lastHeartbeatMs } : {})
 		};
-		const fingerprint = crypto.createHash("sha256").update(JSON.stringify(sessionObject)).digest("hex");
-		if (fingerprint === lastPushFingerprint)
+		// Fingerprint excludes lastHeartbeatMs (changes every
+		// push); a forced push (quiet transition, heartbeat
+		// refresh) still goes out so the heartbeat stays fresh.
+		const { lastHeartbeatMs: _heartbeat, ...fingerprintObject } = sessionObject;
+		const fingerprint = crypto.createHash("sha256").update(JSON.stringify(fingerprintObject)).digest("hex");
+		if (fingerprint === lastPushFingerprint && !options.force)
 			return { pushed: false, reason: "unchanged" };
 		if (!options.force && nowMs - lastPushAtMs < PUSH_MIN_GAP_MS && lastPushFingerprint !== null)
 			return { pushed: false, reason: "throttled" };

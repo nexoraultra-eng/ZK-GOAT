@@ -24,6 +24,29 @@
  * Merge rule: the EARLIEST recorded value wins — a restart,
  * deploy or mirror restore can never move the start forward.
  * Nothing auto-resets it; a new run is an explicit env change.
+ *
+ * v3.2.5 rule change (user, 2026-12-22 07:14 +06, supersedes
+ * the v3.2.4 never-reset rule): NO auto-restart (removed in
+ * v3.2.4, stays removed). When HE manually restarts, uptime
+ * resets and Running starts fresh from that moment; otherwise
+ * Running counts continuous days. A GitHub push / deploy must
+ * NOT reduce uptime. Detection rides the mirror payload:
+ * { runStartedAtMs, lastBootCommit, lastInstanceId,
+ * lastHeartbeatMs } — heartbeat refreshed by mirror pushes
+ * (driven from the instance-lock heartbeat in login.js).
+ * Boot decision (evaluateBoot):
+ *   - ZK_RUN_STARTED_AT env override always wins, never resets.
+ *   - Commit changed vs stored = deploy -> keep the count.
+ *   - Same commit, new instance, heartbeat <10 min old =
+ *     manual restart -> reset to now.
+ *   - Same commit, new instance, heartbeat 10 min–1 h old =
+ *     brief platform hiccup -> keep the count.
+ *   - Same commit, new instance, heartbeat >1 h old = the
+ *     bot was honestly down -> reset to now (a "tana" count
+ *     must not claim days it did not run).
+ *   - No stored meta (first boot / pre-v3.2.5 payload) or
+ *     same/unknown instance -> keep (seed rules apply when
+ *     nothing is recorded at all).
  */
 
 const fs = require("fs");
@@ -63,22 +86,88 @@ function resolveRunStartedAt({ env = process.env, mirrorValue = null, localValue
 }
 
 function readLocalRunStart(file = DEFAULT_RUN_START_FILE, fsImpl = fs) {
+	const record = readLocalRunRecord(file, fsImpl);
+	return record ? record.runStartedAtMs : null;
+}
+
+/** Full local record incl. v3.2.5 boot meta, or null. */
+function readLocalRunRecord(file = DEFAULT_RUN_START_FILE, fsImpl = fs) {
 	try {
 		const parsed = JSON.parse(fsImpl.readFileSync(file, "utf8"));
-		return parseRunStartedAt(parsed && parsed.runStartedAtMs);
+		if (!parsed || typeof parsed !== "object")
+			return null;
+		return {
+			runStartedAtMs: parseRunStartedAt(parsed.runStartedAtMs),
+			lastBootCommit: typeof parsed.lastBootCommit === "string" && parsed.lastBootCommit ? parsed.lastBootCommit : null,
+			lastInstanceId: typeof parsed.lastInstanceId === "string" && parsed.lastInstanceId ? parsed.lastInstanceId : null,
+			lastHeartbeatMs: parseRunStartedAt(parsed.lastHeartbeatMs)
+		};
 	} catch (_) {
 		return null;
 	}
 }
 
-function writeLocalRunStart(runStartedAtMs, file = DEFAULT_RUN_START_FILE, fsImpl = fs) {
+function writeLocalRunStart(runStartedAtMs, file = DEFAULT_RUN_START_FILE, fsImpl = fs, bootMeta = null) {
 	try {
 		fsImpl.mkdirSync(path.dirname(file), { recursive: true });
-		fsImpl.writeFileSync(file, JSON.stringify({ runStartedAtMs }, null, 2));
+		const record = { runStartedAtMs };
+		if (bootMeta) {
+			if (bootMeta.lastBootCommit) record.lastBootCommit = bootMeta.lastBootCommit;
+			if (bootMeta.lastInstanceId) record.lastInstanceId = bootMeta.lastInstanceId;
+			if (bootMeta.lastHeartbeatMs) record.lastHeartbeatMs = bootMeta.lastHeartbeatMs;
+		}
+		fsImpl.writeFileSync(file, JSON.stringify(record, null, 2));
 		return true;
 	} catch (_) {
 		return false;
 	}
+}
+
+// v3.2.5 manual-restart detection windows (see header).
+const MANUAL_RESTART_WINDOW_MS = 10 * 60 * 1000;
+const LONG_DOWNTIME_MS = 60 * 60 * 1000;
+
+/** This boot's identity: Render commit/instance, version fallback. */
+function currentBootIdentity(env = process.env) {
+	const commit = String((env && env.RENDER_GIT_COMMIT) || "").trim()
+		|| `v${require("../../package.json").version}`;
+	const instanceId = String((env && env.RENDER_INSTANCE_ID) || "").trim() || null;
+	return { commit, instanceId };
+}
+
+/**
+ * Pure boot decision. stored = mirror/local record (may be
+ * null/partial), current = currentBootIdentity(). Returns
+ * { runStartedAtMs, action, downtimeMs } where action is
+ * "env" | "seed" | "deploy-keep" | "manual-restart-reset" |
+ * "long-downtime-reset" | "keep".
+ */
+function evaluateBoot({ stored = null, current = currentBootIdentity(), env = process.env, nowMs = Date.now() } = {}) {
+	const fromEnv = parseRunStartedAt(env && env.ZK_RUN_STARTED_AT);
+	if (fromEnv !== null)
+		return { runStartedAtMs: fromEnv, action: "env", downtimeMs: null };
+	const storedStart = stored ? parseRunStartedAt(stored.runStartedAtMs) : null;
+	if (storedStart === null || storedStart > nowMs)
+		return { runStartedAtMs: resolveRunStartedAt({ env: {}, nowMs }), action: "seed", downtimeMs: null };
+	const storedCommit = stored && typeof stored.lastBootCommit === "string" && stored.lastBootCommit
+		? stored.lastBootCommit : null;
+	if (storedCommit && current && current.commit && storedCommit !== current.commit)
+		return { runStartedAtMs: storedStart, action: "deploy-keep", downtimeMs: null };
+	const storedInstance = stored && typeof stored.lastInstanceId === "string" && stored.lastInstanceId
+		? stored.lastInstanceId : null;
+	const heartbeatMs = stored ? parseRunStartedAt(stored.lastHeartbeatMs) : null;
+	// Same commit (or legacy payload without meta): a NEW
+	// instance is the manual-restart signal. Same/unknown
+	// instance cannot prove a manual restart — keep.
+	if (!storedCommit || !storedInstance || !current || !current.instanceId
+		|| storedInstance === current.instanceId || heartbeatMs === null)
+		return { runStartedAtMs: storedStart, action: "keep", downtimeMs: null };
+	const downtimeMs = Math.max(0, nowMs - heartbeatMs);
+	if (downtimeMs < MANUAL_RESTART_WINDOW_MS)
+		return { runStartedAtMs: nowMs, action: "manual-restart-reset", downtimeMs };
+	if (downtimeMs > LONG_DOWNTIME_MS)
+		return { runStartedAtMs: nowMs, action: "long-downtime-reset", downtimeMs };
+	return { runStartedAtMs: storedStart, action: "keep", downtimeMs };
 }
 
 // In-memory state, initialised from env/local/seed at load so
@@ -101,6 +190,51 @@ function adoptRunStartedAt(value, options = {}) {
 		writeLocalRunStart(currentRunStartedAtMs, options.file, options.fsImpl);
 	}
 	return currentRunStartedAtMs;
+}
+
+// v3.2.5: this boot's identity, recorded into every mirror
+// push so the NEXT boot can tell deploy from manual restart.
+let currentBootMeta = null;
+let bootDecisionApplied = false;
+
+function isBootDecisionApplied() {
+	return bootDecisionApplied;
+}
+
+/**
+ * Apply the boot decision for a stored record (mirror
+ * restore, or local record when the mirror is off). Sets
+ * the effective run start + this boot's meta, writes the
+ * local copy, returns the decision. Authoritative: a
+ * manual-restart reset moves the start forward on purpose.
+ */
+function applyBootDecision(stored, options = {}) {
+	const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+	const current = options.current || currentBootIdentity(options.env);
+	const decision = evaluateBoot({ stored, current, env: options.env, nowMs });
+	currentRunStartedAtMs = decision.runStartedAtMs;
+	bootDecisionApplied = true;
+	currentBootMeta = {
+		lastBootCommit: current.commit,
+		lastInstanceId: current.instanceId,
+		lastHeartbeatMs: nowMs
+	};
+	writeLocalRunStart(currentRunStartedAtMs, options.file, options.fsImpl, currentBootMeta);
+	return { ...decision, runStartedAtMs: currentRunStartedAtMs };
+}
+
+/** Boot meta for a mirror push; heartbeat = push moment. */
+function getBootMetaForPush(nowMs = Date.now()) {
+	if (!currentBootMeta) {
+		const current = currentBootIdentity();
+		currentBootMeta = {
+			lastBootCommit: current.commit,
+			lastInstanceId: current.instanceId,
+			lastHeartbeatMs: nowMs
+		};
+	}
+	currentBootMeta.lastHeartbeatMs = nowMs;
+	return { ...currentBootMeta };
 }
 
 /** "Xd Yh Zm" — days first, for the _uptime card. */
@@ -127,6 +261,8 @@ function runStartFields(nowMs = Date.now()) {
 /** Test hook: reset in-memory state. */
 function _resetForTests(value = null) {
 	currentRunStartedAtMs = value !== null ? value : resolveRunStartedAt({ localValue: null });
+	currentBootMeta = null;
+	bootDecisionApplied = false;
 	return currentRunStartedAtMs;
 }
 
@@ -136,7 +272,15 @@ module.exports = {
 	parseRunStartedAt,
 	resolveRunStartedAt,
 	readLocalRunStart,
+	readLocalRunRecord,
 	writeLocalRunStart,
+	MANUAL_RESTART_WINDOW_MS,
+	LONG_DOWNTIME_MS,
+	currentBootIdentity,
+	evaluateBoot,
+	applyBootDecision,
+	isBootDecisionApplied,
+	getBootMetaForPush,
 	getRunStartedAtMs,
 	adoptRunStartedAt,
 	formatRunning,

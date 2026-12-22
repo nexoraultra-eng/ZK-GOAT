@@ -1,5 +1,11 @@
 # ZK Bot Changelog
 
+## v3.2.5 — Manual restart resets Running; deploy keeps it
+
+- User rule change (2026-12-22 07:14 +06, supersedes the v3.2.4 never-reset rule): no auto-restart (removed in v3.2.4, stays removed, pin test kept); when he manually restarts, uptime resets and Running starts fresh from that moment; a GitHub push/deploy does not reduce uptime; otherwise Running counts continuous days.
+- **Detection:** the encrypted session-mirror payload now also carries `lastBootCommit` (`RENDER_GIT_COMMIT`, else package version), `lastInstanceId` (`RENDER_INSTANCE_ID`) and `lastHeartbeatMs` (refreshed by mirror pushes, driven throttled from the instance-lock heartbeat; never pushed before the boot decision reads the stored meta). Boot decision in `bot/login/zkRunStart.js` (`evaluateBoot`/`applyBootDecision`): commit changed = deploy → keep; same commit + new instance + heartbeat <10 min = manual restart → reset to now, log `[ZK Run] Manual restart detected — running count reset`; heartbeat 10 min–1 h = brief platform hiccup → keep; heartbeat >1 h = honestly down → reset (a tana count must not claim days it did not run); no stored meta (first boot / pre-v3.2.5 payload) or same/unknown instance → keep, seed rules unchanged. `ZK_RUN_STARTED_AT` override still wins and never resets. After this deploy the stored commit changes, so the count keeps from 2026-12-21 23:54 +06; his next manual restart resets it.
+- **Live test (after deploy):** `_uptime` Running still counts from 2026-12-21 23:54 +06; he restarts manually → boot log `[ZK Run] Manual restart detected — running count reset` and `_uptime` shows `Running: 0d 0h …`; a later deploy keeps the count. LOADED 97.
+
 ## v3.2.4 — _uptime shows continuous running days (restart-proof)
 
 - User requirement (2026-12-22 06:41–06:42 +06): "_uptime koydin tao dekhay lage" — the card must show how many days the bot has run continuously (tana 10+ day), and a restart must never reset it. Process uptime resets on every Render restart, so the run start is now persisted.

@@ -77,8 +77,8 @@ async function withCleanEnvAsync(fn) {
 }
 
 test("v3.1.3: version pins", () => {
-  assert.equal(require("../package.json").version, "3.2.4");
-  assert.match(read("README.md"), /Bot-v3.2.4/);
+  assert.equal(require("../package.json").version, "3.2.5");
+  assert.match(read("README.md"), /Bot-v3.2.5/);
   assert.match(read("docs/CHANGELOG.md"), /## v3\.1\.3/);
 });
 
@@ -177,7 +177,11 @@ test("zero-env: warm-session mirror is inert without ZK_SESSION_*", async () => 
   assert.equal(remote.remoteConfig({ ZK_SESSION_REPO: "a/b" }), null, "repo alone does not enable the mirror");
 
   const restore = await remote.restoreRemoteSession({ env: {} });
-  assert.deepEqual(restore, { restored: false, reason: "no-token", quietRestored: false });
+  // v3.2.5: restore also reports the Running-count boot decision.
+  assert.equal(restore.restored, false);
+  assert.equal(restore.reason, "no-token");
+  assert.equal(restore.quietRestored, false);
+  assert.equal(typeof restore.runStartedAtMs, "number");
   const push = await remote.pushRemoteSession({ env: {} });
   assert.deepEqual(push, { pushed: false, reason: "no-token" });
 
