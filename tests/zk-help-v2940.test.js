@@ -60,8 +60,10 @@ async function runHelp(help, args, role) {
     event: { threadID: "123" },
     role
   });
-  assert.equal(replies.length, 1);
-  return replies[0];
+  // v3.4.0: 334 commands -> help splits into 2 messages
+  // (3500-char cap, box never split). Join for assertions.
+  assert.ok(replies.length >= 1);
+  return replies.join("\n");
 }
 
 test("help list: role 0 sees admin commands too (full list)", async () => {

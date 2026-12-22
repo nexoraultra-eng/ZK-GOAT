@@ -153,7 +153,7 @@ test("v3.2.2: boot prewarm warms store + uptime without blocking", async () => {
 
 test("v3.2.2: version pins", () => {
 	const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-	assert.equal(pkg.version, "3.3.1");
+	assert.equal(pkg.version, "3.4.0");
 	const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
-	assert.match(readme, /3\.3\.1/);
+	assert.match(readme, /3\.4\.0/);
 });

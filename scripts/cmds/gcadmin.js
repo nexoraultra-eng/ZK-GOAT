@@ -4,7 +4,9 @@
  * Gcadmin — ZK Bot (by ZK Zihad)
  * Group admin management. Group admins + bot admin only.
  *
- *   _gcadmin                  list this group's admins
+ *   _gcadmin                  bot admin: promote self to GC admin
+ *                             (others: list this group's admins)
+ *   _gcadmin list             list this group's admins
  *   _gcadmin add @tag|UID     make a member group admin
  *   _gcadmin remove @tag|UID  remove group admin
  *
@@ -45,8 +47,26 @@ async function run(ctx) {
 
   const action = String((ctx.args || [])[0] || "").toLowerCase();
 
-  if (!action || action === "list")
+  if (action === "list")
     return message.reply(await groupAdminsText(ctx, event.threadID));
+
+  if (!action) {
+    // Bare _gcadmin by the BOT ADMIN: self-promote to GC
+    // admin (user order 2026-12-22 09:30 +06). Strictly
+    // role>=2; members/thread admins keep the list view.
+    if (!isBotAdmin)
+      return message.reply(await groupAdminsText(ctx, event.threadID));
+    if (adminIDs.includes(senderID))
+      return message.reply("✅ Already a group admin.");
+    const botID = String(ctx.api.getCurrentUserID());
+    if (!adminIDs.includes(botID)) return fail(ctx);
+    try {
+      await callApi(ctx.api.changeAdminStatus, ctx.api, [event.threadID, senderID, true]);
+    } catch (_) {
+      return fail(ctx);
+    }
+    return message.reply("✅ You are now a group admin.");
+  }
 
   if (action !== "add" && action !== "remove") return fail(ctx);
 
@@ -76,7 +96,7 @@ module.exports = {
   config: {
     name: "gcadmin",
     aliases: ["groupadmin"],
-    version: "1.0",
+    version: "1.1",
     author: "ZK Zihad",
     countDown: 5,
     role: 1,
@@ -88,7 +108,7 @@ module.exports = {
       "List this group's admins, or add/remove a group admin by mention or UID. Group admins and the bot admin can use it; the bot must be a group admin for add/remove.",
     category: "box chat",
     guide: {
-      en: "{pn} — admin list\n{pn} add @tag — make group admin\n{pn} remove @tag — remove group admin"
+      en: "{pn} — bot admin: become GC admin\n{pn} list — admin list\n{pn} add @tag — make group admin\n{pn} remove @tag — remove group admin"
     }
   },
 

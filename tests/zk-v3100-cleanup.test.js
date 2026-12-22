@@ -15,7 +15,7 @@ const path = require("node:path");
 const FORK = path.join(__dirname, "..");
 
 test("version pin (3.1.1)", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.3.1");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.0");
 });
 
 test("removed files are gone", () => {
@@ -98,12 +98,12 @@ test("SelfieSticker attachments normalize as plain stickers", () => {
   assert.equal(out.mustacheText, undefined);
 });
 
-test("command files: 107 files, bump/nativetest/getfbstate gone, 107 loaded commands", () => {
+test("command files: 334 files, bump/nativetest/getfbstate gone, 334 loaded commands", () => {
   // v3.2.2: nativetest (his order), newcommand.eg.js
   // (unloaded example) and getfbstate (session export)
   // removed — 100 files → 97, all loaded.
   const files = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
-  assert.equal(files.length, 107);
+  assert.equal(files.length, 334);
   assert.equal(files.includes("bump.js"), false);
   assert.equal(files.includes("nativetest.js"), false);
   assert.equal(files.includes("getfbstate.js"), false);

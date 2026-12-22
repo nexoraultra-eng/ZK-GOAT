@@ -245,7 +245,7 @@ test("settings [5] auto-restart shows OFF and cannot be enabled", async () => {
 test("settings [6] updates, [7]/[8] ban lists unban by number", async () => {
   resetConfig();
   let ctx = await drive(settings, makeCtx(), ["6"]);
-  assert.match(ctx._replies.at(-1), /ZK Bot v3\.3\.1/);
+  assert.match(ctx._replies.at(-1), /ZK Bot v3\.4\.0/);
   assert.match(ctx._replies.at(-1), /GoatStore commands: 4516/);
 
   ctx = await drive(settings, makeCtx(), ["7", "1"]);
@@ -284,7 +284,7 @@ test("settings [10] find UID, [11] find group, [12] emoji, [13] name, [14] info"
   assert.ok(ctx._calls.some((c) => c[0] === "setTitle" && c[1] === "New Group Name"));
 
   ctx = await drive(settings, makeCtx(), ["14"]);
-  // v3.3.1 tree-box design (user screenshot 09:24 +06).
+  // v3.4.0 tree-box design (user screenshot 09:24 +06).
   assert.match(ctx._replies.at(-1), /╭─× Group Info ×─╮/);
   assert.match(ctx._replies.at(-1), /Name: THIR 13 EN GHOSTS/);
   assert.match(ctx._replies.at(-1), /👥 Members: 3/);
@@ -322,12 +322,12 @@ test("boxinfo + listbox number flow + join accept", async () => {
   assert.match(ctx._replies.at(-1), /Name: THIR 13 EN GHOSTS/);
   assert.match(ctx._replies.at(-1), /Group id: 4752447851652499/);
 
-  // v3.3.1: select → submenu → [1] box info.
+  // v3.4.0: select → submenu → [1] box info.
   const lb = await drive(listbox, makeCtx(), ["1", "1"]);
   assert.match(lb._replies[0], /1\. THIR 13 EN GHOSTS — 2 members/);
   assert.match(lb._replies.at(-1), /Group id: 4752447851652499/);
 
-  // v3.3.1: pending invites moved to _join pending.
+  // v3.4.0: pending invites moved to _join pending.
   const jn = await drive(join, makeCtx({ args: ["pending"] }), ["1"]);
   assert.match(jn._replies[0], /Pending Group/);
   assert.ok(!jn._replies[0].includes("Pending Person"), "only group invites listed");
@@ -337,7 +337,7 @@ test("boxinfo + listbox number flow + join accept", async () => {
 
 test("gcadmin list/add/remove, gate, bot-not-admin, failure ❌", async () => {
   resetConfig();
-  let ctx = makeCtx();
+  let ctx = makeCtx({ args: ["list"] });
   await gcadmin.onStart(ctx);
   assert.match(ctx._replies.at(-1), /Group admins \(2\)/);
   assert.match(ctx._replies.at(-1), /61591196174982/);
@@ -370,13 +370,13 @@ test("gcadmin list/add/remove, gate, bot-not-admin, failure ❌", async () => {
   assert.ok(!ctx._replies.some((r) => r.includes("✅")));
 });
 
-test("version pins: 3.3.1, 107 commands, help categories exist", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.3.1");
+test("version pins: 3.4.0, 334 commands, help categories exist", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.0");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-  assert.match(readme, /Bot-v3\.3\.1/);
-  assert.match(readme, /Commands-107/);
+  assert.match(readme, /Bot-v3\.4\.0/);
+  assert.match(readme, /Commands-334/);
   const cmds = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
-  assert.equal(cmds.length, 107, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");
+  assert.equal(cmds.length, 334, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");
   for (const name of ["settings", "config", "boxinfo", "listbox", "join", "gcadmin"]) {
     const cmd = require(path.join(FORK, "scripts/cmds", `${name}.js`));
     assert.equal(cmd.config.name, name);

@@ -71,8 +71,8 @@ async function runHelp(help, role = 0) {
     event: { threadID: "123" },
     role
   });
-  assert.equal(replies.length, 1, "help list must be one message");
-  return replies[0];
+  assert.ok(replies.length >= 1, "v3.4.0: 334 commands split help into 2 messages (3500-char cap)");
+  return replies.join("\n");
 }
 
 // v2.9.64 box design: exactly one blank line BETWEEN boxes

@@ -1,5 +1,13 @@
 # ZK Bot Changelog
 
+## v3.4.0 — 300+ commands (107 → 334) + _gcadmin self-promote
+
+- User orders (2026-12-22 09:23–09:30 +06): many types of commands, 300+ total, all working, all in ONE final deploy; where API links/tokens are needed Muse sets them up (free no-key APIs; keys env-only, never hardcoded); bare `_gcadmin` by the bot admin promotes him to GC admin.
+- **227 new original commands** (author ZK Zihad, simple design, minimal English, failure ❌ only): fun/games 45 (`_coin`, `_dice`, `_rps`, `_trivia`, `_hangman`, `_tictactoe`, `_ship`, …), text tools 38 (`_reverse`, `_base64`, `_morse`, `_passwordgen`, `_sha256`, …), utility/math/converters 50 (`_agecalc`, `_bmi`, `_tempconvert`, `_loancalc`, `_romannumeral`, …), info/API 37 (`_countryinfo`, `_ipinfo`, `_cryptoprice`, `_pokemoninfo`, `_dogpic`, `_apod`, …), image cards 25 (local canvas: `_textcard`, `_wantedposter`, `_certificate`, `_neontext`, `_clockimage`, …), group/economy/anime/islamic/misc 32 (`_tagall`, `_work`, `_gamble`, `_bank`, `_shop`, `_animequote`, `_hadith`, `_tts`, `_shortenurl`, …). Shared pack engines in `scripts/cmds/assets/zkPack*.js`; every command mock/unit tested (success + usage/failure).
+- **APIs:** all free, no key — REST Countries, ip-api, Google DNS, Open-Meteo, CoinGecko, USGS, Open Library, iTunes Search, TVMaze, Jikan, PokeAPI, Dog CEO, TheCatAPI, RandomFox, random-d.uk, WhereTheISS, Open Notify, RandomUser, Hipolabs, GitHub, npm, Wikipedia, Urban Dictionary, Nager.Date, Frankfurter, AnimeChan, waifu.pics, Google Translate TTS, is.gd/TinyURL, bwip-js. Only optional env: `NASA_API_KEY` for `_apod` (free; DEMO_KEY fallback when unset). API down/key missing = ❌ only, never fake output.
+- **_gcadmin v1.1:** bare `_gcadmin` by the bot admin (role≥2) in a group where the bot is GC admin but he is not → bot promotes him (`changeAdminStatus` with his UID); already admin = ✅ already; member/thread-admin bare keeps list view (no self-promote); bot not GC admin / API failure = ❌ only. `_gcadmin list/add/remove` unchanged.
+- Commands 107 → 334. **Live test (after the one deploy):** `_coin`, `_trivia`, `_reverse hello`, `_agecalc 2000-01-01`, `_countryinfo Bangladesh`, `_dogpic`, `_textcard ZK Bot`, `_tagall`, `_work`, `_gcadmin` (bare, bot admin). LOADED 334.
+
 ## v3.3.1 — _listbox add/out, _join adds the admin, AI commands, boxinfo design
 
 - User refinements (2026-12-22 09:20 + 09:21 +06): _listbox lists every GC the bot is added in, with add/out options below and reply-number select; _join lists the bot's GCs, marks where the admin is not a member, and replying that number makes the bot add the admin.

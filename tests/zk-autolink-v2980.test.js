@@ -99,7 +99,7 @@ function cleanup() {
 }
 
 test("loads: ZK Zihad's autolink config, v3.1.2 video-only trigger", () => {
-  assert.equal(require("../package.json").version, "3.3.1"); // v3.1.2 spec change: version bump (autolink video-only)
+  assert.equal(require("../package.json").version, "3.4.0"); // v3.1.2 spec change: version bump (autolink video-only)
   assert.equal(autolink.config.name, "autolink");
   assert.equal(autolink.config.author, "Zihad");
   assert.equal(autolink.config.version, "2.2");

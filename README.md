@@ -9,9 +9,9 @@
 Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](https://github.com/ntkhang03/Goat-Bot-V2) by NTKhang
 
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
-[![Bot](https://img.shields.io/badge/Bot-v3.3.1-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Bot](https://img.shields.io/badge/Bot-v3.4.0-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
-[![Commands](https://img.shields.io/badge/Commands-107-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Commands](https://img.shields.io/badge/Commands-334-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
 </div>
 
@@ -46,7 +46,7 @@ npm start          # or: bash run.sh
 
 ## 🚀 Deploy
 
-No env vars are needed on any host — `account.txt` + `config.json` is enough.
+No env vars are needed on any host — `account.txt` + `config.json` is enough. Optional: `NASA_API_KEY` (free) raises the `_apod` rate limit; without it a demo key is used. All other command APIs are free with no key.
 
 - **Render:** connect the repo (Dockerfile + `render.yaml` included), deploy.
 - **Railway:** deploy from GitHub (`railway.json` included).
@@ -73,7 +73,7 @@ No env vars are needed on any host — `account.txt` + `config.json` is enough.
 | `_msgcount` | Message counts |
 | `_wl on/off` | Whitelist mode |
 | `_pending` | Approve pending requests (admin) |
-| `_namaz`, `_quran`, `_lyrics`, `_pinterest`, `_gpt`, `_fact`, `_joke`, `_quote`, `_define`, `_currency`, `_calc`, `_qr`, `_wallpaper`, `_meme` | Info and fun commands |
+| 334 commands | Fun/games, text tools, utility/math/converters, info/API, image cards, group/economy, anime, islamic and more — `_help` lists all |
 
 ## 📜 Rules
 

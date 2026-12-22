@@ -515,7 +515,7 @@ test("actions: message request, reaction, unsend, nickname, color forms", async 
 			headers: headers(),
 			text: async () => JSON.stringify({ payload: {} })
 		},
-		// v3.3.1: participant add/remove treat a non-JSON
+		// v3.4.0: participant add/remove treat a non-JSON
 		// 200 as failure too.
 		"remove_participant": {
 			status: 200,

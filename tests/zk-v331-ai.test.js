@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * ZK Bot v3.3.1 — _flux / _aiimage / _aichat
+ * ZK Bot v3.4.0 — _flux / _aiimage / _aichat
  * (user order 2026-12-22 09:23 +06). Pollinations image
  * API (Flux model / default model), chat via the _gpt
  * ladder or "-m <model>" Pollinations text model.
@@ -199,7 +199,7 @@ test("zkAi: image URL + magic/size checks", () => {
   assert.equal(zkAi.isImageBuffer(huge), false, "over size cap");
 });
 
-test("v3.3.1 AI: configs + LOADED 107", () => {
+test("v3.4.0 AI: configs + LOADED 334", () => {
   for (const [cmd, name] of [[flux, "flux"], [aiimage, "aiimage"], [aichat, "aichat"]]) {
     assert.equal(cmd.config.name, name);
     assert.equal(cmd.config.author, "ZK Zihad");
@@ -208,5 +208,5 @@ test("v3.3.1 AI: configs + LOADED 107", () => {
   }
   const cmdFiles = fs.readdirSync(path.join(FORK, "scripts/cmds"))
     .filter((f) => f.endsWith(".js"));
-  assert.equal(cmdFiles.length, 107, "LOADED expect 107");
+  assert.equal(cmdFiles.length, 334, "LOADED expect 334");
 });

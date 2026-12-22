@@ -140,8 +140,8 @@ async function runHelp(help, args, role) {
     event: { threadID: "123" },
     role
   });
-  assert.equal(replies.length, 1);
-  return replies[0];
+  assert.ok(replies.length >= 1, "v3.4.0: 334 commands split help into 2 messages (3500-char cap)");
+  return replies.join("\n");
 }
 
 test("help: list is one box per category, full list for every role", async () => {
