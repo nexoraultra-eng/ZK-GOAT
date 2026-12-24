@@ -22,7 +22,7 @@ const SILHOUETTE = "https://scontent.xx.fbcdn.net/v/t1.30497-1/84628273_17615983
 	assert.equal(zkPic.isPlaceholderUrl(SILHOUETTE), true);
 	assert.equal(zkPic.isPlaceholderUrl("https://scontent.xx.fbcdn.net/v/t39.30808-1/real.jpg"), false);
 	assert.equal(zkPic.isPlaceholderImage(fakeJpeg(), SILHOUETTE), true);
-	assert.equal(zkPic.isPlaceholderImage(fakeJpeg(200, 200, 500), "https://cdn.example/x.jpg"), true);
+	assert.equal(zkPic.isPlaceholderImage(fakeJpeg(200, 200, 500), "https://cdn.example/x.jpg"), false); // tiny real pic accepted
 	assert.equal(zkPic.isPlaceholderImage(Buffer.from("<html>no</html>"), "https://cdn.example/x.jpg"), true);
 	assert.equal(zkPic.isPlaceholderImage(fakeJpeg(), "https://cdn.example/real.jpg"), false);
 	assert.deepEqual(zkPic.imageInfo(fakeJpeg(720, 720)), { type: "jpeg", height: 720, width: 720 });
@@ -55,7 +55,7 @@ const SILHOUETTE = "https://scontent.xx.fbcdn.net/v/t1.30497-1/84628273_17615983
 		{ fetchImage: async (url) => { pfpTried.push(url); return { buffer: fakeJpeg(), finalUrl: url }; } }
 	);
 	assert.match(pfpTried[0], /real42\.jpg/);
-	assert.match(pfpTried[0], /s1080x1080/);
+	assert.match(pfpTried[0], /s200x200/); // original signed CDN first
 	assert.equal(out.body, "📷 Real User");
 
 	// _pfp: CDN is silhouette + graph redirects to silhouette -> ❌ only.

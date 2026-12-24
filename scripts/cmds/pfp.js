@@ -141,7 +141,7 @@ async function pictureFor(api, uid) {
 			for (let raw of rawFields) {
 				if (raw && typeof raw === "object") raw = raw.uri || raw.url || raw.src || (raw.data && raw.data.url);
 				if (!raw || typeof raw !== "string" || isPlaceholderUrl(raw)) continue;
-				cdn.push(hdUrl(raw, 1080), raw);
+				cdn.push(raw, hdUrl(raw, 1080)); // original first: HD rewrite can break signed CDN
 			}
 			if (user.name && user.name !== "Facebook User") name = user.name;
 		}
@@ -210,7 +210,7 @@ module.exports = {
 	config: {
 		name: "pfp",
 		aliases: ["dp", "pp"],
-		version: "1.2",
+		version: "1.3",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,

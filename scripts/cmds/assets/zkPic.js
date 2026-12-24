@@ -80,10 +80,9 @@ function isPlaceholderImage(buf, finalUrl, contentType) {
 		// graph/CDN pic in a format we do not sniff).
 		return !(contentType && /^image\//i.test(contentType));
 	}
-	// Tiny square = default avatar thumbnail, never a real HD pic.
-	if (buf.length < 2500 && info.width && info.width === info.height && info.width <= 200)
-		return true;
-	return false;
+	// Exact silhouette only: a real small profile pic can be a
+	// tiny square JPEG; size alone must never reject it.
+	return buf.length < 300;
 }
 
 function fetchImage(url, deps = {}, redirects = 0) {
@@ -143,10 +142,11 @@ function withTimeout(promise, ms) {
 	]).finally(() => clearTimeout(timer));
 }
 
-// Candidates race in parallel (2026-12-24 live: sequential chain
-// hung with no reply). First real image wins, with a short grace
-// for a higher-priority (HD) candidate still in flight. Hard caps:
-// per-candidate timeout + total deadline, even if a fetch hangs.
+// Sequential candidates, original CDN first (caller order).
+// HD-upgrading a signed CDN URL can invalidate its signature
+// (403), so the untouched original must be tried before any
+// rewritten variant. Every candidate is logged with status,
+// bytes and reject reason. Hard total deadline.
 async function firstRealImage(urls, deps = {}) {
 	const seen = new Set();
 	const list = [];
@@ -155,50 +155,24 @@ async function firstRealImage(urls, deps = {}) {
 		seen.add(url);
 		list.push(url);
 	}
-	if (!list.length) return null;
 	const perMs = deps.timeoutMs || DEFAULT_TIMEOUT_MS;
-	const totalMs = deps.totalMs || DEFAULT_TOTAL_MS;
-	const graceMs = deps.graceMs == null ? 800 : deps.graceMs;
-	const deadline = Date.now() + totalMs;
-	const results = new Array(list.length).fill(undefined);
-	let notify;
-	let changed = new Promise((resolve) => { notify = resolve; });
-	const signal = () => { const n = notify; changed = new Promise((resolve) => { notify = resolve; }); n(); };
-	let pending = list.length;
-	const staggerMs = deps.staggerMs == null ? 600 : deps.staggerMs;
-	list.forEach((url, i) => {
-		// Staggered race: HD candidate first, fallbacks join
-		// only if it has not produced a real image yet.
-		const launch = i === 0 ? Promise.resolve()
-			: new Promise((r) => { const t = setTimeout(r, staggerMs * i); if (t.unref) t.unref(); });
-		launch.then(() => {
-			if (results.some((r) => r)) { results[i] = null; pending--; signal(); return null; }
-			return withTimeout(fetchImage(url, deps), perMs);
-		}).then((got) => {
-			if (results[i] !== undefined) return;
-			const host = (() => { try { return new URL(url).hostname; } catch (e) { return "?"; } })();
-			const placeholder = !!(got && got.buffer && isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType));
-			console.log(`[ZK Pic] candidate=${i} host=${host} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} reject=${placeholder ? "placeholder" : (got && got.buffer ? "none" : ((got && got.reason) || "empty"))}`);
-			results[i] = (got && got.buffer && !placeholder)
-				? streamFromBuffer(got.buffer, got.finalUrl || url) : null;
-			pending--;
-			signal();
-		});
-	});
-	let firstRealAt = 0;
-	while (pending > 0 && Date.now() < deadline) {
-		const best = results.findIndex((r) => r);
-		if (best === 0) break;
-		if (best > 0) {
-			if (!firstRealAt) firstRealAt = Date.now();
-			// Higher-priority candidates all settled, or grace over.
-			if (results.slice(0, best).every((r) => r !== undefined)) break;
-			if (Date.now() - firstRealAt >= graceMs) break;
+	const deadline = Date.now() + (deps.totalMs || DEFAULT_TOTAL_MS);
+	for (let i = 0; i < list.length; i++) {
+		const url = list[i];
+		const host = (() => { try { return new URL(url).hostname; } catch (e) { return "?"; } })();
+		const remain = deadline - Date.now();
+		if (remain <= 0) {
+			console.log(`[ZK Pic] candidate=${i} host=${host} status=0 bytes=0 reject=deadline`);
+			break;
 		}
-		const waitMs = Math.max(1, Math.min(100, deadline - Date.now()));
-		await Promise.race([changed, new Promise((r) => setTimeout(r, waitMs))]);
+		const got = await withTimeout(fetchImage(url, deps), Math.min(perMs, remain));
+		const placeholder = !!(got && got.buffer && isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType));
+		const accept = !!(got && got.buffer && got.buffer.length > 300 && !placeholder &&
+			(imageInfo(got.buffer) || /^image\//i.test(got.contentType || "")));
+		console.log(`[ZK Pic] candidate=${i} host=${host} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : ((got && got.reason) || "empty"))}`);
+		if (accept) return streamFromBuffer(got.buffer, got.finalUrl || url);
 	}
-	return results.find((r) => r) || null;
+	return null;
 }
 
 module.exports = { hdUrl, isPlaceholderUrl, isPlaceholderImage, imageInfo, fetchImage, firstRealImage, streamFromBuffer };
