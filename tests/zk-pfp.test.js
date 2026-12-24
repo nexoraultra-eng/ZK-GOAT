@@ -68,8 +68,8 @@ async function run(event, args = [], apiImpl = api) {
 	// getUserInfo without picture -> graph fallback URL, no name line.
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "9", threadID: "t" }, [], { getUserInfo: async () => ({ "9": { name: "Facebook User", profilePicture: null } }) });
-	assert.deepEqual(streamed, ["https://graph.facebook.com/9/picture?width=720&height=720"]);
-	assert.equal(r.out.body, "");
+	assert.deepEqual(streamed, ["https://graph.facebook.com/9/picture?width=512&height=512"]);
+	assert.equal(r.out.body, "📷 Profile picture");
 
 	// Download failure -> ❌ reaction only, no error text.
 	pfp._test.clearCache();

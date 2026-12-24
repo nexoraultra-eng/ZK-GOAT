@@ -98,7 +98,12 @@ function mapGender(raw) {
 function pictureUrl(value) {
 	if (!value) return null;
 	if (typeof value === "string") return value;
-	if (typeof value === "object") return value.uri || value.url || value.src || null;
+	if (typeof value === "object") {
+		// {uri|url|src|source}, Graph {data:{url}}, LS {image:{uri}}
+		return value.uri || value.url || value.src || value.source
+			|| pictureUrl(value.data) || pictureUrl(value.image)
+			|| pictureUrl(value.photo) || null;
+	}
 	return null;
 }
 
@@ -116,11 +121,17 @@ function normalizeUser(profile, fallbackId) {
 	const name = p.name || p.full_name || p.fullName
 		|| [firstName, lastName].filter(Boolean).join(" ")
 		|| "Facebook User";
+	// 2026-12-24 live _pfp sent=0: LS/chat profiles carry the
+	// pic under many names — read every known raw field.
 	const profilePicture = pictureUrl(
 		p.profilePicture || p.profile_picture || p.profile_picture_url
-		|| p.picture || p.thumbSrc || p.thumb_src || p.avatar || p.image
+		|| p.profile_pic_url || p.profilePictureUrl || p.profile_pic
+		|| p.profile_photo || p.profilePhoto || p.large_picture
+		|| p.picture || p.picture_url || p.photo || p.photo_url
+		|| p.thumbSrc || p.thumb_src || p.avatar || p.avatar_url
+		|| p.avatarUrl || p.image || p.image_url || p.img || p.uri
 	);
-	const thumbSrc = pictureUrl(p.thumbSrc || p.thumb_src) || profilePicture;
+	const thumbSrc = pictureUrl(p.thumbSrc || p.thumb_src || p.thumb_url) || profilePicture;
 	const coverRaw = p.coverPhoto || p.cover_photo || p.cover || p.coverPicture || p.cover_picture || null;
 	const coverPhoto = pictureUrl(typeof coverRaw === "string" ? coverRaw : coverRaw && (coverRaw.source || coverRaw.url || coverRaw.uri));
 	const vanity = p.vanity || p.username || p.user_name || null;

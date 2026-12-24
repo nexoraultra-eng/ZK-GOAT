@@ -19,7 +19,9 @@ const DEFAULT_TOTAL_MS = 10000;
 // 2026-12-24: graph.facebook.com/<uid>/picture?width=1080
 // redirects to .../v/t1.30497-1/84628273_176159830277856_
 // 972693363922829312_n.jpg for a user whose real pic exists.
-const PLACEHOLDER_URL_RE = /84628273_176159830277856|t1\.30497-1|silhouette|rsrc\.php|default[_-]?(?:profile|avatar|pic)|placeholder/i;
+// Exact silhouette only (2026-12-24: broad t1.30497-1 /
+// "placeholder" matching over-rejected real graph-512 pics).
+const PLACEHOLDER_URL_RE = /84628273_176159830277856_972693363922829312/i;
 
 function hdUrl(url, size = 1080) {
 	if (!url || typeof url !== "string") return url;
@@ -63,14 +65,21 @@ function imageInfo(buf) {
 	// WEBP (RIFF)
 	if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP")
 		return { type: "webp", width: 0, height: 0 };
+	// AVIF / HEIC (ftyp box) — CDN may serve these for real pics
+	if (buf.toString("ascii", 4, 8) === "ftyp" && /avif|avis|heic|heix|mif1/.test(buf.toString("ascii", 8, 12)))
+		return { type: "avif", width: 0, height: 0 };
 	return null;
 }
 
-function isPlaceholderImage(buf, finalUrl) {
+function isPlaceholderImage(buf, finalUrl, contentType) {
 	if (isPlaceholderUrl(finalUrl)) return true;
 	if (!buf || !buf.length) return true;
 	const info = imageInfo(buf);
-	if (!info) return true; // not an image at all
+	if (!info) {
+		// Unknown sniff but server says image/* -> accept (real
+		// graph/CDN pic in a format we do not sniff).
+		return !(contentType && /^image\//i.test(contentType));
+	}
 	// Tiny square = default avatar thumbnail, never a real HD pic.
 	if (buf.length < 2500 && info.width && info.width === info.height && info.width <= 200)
 		return true;
@@ -161,7 +170,7 @@ async function firstRealImage(urls, deps = {}) {
 			return withTimeout(fetchImage(url, deps), perMs);
 		}).then((got) => {
 			if (results[i] !== undefined) return;
-			results[i] = (got && got.buffer && !isPlaceholderImage(got.buffer, got.finalUrl || url))
+			results[i] = (got && got.buffer && !isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType))
 				? streamFromBuffer(got.buffer, got.finalUrl || url) : null;
 			pending--;
 			signal();

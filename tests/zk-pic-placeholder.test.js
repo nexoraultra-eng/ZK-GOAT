@@ -69,7 +69,7 @@ const SILHOUETTE = "https://scontent.xx.fbcdn.net/v/t1.30497-1/84628273_17615983
 		{ fetchImage: async () => ({ buffer: fakeJpeg(1290, 1290, 19000), finalUrl: SILHOUETTE }) }
 	);
 	assert.equal(out, null);
-	assert.deepEqual(reactions, ["❌"]);
+	assert.deepEqual(reactions, ["⏳", "❌"]);
 
 	// _cover: placeholder CDN skipped, graph cover fallback used.
 	cover._test.clearCache();
