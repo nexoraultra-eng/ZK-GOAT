@@ -78,8 +78,9 @@ test("handleMessageRequest LS rejection falls back to Mercury form", async () =>
   });
   await actions.handleMessageRequest("333", true);
   assert.equal(httpCalls.length, 1);
-  assert.match(httpCalls[0].url, /change_folder\.php/);
-  assert.equal(httpCalls[0].form.folder, "inbox");
+  assert.match(httpCalls[0].url, /move_thread\.php/);
+  assert.equal(httpCalls[0].form.client, "mercury");
+  assert.equal(httpCalls[0].form["inbox[0]"], "333");
 });
 
 test("handleMessageRequest hard class never falls back", async () => {

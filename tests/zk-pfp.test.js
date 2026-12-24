@@ -36,14 +36,14 @@ async function run(event, args = [], apiImpl = api) {
 	// Reply with senderID present.
 	pfp._test.clearCache(); streamed.length = 0;
 	let r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m1", senderID: "42" } });
-	assert.deepEqual(streamed, ["https://cdn.example/42.jpg"]);
+	assert.equal(streamed[0], "https://cdn.example/42.jpg"); // candidates race in parallel
 	assert.equal(r.out.body, "📷 User 42");
 	assert.equal(r.out.attachment.zkUrl, "https://cdn.example/42.jpg");
 
 	// Reply with empty senderID -> api.getMessage fallback (Lightspeed).
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m2", senderID: "" } });
-	assert.deepEqual(streamed, ["https://cdn.example/77.jpg"]);
+	assert.equal(streamed[0], "https://cdn.example/77.jpg");
 
 	// Tag / mention, capped at 3, one message with all pics.
 	pfp._test.clearCache(); streamed.length = 0;

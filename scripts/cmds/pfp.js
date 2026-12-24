@@ -11,7 +11,16 @@ const { hdUrl, firstRealImage, isPlaceholderUrl } = require("./assets/zkPic.js")
 
 const MAX_PICS = 3;
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const STREAM_TIMEOUT_MS = 8000;
+const TOTAL_TIMEOUT_MS = 12000;
+const INFO_TIMEOUT_MS = 4000;
+
+function withTimeout(promise, ms, fallback = null) {
+	let timer;
+	return Promise.race([
+		Promise.resolve(promise).catch(() => fallback),
+		new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); })
+	]).finally(() => clearTimeout(timer));
+}
 const picCache = new Map(); // uid -> { url, name, expiresAt }
 function graphPictureUrls(uid) {
 	const id = encodeURIComponent(uid);
@@ -32,7 +41,7 @@ async function resolveTargets({ api, event, args }) {
 		let senderID = reply && reply.senderID ? String(reply.senderID) : "";
 		if (!senderID && replyId && api && typeof api.getMessage === "function") {
 			try {
-				const found = await api.getMessage(event.threadID, replyId);
+				const found = await withTimeout(api.getMessage(event.threadID, replyId), INFO_TIMEOUT_MS);
 				if (found && found.senderID) senderID = String(found.senderID);
 			} catch (e) { /* no target below */ }
 		}
@@ -49,13 +58,14 @@ async function resolveTargets({ api, event, args }) {
 async function userInfo(api, uid) {
 	if (!api || typeof api.getUserInfo !== "function") return null;
 	const result = api.getUserInfo([uid]);
-	if (result && typeof result.then === "function") return result;
+	if (result && typeof result.then === "function")
+		return withTimeout(result, INFO_TIMEOUT_MS);
 	// Callback-style engines.
-	return new Promise((resolve) => {
+	return withTimeout(new Promise((resolve) => {
 		try {
 			api.getUserInfo([uid], (err, info) => resolve(err ? null : info));
 		} catch (e) { resolve(null); }
-	});
+	}), INFO_TIMEOUT_MS);
 }
 
 async function pictureFor(api, uid) {
@@ -83,27 +93,36 @@ async function pictureFor(api, uid) {
 }
 
 async function run({ api, message, event, args }, deps = {}) {
-	const targets = await resolveTargets({ api, event, args });
-	if (!targets.length)
+	const startedAt = Date.now();
+	const totalMs = deps.totalMs || TOTAL_TIMEOUT_MS;
+	console.log("[ZK Pfp] start");
+	try {
+		const work = (async () => {
+			const targets = await resolveTargets({ api, event, args });
+			if (!targets.length) return null;
+			const found = await Promise.all(targets.map(async (uid) => {
+				const { urls, name } = await pictureFor(api, uid);
+				const stream = await firstRealImage(urls, deps);
+				return stream ? { stream, name } : null;
+			}));
+			const pics = found.filter(Boolean);
+			if (!pics.length) return null;
+			const names = pics.map((p) => p.name).filter(Boolean);
+			await message.reply({
+				body: names.length ? `📷 ${names.join("\n📷 ")}` : "",
+				attachment: pics.length === 1 ? pics[0].stream : pics.map((p) => p.stream)
+			});
+			return pics.length;
+		})();
+		const sent = await withTimeout(work, totalMs, null);
+		console.log(`[ZK Pfp] result sent=${sent || 0} ms=${Date.now() - startedAt}`);
+		if (!sent)
+			return fireReaction(message, api, event, "❌");
+		return sent;
+	} catch (e) {
+		console.log(`[ZK Pfp] result sent=0 ms=${Date.now() - startedAt} error=${e && e.message ? e.message : "unknown"}`);
 		return fireReaction(message, api, event, "❌");
-
-	const pics = [];
-	const names = [];
-	for (const uid of targets) {
-		const { urls, name } = await pictureFor(api, uid);
-		const stream = await firstRealImage(urls, deps);
-		if (stream) {
-			pics.push(stream);
-			if (name) names.push(name);
-		}
 	}
-	if (!pics.length)
-		return fireReaction(message, api, event, "❌");
-
-	return message.reply({
-		body: names.length ? `📷 ${names.join("\n📷 ")}` : "",
-		attachment: pics.length === 1 ? pics[0] : pics
-	});
 }
 
 module.exports = {

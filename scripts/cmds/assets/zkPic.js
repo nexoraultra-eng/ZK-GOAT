@@ -12,7 +12,8 @@ const https = require("https");
 const { Readable } = require("stream");
 
 const MAX_BYTES = 15 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_TIMEOUT_MS = 4000;
+const DEFAULT_TOTAL_MS = 10000;
 
 // Known Facebook default-avatar (silhouette) markers. Verified
 // 2026-12-24: graph.facebook.com/<uid>/picture?width=1080
@@ -119,23 +120,67 @@ function streamFromBuffer(buffer, finalUrl) {
 	return stream;
 }
 
-// Walk candidate URLs in order; return first real (non-placeholder)
-// image as a stream, or null. Placeholder-looking URLs are skipped
-// without a download; downloads that land on the silhouette (graph
-// redirect) are rejected and the chain continues.
+function withTimeout(promise, ms) {
+	let timer;
+	return Promise.race([
+		Promise.resolve(promise).catch(() => null),
+		new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); })
+	]).finally(() => clearTimeout(timer));
+}
+
+// Candidates race in parallel (2026-12-24 live: sequential chain
+// hung with no reply). First real image wins, with a short grace
+// for a higher-priority (HD) candidate still in flight. Hard caps:
+// per-candidate timeout + total deadline, even if a fetch hangs.
 async function firstRealImage(urls, deps = {}) {
 	const seen = new Set();
+	const list = [];
 	for (const url of urls || []) {
-		if (!url || seen.has(url)) continue;
+		if (!url || seen.has(url) || isPlaceholderUrl(url)) continue;
 		seen.add(url);
-		if (isPlaceholderUrl(url)) continue;
-		let got = null;
-		try { got = await fetchImage(url, deps); } catch (e) { got = null; }
-		if (!got || !got.buffer) continue;
-		if (isPlaceholderImage(got.buffer, got.finalUrl || url)) continue;
-		return streamFromBuffer(got.buffer, got.finalUrl || url);
+		list.push(url);
 	}
-	return null;
+	if (!list.length) return null;
+	const perMs = deps.timeoutMs || DEFAULT_TIMEOUT_MS;
+	const totalMs = deps.totalMs || DEFAULT_TOTAL_MS;
+	const graceMs = deps.graceMs == null ? 800 : deps.graceMs;
+	const deadline = Date.now() + totalMs;
+	const results = new Array(list.length).fill(undefined);
+	let notify;
+	let changed = new Promise((resolve) => { notify = resolve; });
+	const signal = () => { const n = notify; changed = new Promise((resolve) => { notify = resolve; }); n(); };
+	let pending = list.length;
+	const staggerMs = deps.staggerMs == null ? 600 : deps.staggerMs;
+	list.forEach((url, i) => {
+		// Staggered race: HD candidate first, fallbacks join
+		// only if it has not produced a real image yet.
+		const launch = i === 0 ? Promise.resolve()
+			: new Promise((r) => { const t = setTimeout(r, staggerMs * i); if (t.unref) t.unref(); });
+		launch.then(() => {
+			if (results.some((r) => r)) { results[i] = null; pending--; signal(); return null; }
+			return withTimeout(fetchImage(url, deps), perMs);
+		}).then((got) => {
+			if (results[i] !== undefined) return;
+			results[i] = (got && got.buffer && !isPlaceholderImage(got.buffer, got.finalUrl || url))
+				? streamFromBuffer(got.buffer, got.finalUrl || url) : null;
+			pending--;
+			signal();
+		});
+	});
+	let firstRealAt = 0;
+	while (pending > 0 && Date.now() < deadline) {
+		const best = results.findIndex((r) => r);
+		if (best === 0) break;
+		if (best > 0) {
+			if (!firstRealAt) firstRealAt = Date.now();
+			// Higher-priority candidates all settled, or grace over.
+			if (results.slice(0, best).every((r) => r !== undefined)) break;
+			if (Date.now() - firstRealAt >= graceMs) break;
+		}
+		const waitMs = Math.max(1, Math.min(100, deadline - Date.now()));
+		await Promise.race([changed, new Promise((r) => setTimeout(r, waitMs))]);
+	}
+	return results.find((r) => r) || null;
 }
 
 module.exports = { hdUrl, isPlaceholderUrl, isPlaceholderImage, imageInfo, fetchImage, firstRealImage, streamFromBuffer };

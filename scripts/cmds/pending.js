@@ -367,6 +367,34 @@ async function performAction(api, thread, accept) {
   }
 }
 
+// Neoaz fork system (user order 2026-12-24): after approve,
+// the bot must speak in the target GC itself — Approved +
+// prefix + help — and set its group nickname. Without this
+// the admin saw "Approved" but the other GC stayed silent,
+// so it looked unapproved. Non-fatal: log, never fake.
+async function notifyApproved(api, thread, prefix) {
+  const p = prefix || global.GoatBot?.config?.prefix || "_";
+  const nick = global.GoatBot?.config?.nickNameBot || "ZK Bot💀";
+  if (typeof api.sendMessage === "function") {
+    try {
+      await callApi(api.sendMessage, api, [
+        `• Group Approved ✅\n• Prefix: ${p}\n• Type ${p}help to see all available commands.`,
+        thread.threadID
+      ]);
+      console.error(`[ZK Pending] approved message sent thread=${thread.threadID}`);
+    } catch (err) {
+      logPendingError(err, "notify-approved", thread.threadID);
+    }
+  }
+  if (typeof api.changeNickname === "function" && typeof api.getCurrentUserID === "function") {
+    try {
+      await callApi(api.changeNickname, api, [nick, thread.threadID, api.getCurrentUserID()]);
+    } catch (err) {
+      logPendingError(err, "nickname", thread.threadID);
+    }
+  }
+}
+
 function confirmationLine(thread, accept) {
   return accept
     ? simpleBox("Pending", [`Approved: "${thread.name}" is now in the inbox. The bot can now reply in that thread.`], "✅")
@@ -392,7 +420,7 @@ module.exports = {
   config: {
     name: "pending",
     aliases: ["pend"],
-    version: "1.3",
+    version: "1.4",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
@@ -426,6 +454,7 @@ module.exports = {
         }
         await performAction(api, thread, accept);
         markHandled(thread.threadID);
+        if (accept) await notifyApproved(api, thread, prefix);
         listCache.delete(String(event.senderID));
         clearListReply(event.threadID, event.senderID);
         return message.reply(confirmationLine(thread, accept));
@@ -472,6 +501,7 @@ module.exports = {
       return message.reply(errorLine(err));
     }
     markHandled(thread.threadID);
+    if (accept) await notifyApproved(api, thread, prefix);
     listCache.delete(String(owner));
     // Edit the old list in place so the stale list (with
     // the approved group still on it) does not stay in chat.
@@ -563,6 +593,6 @@ module.exports = {
     classifyError, logPendingError, threadName, participantCount, formatList,
     cacheList, getCachedList, fetchPendingThreads, listCache,
     parseReplyAction, registerListReply, clearListReply, activeLists, claimActiveList,
-    markHandled, isHandled, handledThreads, performAction, stillPending
+    markHandled, isHandled, handledThreads, performAction, stillPending, notifyApproved
   }
 };

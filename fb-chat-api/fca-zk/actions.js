@@ -376,7 +376,7 @@ function createActions(session, http, graphql, sendHelpers) {
     return run(async () => {
       const mid = assertId(messageID, "messageID");
       const reaction = emoji == null ? "" : String(emoji);
-      if (lsReady() && !(opts && opts.forceMercury)) {
+      if (lsReady()) {
         try {
           await sendHelpers.publishLsTask({
             taskType: "set_message_reaction",
@@ -601,6 +601,26 @@ function createActions(session, http, graphql, sendHelpers) {
           if (isHardClass(err)) throw err;
           /* fall through to the Mercury form */
         }
+      }
+      // Neoaz fork system (user order 2026-12-24): Mercury
+      // move_thread.php is the approve wire that actually
+      // moves a group request into the inbox —
+      // form client=mercury, inbox[0]=threadID on accept,
+      // other[0]=threadID on reject. change_folder.php
+      // acked ok live but the thread stayed in OTHER, so it
+      // is only the last fallback now.
+      try {
+        await postForm(
+          `${BASE}/ajax/mercury/move_thread.php`,
+          commonForm({
+            client: "mercury",
+            [accept ? "inbox[0]" : "other[0]"]: tid
+          })
+        );
+        return;
+      } catch (err) {
+        if (isHardClass(err)) throw err;
+        /* fall through to change_folder */
       }
       await postForm(
         `${BASE}/ajax/mercury/change_folder.php`,
