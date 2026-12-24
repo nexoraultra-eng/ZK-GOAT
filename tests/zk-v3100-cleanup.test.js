@@ -98,12 +98,12 @@ test("SelfieSticker attachments normalize as plain stickers", () => {
   assert.equal(out.mustacheText, undefined);
 });
 
-test("command files: 360 files, bump/nativetest/getfbstate gone, 360 loaded commands", () => {
+test("command files: 362 files, bump/nativetest/getfbstate gone, 362 loaded commands", () => {
   // v3.2.2: nativetest (his order), newcommand.eg.js
   // (unloaded example) and getfbstate (session export)
   // removed — 100 files → 97, all loaded.
   const files = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
-  assert.equal(files.length, 360);
+  assert.equal(files.length, 362);
   assert.equal(files.includes("bump.js"), false);
   assert.equal(files.includes("nativetest.js"), false);
   assert.equal(files.includes("getfbstate.js"), false);

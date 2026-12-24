@@ -199,7 +199,7 @@ test("zkAi: image URL + magic/size checks", () => {
   assert.equal(zkAi.isImageBuffer(huge), false, "over size cap");
 });
 
-test("v3.4.0 AI: configs + LOADED 360", () => {
+test("v3.4.0 AI: configs + LOADED 362", () => {
   for (const [cmd, name] of [[flux, "flux"], [aiimage, "aiimage"], [aichat, "aichat"]]) {
     assert.equal(cmd.config.name, name);
     assert.equal(cmd.config.author, "ZK Zihad");
@@ -208,5 +208,5 @@ test("v3.4.0 AI: configs + LOADED 360", () => {
   }
   const cmdFiles = fs.readdirSync(path.join(FORK, "scripts/cmds"))
     .filter((f) => f.endsWith(".js"));
-  assert.equal(cmdFiles.length, 360, "LOADED expect 360");
+  assert.equal(cmdFiles.length, 362, "LOADED expect 362");
 });

@@ -164,7 +164,7 @@ test("auth failure earns one refresh; min-gap spaces the next; other classes ign
 	assert.deepEqual(second, { ok: false, skipped: "min-gap", class: "auth" });
 	assert.equal(calls.refresh, 1, "min-gap blocks a refresh burst");
 
-	nowMs += 10 * 60 * 1000; // AUTH_REFRESH_MIN_GAP_MS
+	nowMs += 30 * 60 * 1000; // AUTH_REFRESH_MIN_GAP_MS
 	const third = await refresher.notifyAuthFailure(authErr);
 	assert.equal(third.ok, true);
 	assert.equal(calls.refresh, 2);

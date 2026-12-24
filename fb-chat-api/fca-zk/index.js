@@ -225,7 +225,7 @@ function buildApi(session, deps = {}) {
 	// message events (bounded wait; failures deliver unenriched).
 	const participantCache = new Map();
 	const participantPending = new Map();
-	const PARTICIPANT_CACHE_MS = 10 * 60 * 1000;
+	const PARTICIPANT_CACHE_MS = 30 * 60 * 1000;
 	function cacheParticipants(threadID, ids) {
 		if (!threadID || !Array.isArray(ids) || !ids.length) return;
 		participantCache.set(String(threadID), {

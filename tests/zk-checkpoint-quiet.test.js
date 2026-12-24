@@ -34,14 +34,14 @@ const COOKIE_B = [
 	{ key: "datr", value: "d1" }
 ];
 
-test("quiet period defaults to 24h and clamps env values", () => {
+test("quiet period defaults to 48h and clamps env values", () => {
 	// v2.9.90 spec change: default quiet period 12h -> 24h.
-	assert.equal(quiet.DEFAULT_QUIET_HOURS, 24);
-	assert.equal(quiet.quietMsFromEnv({}), 24 * 3600000);
+	assert.equal(quiet.DEFAULT_QUIET_HOURS, 48);
+	assert.equal(quiet.quietMsFromEnv({}), 48 * 3600000);
 	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "24" }), 24 * 3600000);
-	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "0" }), 24 * 3600000);
+	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "0" }), 48 * 3600000);
 	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "999" }), 72 * 3600000);
-	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "abc" }), 24 * 3600000);
+	assert.equal(quiet.quietMsFromEnv({ ZK_CHECKPOINT_QUIET_HOURS: "abc" }), 48 * 3600000);
 });
 
 test("fingerprint is stable, order-independent, and hides values", () => {

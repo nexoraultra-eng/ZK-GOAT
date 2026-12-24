@@ -12,7 +12,7 @@
  * Covers:
  *   1. remote warm-session mirror (encrypt/decrypt,
  *      restore-newer, history merge, push change-only)
- *   2. login budget 1 per 6h
+ *   2. login budget 1 per 12h
  *   3. credential fallback never attempts on checkpoint
  *   4. send pacing 2000ms / 8 per min / typing 8s
  *   5. MQTT ladder 10s->120s, storm >=2/120s -> >=120s
@@ -171,12 +171,12 @@ test("remote session: no token = inert (local behaviour unchanged)", async () =>
 // ---------- 2. login budget 6h ----------
 
 test("budget window is 6h and blocks a second login at 3h", () => {
-	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 6 * HOUR);
+	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 12 * HOUR);
 	const now = 1700000000000;
 	const history = [{ at: now - 3 * HOUR, kind: "boot", fingerprint: "a".repeat(64) }];
 	const verdict = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: "a".repeat(64) });
 	assert.equal(verdict.allowed, false, "3h after a login is still inside the 6h budget");
-	assert.equal(verdict.waitMs, 3 * HOUR);
+	assert.equal(verdict.waitMs, 9 * HOUR);
 	const warm = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: "a".repeat(64), warmSessionValid: true });
 	assert.equal(warm.allowed, true, "restored warm session bypasses the budget");
 });
@@ -262,7 +262,7 @@ test("login.js wires remote restore before source choice and mirror on persist",
 	const src = fs.readFileSync(path.join(FORK, "bot/login/login.js"), "utf8");
 	assert.match(src, /zkRemoteSession\.restoreRemoteSession\(\)/);
 	assert.match(src, /zkRemoteSession\.pushRemoteSession\(\)/);
-	assert.match(src, /1 full login per 6h/);
+	assert.match(src, /1 full login per 12h/);
 	assert.ok(!/per 2h/.test(src), "no stale 2h budget strings");
 });
 

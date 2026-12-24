@@ -41,14 +41,14 @@ const FP_B = "b".repeat(64);
 
 test("constants: v2.9.91", () => {
 	assert.equal(require("../package.json").version, "3.4.5");
-	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 6 * HOUR); // v3.0.0: 6h window
+	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 12 * HOUR); // v3.0.0: 6h window
 	assert.equal(budget.LOGIN_BUDGET_MAX, 1);
-	assert.equal(CHECKPOINT_QUIET_MS, 24 * HOUR, "quiet default 24h");
+	assert.equal(CHECKPOINT_QUIET_MS, 48 * HOUR, "quiet default 48h");
 	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 2000); // v3.0.0
 	assert.equal(pacing.DEFAULT_PER_MINUTE, 8); // v3.0.0
 	assert.equal(pacing.TYPING_MIN_GAP_MS, 8000); // v3.0.0
-	assert.equal(INFO_CACHE_TTL_MS, 30 * 60000);
-	assert.equal(THREAD_LIST_REFRESH_MS, 10 * 60000);
+	assert.equal(INFO_CACHE_TTL_MS, 60 * 60000);
+	assert.equal(THREAD_LIST_REFRESH_MS, 15 * 60000);
 });
 
 // ---------- 1. login budget ----------
@@ -63,10 +63,10 @@ test("budget: first login allowed, second inside 6h deferred to the boundary (v3
 	const verdict = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A });
 	assert.equal(verdict.allowed, false);
 	assert.equal(verdict.reason, "budget-exhausted");
-	assert.equal(verdict.waitMs, 330 * 60000, "waits until the blocking login leaves the 6h window");
+	assert.equal(verdict.waitMs, 690 * 60000, "waits until the blocking login leaves the 12h window");
 	assert.equal(verdict.countInWindow, 1);
 	// After the window passes the same cookie may log in again.
-	const later = budget.evaluateLoginBudget(history, { nowMs: now + 330 * 60000, fingerprint: FP_A });
+	const later = budget.evaluateLoginBudget(history, { nowMs: now + 690 * 60000, fingerprint: FP_A });
 	assert.equal(later.allowed, true);
 });
 
@@ -98,7 +98,7 @@ test("budget: credential attempts budgeted separately by kind", () => {
 	assert.equal(budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A }).allowed, false);
 	const cred = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A, kinds: ["credential"] });
 	assert.equal(cred.allowed, false);
-	assert.equal(cred.waitMs, 6 * HOUR - 30000); // v3.0.0
+	assert.equal(cred.waitMs, 12 * HOUR - 30000); // v3.0.0
 	// A boot-only history leaves the credential budget open (the
 	// dead-cookie remedy), and its success yields a fresh
 	// fingerprint that then passes the cookie budget.
@@ -132,7 +132,7 @@ test("budget: fingerprint persists through the session store round-trip", () => 
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("recovery defaults enforce the 1-per-6h budget and 24h quiet (v3.0.0)", () => {
+test("recovery defaults enforce the 1-per-12h budget and 48h quiet (v3.0.0)", () => {
 	const timers = [];
 	let nowMs = 1700000000000;
 	const recovery = createSessionRecovery({
@@ -143,8 +143,8 @@ test("recovery defaults enforce the 1-per-6h budget and 24h quiet (v3.0.0)", () 
 	});
 	const state = recovery.getState();
 	assert.equal(state.maxAttemptsPerHour, 1);
-	assert.equal(state.budgetWindowMs, 6 * HOUR);
-	assert.equal(state.checkpointQuietMs, 24 * HOUR);
+	assert.equal(state.budgetWindowMs, 12 * HOUR);
+	assert.equal(state.checkpointQuietMs, 48 * HOUR);
 });
 
 // ---------- 6. boot jitter ----------
@@ -325,10 +325,10 @@ test("login.js wires boot jitter, budget gate and credential gating", () => {
 	assert.match(src, /zkLoginBudget\.js/);
 	assert.match(src, /Boot jitter: first login attempt/);
 	assert.match(src, /zkLoginBudget\.bootJitterMs\(\)/);
-	assert.match(src, /Login budget exhausted \(1 full login per 6h/);
+	assert.match(src, /Login budget exhausted \(1 full login per 12h/);
 	assert.match(src, /sessionContinuation: currentAttemptIsSessionContinuation/); // v3.2.3: budget gates cold logins only
 	assert.match(src, /recordLoginAttempt\(\{ kind, fingerprint: currentAppStateFingerprint \}\)/);
-	assert.match(src, /budget 1 per 6h/);
+	assert.match(src, /budget 1 per 12h/);
 	// Credential fallback: auth-dead only, never in quiet mode,
 	// credential-kind budget.
 	assert.match(src, /cookie path class is/);

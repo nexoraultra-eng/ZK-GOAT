@@ -37,7 +37,7 @@ test("login.js: cookie refresh needs explicit opt-in; no boot pre-check probe", 
 test("token refresh default is 6h, not 30m", () => {
 	const { resolveTokenRefreshMs, DEFAULT_TOKEN_REFRESH_MS } =
 		require(path.join(FORK, "fb-chat-api/fca-zk/tokenRefresh.js"));
-	assert.equal(DEFAULT_TOKEN_REFRESH_MS, 6 * 60 * 60 * 1000);
+	assert.equal(DEFAULT_TOKEN_REFRESH_MS, 12 * 60 * 60 * 1000);
 	assert.equal(resolveTokenRefreshMs({}), DEFAULT_TOKEN_REFRESH_MS);
 	assert.equal(resolveTokenRefreshMs({ antiSuspend: { tokenRefreshMs: 0 } }), 0);
 });

@@ -11,7 +11,7 @@ Engine: **FCA ZK** (original, by ZK Zihad) &nbsp;•&nbsp; Base: [Goat-Bot-V2](h
 [![FCA ZK](https://img.shields.io/badge/FCA_ZK-2.5.0-8A2BE2?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Bot](https://img.shields.io/badge/Bot-v3.4.5-00BFFF?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 [![Node](https://img.shields.io/badge/Node-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
-[![Commands](https://img.shields.io/badge/Commands-360-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
+[![Commands](https://img.shields.io/badge/Commands-362-FF69B4?style=for-the-badge)](https://github.com/ventronai/zk-bot)
 
 </div>
 
@@ -73,7 +73,7 @@ No env vars are needed on any host — `account.txt` + `config.json` is enough. 
 | `_msgcount` | Message counts |
 | `_wl on/off` | Whitelist mode |
 | `_pending` | Approve pending requests (admin) |
-| 360 commands | Fun/games, text tools, utility/math/converters, info/API, image cards, group/economy, anime, islamic and more — `_help` lists all |
+| 362 commands | Fun/games, text tools, utility/math/converters, info/API, image cards, group/economy, anime, islamic and more — `_help` lists all |
 
 ## 📜 Rules
 

@@ -37,8 +37,9 @@ const PHOTO_PAGE_URL = "https://www.facebook.com/photo/?fbid=";
 // busy minute no longer re-hit Facebook each time. Only real
 // results are cached (placeholders/minimal fallbacks from
 // transient failures stay uncached so the next call retries).
-const INFO_CACHE_TTL_MS = 30 * 60 * 1000;
-const THREAD_LIST_REFRESH_MS = 10 * 60 * 1000;
+const INFO_CACHE_TTL_MS = 60 * 60 * 1000;
+const THREAD_LIST_REFRESH_MS = 15 * 60 * 1000;
+const THREAD_LIST_INVALIDATE_MIN_GAP_MS = 60 * 1000; // pending refresh cannot force FB list calls more than 1/min
 
 function classify(err) {
 	if (zkErrors && typeof zkErrors.classifyError === "function") {
@@ -120,6 +121,8 @@ function normalizeUser(profile, fallbackId) {
 		|| p.picture || p.thumbSrc || p.thumb_src || p.avatar || p.image
 	);
 	const thumbSrc = pictureUrl(p.thumbSrc || p.thumb_src) || profilePicture;
+	const coverRaw = p.coverPhoto || p.cover_photo || p.cover || p.coverPicture || p.cover_picture || null;
+	const coverPhoto = pictureUrl(typeof coverRaw === "string" ? coverRaw : coverRaw && (coverRaw.source || coverRaw.url || coverRaw.uri));
 	const vanity = p.vanity || p.username || p.user_name || null;
 	return {
 		id,
@@ -130,6 +133,7 @@ function normalizeUser(profile, fallbackId) {
 		username: vanity,
 		profilePicture,
 		thumbSrc,
+		coverPhoto,
 		type: normalizeType(p.type || p.__typename || p.profile_type),
 		isFriend: Boolean(p.isFriend || p.is_friend || p.friend_status === "FRIENDS" || p.friendStatus === "FRIENDS"),
 		isBirthday: Boolean(p.isBirthday || p.is_birthday || p.isBirthdayToday || p.is_birthday_today)
@@ -146,6 +150,7 @@ function placeholderUser(id) {
 		username: null,
 		profilePicture: null,
 		thumbSrc: null,
+		coverPhoto: null,
 		type: "User",
 		isFriend: false,
 		isBirthday: false
@@ -1013,8 +1018,14 @@ function createInfo(session, http, graphql, deps = {}) {
 		return withCallback(promise, cb);
 	}
 
+	let lastThreadListInvalidateAt = 0;
 	function invalidateThreadListCache() {
+		const now = cacheNow();
+		if (now - lastThreadListInvalidateAt < THREAD_LIST_INVALIDATE_MIN_GAP_MS)
+			return false; // handled-thread filter in pending.js covers this minute
+		lastThreadListInvalidateAt = now;
 		threadListCache.clear();
+		return true;
 	}
 
 	return {
@@ -1044,6 +1055,7 @@ module.exports = {
 	USER_INFO_URL,
 	INFO_CACHE_TTL_MS,
 	THREAD_LIST_REFRESH_MS,
+	THREAD_LIST_INVALIDATE_MIN_GAP_MS,
 	THREAD_INFO_DOC_ID,
 	THREAD_HISTORY_DOC_ID
 };

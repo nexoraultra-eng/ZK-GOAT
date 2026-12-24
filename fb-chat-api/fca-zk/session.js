@@ -33,7 +33,7 @@ const DEFAULT_OPTIONS = Object.freeze({
 	listenTyping: true,
 	updatePresence: true,
 	forceLogin: false,
-	autoMarkDelivery: true,
+	autoMarkDelivery: false, // v3.4.6 hardening: no per-message receipt FB calls by default
 	autoMarkRead: false,
 	autoReconnect: true,
 	emitReady: false,

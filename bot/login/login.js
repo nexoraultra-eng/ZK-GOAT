@@ -1242,7 +1242,7 @@ function stopSessionPersister() {
 function getSessionRecovery() {
 	if (!sessionRecovery) {
 		// v2.9.28: seed the login budget from persisted login
-		// history so restarts cannot reset it (v3.0.0: 1 per 6h).
+		// history so restarts cannot reset it (v3.0.0: 1 per 12h).
 		let initialAttemptTimestamps = [];
 		try {
 			// v3.2.3: session continuations are not login
@@ -1338,7 +1338,7 @@ async function tryCredentialFallback(errorClass) {
 		{ fingerprint: currentAppStateFingerprint, kinds: ["credential"] }
 	);
 	if (!credentialBudget.allowed) {
-		log.warn("LOGIN FACEBOOK", `Credential login budget exhausted (1 per 6h) — next credential attempt in ${Math.round(credentialBudget.waitMs / 60000)} minutes. (ZK Bot)`);
+		log.warn("LOGIN FACEBOOK", `Credential login budget exhausted (1 per 12h) — next credential attempt in ${Math.round(credentialBudget.waitMs / 60000)} minutes. (ZK Bot)`);
 		return false;
 	}
 	if (!hasCredentials(facebookAccount))
@@ -1575,7 +1575,7 @@ async function startBotOnce(loginWithEmail) {
 			{ fingerprint: currentAppStateFingerprint, sessionContinuation: currentAttemptIsSessionContinuation, freshCookie: currentBootFreshCookie }
 		);
 		if (!budget.allowed) {
-			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 6h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);
+			log.warn("LOGIN FACEBOOK", `[ZK LoginGuard] Login budget exhausted (1 full login per 12h; ${budget.countInWindow} in window) — deferring login by ${Math.round(budget.waitMs / 60000)} minutes. A fresh cookie ends the wait immediately. (ZK Bot)`);
 			global.responseUptimeCurrent = responseUptimeError;
 			zkSessionStatus.setRecovery({ sessionState: "re-login", errorClass: "auth", nextRetryAtMs: Date.now() + budget.waitMs });
 			await ensureDashboardOrStatusServer(null);
@@ -1597,7 +1597,7 @@ async function startBotOnce(loginWithEmail) {
 	// v2.9.28 login-frequency guard: record this full login in
 	// the persisted history (account.session.json) and log the
 	// counts, so login churn is visible and the v2.9.90 budget
-	// (1 per 6h) survives restarts and deploys (v3.0.0 remote
+	// (1 per 12h) survives restarts and deploys (v3.0.0 remote
 	// session mirror).
 	// v3.2.3: a warm-session continuation records NOTHING —
 	// counting continuations is what exhausted the budget
@@ -1614,7 +1614,7 @@ async function startBotOnce(loginWithEmail) {
 				return;
 			}
 			const rec = zkSessionStore.recordLoginAttempt({ kind, fingerprint: currentAppStateFingerprint });
-			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last 6h: ${rec.lastBudgetWindow} (budget 1 per 6h). Session reuse keeps this number low. (ZK Bot)`);
+			log.info("LOGIN FACEBOOK", `[ZK LoginGuard] Full login attempt recorded (kind=${kind}); logins last 24h: ${rec.last24h}, last 6h: ${rec.lastBudgetWindow} (budget 1 per 12h). Session reuse keeps this number low. (ZK Bot)`);
 		} catch (_) { /* counting must never block login */ }
 	})();
 	(function loginBot(appState) {
@@ -1663,7 +1663,7 @@ async function startBotOnce(loginWithEmail) {
 							return;
 						}
 						// v2.9.90: the periodic refresh is a full login —
-						// it obeys the same credential budget (1 per 6h)
+						// it obeys the same credential budget (1 per 12h)
 						// and checkpoint quiet mode as the fallback path.
 						const refreshQuiet = zkCheckpointQuiet.evaluateQuietState(
 							zkCheckpointQuiet.readQuietState(),

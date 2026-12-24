@@ -60,7 +60,7 @@ const CHECKPOINT_QUIET_MS = quietMsFromEnv();
 // checkpoint). The remote session mirror keeps the history
 // alive across deploys so the window holds there too.
 const LOGIN_BUDGET_MAX = 1;
-const LOGIN_BUDGET_WINDOW_MS = 6 * 60 * 60 * 1000;
+const LOGIN_BUDGET_WINDOW_MS = 12 * 60 * 60 * 1000; // v3.4.6
 const MAX_ATTEMPTS_PER_HOUR = LOGIN_BUDGET_MAX; // legacy export name
 const ATTEMPT_WINDOW_MS = LOGIN_BUDGET_WINDOW_MS;
 // v2.8.9: plain re-listen (stop_listen transport failures) also

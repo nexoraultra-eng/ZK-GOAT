@@ -70,7 +70,7 @@ test("v3.2.3: warm session + budget exhausted -> continuation attempts immediate
 	// exhausted with the live 317-minute wait.
 	const cold = budget.evaluateLoginBudget(EXHAUSTED, { nowMs: NOW, fingerprint: FP });
 	assert.equal(cold.allowed, false);
-	assert.equal(cold.waitMs, 317 * 60000);
+	assert.equal(cold.waitMs, 677 * 60000); // v3.4.6: 12h cold-login budget
 
 	for (const probeStatus of ["unknown", "valid"]) {
 		for (const source of ["session", "backup"]) {
@@ -122,14 +122,14 @@ test("v3.2.3: warm session auth-refused + budget exhausted -> deferral", () => {
 	assert.equal(budget.hasSessionRefusal(refused, FP, { nowMs: NOW }), true);
 	assert.equal(budget.hasSessionRefusal(refused, FP_OTHER, { nowMs: NOW }), false, "a fresh cookie is not refused");
 	assert.equal(
-		budget.hasSessionRefusal(refused, FP, { nowMs: NOW + 6 * HOUR }),
+		budget.hasSessionRefusal(refused, FP, { nowMs: NOW + 12 * HOUR }),
 		false,
 		"the refusal ages out with the budget window"
 	);
 	// After the window the continuation opens again.
 	const later = budget.evaluateWarmSessionContinuation({
 		source: "session", probeStatus: "unknown",
-		history: refused, fingerprint: FP, nowMs: NOW + 6 * HOUR
+		history: refused, fingerprint: FP, nowMs: NOW + 12 * HOUR
 	});
 	assert.equal(later.continuation, true);
 
@@ -161,7 +161,7 @@ test("v3.2.3: no warm session + budget exhausted -> deferral (cold logins stay g
 		assert.equal(decision.continuation, false, source);
 		assert.equal(decision.reason, "no-warm-session", source);
 		assert.equal(verdict.allowed, false, source);
-		assert.equal(verdict.waitMs, 317 * 60000, source);
+		assert.equal(verdict.waitMs, 677 * 60000, source);
 	}
 	// Cold path unchanged when the budget has room.
 	const open = gate([], { source: "account", probeStatus: "unknown" });
@@ -255,7 +255,7 @@ test("v3.2.3: login.js gates cold logins only; refusal recorded; continuation un
 
 // ---------- version pins ----------
 
-test("v3.2.3: version pins (LOADED expect 360)", () => {
+test("v3.2.3: version pins (LOADED expect 362)", () => {
 	const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
 	assert.equal(pkg.version, "3.4.5");
 	const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
@@ -263,5 +263,5 @@ test("v3.2.3: version pins (LOADED expect 360)", () => {
 	const changelog = fs.readFileSync(path.join(ROOT, "docs/CHANGELOG.md"), "utf8");
 	assert.match(changelog, /## v3\.2\.3/);
 	const cmdFiles = fs.readdirSync(path.join(ROOT, "scripts/cmds")).filter(f => f.endsWith(".js"));
-	assert.equal(cmdFiles.length, 360, "LOADED expect 360");
+	assert.equal(cmdFiles.length, 362, "LOADED expect 362");
 });
