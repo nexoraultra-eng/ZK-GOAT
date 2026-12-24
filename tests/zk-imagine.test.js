@@ -55,7 +55,7 @@ test("style+size: -anime -wide reaches Pollinations URL, zkFreeAI enhance used",
 });
 test("failure: ❌ only, no raw error text", async () => {
   imagine._test.setAskFree(async () => null);
-  imagine._test.setHttp({ get: async () => ({ status: 402, headers: {}, data: Buffer.from("secret-error") }),
+  imagine._test.setHttp({ get: async () => ({ status: 500, headers: {}, data: Buffer.from("secret-error") }),
     post: async () => { throw new Error("secret-error"); } });
   const c = ctx(["cat","-raw"]); await imagine.onStart(c);
   assert.deepEqual(c._reactions, ["❌"]);
@@ -68,5 +68,17 @@ test("empty: usage, no call", async () => {
   const c = ctx([]); await imagine.onStart(c);
   assert.match(String(c._replies[0]), /কী ছবি চাও/);
   assert.equal(called, false);
+  imagine._test.setHttp(null);
+});
+test("402 free limit: waits retry-after then succeeds smaller/model fallback", async () => {
+  let calls = 0; const urls = [];
+  imagine._test.setAskFree(async () => null);
+  imagine._test.setHttp({ get: async (u) => { calls++; urls.push(u);
+      if (calls === 1) return { status: 500, headers: {}, data: Buffer.from(JSON.stringify({error:{message:"Free limit. Retry after 1s"}})) };
+      return { status: 200, headers: { "content-type": "image/jpeg" }, data: JPEG }; },
+    post: async () => { throw new Error("no"); } });
+  const c = ctx(["cat","-raw","-4k"]); await imagine.onStart(c);
+  assert.ok(urls[0].includes("width=3840") && urls[0].includes("model=sana"), urls[0]);
+  assert.ok(c._replies.some(r => r && r.attachment));
   imagine._test.setHttp(null);
 });

@@ -10,6 +10,9 @@
 
 const { fireReaction } = require("./assets/zkFca.js");
 const { hdUrl, firstRealImage, isPlaceholderUrl } = require("./assets/zkPic.js");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
 const MAX_PICS = 3;
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -168,10 +171,24 @@ async function run({ api, message, event, args }, deps = {}) {
 			const pics = found.filter(Boolean);
 			if (!pics.length) return null;
 			const names = pics.map((p) => p.name).filter(Boolean);
+			// Send from a real temp file (stream.path fakes can
+			// fail in the upload path); buffer kept as fallback.
+			const tmpFiles = pics.map((p, i) => {
+				if (!p.stream.zkBuffer) return null;
+				const f = path.join(os.tmpdir(), `zk-pfp-${Date.now()}-${i}.jpg`);
+				try { fs.writeFileSync(f, p.stream.zkBuffer); return f; } catch (e) { return null; }
+			});
+			const attachments = pics.map((p, i) => {
+				if (!tmpFiles[i]) return p.stream;
+				const st = fs.createReadStream(tmpFiles[i]);
+				st.on("error", () => {}); st.zkUrl = p.stream.zkUrl; st.zkBytes = p.stream.zkBytes; st.zkBuffer = p.stream.zkBuffer;
+				return st;
+			});
 			const replied = await withTimeout(message.reply({
 				body: names.length ? `📷 ${names.join("\n📷 ")}` : "📷 Profile picture",
-				attachment: pics.length === 1 ? pics[0].stream : pics.map((p) => p.stream)
+				attachment: pics.length === 1 ? attachments[0] : attachments
 			}), deps.replyMs || REPLY_TIMEOUT_MS, "timeout");
+			tmpFiles.forEach((f) => { if (f) { const t = setTimeout(() => fs.unlink(f, () => {}), 60000); if (t.unref) t.unref(); } });
 			return replied === "timeout" ? null : pics.length;
 		})();
 		const sent = await withTimeout(work, totalMs, null);

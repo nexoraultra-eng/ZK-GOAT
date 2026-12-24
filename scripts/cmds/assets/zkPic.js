@@ -94,14 +94,19 @@ function fetchImage(url, deps = {}, redirects = 0) {
 		const lib = target.protocol === "http:" ? http : https;
 		const req = lib.get(target, {
 			timeout: deps.timeoutMs || DEFAULT_TIMEOUT_MS,
-			headers: { "User-Agent": "Mozilla/5.0", Accept: "image/*" }
+			headers: {
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+				Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+				"Accept-Language": "en-US,en;q=0.9",
+				Referer: "https://www.facebook.com/"
+			}
 		}, (res) => {
 			if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects < 5) {
 				res.resume();
 				const next = new URL(res.headers.location, target).toString();
 				return resolve(fetchImage(next, deps, redirects + 1));
 			}
-			if (res.statusCode !== 200) { res.resume(); return resolve(null); }
+			if (res.statusCode !== 200) { res.resume(); return resolve({ status: res.statusCode, finalUrl: target.toString(), reason: "http" }); }
 			const chunks = [];
 			let total = 0;
 			res.on("data", (c) => {
@@ -116,8 +121,8 @@ function fetchImage(url, deps = {}, redirects = 0) {
 			}));
 			res.on("error", () => resolve(null));
 		});
-		req.on("timeout", () => { req.destroy(); resolve(null); });
-		req.on("error", () => resolve(null));
+		req.on("timeout", () => { req.destroy(); resolve({ status: 0, finalUrl: target.toString(), reason: "timeout" }); });
+		req.on("error", (e) => resolve({ status: 0, finalUrl: target.toString(), reason: e.code || "error" }));
 	});
 }
 
@@ -126,6 +131,7 @@ function streamFromBuffer(buffer, finalUrl) {
 	stream.path = "zk-pic.jpg";
 	stream.zkUrl = finalUrl || "";
 	stream.zkBytes = buffer.length;
+	stream.zkBuffer = buffer;
 	return stream;
 }
 
@@ -170,7 +176,10 @@ async function firstRealImage(urls, deps = {}) {
 			return withTimeout(fetchImage(url, deps), perMs);
 		}).then((got) => {
 			if (results[i] !== undefined) return;
-			results[i] = (got && got.buffer && !isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType))
+			const host = (() => { try { return new URL(url).hostname; } catch (e) { return "?"; } })();
+			const placeholder = !!(got && got.buffer && isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType));
+			console.log(`[ZK Pic] candidate=${i} host=${host} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} reject=${placeholder ? "placeholder" : (got && got.buffer ? "none" : ((got && got.reason) || "empty"))}`);
+			results[i] = (got && got.buffer && !placeholder)
 				? streamFromBuffer(got.buffer, got.finalUrl || url) : null;
 			pending--;
 			signal();

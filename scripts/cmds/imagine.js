@@ -47,7 +47,7 @@ const STYLES = {
   dark: "dark moody cinematic atmosphere, dramatic lighting",
   crayon: "children's crayon drawing on white paper, simple shapes, bright colors, cute and playful"
 };
-const SIZES = { square: [1024, 1024], wide: [1344, 768], tall: [768, 1344] };
+const SIZES = { square: [1024, 1024], wide: [1344, 768], tall: [768, 1344], "4k": [3840, 2160], hd: [1920, 1080] };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const short = e => String((e && e.response && e.response.data && (e.response.data.error?.message || e.response.data.error || e.response.data.message)) || (e && e.message) || e).slice(0, 140);
 
@@ -201,6 +201,10 @@ const PROVIDERS = [
     }
   },
   {
+    // Keyless free (tested 2026-12-24): image.pollinations.ai
+    // model "sana", 1 image / 45s per network (402 FREE_LIMIT),
+    // requested 3840x2160 capped to 1024x576 by provider.
+    // gen.pollinations.ai needs a key (401 keyless).
     name: "Pollinations", ok: () => true,
     run: async (p, w, h) => {
       const errs = [];
@@ -208,21 +212,48 @@ const PROVIDERS = [
       const bases = key
         ? ["https://gen.pollinations.ai/image/", "https://image.pollinations.ai/prompt/"]
         : ["https://image.pollinations.ai/prompt/"];
+      const scaled = (max) => {
+        const r = Math.min(1, max / Math.max(w, h));
+        return [Math.max(256, Math.round(w * r / 64) * 64), Math.max(256, Math.round(h * r / 64) * 64)];
+      };
+      const sizes = [...new Map([[w, h], scaled(1024), scaled(768), scaled(512)].map(x => [x.join("x"), x])).values()];
+      let waited = false;
       for (const base of bases) {
-        for (const model of ["flux", "turbo"]) {
-          for (let i = 0; i < 2; i++) {
-            const url = base + encodeURIComponent(p.slice(0, 900)) +
-              `?width=${w}&height=${h}&seed=${Math.floor(Math.random() * 1e6)}&nologo=true&model=${model}` +
-              (key ? "&key=" + encodeURIComponent(key) : "");
-            const res = await http.get(url, {
-              responseType: "arraybuffer", timeout: 90000, validateStatus: () => true,
-              headers: key ? { Authorization: "Bearer " + key } : {}
-            });
-            const type = String(res.headers["content-type"] || "");
-            if (res.status === 200 && type.startsWith("image") && res.data.length > 2000) return Buffer.from(res.data);
-            if (res.status === 429) { await sleep(Math.min(parseInt(res.headers["retry-after"] || "15", 10) || 15, 30) * 1000); continue; }
-            errs.push(`${base.includes("gen.") ? "gen" : "old"}/${model}:${res.status}`);
-            break;
+        for (const [sw, sh] of sizes) {
+          for (const model of ["sana", "flux", "turbo"]) {
+            for (let i = 0; i < 2; i++) {
+              const url = base + encodeURIComponent(p.slice(0, 900)) +
+                `?width=${sw}&height=${sh}&seed=${Math.floor(Math.random() * 1e6)}&nologo=true&model=${model}` +
+                (key ? "&key=" + encodeURIComponent(key) : "");
+              const t0 = Date.now();
+              let res;
+              try {
+                res = await http.get(url, {
+                  responseType: "arraybuffer", timeout: 90000, validateStatus: () => true,
+                  headers: key ? { Authorization: "Bearer " + key } : {}
+                });
+              } catch (e) {
+                console.log(`[ZK Imagine] provider=Pollinations model=${model} size=${sw}x${sh} status=err ms=${Date.now() - t0}`);
+                errs.push(`${model}:${e.code || "err"}`); break;
+              }
+              const type = String(res.headers["content-type"] || "");
+              const bytes = res.data ? res.data.length : 0;
+              console.log(`[ZK Imagine] provider=Pollinations model=${model} size=${sw}x${sh} status=${res.status} bytes=${bytes} ms=${Date.now() - t0}`);
+              if (res.status === 200 && type.startsWith("image") && bytes > 2000) return Buffer.from(res.data);
+              if ((res.status === 402 || res.status === 429) && !waited) {
+                let waitS = parseInt(res.headers["retry-after"] || "0", 10) || 0;
+                try {
+                  const j = JSON.parse(Buffer.from(res.data).toString());
+                  const m = String(j.error?.message || "").match(/Retry after (\d+)s/i);
+                  if (m) waitS = parseInt(m[1], 10);
+                } catch (e) {}
+                waited = true;
+                await sleep(Math.min(Math.max(waitS, 5), 50) * 1000);
+                continue;
+              }
+              errs.push(`${base.includes("gen.") ? "gen" : "old"}/${model}/${sw}x${sh}:${res.status}`);
+              break;
+            }
           }
         }
       }
@@ -330,7 +361,7 @@ module.exports = {
     longDescription: { en: "যা লিখবে সেই ছবি বানাবে; ছবিতে রিপ্লাই দিয়ে লিখলে সেই ছবি নতুন স্টাইলে বানাবে" },
     category: "ai",
     guide: {
-      en: "{pn} <যা চাও>\nছবিতে রিপ্লাই দিয়ে: {pn} -crayon\nস্টাইল: -anime -real -3d -art -cartoon -logo -dark -crayon\nসাইজ: -wide -tall\n-raw = প্রম্পট উন্নত না করে সরাসরি\n{pn} status = কোন AI চালু আছে\n{pn} lock / unlock = Cloudflare লক/আনলক (শুধু এডমিন)"
+      en: "{pn} <যা চাও>\nছবিতে রিপ্লাই দিয়ে: {pn} -crayon\nস্টাইল: -anime -real -3d -art -cartoon -logo -dark -crayon\nসাইজ: -wide -tall -hd -4k (free provider max ~1024, 4K request cap হয়)\n-raw = প্রম্পট উন্নত না করে সরাসরি\n{pn} status = কোন AI চালু আছে\n{pn} lock / unlock = Cloudflare লক/আনলক (শুধু এডমিন)"
     }
   },
   onStart,
