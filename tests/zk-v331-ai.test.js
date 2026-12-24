@@ -24,7 +24,7 @@ global.utils = { getPrefix: () => "_" };
 global.client = { dirConfig: "/tmp/zk-test-config.json" };
 
 const flux = require("../scripts/cmds/flux.js");
-const aiimage = require("../scripts/cmds/aiimage.js");
+const aiimage = require("../scripts/cmds/imagine.js"); // _aiimage alias, merged
 const aichat = require("../scripts/cmds/aichat.js");
 const zkAi = require("../scripts/cmds/assets/zkAi.js");
 
@@ -64,7 +64,6 @@ function makeCtx(args = []) {
 
 function resetDeps() {
   flux._test.setDeps({});
-  aiimage._test.setDeps({});
   aichat._test.setDeps({});
 }
 
@@ -86,17 +85,16 @@ test("flux: success sends attachment, model=flux in URL", async () => {
   resetDeps();
 });
 
-test("aiimage: success, default model (no model param)", async () => {
+test("imagine (aiimage alias): keyless Pollinations success", async () => {
   resetDeps();
   let url = "";
-  aiimage._test.setDeps({
-    httpGetBuffer: async (u) => { url = u; return JPEG; }
-  });
+  aiimage._test.setAskFree(async () => null);
+  aiimage._test.setHttp({ get: async (u) => { url = u; return { status: 200, headers: { "content-type": "image/jpeg" }, data: JPEG }; }, post: async () => { throw new Error("no"); } });
   const ctx = makeCtx(["red", "car"]);
   await aiimage.onStart(ctx);
-  assert.ok(url.includes("image.pollinations.ai/prompt/red%20car"));
-  assert.ok(!url.includes("model="), "default model");
+  assert.ok(url.includes("image.pollinations.ai/prompt/"));
   assert.ok(ctx._replies.some((r) => r && r.attachment));
+  aiimage._test.setHttp(null);
   resetDeps();
 });
 
@@ -110,12 +108,12 @@ test("image failure / invalid bytes: ❌ only, no attachment", async () => {
   assert.deepEqual(ctx._reactions, ["❌"]);
   assert.ok(!ctx._replies.some((r) => r && r.attachment));
 
-  aiimage._test.setDeps({
-    httpGetBuffer: async () => Buffer.from("<html>error</html>".repeat(200))
-  });
+  aiimage._test.setAskFree(async () => null);
+  aiimage._test.setHttp({ get: async () => ({ status: 500, headers: {}, data: Buffer.from("err") }), post: async () => { throw new Error("no"); } });
   ctx = makeCtx(["cat"]);
   await aiimage.onStart(ctx);
-  assert.deepEqual(ctx._reactions, ["❌"], "non-image bytes rejected");
+  assert.deepEqual(ctx._reactions, ["❌"], "provider failure = ❌ only");
+  aiimage._test.setHttp(null);
   assert.ok(!ctx._replies.some((r) => r && r.attachment));
   resetDeps();
 });
@@ -124,13 +122,14 @@ test("empty prompt: usage, no API call", async () => {
   resetDeps();
   let called = false;
   flux._test.setDeps({ httpGetBuffer: async () => { called = true; return JPEG; } });
-  aiimage._test.setDeps({ httpGetBuffer: async () => { called = true; return JPEG; } });
+  aiimage._test.setHttp({ get: async () => { called = true; }, post: async () => { called = true; } });
   let ctx = makeCtx([]);
   await flux.onStart(ctx);
   assert.match(String(ctx._replies[0]), /Usage: _flux <prompt>/);
   ctx = makeCtx([]);
   await aiimage.onStart(ctx);
-  assert.match(String(ctx._replies[0]), /Usage: _aiimage <prompt>/);
+  assert.match(String(ctx._replies[0]), /কী ছবি চাও/);
+  aiimage._test.setHttp(null);
   assert.equal(called, false);
   resetDeps();
 });
@@ -200,9 +199,9 @@ test("zkAi: image URL + magic/size checks", () => {
 });
 
 test("v3.4.0 AI: configs + LOADED 362", () => {
-  for (const [cmd, name] of [[flux, "flux"], [aiimage, "aiimage"], [aichat, "aichat"]]) {
+  for (const [cmd, name] of [[flux, "flux"], [aiimage, "imagine"], [aichat, "aichat"]]) {
     assert.equal(cmd.config.name, name);
-    assert.equal(cmd.config.author, "ZK Zihad");
+    assert.equal(cmd.config.author, name === "imagine" ? "Zihad" : "ZK Zihad");
     assert.equal(cmd.config.role, 0);
     assert.ok(cmd.config.category && cmd.config.description.en);
   }
