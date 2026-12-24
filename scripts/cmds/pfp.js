@@ -13,9 +13,22 @@ const MAX_PICS = 3;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const STREAM_TIMEOUT_MS = 8000;
 const picCache = new Map(); // uid -> { url, name, expiresAt }
+function hdUrl(url, size = 1080) {
+	if (!url || typeof url !== "string") return url;
+	let u = url
+		.replace(/([?&])width=\d+/g, `$1width=${size}`)
+		.replace(/([?&])height=\d+/g, `$1height=${size}`)
+		.replace(/([?&])type=(?:small|normal|large|square)/g, `$1width=${size}&height=${size}`)
+		.replace(/stp=dst-jpg_s\d+x\d+/g, `stp=dst-jpg_s${size}x${size}`)
+		.replace(/stp=dst-jpg_p\d+x\d+/g, `stp=dst-jpg_p${size}x${size}`)
+		.replace(/_s\d+x\d+/g, `_s${size}x${size}`)
+		.replace(/\/s\d+x\d+\//g, `/s${size}x${size}/`);
+	return u;
+}
+
 
 function graphPictureUrl(uid) {
-	return `https://graph.facebook.com/${encodeURIComponent(uid)}/picture?type=large`;
+	return `https://graph.facebook.com/${encodeURIComponent(uid)}/picture?width=1080&height=1080`;
 }
 
 // Same target resolution as _uid: reply first (Lightspeed reply
@@ -64,11 +77,11 @@ async function pictureFor(api, uid) {
 		const info = await userInfo(api, uid);
 		const user = info && (info[uid] || info[String(uid)]);
 		if (user) {
-			url = user.profilePicture || user.thumbSrc || null;
+			url = hdUrl(user.profilePicture || user.thumbSrc || null);
 			if (user.name && user.name !== "Facebook User") name = user.name;
 		}
 	} catch (e) { /* graph fallback below */ }
-	const entry = { url: url || graphPictureUrl(uid), name, expiresAt: Date.now() + CACHE_TTL_MS };
+	const entry = { url: graphPictureUrl(uid), fallbackUrl: url, name, expiresAt: Date.now() + CACHE_TTL_MS };
 	picCache.set(uid, entry);
 	return entry;
 }
@@ -95,10 +108,10 @@ async function run({ api, message, event, args }, deps = {}) {
 	const pics = [];
 	const names = [];
 	for (const uid of targets) {
-		const { url, name } = await pictureFor(api, uid);
+		const { url, fallbackUrl, name } = await pictureFor(api, uid);
 		let stream = await streamFor(url, deps);
-		if (!stream && url !== graphPictureUrl(uid))
-			stream = await streamFor(graphPictureUrl(uid), deps);
+		if (!stream && fallbackUrl)
+			stream = await streamFor(fallbackUrl, deps);
 		if (stream) {
 			pics.push(stream);
 			if (name) names.push(name);
@@ -130,5 +143,5 @@ module.exports = {
 		}
 	},
 	onStart: run,
-	_test: { resolveTargets, pictureFor, graphPictureUrl, clearCache: () => picCache.clear(), run }
+	_test: { resolveTargets, pictureFor, graphPictureUrl, hdUrl, clearCache: () => picCache.clear(), run }
 };

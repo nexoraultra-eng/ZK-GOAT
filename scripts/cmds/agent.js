@@ -177,6 +177,7 @@ async function runTool(name, args, ctx) {
   throw new Error("unknown tool");
 }
 
+let { askFree } = require("./assets/zkFreeAI.js");
 async function providers() {
   const list = [];
   if (CFG.GEMINI_KEY) list.push({ url: "https://generativelanguage.googleapis.com/v1beta/openai", key: CFG.GEMINI_KEY, model: "gemini-flash-latest" });
@@ -191,7 +192,7 @@ async function providers() {
   if (CFG.OPENROUTER_KEY) list.push({ url: "https://openrouter.ai/api/v1", key: CFG.OPENROUTER_KEY, model: "openrouter/free" });
   // Free no-key fallback last: Pollinations chat works without any key,
   // but it cannot call tools, so file/group actions need a key above.
-  list.push({ url: "https://text.pollinations.ai", key: "", model: "openai-fast", free: true });
+  list.push({ url: "free-chain", key: "", model: "free", free: true });
   return list;
 }
 
@@ -210,11 +211,12 @@ async function ask(list, messages) {
   let last = "No AI provider answered";
   for (const p of list) {
     try {
-      const { data } = p.free
-        ? await httpPost(p.url + "/openai",
-            { model: p.model, messages: plainMessages(messages), seed: Math.floor(Math.random() * 1e9) },
-            { timeout: 120000 })
-        : await httpPost(p.url + "/chat/completions",
+      if (p.free) {
+        const text = await askFree(messages);
+        if (text) return { role: "assistant", content: text };
+        throw new Error("free chain empty");
+      }
+      const { data } = await httpPost(p.url + "/chat/completions",
             { model: p.model, messages, tools: TOOLS },
             { headers: { Authorization: `Bearer ${p.key}` }, timeout: 120000 });
       const msg = data.choices?.[0]?.message;
@@ -291,11 +293,13 @@ module.exports = {
       }
       return message.reply("⚠️ Too many steps, stopped.\n" + steps.join("\n"));
     } catch (e) {
-      return message.reply("❌ " + e.message);
+      console.error("[ZK Agent] failed:", String(e.message || e).slice(0, 300));
+      try { require("./assets/zkFca.js").fireReaction(message, ctx.api, event, "❌"); } catch (_) {}
+      return;
     } finally {
       busy = false;
     }
   }
 };
 
-module.exports._test = { CFG, TOOLS, runTool, providers, safeFile, ask, plainMessages, setHttpPost: (fn) => { httpPost = fn; } };
+module.exports._test = { CFG, TOOLS, runTool, providers, safeFile, ask, plainMessages, setHttpPost: (fn) => { httpPost = fn; }, setAskFree: (fn) => { askFree = fn; } };

@@ -40,17 +40,11 @@ async function run(senderID, args = ["hello"]) {
   const freeList = await agent._test.providers();
   assert.equal(freeList.length, 1);
   assert.equal(freeList[0].free, true);
-  assert.equal(freeList[0].url, "https://text.pollinations.ai");
+  assert.equal(freeList[0].url, "free-chain");
   let seen = null;
-  agent._test.setHttpPost(async (url, body, opts) => {
-    seen = { url, body, opts };
-    return { data: { choices: [{ message: { role: "assistant", content: "free hello" } }] } };
-  });
+  agent._test.setAskFree(async (messages) => { seen = messages; return "free hello"; });
   assert.equal(await run("61591196174982"), "free hello");
-  assert.equal(seen.url, "https://text.pollinations.ai/openai");
-  assert.equal(seen.body.tools, undefined); // free chat: no tool calling
-  assert.ok(!seen.opts.headers?.Authorization);
-  assert.match(seen.body.messages[0].content, /free chat fallback/);
+  assert.match(seen[0].content, /free chat fallback/);
   // Env key wires a keyed provider first, free fallback stays last.
   process.env.GEMINI_API_KEY = "test-only";
   const list = await agent._test.providers();

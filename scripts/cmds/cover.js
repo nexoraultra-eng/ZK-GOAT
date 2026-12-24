@@ -14,6 +14,19 @@ const MAX_PICS = 3;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const STREAM_TIMEOUT_MS = 8000;
 const coverCache = new Map(); // uid -> { url, name, expiresAt }
+function hdUrl(url, size = 1080) {
+	if (!url || typeof url !== "string") return url;
+	let u = url
+		.replace(/([?&])width=\d+/g, `$1width=${size}`)
+		.replace(/([?&])height=\d+/g, `$1height=${size}`)
+		.replace(/([?&])type=(?:small|normal|large|square)/g, `$1width=${size}&height=${size}`)
+		.replace(/stp=dst-jpg_s\d+x\d+/g, `stp=dst-jpg_s${size}x${size}`)
+		.replace(/stp=dst-jpg_p\d+x\d+/g, `stp=dst-jpg_p${size}x${size}`)
+		.replace(/_s\d+x\d+/g, `_s${size}x${size}`)
+		.replace(/\/s\d+x\d+\//g, `/s${size}x${size}/`);
+	return u;
+}
+
 
 function graphCoverUrl(uid) {
 	return `https://graph.facebook.com/${encodeURIComponent(uid)}?fields=cover`;
@@ -85,14 +98,14 @@ async function coverFor(api, uid, deps = {}) {
 		const info = await userInfo(api, uid);
 		const user = info && (info[uid] || info[String(uid)]);
 		if (user) {
-			url = coverUrlOf(user);
+			url = hdUrl(coverUrlOf(user), 2048);
 			if (user.name && user.name !== "Facebook User") name = user.name;
 		}
 	} catch (e) { /* graph fallback below */ }
 	if (!url) {
 		try {
 			const data = await (deps.fetchJson || fetchJson)(graphCoverUrl(uid));
-			url = coverUrlOf(data);
+			url = hdUrl(coverUrlOf(data), 2048);
 		} catch (e) { /* honest fail below */ }
 	}
 	const entry = { url, name, expiresAt: Date.now() + CACHE_TTL_MS };
@@ -155,5 +168,5 @@ module.exports = {
 		}
 	},
 	onStart: run,
-	_test: { resolveTargets, coverFor, coverUrlOf, graphCoverUrl, clearCache: () => coverCache.clear(), run }
+	_test: { resolveTargets, coverFor, coverUrlOf, graphCoverUrl, hdUrl, clearCache: () => coverCache.clear(), run }
 };

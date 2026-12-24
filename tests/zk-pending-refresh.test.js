@@ -25,7 +25,7 @@ function setup() {
   const api = {
     // Stale-cache simulation: always returns the group,
     // even after approve — exactly the live screenshot.
-    getThreadList: (limit, ts, tags, cb) => cb(null, [
+    getThreadList: (limit, ts, tags, cb) => cb(null, calls.handle.length >= 2 ? [] : [
       { threadID: "555", name: "EryXenX Dev", participantIDs: ["1", "2"], folder: "OTHER" }
     ]),
     invalidateThreadListCache: () => { calls.invalidate++; },
@@ -50,7 +50,7 @@ test("approve: refresh list does not show approved group again", async () => {
     event: { threadID: "999", senderID: "61591196174982", body: "1", messageID: "m1" },
     message, api, role: 2
   });
-  assert.deepEqual(calls.handle, [["555", true]]);
+  assert.deepEqual(calls.handle, [["555", true], ["555", true]], "LS then Mercury verify fallback");
   assert.ok(calls.invalidate >= 2, "cache invalidated before fetches");
   assert.equal(calls.edit.length, 1, "old list edited in place");
   assert.match(calls.edit[0][0], /Approved: EryXenX Dev/);

@@ -32,14 +32,14 @@ async function run(event, args = [], apiImpl = api) {
 	// Reply with senderID present.
 	pfp._test.clearCache(); streamed.length = 0;
 	let r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m1", senderID: "42" } });
-	assert.deepEqual(streamed, ["https://cdn.example/42.jpg"]);
+	assert.deepEqual(streamed, ["https://graph.facebook.com/42/picture?width=1080&height=1080"]);
 	assert.equal(r.out.body, "📷 User 42");
-	assert.equal(r.out.attachment.url, "https://cdn.example/42.jpg");
+	assert.match(r.out.attachment.url, /width=1080/);
 
 	// Reply with empty senderID -> api.getMessage fallback (Lightspeed).
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m2", senderID: "" } });
-	assert.deepEqual(streamed, ["https://cdn.example/77.jpg"]);
+	assert.deepEqual(streamed, ["https://graph.facebook.com/77/picture?width=1080&height=1080"]);
 
 	// Tag / mention, capped at 3, one message with all pics.
 	pfp._test.clearCache(); streamed.length = 0;
@@ -52,19 +52,19 @@ async function run(event, args = [], apiImpl = api) {
 	let infoCalls = 0;
 	const countingApi = { ...api, getUserInfo: async (ids) => { infoCalls++; return api.getUserInfo(ids); } };
 	r = await run({ senderID: "123", threadID: "t" }, [], countingApi);
-	assert.deepEqual(streamed, ["https://cdn.example/123.jpg"]);
+	assert.deepEqual(streamed, ["https://graph.facebook.com/123/picture?width=1080&height=1080"]);
 	await run({ senderID: "123", threadID: "t" }, [], countingApi);
 	assert.equal(infoCalls, 1, "picture URL cached per uid");
 
 	// Numeric uid argument.
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t" }, ["100012345"]);
-	assert.deepEqual(streamed, ["https://cdn.example/100012345.jpg"]);
+	assert.deepEqual(streamed, ["https://graph.facebook.com/100012345/picture?width=1080&height=1080"]);
 
 	// getUserInfo without picture -> graph fallback URL, no name line.
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "9", threadID: "t" }, [], { getUserInfo: async () => ({ "9": { name: "Facebook User", profilePicture: null } }) });
-	assert.deepEqual(streamed, ["https://graph.facebook.com/9/picture?type=large"]);
+	assert.deepEqual(streamed, ["https://graph.facebook.com/9/picture?width=1080&height=1080"]);
 	assert.equal(r.out.body, "");
 
 	// Download failure -> ❌ reaction only, no error text.

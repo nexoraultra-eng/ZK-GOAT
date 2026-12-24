@@ -24,13 +24,15 @@ function setup() {
   pending._test.listCache.clear();
   if (pending._test.handledThreads) pending._test.handledThreads.clear();
   const calls = { approve: [], replies: [] };
-  const api = {
-    getThreadList: (limit, ts, tags, cb) => cb(null, [
+  let pendingList = [
       { threadID: "111", name: "Alice", participantIDs: ["1", "2"], folder: "PENDING" },
       { threadID: "222", name: "Bob", participantIDs: ["3"], folder: "OTHER" }
-    ]),
+    ];
+  const api = {
+    getThreadList: (limit, ts, tags, cb) => cb(null, pendingList),
     handleMessageRequest: (threadID, accept, cb) => {
       calls.approve.push([String(threadID), accept]);
+      pendingList = pendingList.filter(t => t.threadID !== String(threadID));
       cb(null, {});
     }
   };

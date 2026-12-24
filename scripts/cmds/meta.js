@@ -12,6 +12,7 @@ const KEYS = {
 };
 
 let http = axios; // test seam only
+let { askFree } = require("./assets/zkFreeAI.js");
 
 const SYSTEM = "You are Meta, a friendly AI assistant inside a Messenger group (not the official Meta AI). Always reply in English, naturally and concisely. If live data is given, use it. Never invent facts or news.";
 const memory = new Map();
@@ -54,13 +55,8 @@ async function ask(messages, { image, live } = {}) {
     // No "unlimited free API key" exists: Groq/OpenRouter free tiers need
     // the owner's own account key in Render env (GROQ_API_KEY /
     // OPENROUTER_API_KEY); other people's/leaked keys are never used.
-    for (const model of ["openai", "openai-fast"]) {
-      try {
-        const { data } = await http.post("https://text.pollinations.ai/openai", { model, messages }, { timeout: 40000 });
-        const text = data.choices?.[0]?.message?.content?.trim();
-        if (text) return text;
-      } catch (e) { errors.push(`keyless ${model}: ${e.response?.status || e.message}`); }
-    }
+    try { return await askFree(messages); }
+    catch (e) { errors.push(...(e.zkFreeErrors || [e.message])); }
   }
   throw new Error(errors.slice(-3).join(", ") || (image ? "A Groq/OpenRouter key is needed to read pictures" : "No AI server responded"));
 }
@@ -118,8 +114,8 @@ async function run(api, event, input, commandName) {
     }
     api.setMessageReaction("✅", messageID, () => {}, true);
   } catch (e) {
+    console.error("[ZK Meta] failed:", String(e.message || e).slice(0, 300));
     api.setMessageReaction("❌", messageID, () => {}, true);
-    send(`❌ Failed: ${e.message}`);
   }
 }
 
@@ -131,5 +127,5 @@ module.exports = {
   },
   onStart: ({ api, event, args, commandName }) => run(api, event, args.join(" "), commandName),
   onReply: ({ api, event, Reply }) => run(api, event, event.body || "", Reply.commandName),
-  _test: { ask, news, run, memory, KEYS, setHttp: h => { http = h; } }
+  _test: { ask, news, run, memory, KEYS, setHttp: h => { http = h; }, setAskFree: f => { askFree = f; } }
 };

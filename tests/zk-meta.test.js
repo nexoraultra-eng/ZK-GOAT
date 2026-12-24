@@ -40,10 +40,9 @@ function fakeApi(sent, reactions) {
 }
 
 (async () => {
-  // keyless ask -> Pollinations, no auth
+  meta._test.setAskFree(async () => "hello answer");
   const ans = await meta._test.ask([{ role: "user", content: "hi" }]);
   assert.equal(ans, "hello answer");
-  assert.ok(calls.some(c => c[1] === "https://text.pollinations.ai/openai"));
 
   // photo without key -> honest error
   await assert.rejects(

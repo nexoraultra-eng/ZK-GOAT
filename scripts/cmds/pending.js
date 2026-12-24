@@ -322,6 +322,15 @@ function parseReplyAction(body) {
   return null;
 }
 
+async function stillPending(api, threadID) {
+  if (typeof api.invalidateThreadListCache === "function") {
+    try { api.invalidateThreadListCache(); } catch (_) {}
+  }
+  const threads = await callApi(api.getThreadList, api, [50, null, ["PENDING", "OTHER"]]);
+  const list = Array.isArray(threads) ? threads : [];
+  return list.some((t) => t && String(t.threadID) === String(threadID));
+}
+
 async function performAction(api, thread, accept) {
   if (!api || typeof api.handleMessageRequest !== "function") {
     const err = new Error("handleMessageRequest unavailable");
@@ -329,6 +338,22 @@ async function performAction(api, thread, accept) {
     throw err;
   }
   await callApi(api.handleMessageRequest, api, [thread.threadID, accept]);
+  // Verify the move: LS ack ok live but thread stayed in
+  // OTHER (user 2026-12-24). Fresh list check, Mercury
+  // change_folder fallback, verify again. Only then Approved.
+  let moved = false;
+  try { moved = !(await stillPending(api, thread.threadID)); } catch (_) { moved = false; }
+  console.error(`[ZK Pending] verify thread=${thread.threadID} accept=${accept} moved=${moved} via=ls`);
+  if (!moved) {
+    await callApi((tid, acc, cb) => api.handleMessageRequest(tid, acc, cb, { forceMercury: true }), api, [thread.threadID, accept]);
+    try { moved = !(await stillPending(api, thread.threadID)); } catch (_) { moved = false; }
+    console.error(`[ZK Pending] verify thread=${thread.threadID} accept=${accept} moved=${moved} via=mercury`);
+  }
+  if (!moved) {
+    const err = new Error("thread still in pending after accept");
+    err.zkErrorClass = "unknown";
+    throw err;
+  }
 }
 
 function confirmationLine(thread, accept) {
@@ -527,6 +552,6 @@ module.exports = {
     classifyError, logPendingError, threadName, participantCount, formatList,
     cacheList, getCachedList, fetchPendingThreads, listCache,
     parseReplyAction, registerListReply, clearListReply, activeLists, claimActiveList,
-    markHandled, isHandled, handledThreads
+    markHandled, isHandled, handledThreads, performAction, stillPending
   }
 };

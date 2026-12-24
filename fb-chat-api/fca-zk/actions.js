@@ -376,7 +376,7 @@ function createActions(session, http, graphql, sendHelpers) {
     return run(async () => {
       const mid = assertId(messageID, "messageID");
       const reaction = emoji == null ? "" : String(emoji);
-      if (lsReady()) {
+      if (lsReady() && !(opts && opts.forceMercury)) {
         try {
           await sendHelpers.publishLsTask({
             taskType: "set_message_reaction",
@@ -561,7 +561,7 @@ function createActions(session, http, graphql, sendHelpers) {
 
   // ---------- thread membership & requests ----------
 
-  function handleMessageRequest(threadID, accept, callback) {
+  function handleMessageRequest(threadID, accept, callback, opts) {
     return run(async () => {
       const tid = assertId(threadID, "threadID");
       // Modern route first: Lightspeed accept task (label 66,
@@ -574,7 +574,7 @@ function createActions(session, http, graphql, sendHelpers) {
       // when LS is unavailable/rejected (live 2026-12-23:
       // Mercury-only approve failed [unknown] for a group
       // request thread).
-      if (lsReady()) {
+      if (lsReady() && !(opts && opts.forceMercury)) {
         try {
           await sendHelpers.publishLsTask({
             taskType: accept ? "accept_message_request" : "delete_thread",
