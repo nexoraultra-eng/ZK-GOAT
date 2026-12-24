@@ -323,8 +323,11 @@ function parseReplyAction(body) {
 }
 
 async function stillPending(api, threadID) {
+  // Force-fresh: the 1/min invalidate rate-limit made verify
+  // read the pre-approve cached list, so moved=false always
+  // (live 2026-12-24 19:21, 4 attempts). Verify must bypass.
   if (typeof api.invalidateThreadListCache === "function") {
-    try { api.invalidateThreadListCache(); } catch (_) {}
+    try { api.invalidateThreadListCache(true); } catch (_) {}
   }
   const threads = await callApi(api.getThreadList, api, [50, null, ["PENDING", "OTHER"]]);
   const list = Array.isArray(threads) ? threads : [];
@@ -337,17 +340,25 @@ async function performAction(api, thread, accept) {
     err.zkErrorClass = "unknown";
     throw err;
   }
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const verify = async (via) => {
+    await wait(1500); // server move is not instant
+    let moved = false;
+    try { moved = !(await stillPending(api, thread.threadID)); } catch (_) { moved = false; }
+    console.error(`[ZK Pending] verify thread=${thread.threadID} accept=${accept} moved=${moved} via=${via}`);
+    return moved;
+  };
   await callApi(api.handleMessageRequest, api, [thread.threadID, accept]);
-  // Verify the move: LS ack ok live but thread stayed in
-  // OTHER (user 2026-12-24). Fresh list check, Mercury
-  // change_folder fallback, verify again. Only then Approved.
-  let moved = false;
-  try { moved = !(await stillPending(api, thread.threadID)); } catch (_) { moved = false; }
-  console.error(`[ZK Pending] verify thread=${thread.threadID} accept=${accept} moved=${moved} via=ls`);
+  let moved = await verify("ls");
   if (!moved) {
     await callApi((tid, acc, cb) => api.handleMessageRequest(tid, acc, cb, { forceMercury: true }), api, [thread.threadID, accept]);
-    try { moved = !(await stillPending(api, thread.threadID)); } catch (_) { moved = false; }
-    console.error(`[ZK Pending] verify thread=${thread.threadID} accept=${accept} moved=${moved} via=mercury`);
+    moved = await verify("mercury");
+  }
+  if (!moved) {
+    // Last try LS again (correct queue/payload now); some
+    // group requests need the folder move first.
+    await callApi(api.handleMessageRequest, api, [thread.threadID, accept]);
+    moved = await verify("ls2");
   }
   if (!moved) {
     const err = new Error("thread still in pending after accept");

@@ -6,29 +6,19 @@
 // Picture URL comes from FCA ZK getUserInfo, with the public
 // graph picture endpoint as fallback. Failure = ❌ only.
 
-const { getStreamFromURL } = global.utils || {};
 const { fireReaction } = require("./assets/zkFca.js");
+const { hdUrl, firstRealImage, isPlaceholderUrl } = require("./assets/zkPic.js");
 
 const MAX_PICS = 3;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const STREAM_TIMEOUT_MS = 8000;
 const picCache = new Map(); // uid -> { url, name, expiresAt }
-function hdUrl(url, size = 1080) {
-	if (!url || typeof url !== "string") return url;
-	let u = url
-		.replace(/([?&])width=\d+/g, `$1width=${size}`)
-		.replace(/([?&])height=\d+/g, `$1height=${size}`)
-		.replace(/([?&])type=(?:small|normal|large|square)/g, `$1width=${size}&height=${size}`)
-		.replace(/stp=dst-jpg_s\d+x\d+/g, `stp=dst-jpg_s${size}x${size}`)
-		.replace(/stp=dst-jpg_p\d+x\d+/g, `stp=dst-jpg_p${size}x${size}`)
-		.replace(/_s\d+x\d+/g, `_s${size}x${size}`)
-		.replace(/\/s\d+x\d+\//g, `/s${size}x${size}/`);
-	return u;
-}
-
-
-function graphPictureUrl(uid) {
-	return `https://graph.facebook.com/${encodeURIComponent(uid)}/picture?width=1080&height=1080`;
+function graphPictureUrls(uid) {
+	const id = encodeURIComponent(uid);
+	return [
+		`https://graph.facebook.com/${id}/picture?width=720&height=720`,
+		`https://graph.facebook.com/${id}/picture?type=large`
+	];
 }
 
 // Same target resolution as _uid: reply first (Lightspeed reply
@@ -71,33 +61,25 @@ async function userInfo(api, uid) {
 async function pictureFor(api, uid) {
 	const hit = picCache.get(uid);
 	if (hit && hit.expiresAt > Date.now()) return hit;
-	let url = null;
 	let name = null;
+	const cdn = [];
 	try {
 		const info = await userInfo(api, uid);
 		const user = info && (info[uid] || info[String(uid)]);
 		if (user) {
-			url = hdUrl(user.profilePicture || user.thumbSrc || null);
+			// Real CDN pic first, HD-upgraded, then original.
+			// Graph width=1080 redirects to the grey silhouette
+			// for many users, so graph is only a late fallback.
+			for (const raw of [user.profilePicture, user.thumbSrc]) {
+				if (!raw || isPlaceholderUrl(raw)) continue;
+				cdn.push(hdUrl(raw, 1080), raw);
+			}
 			if (user.name && user.name !== "Facebook User") name = user.name;
 		}
 	} catch (e) { /* graph fallback below */ }
-	const entry = { url: graphPictureUrl(uid), fallbackUrl: url, name, expiresAt: Date.now() + CACHE_TTL_MS };
+	const entry = { urls: [...new Set([...cdn, ...graphPictureUrls(uid)])], name, expiresAt: Date.now() + CACHE_TTL_MS };
 	picCache.set(uid, entry);
 	return entry;
-}
-
-async function streamFor(url, deps) {
-	const getStream = deps.getStreamFromURL || getStreamFromURL;
-	if (typeof getStream !== "function") return null;
-	let timer = null;
-	try {
-		return await Promise.race([
-			Promise.resolve().then(() => getStream(url)).catch(() => null),
-			new Promise((resolve) => { timer = setTimeout(() => resolve(null), deps.timeoutMs || STREAM_TIMEOUT_MS); })
-		]);
-	} finally {
-		if (timer) clearTimeout(timer);
-	}
 }
 
 async function run({ api, message, event, args }, deps = {}) {
@@ -108,10 +90,8 @@ async function run({ api, message, event, args }, deps = {}) {
 	const pics = [];
 	const names = [];
 	for (const uid of targets) {
-		const { url, fallbackUrl, name } = await pictureFor(api, uid);
-		let stream = await streamFor(url, deps);
-		if (!stream && fallbackUrl)
-			stream = await streamFor(fallbackUrl, deps);
+		const { urls, name } = await pictureFor(api, uid);
+		const stream = await firstRealImage(urls, deps);
 		if (stream) {
 			pics.push(stream);
 			if (name) names.push(name);
@@ -130,7 +110,7 @@ module.exports = {
 	config: {
 		name: "pfp",
 		aliases: ["dp"],
-		version: "1.0",
+		version: "1.1",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,
@@ -143,5 +123,5 @@ module.exports = {
 		}
 	},
 	onStart: run,
-	_test: { resolveTargets, pictureFor, graphPictureUrl, hdUrl, clearCache: () => picCache.clear(), run }
+	_test: { resolveTargets, pictureFor, graphPictureUrls, hdUrl, clearCache: () => picCache.clear(), run }
 };

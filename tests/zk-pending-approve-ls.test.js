@@ -47,9 +47,9 @@ test("handleMessageRequest accept rides LS label 66", async () => {
   assert.equal(lsTasks[0].taskType, "accept_message_request");
   assert.equal(lsTasks[0].tasks[0].label, "66");
   const payload = JSON.parse(lsTasks[0].tasks[0].payload);
-  assert.equal(payload.thread_key, "1015147814289100");
+  assert.equal(payload.thread_key, 1015147814289100);
   assert.equal(payload.sync_group, 1);
-  assert.equal(lsTasks[0].tasks[0].queue_name, "accept_message_request");
+  assert.equal(lsTasks[0].tasks[0].queue_name, "message_request");
   assert.equal(httpCalls.length, 0, "no Mercury form on LS success");
 });
 
@@ -62,7 +62,7 @@ test("handleMessageRequest reject rides LS label 146 delete_thread", async () =>
   await actions.handleMessageRequest("222", false);
   assert.equal(lsTasks[0].taskType, "delete_thread");
   assert.equal(lsTasks[0].tasks[0].label, "146");
-  assert.equal(JSON.parse(lsTasks[0].tasks[0].payload).thread_key, "222");
+  assert.equal(JSON.parse(lsTasks[0].tasks[0].payload).thread_key, 222);
   assert.equal(httpCalls.length, 0);
 });
 

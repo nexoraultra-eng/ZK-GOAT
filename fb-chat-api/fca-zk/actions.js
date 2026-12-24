@@ -576,15 +576,23 @@ function createActions(session, http, graphql, sendHelpers) {
       // request thread).
       if (lsReady() && !(opts && opts.forceMercury)) {
         try {
+          // Harvested LSOptimisticAcceptMessageRequest
+          // (2026-12-24): queue "message_request" (not
+          // accept_message_request), thread_key is i64
+          // numeric, payload {thread_key, sync_group,
+          // ig_folder}. Wrong queue/string key acked ok
+          // live but thread never moved out of OTHER.
+          const numKey = /^\d+$/.test(tid) && Number.isSafeInteger(Number(tid))
+            ? Number(tid) : tid;
           await sendHelpers.publishLsTask({
             taskType: accept ? "accept_message_request" : "delete_thread",
             tasks: [{
               label: accept ? "66" : "146",
               payload: JSON.stringify({
-                thread_key: tid,
-                sync_group: 1
+                thread_key: numKey,
+                sync_group: (opts && opts.syncGroup) || 1
               }),
-              queue_name: accept ? "accept_message_request" : "delete_thread",
+              queue_name: accept ? "message_request" : "delete_thread",
               failure_count: null
             }]
           });
@@ -598,6 +606,7 @@ function createActions(session, http, graphql, sendHelpers) {
         `${BASE}/ajax/mercury/change_folder.php`,
         commonForm({
           "thread_ids[0]": tid,
+          thread_fbid: tid,
           folder: accept ? "inbox" : "archived",
           source: "message_requests"
         })

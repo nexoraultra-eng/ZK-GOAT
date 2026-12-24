@@ -1019,9 +1019,9 @@ function createInfo(session, http, graphql, deps = {}) {
 	}
 
 	let lastThreadListInvalidateAt = 0;
-	function invalidateThreadListCache() {
+	function invalidateThreadListCache(force) {
 		const now = cacheNow();
-		if (now - lastThreadListInvalidateAt < THREAD_LIST_INVALIDATE_MIN_GAP_MS)
+		if (!force && now - lastThreadListInvalidateAt < THREAD_LIST_INVALIDATE_MIN_GAP_MS)
 			return false; // handled-thread filter in pending.js covers this minute
 		lastThreadListInvalidateAt = now;
 		threadListCache.clear();

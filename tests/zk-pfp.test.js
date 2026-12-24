@@ -2,9 +2,13 @@ const assert = require("assert");
 
 // _pfp: reply / tag / mention / plain profile picture (ZK Zihad).
 const streamed = [];
-global.utils = {
-	getStreamFromURL: async (url) => { streamed.push(url); return { url }; }
-};
+function fakeJpeg(w = 1080, h = 1080, pad = 4000) {
+	const head = Buffer.alloc(11);
+	head[0]=0xff; head[1]=0xd8; head[2]=0xff; head[3]=0xc0;
+	head.writeUInt16BE(8,4); head[6]=8; head.writeUInt16BE(h,7); head.writeUInt16BE(w,9);
+	return Buffer.concat([head, Buffer.alloc(pad, 7)]);
+}
+const fetchImage = async (url) => { streamed.push(url); return { buffer: fakeJpeg(), finalUrl: url }; };
 const pfp = require("../scripts/cmds/pfp.js");
 
 assert.equal(pfp.config.name, "pfp");
@@ -24,7 +28,7 @@ async function run(event, args = [], apiImpl = api) {
 		reply: (t) => { out = t; },
 		reaction: async (emoji) => { reactions.push(emoji); }
 	};
-	await pfp.onStart({ api: apiImpl, message, event, args });
+	await pfp._test.run({ api: apiImpl, message, event, args }, { fetchImage });
 	return { out, reactions };
 }
 
@@ -32,14 +36,14 @@ async function run(event, args = [], apiImpl = api) {
 	// Reply with senderID present.
 	pfp._test.clearCache(); streamed.length = 0;
 	let r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m1", senderID: "42" } });
-	assert.deepEqual(streamed, ["https://graph.facebook.com/42/picture?width=1080&height=1080"]);
+	assert.deepEqual(streamed, ["https://cdn.example/42.jpg"]);
 	assert.equal(r.out.body, "📷 User 42");
-	assert.match(r.out.attachment.url, /width=1080/);
+	assert.equal(r.out.attachment.zkUrl, "https://cdn.example/42.jpg");
 
 	// Reply with empty senderID -> api.getMessage fallback (Lightspeed).
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m2", senderID: "" } });
-	assert.deepEqual(streamed, ["https://graph.facebook.com/77/picture?width=1080&height=1080"]);
+	assert.deepEqual(streamed, ["https://cdn.example/77.jpg"]);
 
 	// Tag / mention, capped at 3, one message with all pics.
 	pfp._test.clearCache(); streamed.length = 0;
@@ -52,26 +56,26 @@ async function run(event, args = [], apiImpl = api) {
 	let infoCalls = 0;
 	const countingApi = { ...api, getUserInfo: async (ids) => { infoCalls++; return api.getUserInfo(ids); } };
 	r = await run({ senderID: "123", threadID: "t" }, [], countingApi);
-	assert.deepEqual(streamed, ["https://graph.facebook.com/123/picture?width=1080&height=1080"]);
+	assert.deepEqual(streamed, ["https://cdn.example/123.jpg"]);
 	await run({ senderID: "123", threadID: "t" }, [], countingApi);
 	assert.equal(infoCalls, 1, "picture URL cached per uid");
 
 	// Numeric uid argument.
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t" }, ["100012345"]);
-	assert.deepEqual(streamed, ["https://graph.facebook.com/100012345/picture?width=1080&height=1080"]);
+	assert.deepEqual(streamed, ["https://cdn.example/100012345.jpg"]);
 
 	// getUserInfo without picture -> graph fallback URL, no name line.
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "9", threadID: "t" }, [], { getUserInfo: async () => ({ "9": { name: "Facebook User", profilePicture: null } }) });
-	assert.deepEqual(streamed, ["https://graph.facebook.com/9/picture?width=1080&height=1080"]);
+	assert.deepEqual(streamed, ["https://graph.facebook.com/9/picture?width=720&height=720"]);
 	assert.equal(r.out.body, "");
 
 	// Download failure -> ❌ reaction only, no error text.
 	pfp._test.clearCache();
 	r = await pfp._test.run(
 		{ api, message: { reply: (t) => { r = t; }, reaction: async (e) => { r = e; } }, event: { senderID: "5", threadID: "t", messageID: "mm" }, args: [] },
-		{ getStreamFromURL: async () => null, timeoutMs: 50 }
+		{ fetchImage: async () => null, timeoutMs: 50 }
 	).then(() => r);
 	assert.equal(r, "❌");
 
