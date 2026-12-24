@@ -354,7 +354,7 @@ test("command: home, search + reply details/next, install admin-only", async () 
     { ...detail, Reply: { query: "music", page: 1, results: [entries[0]], at: Date.now() } },
     deps
   );
-  assert.match(detail.replies[0], /╭─► music/);
+  assert.match(detail.replies[0], /╭─► 📦 music/);
   assert.match(detail.replies[0], /Reply "in" to install \(admin\)/);
 
   // Member install refused; admin install works (mocked download + loader).
@@ -384,7 +384,7 @@ test("command: bare number resolves via session; unknown name errors", async () 
   await goatCmd._test.run(ctx, deps);
   const num = fakeCtx({ args: ["1"] });
   await goatCmd._test.run(num, deps);
-  assert.match(num.replies[0], /╭─► alpha/);
+  assert.match(num.replies[0], /╭─► 📦 alpha/);
 
   const missing = fakeCtx({ args: ["nosuchcmd"] });
   await goatCmd._test.run(missing, deps);

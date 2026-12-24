@@ -395,6 +395,7 @@ function buildApi(session, deps = {}) {
 			}, () => {});
 			return promise;
 		},
+		invalidateThreadListCache: info.invalidateThreadListCache,
 		getThreadHistory: info.getThreadHistory,
 		getMessage: info.getMessage,
 		getEmojiUrl: info.getEmojiUrl,

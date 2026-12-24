@@ -22,6 +22,7 @@ function setup() {
   global.GoatBot = { onReply: new Map(), config: { prefix: "_" } };
   pending._test.activeLists.clear();
   pending._test.listCache.clear();
+  if (pending._test.handledThreads) pending._test.handledThreads.clear();
   const calls = { approve: [], replies: [] };
   const api = {
     getThreadList: (limit, ts, tags, cb) => cb(null, [

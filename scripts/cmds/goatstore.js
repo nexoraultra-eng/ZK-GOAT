@@ -183,16 +183,16 @@ function uploadDateText(entry) {
 // One branch block per store file: name on the top branch,
 // fields on ├─► lines, ╰─◇ close, then the ☆ Upload line.
 function branchBlock(entry, number, extraLines = []) {
-  const lines = [`╭─► ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
-  if (entry.id) lines.push(`├─► ID : ${entry.id}`);
-  lines.push(`├─► Type : ${typeLabel(entry)}`);
-  lines.push(`├─► Author : ${entry.author}`);
-  lines.push(`├─► Version : ${entry.version}`);
-  lines.push(`├─► Category : ${entry.category}`);
+  const lines = [`╭─► 📦 ${number ? `${number}. ` : ""}${entry.displayName || entry.name}`];
+  if (entry.id) lines.push(`├─► 🆔 ID : ${entry.id}`);
+  lines.push(`├─► 🏷️ Type : ${typeLabel(entry)}`);
+  lines.push(`├─► 👤 Author : ${entry.author}`);
+  lines.push(`├─► 🔢 Version : ${entry.version}`);
+  lines.push(`├─► 📂 Category : ${entry.category}`);
   lines.push(...extraLines);
   lines.push("╰─◇");
   const upload = uploadDateText(entry);
-  if (upload) lines.push(`☆ Upload : ${upload}`);
+  if (upload) lines.push(`⬆️ Upload : ${upload}`);
   return lines;
 }
 
@@ -216,8 +216,14 @@ function formatSearch(result, title) {
 
 function formatDetails(entry) {
   const extra = [];
-  if (entry.aliases.length) extra.push(`├─► Aliases : ${entry.aliases.join(", ")}`);
-  if (entry.desc) extra.push(`├─► About : ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
+  if (entry.aliases.length) extra.push(`├─► 🔀 Aliases : ${entry.aliases.join(", ")}`);
+  if (entry.desc) extra.push(`├─► 📝 About : ${entry.desc.replace(/\s+/g, " ").slice(0, 80)}`);
+  // Raw link on the circled line between About and Upload
+  // (user spec 2026-12-24): his own API raw, no key.
+  const rawUrl = entry.id
+    ? `https://zk-goatstore-api.onrender.com/raw/${encodeURIComponent(entry.id)}`
+    : "";
+  if (rawUrl) extra.push(`├─► 🔗 Raw : ${rawUrl}`);
   const lines = [`╭─「 ${TITLE} 」`, ...branchBlock(entry, 0, extra)];
   lines.push(`╰─► Reply "in" to install (admin)`);
   return lines.join("\n");

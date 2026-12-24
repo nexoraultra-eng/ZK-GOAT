@@ -8481,7 +8481,7 @@ function mediaCaption(type, title, artist, durationSeconds) {
 async function fetchAndSend({ type, videoId, title, channel, message, event, api, searchMs = 0, durationSeconds = 0 }, deps = {}) {
   const isAudio = type === "audio";
   const ext = isAudio ? "mp3" : "mp4";
-  const download = deps.downloadWithSources || downloadWithSources;
+  const download = deps.downloadWithSources || module.exports.downloadWithSources || downloadWithSources;
 
   // User request (2026-12-18): no cover card, no progress box —
   // _sing/_video send only the finished media with a short
@@ -8648,6 +8648,12 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       console.log(
         `[ZK Media] send ${type} ${videoId} sizeMB=${(stat.size / 1048576).toFixed(1)} sendMs=${uploadMs} source=${result.source || "?"}`
       );
+      if (!isAudio) {
+        const downloadMs = result.timing?.totalMs ?? 0;
+        try {
+          console.log(`[ZK Media] video timing searchMs=${searchMs || 0} downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${(searchMs || 0) + downloadMs + uploadMs} winner=${result.source || "?"}`);
+        } catch (_) {}
+      }
       if (isAudio) {
         const downloadMs = result.timing?.totalMs ?? 0;
         slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${(searchMs || 0) + downloadMs + uploadMs} winner=${result.source || "?"} via=legacy-file`);
@@ -8930,6 +8936,139 @@ async function videoDirectLinkLadder(fetchArgs, deps = {}) {
   }
 }
 
+
+// 2026-12-24 (ZK Zihad): _ytb/_video search list —
+// duration at the side of every row, next-page system
+// (react on the list edits the SAME message to the
+// next page, reply "next" does the same), names only,
+// no links. Results cached in the reply/reaction
+// registration per message, 10-minute expiry.
+const SEARCH_PAGE_SIZE = 6;
+const SEARCH_MAX_RESULTS = 18;
+const SEARCH_LIST_TTL_MS = 10 * 60 * 1000;
+const searchReactState = new Map();
+
+function searchListPages(results, pageSize = SEARCH_PAGE_SIZE) {
+  return Math.max(1, Math.ceil((results?.length || 0) / (pageSize || SEARCH_PAGE_SIZE)));
+}
+
+function formatSearchListPage({ query, results = [], page = 1, pageSize = SEARCH_PAGE_SIZE } = {}) {
+  const size = pageSize || SEARCH_PAGE_SIZE;
+  const pages = searchListPages(results, size);
+  const safePage = Math.min(Math.max(1, page || 1), pages);
+  const start = (safePage - 1) * size;
+  const rows = results.slice(start, start + size)
+    .map((r, i) => `${start + i + 1}. ${r.title}${r.time && r.time !== "0:00" ? ` — ⏱ ${r.time}` : ""}`);
+  const footer = [
+    `👉 Reply with a number (${start + 1}-${start + rows.length}) to download.`,
+    ...(pages > 1 ? [`📄 Page ${safePage}/${pages}${safePage < pages ? " — react or reply \"next\" for next page." : ""}`] : [])
+  ];
+  return zkBox({
+    title: `${results.length} results for "${query}"`,
+    icon: "🔍",
+    sections: [{ lines: rows }, { lines: footer }]
+  });
+}
+
+function deleteSearchRegistration(registry, messageID) {
+  if (!registry || messageID == null || typeof registry.delete !== "function") return;
+  registry.delete(String(messageID));
+  if (typeof messageID !== "string") registry.delete(messageID);
+  else if (/^\d+$/.test(messageID) && Number.isSafeInteger(Number(messageID)))
+    registry.delete(Number(messageID));
+}
+
+function registerSearchList(entry, deps = {}) {
+  const onReply = deps.onReplyRegistry || global.GoatBot?.onReply;
+  if (!onReply || entry?.messageID == null || entry.messageID === "") return null;
+  const onReaction = deps.onReactionRegistry || global.GoatBot?.onReaction;
+  const now = deps.now ? deps.now() : Date.now();
+  const record = {
+    ...entry,
+    messageID: String(entry.messageID),
+    page: entry.page || 1,
+    at: entry.at || now,
+    expiresAt: entry.expiresAt || now + SEARCH_LIST_TTL_MS
+  };
+  deleteSearchRegistration(onReply, record.messageID);
+  deleteSearchRegistration(onReaction, record.messageID);
+  onReply.set(record.messageID, record);
+  if (onReaction && record.page < searchListPages(record.results, record.pageSize))
+    onReaction.set(record.messageID, record);
+  return record;
+}
+
+function unregisterSearchList(messageID, deps = {}) {
+  deleteSearchRegistration(deps.onReplyRegistry || global.GoatBot?.onReply, messageID);
+  deleteSearchRegistration(deps.onReactionRegistry || global.GoatBot?.onReaction, messageID);
+}
+
+// Advance one page: edit the same list message in
+// place; only when edit is unavailable/fails, send
+// the new page fresh and unsend the old list.
+async function advanceSearchList(Reply, { message, api, event } = {}, deps = {}) {
+  const pages = searchListPages(Reply?.results, Reply?.pageSize);
+  if (!Reply || (Reply.page || 1) >= pages) return false;
+  const nextPage = (Reply.page || 1) + 1;
+  const body = formatSearchListPage({ query: Reply.query, results: Reply.results, page: nextPage, pageSize: Reply.pageSize });
+  const messageID = String(Reply.messageID || event?.messageID || "");
+  const editMessage = deps.editMessage || (api && typeof api.editMessage === "function"
+    ? (text, id) => api.editMessage(text, id) : null);
+  if (messageID && editMessage) {
+    try {
+      await editMessage(body, messageID);
+      Reply.page = nextPage;
+      registerSearchList({ ...Reply, messageID }, deps);
+      try { console.log(`[ZK Media] search page=${nextPage}/${pages} edit=ok`); } catch (_) {}
+      return true;
+    } catch (err) {
+      try { console.log(`[ZK Media] search page=${nextPage}/${pages} edit=fail reason=${shortReason(err)} fallback=send-unsend`); } catch (_) {}
+    }
+  }
+  if (!message || typeof message.reply !== "function") return false;
+  const sent = await message.reply(body);
+  if (sent?.messageID == null) return false;
+  unregisterSearchList(messageID, deps);
+  Reply.page = nextPage;
+  Reply.messageID = String(sent.messageID);
+  registerSearchList({ ...Reply }, deps);
+  if (api && typeof api.unsendMessage === "function" && messageID) {
+    try {
+      const pending = api.unsendMessage(messageID);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (_) { /* best-effort */ }
+  }
+  return true;
+}
+
+// React on the list = next page (TikTok/GoatStore
+// pattern). Only the list owner pages it; repeat
+// reacts inside 2s / while paging are ignored.
+async function handleSearchReaction({ event, Reaction, message, api } = {}, deps = {}) {
+  if (!event || !Reaction || !Array.isArray(Reaction.results)) return false;
+  if (!String(event.reaction || "").trim() && !(Number(event.reactionID) > 0)) return false;
+  const reactorID = event.userID != null ? event.userID : event.senderID;
+  if (Reaction.author == null || reactorID == null ||
+      String(reactorID) !== String(Reaction.author)) return false;
+  const now = deps.now ? deps.now() : Date.now();
+  if (Reaction.expiresAt && now > Reaction.expiresAt) {
+    unregisterSearchList(Reaction.messageID, deps);
+    return false;
+  }
+  if ((Reaction.page || 1) >= searchListPages(Reaction.results, Reaction.pageSize)) return false;
+  const messageID = String(Reaction.messageID || event.messageID || "");
+  const guard = searchReactState.get(messageID) || { lastAt: 0, inFlight: false };
+  if (guard.inFlight || now - guard.lastAt < 2000) return false;
+  guard.inFlight = true;
+  guard.lastAt = now;
+  searchReactState.set(messageID, guard);
+  try {
+    return await advanceSearchList(Reaction, { message, api, event }, deps);
+  } finally {
+    guard.inFlight = false;
+  }
+}
+
 async function handleRequestInner({ type, args, message, event, commandName, api }, deps = {}) {
   const isAudio = type === "audio";
   // v2.9.47: _sing follows the _music flow — a bare query
@@ -8975,8 +9114,8 @@ async function handleRequestInner({ type, args, message, event, commandName, api
         searchTimeoutMs: deps.searchTimeoutMs ?? SING_SEARCH_TIMEOUT_MS,
         searchCacheTtlMs: deps.searchCacheTtlMs ?? SING_SEARCH_CACHE_TTL_MS
       }
-    : deps;
-  const limit = isAudio ? (count || 6) : 6;
+    : { ...deps, searchCacheTtlMs: deps.searchCacheTtlMs ?? SING_SEARCH_CACHE_TTL_MS };
+  const limit = isAudio ? (count ? Math.min(count * 3, 30) : 6) : SEARCH_MAX_RESULTS;
   let results;
   const searchStartedAt = Date.now();
   try {
@@ -9028,60 +9167,30 @@ async function handleRequestInner({ type, args, message, event, commandName, api
     }
   }
 
-  // List shows numbered names + song length (2026-12-24
-  // user: minutes visible) — no URLs, no channel lines.
-  const body = zkBox({
-    title: `${results.length} results for "${query}"`,
-    icon: "🔍",
-    sections: [
-      { lines: results.map((r, i) => `${i + 1}. ${r.title}${r.time && r.time !== "0:00" ? ` — ⏱ ${r.time}` : ""}`) },
-      { lines: [`👉 Reply with a number (1-${results.length}), or type anything else to cancel.`] }
-    ]
-  });
+  // List shows numbered names + video/song length at
+  // the side — no URLs, no channel lines. _video list
+  // is text-only paged (2026-12-24 speed: no thumbnail
+  // round-trips delaying the list; react/"next" edits
+  // the same message to the next page).
+  const pageSize = isAudio ? (count || SEARCH_PAGE_SIZE) : SEARCH_PAGE_SIZE;
+  const body = formatSearchListPage({ query, results, page: 1, pageSize });
 
-  // v2.9.9: thumbnails fetch in parallel with a hard 2.5s cap —
-  // the old sequential loop could add 6 slow round-trips before
-  // the result list appeared. A missing thumbnail never blocks
-  // the list; the text results are what the user acts on.
-  // v2.9.47: the _sing list is names-only text (no thumbnail
-  // round-trips in the ~5s budget); _video keeps thumbnails.
-  const attachments = [];
-  if (!isAudio && typeof global.utils?.getStreamFromURL === "function") {
-    const capped = (p) =>
-      Promise.race([
-        Promise.resolve(p).catch(() => null),
-        new Promise((r) => setTimeout(() => r(null), 1500))
-      ]);
-    const streams = await Promise.all(
-      results.map((r) => (r.thumbnail ? capped(global.utils.getStreamFromURL(r.thumbnail)) : Promise.resolve(null)))
-    );
-    streams.forEach((s) => {
-      if (s) attachments.push(s);
-    });
-  }
+  const sent = await message.reply(body);
+  try { console.log(`[ZK Media] ${type} list searchMs=${searchMs} results=${results.length} pageSize=${pageSize}`); } catch (_) {}
 
-  const sent = await message.reply(
-    attachments.length ? { body, attachment: attachments } : body
-  );
-
-  if (sent?.messageID != null && sent.messageID !== "" && global.GoatBot?.onReply) {
-    // Keyed by String(messageID): send acks can be numeric
-    // while the reply target arrives as a string. Drop any
-    // stale non-string duplicate of the same message first.
-    const onReply = global.GoatBot.onReply;
-    onReply.delete(String(sent.messageID));
-    if (typeof sent.messageID !== "string") onReply.delete(sent.messageID);
-    else if (/^\d+$/.test(sent.messageID) && Number.isSafeInteger(Number(sent.messageID)))
-      onReply.delete(Number(sent.messageID));
-    onReply.set(String(sent.messageID), {
+  if (sent?.messageID != null && sent.messageID !== "") {
+    registerSearchList({
       commandName,
       messageID: String(sent.messageID),
       author: event.senderID,
+      threadID: event.threadID,
       type,
+      query,
       results,
-      searchMs,
-      at: Date.now()
-    });
+      page: 1,
+      pageSize,
+      searchMs
+    }, deps);
   }
 }
 
@@ -9104,10 +9213,17 @@ async function handleReplyInner({ type, event, message, Reply, api }, deps = {})
   // TTL: a number reply to a stale list (at + 5min) never
   // downloads; the registration is dropped with the list.
   const now = deps.now ? deps.now() : Date.now();
-  const expired = Boolean(Reply.at && now - Reply.at > SING_REPLY_TTL_MS);
+  const expired = Reply.expiresAt
+    ? now > Reply.expiresAt
+    : Boolean(Reply.at && now - Reply.at > SING_REPLY_TTL_MS);
 
-  // Strict number only: "1abc" / "1.5" cancel, never pick 1.
   const body = String(event.body || "").trim();
+  // Reply "next" pages the list in place, never consumes it.
+  if (!expired && /^next$/i.test(body)) {
+    await advanceSearchList(Reply, { message, api, event }, deps);
+    return;
+  }
+  // Strict number only: "1abc" / "1.5" cancel, never pick 1.
   const choice = /^\d+$/.test(body) ? Number(body) : NaN;
   const results = Reply.results || [];
 
@@ -9115,6 +9231,7 @@ async function handleReplyInner({ type, event, message, Reply, api }, deps = {})
   // cancel), before any download starts.
   Reply._zkConsumed = true;
   deleteSingRegistration(Reply);
+  unregisterSearchList(Reply.messageID, deps);
 
   if (api && typeof api.unsendMessage === "function" && Reply.messageID != null) {
     try {
@@ -9192,7 +9309,8 @@ async function handleReply(ctx, deps = {}) {
     ? results[choice - 1]
     : null;
   const now = deps.now ? deps.now() : Date.now();
-  const expired = Boolean(Reply?.at && now - Reply.at > SING_REPLY_TTL_MS);
+  const expired = Reply?.expiresAt ? now > Reply.expiresAt
+    : Boolean(Reply?.at && now - Reply.at > SING_REPLY_TTL_MS);
   // Invalid choice / wrong author / expired / consumed =
   // cancel path, ungated (inner re-checks every gate).
   if (!picked || expired || Reply?._zkConsumed ||
@@ -9222,6 +9340,14 @@ module.exports = {
   formatDuration,
   handleRequest,
   handleReply,
+  handleSearchReaction,
+  formatSearchListPage,
+  registerSearchList,
+  advanceSearchList,
+  unregisterSearchList,
+  SEARCH_PAGE_SIZE,
+  SEARCH_MAX_RESULTS,
+  SEARCH_LIST_TTL_MS,
   SING_REPLY_TTL_MS,
   fetchAndSend,
   mediaCaption,

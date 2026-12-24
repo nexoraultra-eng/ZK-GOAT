@@ -1,16 +1,6 @@
-const fs = require("fs-extra");
 const zkMedia = require("./assets/zkMedia.js");
 const { runMediaJob } = require("./assets/zkMediaGate.js");
 const { getStreamFromURL, downloadFile, formatNumber } = global.utils;
-
-async function downloadWithFallback(videoId, type, dest, maxSize) {
-	// Shared resilient chain: source race (video races every
-	// source incl. ytdl + MP4 API) -> sequential fallback. A
-	// failure in one source falls through to the next; the
-	// aggregate error names every source. Returns the chain
-	// result so the caller can use the resolved title.
-	return zkMedia.downloadWithSources({ videoId, type, dest, allowVideoBackup: false });
-}
 
 // v2.9.78 (ZK Zihad): a final ytb failure (search /
 // download / send / info) is a ❌ reaction on the
@@ -128,7 +118,7 @@ module.exports = {
 
 		let keyWord = args.slice(1).join(" ");
 		keyWord = keyWord.includes("?feature=share") ? keyWord.replace("?feature=share", "") : keyWord;
-		const maxResults = 6;
+		const maxResults = zkMedia.SEARCH_MAX_RESULTS || 18;
 
 		let result;
 		try {
@@ -147,42 +137,37 @@ module.exports = {
 		}
 		if (result.length == 0)
 			return failReactFor(type, new Error(`no results for "${keyWord}"`), message, event, api);
-		let msg = "";
-		let i = 1;
-		const thumbnails = [];
-		const arrayID = [];
-
-		for (const info of result) {
-			// v2.9.9: cap each thumbnail at 2.5s — a slow thumb
-			// host must not delay the result list.
-			thumbnails.push(Promise.race([
-				getStreamFromURL(info.thumbnail).catch(() => null),
-				new Promise(r => setTimeout(() => r(null), 1500))
-			]));
-			msg += `${i++}. ${info.title}\n`;
-		}
-
-		message.reply({
-			body: getLang("choose", msg),
-			attachment: (await Promise.all(thumbnails)).filter(Boolean)
-		}, (err, info) => {
-			global.GoatBot.onReply.set(info.messageID, {
+		// 2026-12-24: rows show duration at the side,
+		// react/"next" edits this message to the next
+		// page; text-only list (no thumbnail wait).
+		const body = zkMedia.formatSearchListPage({ query: keyWord, results: result, page: 1 });
+		const sent = await message.reply(body);
+		if (sent?.messageID != null && sent.messageID !== "") {
+			zkMedia.registerSearchList({
 				commandName,
-				messageID: info.messageID,
+				messageID: String(sent.messageID),
 				author: event.senderID,
-				arrayID,
-				result,
-				type
+				threadID: event.threadID,
+				type,
+				query: keyWord,
+				results: result,
+				page: 1
 			});
-		});
+		}
 	},
 
 	onReply: async ({ event, api, Reply, message, getLang }) => {
-		const { result, type } = Reply;
+		const result = Reply.results || Reply.result || [];
+		const { type } = Reply;
+		if (/^next$/i.test(String(event.body || "").trim())) {
+			await zkMedia.advanceSearchList(Reply, { message, api, event });
+			return;
+		}
 		const choice = parseInt(event.body, 10);
 		if (!isNaN(choice) && choice >= 1 && choice <= result.length) {
 			try {
 				const infoChoice = result[choice - 1];
+				zkMedia.unregisterSearchList(Reply.messageID);
 				api.unsendMessage(Reply.messageID);
 				// v2.9.9 speed: reply-choose starts the download
 				// immediately with the search result's title — the
@@ -193,14 +178,21 @@ module.exports = {
 					await handle({ type, infoVideo, message, getLang, event, api });
 				}
 				else {
-					await handle({ type, infoVideo: { videoId: infoChoice.id, title: infoChoice.title }, message, getLang, event, api });
+					await handle({ type, infoVideo: { videoId: infoChoice.id, title: infoChoice.title, time: infoChoice.time }, message, getLang, event, api });
 				}
 			} catch (err) {
 				return failReactFor(type, err, message, event, api);
 			}
 		}
-		else
+		else {
+			zkMedia.unregisterSearchList(Reply.messageID);
 			api.unsendMessage(Reply.messageID);
+		}
+	},
+
+	// React on the search list = next page (same message edited).
+	onReaction: async ({ event, api, Reaction, message }) => {
+		return zkMedia.handleSearchReaction({ event, api, Reaction, message });
 	}
 };
 
@@ -228,38 +220,22 @@ async function handleInner(ctx) {
 	const { title, videoId } = infoVideo;
 
 	if (type == "video" || type == "audio") {
-		const isVideo = type == "video";
-		const MAX_SIZE = isVideo ? 83 * 1024 * 1024 : 26 * 1024 * 1024; // Messenger limits
-		// v2.9.21 (user request): NO "Downloading..." progress
-		// message — the ⏳ → ✅/❌ reaction on the user's
-		// message is the only progress signal, same as
-		// _sing/_video. The finished media (or the error box)
-		// is the next thing the user sees.
-		let withReactionFeedback;
+		// 2026-12-24 speed: same fast path as _video/_sing
+		// — repeat video/audio from cache, resolver race,
+		// caption with duration both sides, totalMs log.
 		try {
-			withReactionFeedback = require("./assets/zkFca.js").withReactionFeedback;
-		} catch (_) {
-			withReactionFeedback = async (_ctx, fn) => fn();
-		}
-		const savePath = __dirname + `/tmp/${videoId}_${Date.now()}.${isVideo ? "mp4" : "mp3"}`;
-		try {
-			await withReactionFeedback({ message, api, event }, async () => {
-				await fs.ensureDir(__dirname + "/tmp");
-				const dlResult = await downloadWithFallback(videoId, type, savePath, MAX_SIZE);
-				const stat = await fs.stat(savePath).catch(() => null);
-				if (!stat || stat.size == 0)
-					throw new Error("Downloaded file is empty");
-				await message.reply({
-					body: dlResult?.title || title || "YouTube",
-					attachment: fs.createReadStream(savePath)
-				});
+			await zkMedia.fetchAndSend({
+				type,
+				videoId,
+				title,
+				channel: infoVideo.channel?.name || null,
+				message,
+				event,
+				api,
+				durationSeconds: zkMedia.parseDurationToSeconds(infoVideo.time)
 			});
 		} catch (err) {
-			// v2.9.79 video ladder (direct-link flow only;
-			// a number-pick keeps the chosen video): the
-			// linked video failed every route — search
-			// its title once and try result #2 before ❌.
-			if (isVideo && ctx.directLink && !ctx._ladderTried) {
+			if (type == "video" && ctx.directLink && !ctx._ladderTried) {
 				const alt = await ladderAltVideo(videoId, title).catch(() => null);
 				if (alt) {
 					try {
@@ -267,14 +243,12 @@ async function handleInner(ctx) {
 					} catch (_) {}
 					return handleInner({
 						...ctx,
-						infoVideo: { videoId: alt.id, title: alt.title },
+						infoVideo: { videoId: alt.id, title: alt.title, time: alt.time },
 						_ladderTried: true
 					});
 				}
 			}
 			return failReactFor(type, err, message, event, api);
-		} finally {
-			await fs.remove(savePath).catch(() => {});
 		}
 	}
 	else if (type == "info") {
@@ -318,7 +292,7 @@ async function search(keyWord, hooks = {}) {
 	// English search box can list them (a bare scrape 429 used to
 	// reach the user raw). v2.9.77: all-timeout searches retry
 	// the whole search once after 6s before erroring.
-	const found = await zkMedia.searchYouTubeWithBlackholeRetry(keyWord, 6, {}, hooks);
+	const found = await zkMedia.searchYouTubeWithBlackholeRetry(keyWord, zkMedia.SEARCH_MAX_RESULTS || 18, {}, hooks);
 	return found.map(v => ({
 		id: v.id,
 		title: v.title,

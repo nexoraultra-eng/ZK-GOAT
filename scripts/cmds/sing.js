@@ -11,7 +11,7 @@
 //  song into the upload, and verifies after the ack.
 // ============================================
 
-const { handleRequest, handleReply } = require("./assets/zkMedia.js");
+const { handleRequest, handleReply, handleSearchReaction } = require("./assets/zkMedia.js");
 
 module.exports = {
   config: {
@@ -47,5 +47,10 @@ module.exports = {
 
   onReply: async function ({ event, message, Reply, api }) {
     return handleReply({ type: "audio", event, message, Reply, api });
+  },
+
+  // React on the search list = next page (same message edited).
+  onReaction: async function ({ event, message, Reaction, api }) {
+    return handleSearchReaction({ event, message, Reaction, api });
   }
 };

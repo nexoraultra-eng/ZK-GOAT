@@ -1013,9 +1013,14 @@ function createInfo(session, http, graphql, deps = {}) {
 		return withCallback(promise, cb);
 	}
 
+	function invalidateThreadListCache() {
+		threadListCache.clear();
+	}
+
 	return {
 		getUserInfo,
 		getThreadList,
+		invalidateThreadListCache,
 		getThreadInfo,
 		getThreadHistory,
 		getMessage,

@@ -110,7 +110,7 @@ test("v3.4.2 loader: every scripts/cmds/*.js registers (LOADED = file count)", (
 	}
 
 	assert.equal(names.size, all.length, "LOADED must equal the command file count");
-	assert.equal(names.size, 358, "LOADED expect 358");
+	assert.equal(names.size, 360, "LOADED expect 360");
 	// The two commands v3.4.0 silently skipped:
 	assert.equal(names.get("beg"), "beg.js");
 	assert.equal(names.get("stddev"), "stddev.js");

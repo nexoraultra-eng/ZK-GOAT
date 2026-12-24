@@ -41,6 +41,35 @@ const activeLists = new Map();
 // Event ids already handled by onChat/onReply for one list
 // action — handlerAction fires both for the same event.
 const processedEvents = new Set();
+
+// threadIDs approved/rejected this session -> handledAt.
+// Live 2026-12-24: approve acked, then the refresh list
+// showed the same group again — getThreadList rides a
+// 10-minute engine cache, so the "fresh" fetch returned
+// the pre-approve copy. Handled ids are filtered from
+// every list for 30 min; the engine cache is also
+// invalidated before each fetch (below) so a genuinely
+// still-pending thread is logged, not silently hidden
+// forever.
+const HANDLED_TTL_MS = 30 * 60 * 1000;
+const handledThreads = new Map();
+
+function markHandled(threadID) {
+  handledThreads.set(String(threadID), Date.now());
+  for (const [id, at] of handledThreads) {
+    if (Date.now() - at > HANDLED_TTL_MS) handledThreads.delete(id);
+  }
+}
+
+function isHandled(threadID) {
+  const at = handledThreads.get(String(threadID));
+  if (!at) return false;
+  if (Date.now() - at > HANDLED_TTL_MS) {
+    handledThreads.delete(String(threadID));
+    return false;
+  }
+  return true;
+}
 // List messageIDs already claimed — onReply fallback must
 // not re-execute a list onChat just consumed.
 const claimedListIDs = new Set();
@@ -146,10 +175,20 @@ async function fetchPendingThreads(api) {
     err.zkErrorClass = "unknown";
     throw err;
   }
+  // Bypass the engine's 10-min thread-list cache: pending
+  // must reflect approve/reject immediately.
+  if (typeof api.invalidateThreadListCache === "function") {
+    try { api.invalidateThreadListCache(); } catch (_) {}
+  }
   const threads = await callApi(api.getThreadList, api, [50, null, ["PENDING", "OTHER"]]);
   const list = Array.isArray(threads) ? threads : [];
+  for (const t of list) {
+    if (t && t.threadID != null && isHandled(t.threadID)) {
+      console.error(`[ZK Pending] handled thread still in pending fetch thread=${t.threadID} (filtered)`);
+    }
+  }
   return list
-    .filter((t) => t && t.threadID != null)
+    .filter((t) => t && t.threadID != null && !isHandled(t.threadID))
     .slice(0, LIST_LIMIT)
     .map((t) => ({
       threadID: String(t.threadID),
@@ -350,6 +389,7 @@ module.exports = {
           return message.reply(simpleBox("Pending", ["This engine has no API to handle message requests."], "❌"));
         }
         await performAction(api, thread, accept);
+        markHandled(thread.threadID);
         listCache.delete(String(event.senderID));
         clearListReply(event.threadID, event.senderID);
         return message.reply(confirmationLine(thread, accept));
@@ -395,7 +435,18 @@ module.exports = {
       restoreActiveList(event.threadID, owner, entry); // retry stays possible
       return message.reply(errorLine(err));
     }
+    markHandled(thread.threadID);
     listCache.delete(String(owner));
+    // Edit the old list in place so the stale list (with
+    // the approved group still on it) does not stay in chat.
+    if (entry.messageID && typeof api.editMessage === "function") {
+      try {
+        await callApi(api.editMessage, api, [
+          accept ? `✅ Approved: ${thread.name}` : `🚫 Rejected: ${thread.name}`,
+          entry.messageID
+        ]);
+      } catch (_) { /* edit is cosmetic; confirmation follows */ }
+    }
     await message.reply(confirmationLine(thread, accept));
     // Refresh: send the remaining list with a fresh registration.
     try {
@@ -475,6 +526,7 @@ module.exports = {
   _test: {
     classifyError, logPendingError, threadName, participantCount, formatList,
     cacheList, getCachedList, fetchPendingThreads, listCache,
-    parseReplyAction, registerListReply, clearListReply, activeLists, claimActiveList
+    parseReplyAction, registerListReply, clearListReply, activeLists, claimActiveList,
+    markHandled, isHandled, handledThreads
   }
 };

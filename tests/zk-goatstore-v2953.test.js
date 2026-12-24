@@ -118,7 +118,7 @@ function reactCtx(ctx, Reaction, over = {}) {
 test("react advances to page 2 and moves the session to the new message", async () => {
   const { ctx, deps } = setup();
   await run(ctx, deps);
-  assert.match(ctx.replies[0], /╭─► 1\. cmd01/);
+  assert.match(ctx.replies[0], /╭─► 📦 1\. cmd01/);
   assert.match(ctx.replies[0], /├─► Page 1\/2 • react or reply next for more/);
   assert.equal(global.GoatBot.onReply.has("m1"), true);
   assert.equal(global.GoatBot.onReaction.has("m1"), true);
@@ -127,8 +127,8 @@ test("react advances to page 2 and moves the session to the new message", async 
   await onReactionRun(reactCtx(ctx, Reaction), deps);
 
   assert.equal(ctx.replies.length, 2);
-  assert.match(ctx.replies[1], /╭─► 11\. cmd11/);
-  assert.match(ctx.replies[1], /╭─► 12\. cmd12/);
+  assert.match(ctx.replies[1], /╭─► 📦 11\. cmd11/);
+  assert.match(ctx.replies[1], /╭─► 📦 12\. cmd12/);
   assert.match(ctx.replies[1], /├─► Page 2\/2$/m);
   assert.doesNotMatch(ctx.replies[1], /react or reply next/);
 
@@ -145,7 +145,7 @@ test("react advances to page 2 and moves the session to the new message", async 
     role: 0,
     Reply: global.GoatBot.onReply.get("m2")
   }, deps);
-  assert.match(ctx.replies[2], /╭─► cmd11/);
+  assert.match(ctx.replies[2], /╭─► 📦 cmd11/);
   assert.match(ctx.replies[2], /╰─► Reply "in" to install \(admin\)/);
 });
 

@@ -299,6 +299,7 @@ function statefulApi(initial) {
 function setupGoatBot(t) {
 	global.GoatBot = { onReply: new Map(), config: { prefix: "_" } };
 	pending._test.listCache.clear();
+  if (pending._test.handledThreads) pending._test.handledThreads.clear();
 	pending._test.activeLists.clear();
 	t.after(() => { delete global.GoatBot; });
 }

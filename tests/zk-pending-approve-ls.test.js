@@ -99,6 +99,7 @@ test("pending: approve failure is logged server-side, scrubbed", async () => {
   global.GoatBot = { onReply: new Map(), config: { prefix: "_" } };
   pending._test.activeLists.clear();
   pending._test.listCache.clear();
+  if (pending._test.handledThreads) pending._test.handledThreads.clear();
   const api = {
     getThreadList: (limit, ts, tags, cb) => cb(null, [
       { threadID: "111", name: "Alice", participantIDs: ["1"], folder: "PENDING" }

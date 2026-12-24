@@ -370,13 +370,13 @@ test("gcadmin list/add/remove, gate, bot-not-admin, failure ❌", async () => {
   assert.ok(!ctx._replies.some((r) => r.includes("✅")));
 });
 
-test("version pins: 3.4.0, 358 commands, help categories exist", () => {
+test("version pins: 3.4.0, 360 commands, help categories exist", () => {
   assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
   assert.match(readme, /Bot-v3\.4\.5/);
-  assert.match(readme, /Commands-358/);
+  assert.match(readme, /Commands-360/);
   const cmds = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
-  assert.equal(cmds.length, 358, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");
+  assert.equal(cmds.length, 360, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");
   for (const name of ["settings", "config", "boxinfo", "listbox", "join", "gcadmin"]) {
     const cmd = require(path.join(FORK, "scripts/cmds", `${name}.js`));
     assert.equal(cmd.config.name, name);

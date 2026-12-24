@@ -3,7 +3,7 @@
 // v2.9.54: GoatStore design v3 — branch blocks.
 // ZK Zihad (15:56 +06): the v2.9.52 ◆ design "valo
 // lage nah"; he sent a reference picture of the branch
-// design he wants — per result: ╭─► name, ├─► field
+// design he wants — per result: ╭─► 📦 name, ├─► field
 // lines (ID/Type/Author/Version/Category), ╰─◇ close,
 // ☆ Upload line, ╰─► reply-to-install footer. Simple,
 // our wording. Details in the same block style.
@@ -54,23 +54,23 @@ test("search: exact branch render with blank-line separation and paging", () => 
   assert.equal(out, [
     "╭─「 GoatStore 」",
     "├─► Search : uptime",
-    "╭─► 1. uptime3",
-    "├─► ID : 6117",
-    "├─► Type : G-Bot",
-    "├─► Author : xalman",
-    "├─► Version : 4.1",
-    "├─► Category : system",
+    "╭─► 📦 1. uptime3",
+    "├─► 🆔 ID : 6117",
+    "├─► 🏷️ Type : G-Bot",
+    "├─► 👤 Author : xalman",
+    "├─► 🔢 Version : 4.1",
+    "├─► 📂 Category : system",
     "╰─◇",
-    "☆ Upload : Fri Nov 27 2026",
+    "⬆️ Upload : Fri Nov 27 2026",
     "",
-    "╭─► 2. uptime",
-    "├─► ID : 5995",
-    "├─► Type : Mirai",
-    "├─► Author : rX",
-    "├─► Version : 1.6.0",
-    "├─► Category : system",
+    "╭─► 📦 2. uptime",
+    "├─► 🆔 ID : 5995",
+    "├─► 🏷️ Type : Mirai",
+    "├─► 👤 Author : rX",
+    "├─► 🔢 Version : 1.6.0",
+    "├─► 📂 Category : system",
     "╰─◇",
-    "☆ Upload : Sat Nov 21 2026",
+    "⬆️ Upload : Sat Nov 21 2026",
     "├─► Reply a number for details",
     "├─► Page 1/2 • react or reply next for more",
     "╰─► Reply in <id> to install (admin)"
@@ -88,8 +88,8 @@ test("search: single page omits paging; missing date omits ☆ line", () => {
   });
   assert.doesNotMatch(out, /├─► Page/);
   assert.doesNotMatch(out, /☆ Upload/);
-  assert.match(out, /╭─► 1\. welcome/);
-  assert.match(out, /├─► Type : Event/);
+  assert.match(out, /╭─► 📦 1\. welcome/);
+  assert.match(out, /├─► 🏷️ Type : Event/);
   assert.match(out, /╰─◇/);
   assert.match(out, /╰─► Reply in <id> to install \(admin\)$/);
 });
@@ -107,16 +107,17 @@ test("details: exact branch render with aliases and about", () => {
   }));
   assert.equal(out, [
     "╭─「 GoatStore 」",
-    "╭─► syntaxcheck",
-    "├─► ID : 5604",
-    "├─► Type : G-Bot",
-    "├─► Author : Zihad",
-    "├─► Version : 1.0",
-    "├─► Category : tools",
-    "├─► Aliases : syntax, jscheck",
-    "├─► About : Checks JS syntax quickly",
+    "╭─► 📦 syntaxcheck",
+    "├─► 🆔 ID : 5604",
+    "├─► 🏷️ Type : G-Bot",
+    "├─► 👤 Author : Zihad",
+    "├─► 🔢 Version : 1.0",
+    "├─► 📂 Category : tools",
+    "├─► 🔀 Aliases : syntax, jscheck",
+    "├─► 📝 About : Checks JS syntax quickly",
+    "├─► 🔗 Raw : https://zk-goatstore-api.onrender.com/raw/5604",
     "╰─◇",
-    "☆ Upload : Mon Oct 19 2026",
+    "⬆️ Upload : Mon Oct 19 2026",
     `╰─► Reply "in" to install (admin)`
   ].join("\n"));
 });
@@ -159,7 +160,7 @@ test("reply flows unchanged: number → branch details, member in → admin only
     }
   };
   await goatCmd._test.onReplyRun(ctx, {});
-  assert.match(replies[0], /╭─► uptime3/);
+  assert.match(replies[0], /╭─► 📦 uptime3/);
   assert.match(replies[0], /╰─► Reply "in" to install \(admin\)/);
 
   const member = {

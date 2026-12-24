@@ -309,17 +309,17 @@ test("FCA ZK leaveThread/addUserToGroup: wire + honest failure", async () => {
   await assert.rejects(fbErr.actions.leaveThread("666"), /1357004|Not logged in/);
 });
 
-test("v3.4.0: version pins, LOADED expect 358", () => {
+test("v3.4.0: version pins, LOADED expect 360", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(FORK, "package.json"), "utf8"));
   assert.equal(pkg.version, "3.4.5");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
   assert.ok(readme.includes("Bot-v3.4.5"), "README version badge");
-  assert.ok(readme.includes("Commands-358"), "README commands badge");
+  assert.ok(readme.includes("Commands-360"), "README commands badge");
   const changelog = fs.readFileSync(path.join(FORK, "docs/CHANGELOG.md"), "utf8");
   assert.ok(changelog.includes("v3.4.0"), "CHANGELOG entry");
   const cmdFiles = fs.readdirSync(path.join(FORK, "scripts/cmds"))
     .filter((f) => f.endsWith(".js"));
-  assert.equal(cmdFiles.length, 358, "LOADED expect 358");
+  assert.equal(cmdFiles.length, 360, "LOADED expect 360");
   assert.equal(listbox.config.version, "1.1");
   assert.equal(join.config.version, "1.2");
 });
