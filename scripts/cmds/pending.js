@@ -84,6 +84,26 @@ function errorLine(err) {
   return simpleBox("Pending", [`Failed [${cls}]. ${hints[cls] || hints.unknown}`], "❌");
 }
 
+// Server-side error log (chat reply stays simple). Live
+// 2026-12-23: approve failed [unknown] with nothing in the
+// Render logs, so the cause was invisible. Log class, FB
+// error code and a scrubbed message — never secrets.
+function logPendingError(err, action, threadID) {
+  const cls = classifyError(err);
+  const code = (err && (err.code || err.errorCode)) || "";
+  let msg = String((err && (err.error || err.message)) || err || "");
+  msg = msg
+    .replace(/[A-Za-z0-9_\-]{32,}/g, "<redacted>")
+    .replace(/\s+/g, " ")
+    .slice(0, 300);
+  console.error(
+    `[ZK Pending] ${action || "action"} failed class=${cls}` +
+    (code ? ` code=${code}` : "") +
+    (threadID ? ` thread=${threadID}` : "") +
+    ` msg=${msg}`
+  );
+}
+
 // Promisify a callback-or-promise FCA call without trusting it.
 function callApi(fn, thisArg, args) {
   return new Promise((resolve, reject) => {
@@ -297,7 +317,7 @@ module.exports = {
   config: {
     name: "pending",
     aliases: ["pend"],
-    version: "1.2",
+    version: "1.3",
     author: "ZK Zihad",
     countDown: 5,
     role: 2,
@@ -346,6 +366,7 @@ module.exports = {
       await sendList({ event, message, api, prefix });
       return;
     } catch (err) {
+      logPendingError(err, sub || "list", event.threadID);
       return message.reply(errorLine(err));
     }
   },
@@ -370,6 +391,7 @@ module.exports = {
     try {
       await performAction(api, thread, accept);
     } catch (err) {
+      logPendingError(err, parsed.action, thread.threadID);
       restoreActiveList(event.threadID, owner, entry); // retry stays possible
       return message.reply(errorLine(err));
     }
@@ -385,6 +407,7 @@ module.exports = {
       const sent = await message.reply(formatList(remaining, prefix));
       registerListReply(sent, event, remaining);
     } catch (err) {
+      logPendingError(err, "refresh", event.threadID);
       return message.reply(errorLine(err));
     }
   },
@@ -450,7 +473,7 @@ module.exports = {
 
   // Exported for tests
   _test: {
-    classifyError, threadName, participantCount, formatList,
+    classifyError, logPendingError, threadName, participantCount, formatList,
     cacheList, getCachedList, fetchPendingThreads, listCache,
     parseReplyAction, registerListReply, clearListReply, activeLists, claimActiveList
   }

@@ -239,14 +239,16 @@ test("install blocked by scan: nothing written, reasons reported", async () => {
   assert.deepEqual(core.loadInstalled(deps).installed, {});
 });
 
-test("install: built-in file refused; load failure rolls back the file", async () => {
+test("install: same-name built-in shadowed; load failure rolls back the file", async () => {
   const deps = fixture([entry("hellostore")]);
   fs.writeFileSync(path.join(deps.cmdsDir, "hellostore.js"), "// built in\n");
   const { fetchImpl } = mockFetch({ "https://paste.example/hellostore": { body: GOOD_CODE } });
-  await assert.rejects(
-    () => core.installEntry(entry("hellostore"), { ...deps, fetchImpl }),
-    (err) => err.code === "ZK_STORE_BUILTIN" // v2.9.72 spec change: built-in guard code
-  );
+  const shadow = await core.installEntry(entry("hellostore"), { ...deps, fetchImpl });
+  assert.equal(shadow.shadowsBuiltin, true);
+  assert.equal(fs.readFileSync(path.join(deps.cmdsDir, "hellostore.js"), "utf8"), GOOD_CODE);
+  const removed = core.removeInstalled("hellostore", deps);
+  assert.equal(removed.restoredBuiltin, true);
+  assert.equal(fs.readFileSync(path.join(deps.cmdsDir, "hellostore.js"), "utf8"), "// built in\n");
 
   const deps2 = fixture([entry("hellostore")]);
   await assert.rejects(

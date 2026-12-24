@@ -374,6 +374,8 @@ async function doInstall(ctx, target, deps, kindOverride) {
           : `Loaded — try it: _${done.name}`
         : "Saved — restart the bot to load it."
     ];
+    if (done.shadowsBuiltin)
+      lines.push(`Replaced the built-in _${done.name} — remove it to get the original back.`);
     if (done.droppedAliases && done.droppedAliases.length)
       lines.push(`Alias already used, skipped: ${done.droppedAliases.join(", ")}`);
     if (done.installedPackages && done.installedPackages.length)

@@ -230,7 +230,7 @@ test("downloadViaInnertube: resolver formats → chunked pair download + mux", a
 
 // ---------- list format + aliases ----------
 
-test("search list shows only numbered names (no URLs, no time/channel lines)", async () => {
+test("search list shows numbered names + length (no URLs/channel lines)", async () => {
   // v2.9.47: a bare _sing query sends the best match directly;
   // the numbered list is the -c flow (flag after the query here).
   global.GoatBot = global.GoatBot || { onReply: new Map() };
@@ -254,7 +254,7 @@ test("search list shows only numbered names (no URLs, no time/channel lines)", a
   assert.match(body, /2\. Second Song/);
   assert.doesNotMatch(body, /https?:\/\//, "no URLs in list");
   assert.doesNotMatch(body, /Chan A/, "no channel lines in list");
-  assert.doesNotMatch(body, /3:22/, "no time lines in list");
+  assert.match(body, /1\. First Song — ⏱ 3:22/, "2026-12-24: song length in list");
 });
 
 test("aliases: sing = [sg], uptime = [up], no collisions with other commands", () => {

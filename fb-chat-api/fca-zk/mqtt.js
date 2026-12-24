@@ -430,6 +430,7 @@ const LS_GENERIC_ACK_TYPES = new Set([
   "remove_participant",
   "create_group",
   "accept_message_request",
+  "delete_thread",
   "update_poll",
   "block_user",
   "send_music",

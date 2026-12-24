@@ -225,17 +225,15 @@ function storeFixture() {
 const cmdCode = (name, aliases = []) =>
   `module.exports = { config: { name: "${name}", aliases: ${JSON.stringify(aliases)}, author: "X", version: "1.0", category: "fun" }, onStart: async () => {} };`;
 
-test("install guard: entry/config name collisions refused, alias collision dropped", async () => {
+test("install shadow: same-name built-in replaced, alias collision dropped", async () => {
   const deps = storeFixture();
-  await assert.rejects(
-    store.installEntry({ name: "tiktok", framework: "goat", rawCode: cmdCode("tiktok") }, deps),
-    (err) => err.code === "ZK_STORE_BUILTIN"
-  );
-  await assert.rejects(
-    store.installEntry({ name: "gs_123", framework: "goat", rawCode: cmdCode("tiktok") }, deps),
-    (err) => err.code === "ZK_STORE_BUILTIN",
-    "gs_ file carrying config.name=tiktok refused"
-  );
+  // 2026-12-24 user order: any author's command installs,
+  // same name shadows the built-in (backup + restore on remove).
+  const shadow = await store.installEntry(
+    { name: "tiktok", framework: "goat", rawCode: cmdCode("tiktok") }, deps);
+  assert.equal(shadow.shadowsBuiltin, true);
+  const removed = store.removeInstalled("tiktok", deps);
+  assert.equal(removed.restoredBuiltin, true);
   // v3.4.5: an alias collision no longer refuses the
   // whole install — the alias is dropped and the
   // command installs/works by name.
@@ -243,11 +241,11 @@ test("install guard: entry/config name collisions refused, alias collision dropp
     { name: "newcmd", framework: "goat", rawCode: cmdCode("newcmd", ["tt"]) }, deps);
   assert.equal(done.name, "newcmd");
   assert.deepEqual(done.droppedAliases, ["tt"]);
-  assert.equal(fs.existsSync(path.join(deps.cmdsDir, "gs_123.js")), false);
+  assert.equal(fs.existsSync(path.join(deps.cmdsDir, "tiktok.js")), true, "built-in restored");
   assert.equal(fs.existsSync(path.join(deps.cmdsDir, "newcmd.js")), true);
 });
 
-test("boot ignore: registry entry colliding with built-in is ignored, clean one loads", () => {
+test("boot: shadow install loads, nothing ignored", () => {
   const deps = storeFixture();
   fs.writeFileSync(path.join(deps.cmdsDir, "gs_9.js"), cmdCode("tiktok"));
   fs.writeFileSync(path.join(deps.cmdsDir, "fresh.js"), cmdCode("fresh"));
@@ -259,7 +257,7 @@ test("boot ignore: registry entry colliding with built-in is ignored, clean one 
     }
   }));
   const ignore = store.bootIgnoreFiles("command", deps);
-  assert.equal(ignore.has("gs_9.js"), true);
+  assert.equal(ignore.has("gs_9.js"), false);
   assert.equal(ignore.has("fresh.js"), false);
 });
 

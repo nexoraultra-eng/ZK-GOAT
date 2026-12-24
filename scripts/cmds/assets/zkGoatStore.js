@@ -1577,10 +1577,10 @@ function extractConfig(code) {
 // shadowed the built-in in memory, its API 502'd):
 // built-in identity = filename + config.name +
 // config.aliases of every NON-registry file in
-// scripts/cmds (events likewise). Install refuses on
-// any collision — entry name/aliases pre-download,
-// scanned config name/aliases post-scan — even when
-// the registry already holds the key.
+// scripts/cmds (events likewise). Since 2026-12-24 a
+// same-name install shadows the built-in instead of
+// refusing; this set still drives shadow detection
+// and alias-collision dropping.
 const builtinNamesCache = new Map();
 function builtinNames(kind, deps = {}) {
   const dir = kindDir(kind, deps);
@@ -1603,6 +1603,20 @@ function builtinNames(kind, deps = {}) {
       for (const alias of parseAliases(config?.aliases)) names.add(alias);
     } catch { /* filename identity still protects it */ }
   }
+  // Shadowed built-ins (backed up on install) keep
+  // their name/alias identity, so another install
+  // cannot steal e.g. the shadowed command's alias.
+  try {
+    const backupDir = path.dirname(builtinBackupPath("x", kind, deps));
+    for (const file of fs.readdirSync(backupDir).filter((f) => f.endsWith(".js"))) {
+      names.add(file.replace(/\.js$/i, "").toLowerCase());
+      try {
+        const config = extractConfig(fs.readFileSync(path.join(backupDir, file), "utf8"));
+        if (config?.name) names.add(String(config.name).trim().toLowerCase());
+        for (const alias of parseAliases(config?.aliases)) names.add(alias);
+      } catch { /* filename identity still protects it */ }
+    }
+  } catch { /* no shadow backups yet */ }
   if (!deps.noBuiltinCache) builtinNamesCache.set(dir, names);
   return names;
 }
@@ -1616,39 +1630,23 @@ function builtinCollision(kind, candidates, deps = {}) {
   return null;
 }
 
-function refuseBuiltin(name) {
-  const err = new Error(`"${name}" is already built into ZK Bot — store install refused.`);
-  err.code = "ZK_STORE_BUILTIN";
-  console.log(`[ZK GoatStore] install refused name=${name} reason=builtin-collision`);
-  return err;
+// Boot: store installs win, even over a same-name
+// built-in (2026-12-24 user: any author's command must
+// install). The installed file replaced the built-in
+// file on disk (original backed up, restored on
+// remove), so nothing is ignored here anymore. Kept
+// for the boot loader's call shape.
+function bootIgnoreFiles(kind, deps = {}) {
+  return new Set();
 }
 
-// Boot: registry entries whose file config NAME
-// collides with a built-in are ignored (never loaded),
-// so a shadow installed before the guard cannot win
-// by sorting earlier than the built-in file. An alias
-// collision no longer kills the whole command: the
-// boot loader drops the colliding alias for
-// store-installed files (see installedFileNames).
-function bootIgnoreFiles(kind, deps = {}) {
-  const dir = kindDir(kind, deps);
-  const registry = loadInstalled(deps);
-  const builtins = builtinNames(kind, deps);
-  const ignore = new Set();
-  for (const record of Object.values(registry.installed || {})) {
-    if ((record.kind === "event" ? "event" : "command") !== kind) continue;
-    const file = `${String(record.name || "").toLowerCase()}.js`;
-    let candidates = [record.name];
-    try {
-      const config = extractConfig(fs.readFileSync(path.join(dir, file), "utf8"));
-      if (config) candidates = [config.name];
-    } catch { /* missing file: nothing to load */ continue; }
-    if (candidates.some((c) => c && builtins.has(String(c).trim().toLowerCase()))) {
-      ignore.add(file);
-      console.log(`[ZK GoatStore] boot ignore file=${file} reason=builtin-collision`);
-    }
-  }
-  return ignore;
+// Backup of a built-in file shadowed by a store
+// install, so remove can restore the original.
+// Lives beside the registry (database/), never in
+// scripts/cmds where the loader would pick it up.
+function builtinBackupPath(name, kind, deps = {}) {
+  const base = deps.rootDir || ROOT;
+  return path.join(base, "database", "zk-builtin-backup", kind === "event" ? "events" : "cmds", `${name}.js`);
 }
 
 // File names (lowercase, with .js) of store-installed
@@ -1970,19 +1968,30 @@ async function installEntryInner(entry, deps = {}) {
 
   const name = scan.config.name;
   const registry = loadInstalled(deps);
-  // Duplicate NAME of a built-in: refused (never shadow
-  // a built-in). Duplicate alias: the alias is dropped
-  // at load, the command installs and works by name.
+  // 2026-12-24 user order: any author's command must
+  // install, whoever wrote it — a same-name store
+  // command SHADOWS the built-in (hot-load, no
+  // restart). The built-in file is backed up first
+  // and restored on remove. Safety scan above still
+  // gates every byte. Duplicate alias of another
+  // built-in: alias dropped at load, name works.
   const builtins = builtinNames(kind, deps);
   const key = registryKey(name, kind);
   const previousRecord = registry.installed[key] || null;
-  if (builtins.has(name) && !previousRecord) throw refuseBuiltin(name);
   const target = path.join(dir, `${name}.js`);
   const previousCode = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
-  if (previousCode !== null && !previousRecord) {
+  const shadowsBuiltin = Boolean(
+    previousCode !== null && !previousRecord && builtins.has(name)
+  );
+  if (previousCode !== null && !previousRecord && !shadowsBuiltin) {
     const err = new Error(`"${name}" already exists in the bot and is not store-installed.`);
     err.code = "ZK_STORE_EXISTS";
     throw err;
+  }
+  if (shadowsBuiltin) {
+    const backup = builtinBackupPath(name, kind, deps);
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    if (!fs.existsSync(backup)) fs.writeFileSync(backup, previousCode, "utf8");
   }
   const droppedAliases = scan.config.aliases.filter((alias) => builtins.has(alias));
 
@@ -2046,7 +2055,7 @@ async function installEntryInner(entry, deps = {}) {
     if (previousCode !== null) {
       fs.writeFileSync(tmp, previousCode, "utf8");
       fs.renameSync(tmp, target);
-      if (previousRecord) defaultHotLoad(name, deps, kind);
+      if (previousRecord || shadowsBuiltin) defaultHotLoad(name, deps, kind);
     } else {
       try { fs.unlinkSync(target); } catch { /* already gone */ }
       compat.unregisterCommand(name, kind);
@@ -2085,12 +2094,14 @@ async function installEntryInner(entry, deps = {}) {
     url,
     source: entry.source || "local",
     installedAt: new Date(nowMs(deps)).toISOString(),
-    hotLoaded: load.hotLoaded
+    hotLoaded: load.hotLoaded,
+    shadowsBuiltin: shadowsBuiltin || Boolean(previousRecord && previousRecord.shadowsBuiltin)
   };
   saveInstalled(registry, deps);
   builtinNamesCache.delete(dir);
   if (entry.id && cloudEnabled(deps)) await reportCloudInstall(entry.id, deps);
   console.log(`[ZK GoatStore] installed name=${name} kind=${kind} id=${entry.id || "-"} hotLoaded=${load.hotLoaded}` +
+    (shadowsBuiltin ? " shadowsBuiltin=true" : "") +
     (installedPackages.length ? ` packages=${installedPackages.join(",")}` : "") +
     (allDroppedAliases.length ? ` droppedAliases=${allDroppedAliases.join(",")}` : ""));
   return {
@@ -2101,6 +2112,7 @@ async function installEntryInner(entry, deps = {}) {
     hotLoaded: load.hotLoaded,
     restartNeeded: load.restartNeeded,
     replaced: Boolean(previousRecord),
+    shadowsBuiltin: shadowsBuiltin || Boolean(previousRecord && previousRecord.shadowsBuiltin),
     droppedAliases: allDroppedAliases,
     installedPackages
   };
@@ -2175,15 +2187,32 @@ function removeInstalled(name, deps = {}) {
     delete require.cache[require.resolve(targetPath)];
   } catch { /* not cached / already gone */ }
   const target = path.join(kindDir(kind, deps), `${fileName}.js`);
-  try { fs.unlinkSync(target); } catch { /* file already gone */ }
+  // Shadow install: put the original built-in back
+  // and hot-load it, so remove never leaves a hole.
+  let restoredBuiltin = false;
+  const backup = builtinBackupPath(fileName, kind, deps);
+  if (record.shadowsBuiltin && fs.existsSync(backup)) {
+    try {
+      fs.copyFileSync(backup, target);
+      fs.unlinkSync(backup);
+      restoredBuiltin = true;
+    } catch { restoredBuiltin = false; }
+  }
+  if (!restoredBuiltin) {
+    try { fs.unlinkSync(target); } catch { /* file already gone */ }
+  }
   // The file is gone; leaving it on the unload list
   // would silently skip a future reinstall at boot.
   clearUnloadEntry(fileName, kind, deps);
   delete registry.installed[key];
   saveInstalled(registry, deps);
   builtinNamesCache.delete(kindDir(kind, deps));
-  console.log(`[ZK GoatStore] removed name=${fileName} kind=${kind} unloaded=${unloaded}`);
-  return { name: fileName, kind, unloaded };
+  if (restoredBuiltin) {
+    try { defaultHotLoad(fileName, deps, kind); } catch { /* boot will load it */ }
+  }
+  console.log(`[ZK GoatStore] removed name=${fileName} kind=${kind} unloaded=${unloaded}` +
+    (restoredBuiltin ? " restoredBuiltin=true" : ""));
+  return { name: fileName, kind, unloaded, restoredBuiltin };
 }
 
 async function publishCommand(name, deps = {}) {

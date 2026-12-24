@@ -350,14 +350,15 @@ test("async onLoad rejection does not crash or unregister the command", async (t
   await new Promise((r) => setImmediate(r)); // rejection handled, process alive
 });
 
-test("duplicate built-in name refused; alias collision drops alias, command works", async (t) => {
+test("duplicate built-in name shadows; alias collision drops alias, command works", async (t) => {
   const fx = fixture(t);
   fs.writeFileSync(path.join(fx.deps.cmdsDir, "tiktok.js"),
     `module.exports = { config: { name: "tiktok", aliases: ["tt"], author: "ZK", category: "media" }, onStart: async () => {} };`);
-  await assert.rejects(
-    core.installEntry(entry("tiktok", `module.exports = { config: { name: "tiktok", author: "X", category: "fun" }, onStart: async () => {} };`), fx.deps),
-    (err) => err.code === "ZK_STORE_BUILTIN"
-  );
+  const shadow = await core.installEntry(entry("tiktok",
+    `module.exports = { config: { name: "tiktok", author: "X", category: "fun" },
+       onStart: async ({ message }) => message.reply("store-tiktok") };`), fx.deps);
+  assert.equal(shadow.shadowsBuiltin, true);
+  assert.deepEqual(await dispatch("tiktok", fx), ["store-tiktok"]);
   const done = await core.installEntry(entry("newcmd",
     `module.exports = { config: { name: "newcmd", aliases: ["tt", "mine", "mine"], author: "X", category: "fun" },
        onStart: async ({ message }) => message.reply("new-ok") };`), fx.deps);

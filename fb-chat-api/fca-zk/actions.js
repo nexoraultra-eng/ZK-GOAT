@@ -564,6 +564,36 @@ function createActions(session, http, graphql, sendHelpers) {
   function handleMessageRequest(threadID, accept, callback) {
     return run(async () => {
       const tid = assertId(threadID, "threadID");
+      // Modern route first: Lightspeed accept task (label 66,
+      // payload {thread_key, sync_group}) — the wire current
+      // Messenger clients use to move a request thread into
+      // the inbox. Reject rides the delete-thread task
+      // (label 146, same payload), which removes the thread
+      // from pending for this account. The old Mercury
+      // change_folder.php form is kept only as a fallback
+      // when LS is unavailable/rejected (live 2026-12-23:
+      // Mercury-only approve failed [unknown] for a group
+      // request thread).
+      if (lsReady()) {
+        try {
+          await sendHelpers.publishLsTask({
+            taskType: accept ? "accept_message_request" : "delete_thread",
+            tasks: [{
+              label: accept ? "66" : "146",
+              payload: JSON.stringify({
+                thread_key: tid,
+                sync_group: 1
+              }),
+              queue_name: accept ? "accept_message_request" : "delete_thread",
+              failure_count: null
+            }]
+          });
+          return;
+        } catch (err) {
+          if (isHardClass(err)) throw err;
+          /* fall through to the Mercury form */
+        }
+      }
       await postForm(
         `${BASE}/ajax/mercury/change_folder.php`,
         commonForm({

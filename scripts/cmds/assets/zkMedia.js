@@ -730,6 +730,7 @@ async function singCachePut(videoId, srcPath, meta = {}, deps = {}) {
       bytes: stat.size,
       title: meta.title || null,
       channel: meta.channel || null,
+      durationSeconds: Math.floor(Number(meta.durationSeconds) || 0) || null,
       at: Date.now()
     });
     const maxFiles = deps.singCacheMaxFiles ?? SING_CACHE_MAX_FILES;
@@ -873,7 +874,7 @@ function isYouTubeUrl(input = "") {
 }
 
 function formatDuration(seconds) {
-  const s = Number(seconds) || 0;
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const sec = s % 60;
@@ -8208,7 +8209,7 @@ async function sendSingFast({ videoId, title, channel, message, event, api, sear
   const startedAt = Date.now();
   const resolved = await resolveSingAudio(videoId, deps, { durationSeconds });
   const finalTitle = resolved.title || title || "Unknown title";
-  const caption = mediaCaption("audio", finalTitle, channel);
+  const caption = mediaCaption("audio", finalTitle, channel, durationSeconds || resolved.durationSeconds);
   const teePath = resolved.tee.path;
   let legacyDest = null;
 
@@ -8455,19 +8456,26 @@ async function buildCoverFile(videoId, coverTitle, deps, thumbPromise) {
   }
 }
 
-// Short one-line caption for the media send: "🎵 <title> — <artist>"
+// Short caption for the media send: "🎵 <title> — <artist>"
 // when an artist/channel is known and not already part of the
 // title, else just the title. Upstream titles can carry newlines
-// and extra spaces — collapse them so the caption stays one line.
-function mediaCaption(type, title, artist) {
+// and extra spaces — collapse them so the title stays one line.
+// 2026-12-24 (user): time on both sides under the title —
+// "⏱ 0:00 / 3:45" — so the song/video length in minutes is
+// visible. Only when the duration is known; never fake 0:00/0:00.
+function mediaCaption(type, title, artist, durationSeconds) {
   const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
   const cleanTitle = clean(title) || "Unknown title";
   const cleanArtist = clean(artist);
   const icon = type === "audio" ? "🎵" : "🎬";
-  if (cleanArtist && !cleanTitle.toLowerCase().includes(cleanArtist.toLowerCase())) {
-    return `${icon} ${cleanTitle} — ${cleanArtist}`;
-  }
-  return `${icon} ${cleanTitle}`;
+  let caption = cleanArtist && !cleanTitle.toLowerCase().includes(cleanArtist.toLowerCase())
+    ? `${icon} ${cleanTitle} — ${cleanArtist}`
+    : `${icon} ${cleanTitle}`;
+  const secs = typeof durationSeconds === "string"
+    ? parseDurationToSeconds(durationSeconds)
+    : Math.floor(Number(durationSeconds) || 0);
+  if (secs > 0) caption += `\n⏱ 0:00 / ${formatDuration(secs)}`;
+  return caption;
 }
 
 async function fetchAndSend({ type, videoId, title, channel, message, event, api, searchMs = 0, durationSeconds = 0 }, deps = {}) {
@@ -8526,7 +8534,7 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       const cached = await singCacheGet(videoId, odeps).catch(() => null);
       if (cached) {
         try {
-          const caption = mediaCaption("audio", title || cached.title || "Unknown title", channel || cached.channel);
+          const caption = mediaCaption("audio", title || cached.title || "Unknown title", channel || cached.channel, durationSeconds || cached.durationSeconds);
           const sendStartedAtCache = Date.now();
           const sentCache = await singSendTimeout(
             message.reply({ body: caption, attachment: fs.createReadStream(cached.path) }),
@@ -8602,7 +8610,7 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
       if (!stat || stat.size === 0) throw new Error("Downloaded file is empty");
 
       const caption =
-        mediaCaption(type, finalTitle, result.channel || channel) +
+        mediaCaption(type, finalTitle, result.channel || channel, durationSeconds || result.durationSeconds) +
         (audioAsVideo ? " (sent as video)" : "");
 
       const form = {
@@ -8645,7 +8653,7 @@ async function fetchAndSend({ type, videoId, title, channel, message, event, api
         slog(`timing searchMs=${searchMs || 0} resolveMs=0 streamMs=0 downloadMs=${downloadMs} uploadMs=${uploadMs} totalMs=${(searchMs || 0) + downloadMs + uploadMs} winner=${result.source || "?"} via=legacy-file`);
         // v2.9.78: cache before the finally-block removes
         // the temp file — repeat sing sends from cache.
-        await singCachePut(videoId, sendPath, { title: finalTitle, channel: result.channel || channel }, odeps);
+        await singCachePut(videoId, sendPath, { title: finalTitle, channel: result.channel || channel, durationSeconds: durationSeconds || result.durationSeconds }, odeps);
       }
       const legacyResult = {
         ...sent,
@@ -9020,13 +9028,13 @@ async function handleRequestInner({ type, args, message, event, commandName, api
     }
   }
 
-  // User request: list shows ONLY numbered names — no URLs,
-  // no time/channel lines.
+  // List shows numbered names + song length (2026-12-24
+  // user: minutes visible) — no URLs, no channel lines.
   const body = zkBox({
     title: `${results.length} results for "${query}"`,
     icon: "🔍",
     sections: [
-      { lines: results.map((r, i) => `${i + 1}. ${r.title}`) },
+      { lines: results.map((r, i) => `${i + 1}. ${r.title}${r.time && r.time !== "0:00" ? ` — ⏱ ${r.time}` : ""}`) },
       { lines: [`👉 Reply with a number (1-${results.length}), or type anything else to cancel.`] }
     ]
   });
