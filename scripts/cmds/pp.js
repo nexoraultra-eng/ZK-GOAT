@@ -17,9 +17,9 @@ const path = require("path");
 
 const MAX_PICS = 5;
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const TOTAL_TIMEOUT_MS = 12000;
+const TOTAL_TIMEOUT_MS = 90000;
 const INFO_TIMEOUT_MS = 4000;
-const REPLY_TIMEOUT_MS = 6000;
+const REPLY_TIMEOUT_MS = 45000; // pacing (>=3s/thread) + upload + delivery verify + mercury retry can exceed 6s; a short cap faked failure (2026-12-25 live sent=0 at best 240x240)
 
 function withTimeout(promise, ms, fallback = null) {
 	let timer;
@@ -130,9 +130,9 @@ async function resolveTargets({ api, event, args }, deps = {}) {
 	return event.senderID ? [String(event.senderID)] : [];
 }
 
-async function pictureFor(api, uid, usersData) {
+async function pictureFor(api, uid, usersData, force = false) {
 	const hit = picCache.get(uid);
-	if (hit && hit.expiresAt > Date.now()) return hit;
+	if (!force && hit && hit.expiresAt > Date.now()) { console.log(`[ZK Pfp] cache=hit uid=${uid}`); return hit; }
 	let name = null;
 	const cdn = [];
 	// Pasted system first: usersData.getAvatarUrl(uid).
@@ -189,38 +189,64 @@ async function run({ api, message, event, args, usersData }, deps = {}) {
 	try {
 		const work = (async () => {
 			const targets = await resolveTargets({ api, event, args }, deps);
-			if (!targets.length) return null;
+			if (!targets.length) { console.log("[ZK Pfp] stage=targets result=none"); return null; }
+			console.log(`[ZK Pfp] targets=${targets.length}`);
 			const found = await Promise.all(targets.map(async (uid) => {
-				const { urls, name } = await pictureFor(api, uid, usersData);
-				const stream = await firstRealImage(urls, { ...deps, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
+				let { urls, name } = await pictureFor(api, uid, usersData);
+				let stream = await firstRealImage(urls, { ...deps, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
+				if (!stream) { // stale cached signed URLs can all 403 -> refetch once
+					console.log(`[ZK Pfp] stage=candidates uid=${uid} result=none retry=fresh`);
+					({ urls, name } = await pictureFor(api, uid, usersData, true));
+					stream = await firstRealImage(urls, { ...deps, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
+				}
 				return stream ? { stream, name, uid } : null;
 			}));
 			const pics = found.filter(Boolean);
-			if (!pics.length) return null;
-			pics.forEach((p) => { p.stream.path = `pp_${p.uid}.jpg`; });
-			// Send from a real temp file (stream.path fakes can
-			// fail in the upload path); buffer kept as fallback.
-			const tmpFiles = pics.map((p, i) => {
-				if (!p.stream.zkBuffer) return null;
-				const f = path.join(os.tmpdir(), `zk-pfp-${Date.now()}-${i}.jpg`);
-				try { fs.writeFileSync(f, p.stream.zkBuffer); return f; } catch (e) { return null; }
-			});
-			const attachments = pics.map((p, i) => {
-				if (!tmpFiles[i]) return p.stream;
-				const st = fs.createReadStream(tmpFiles[i]);
-				st.on("error", () => {}); try { st.path = `pp_${pics[i].uid}.jpg`; } catch (e) {} st.zkUrl = p.stream.zkUrl; st.zkBytes = p.stream.zkBytes; st.zkBuffer = p.stream.zkBuffer;
-				return st;
-			});
-			let replied = null;
+			if (!pics.length) { console.log("[ZK Pfp] stage=candidates result=none"); return null; }
+			// Proven send shape (imagine/tiktok): real temp file +
+			// untouched fs.createReadStream. Never overwrite
+			// stream.path (uploaders may open it); filename via
+			// .filename/.contentType props instead.
+			let sentCount = 0;
 			for (let i = 0; i < pics.length; i++) {
-				replied = await withTimeout(message.reply({
-					body: `🖼️ ${pics[i].name || "Facebook User"}\n🆔 ${pics[i].uid}`,
-					attachment: attachments[i]
-				}), deps.replyMs || REPLY_TIMEOUT_MS, "timeout");
-				if (replied === "timeout") break;
+				const pic = pics[i];
+				const body = `🖼️ ${pic.name || "Facebook User"}\n🆔 ${pic.uid}`;
+				const makeAttachment = () => {
+					if (pic.stream.zkBuffer) {
+						const f = path.join(os.tmpdir(), `pp_${pic.uid}_${Date.now()}-${i}.jpg`);
+						try { fs.writeFileSync(f, pic.stream.zkBuffer); } catch (e) {
+							return { att: { buffer: pic.stream.zkBuffer, filename: `pp_${pic.uid}.jpg`, contentType: "image/jpeg" }, file: null };
+						}
+						const st = fs.createReadStream(f);
+						st.on("error", () => {});
+						st.filename = `pp_${pic.uid}.jpg`; st.contentType = "image/jpeg"; st.zkUrl = pic.stream.zkUrl; st.zkBytes = pic.stream.zkBytes; st.zkBuffer = pic.stream.zkBuffer;
+						return { att: st, file: f };
+					}
+					return { att: pic.stream, file: null };
+				};
+				let ok = false;
+				for (let attempt = 1; attempt <= 2 && !ok; attempt++) {
+					const { att, file } = makeAttachment();
+					const sendStarted = Date.now();
+					console.log(`[ZK Pfp] stage=send uid=${pic.uid} attempt=${attempt} dim=${pic.stream.zkWidth || 0}x${pic.stream.zkHeight || 0} bytes=${pic.stream.zkBytes || 0}`);
+					try {
+						const res = await Promise.race([
+							Promise.resolve(message.reply({ body, attachment: att })),
+							new Promise((_, reject) => { const t = setTimeout(() => { const e = new Error("reply timeout"); e.code = "ZK_PP_REPLY_TIMEOUT"; reject(e); }, deps.replyMs || REPLY_TIMEOUT_MS); if (t.unref) t.unref(); })
+						]);
+						ok = true; sentCount++;
+						console.log(`[ZK Pfp] stage=send-ok uid=${pic.uid} attempt=${attempt} ms=${Date.now() - sendStarted} messageID=${res && res.messageID ? "yes" : "no"}`);
+					} catch (e) {
+						console.log(`[ZK Pfp] stage=send-fail uid=${pic.uid} attempt=${attempt} ms=${Date.now() - sendStarted} code=${(e && e.code) || "none"} class=${(e && e.zkErrorClass) || "none"} error=${String((e && e.message) || e).slice(0, 160)}`);
+						// Unverified may already have landed: never resend a duplicate.
+						if (e && e.code === "ZK_ATTACH_UNVERIFIED") break;
+						if (attempt === 1) await new Promise((r) => setTimeout(r, deps.retryDelayMs == null ? 1500 : deps.retryDelayMs));
+					} finally {
+						if (file) { const t = setTimeout(() => fs.unlink(file, () => {}), 60000); if (t.unref) t.unref(); }
+					}
+				}
 			}
-			tmpFiles.forEach((f) => { if (f) { const t = setTimeout(() => fs.unlink(f, () => {}), 60000); if (t.unref) t.unref(); } });
-			return replied === "timeout" ? null : pics.length;
+			return sentCount || null;
 		})();
 		const sent = await withTimeout(work, totalMs, null);
 		console.log(`[ZK Pfp] result sent=${sent || 0} ms=${Date.now() - startedAt}`);
