@@ -88,7 +88,7 @@ test("no auto-restart cron is registered at boot (v3.2.4)", () => {
 });
 
 test("version pins: 3.4.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.7");
 	const loginSrc = fs.readFileSync(path.join(FORK, "bot/login/login.js"), "utf8");
 	assert.match(loginSrc, /runStartFields/);
 });

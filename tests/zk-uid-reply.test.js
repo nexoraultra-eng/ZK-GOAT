@@ -4,7 +4,7 @@ const uid = require("../scripts/cmds/uid.js");
 const run = async (event, api) => {
   let out = null;
   await uid.onStart({ api: api || {}, message: { reply: (t) => { out = t; } },
-    event, args: [], getLang: (k) => uid.langs.en[k] });
+    event, args: [], getLang: (k) => k });
   return out;
 };
 (async () => {
@@ -12,8 +12,8 @@ const run = async (event, api) => {
   assert.strictEqual(await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m2", senderID: "" } },
     { getMessage: async () => ({ senderID: "77" }) }), "77");
   assert.strictEqual(await run({ senderID: "1", threadID: "t", replyToMessageId: "m3" },
-    { getMessage: async () => null }), "UID not found");
-  assert.strictEqual(await run({ senderID: "1", threadID: "t", mentions: { "55": "@Rahim" } }), "Rahim: 55");
+    { getMessage: async () => null }), "❌ UID not found");
+  assert.strictEqual(await run({ senderID: "1", threadID: "t", mentions: { "55": "@Rahim" } }), "55");
   assert.strictEqual(await run({ senderID: "123", threadID: "t" }), "123");
   console.log("uid reply/tag/plain OK");
 })();

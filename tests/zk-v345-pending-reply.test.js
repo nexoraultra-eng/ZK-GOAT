@@ -53,8 +53,8 @@ async function openList(ctx) {
   });
 }
 
-test("version pin 3.4.5", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
+test("version pin 3.4.7", () => {
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.7");
 });
 
 test("pending: plain number in same thread approves (no reply metadata)", async () => {

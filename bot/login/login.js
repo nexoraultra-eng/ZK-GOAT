@@ -81,7 +81,7 @@ const IS_INTERACTIVE = Boolean(process.stdin.isTTY);
 // supplied, or the operator redeploys after clearing it. Live
 // 2026-12-18: the same Render IP logged in fine at 06:54; the
 // checkpoint returned after a morning of repeated test logins.
-const LOGIN_RETRY_STEPS_MS = [10, 30, 60].map(m => m * 60 * 1000);
+const LOGIN_RETRY_STEPS_MS = [30, 120, 360].map(m => m * 60 * 1000); // v3.4.7
 const CHECKPOINT_QUIET_MS = zkCheckpointQuiet.quietMsFromEnv();
 let loginRetryAttempt = 0;
 let loginRetryTimer = null;

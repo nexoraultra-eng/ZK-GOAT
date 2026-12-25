@@ -35,12 +35,12 @@
 // v3.0.0: slower, more human pacing after the 2026-12-21
 // checkpoint — >= 2000ms between sends in a thread, <= 8
 // sends/minute globally, burst 3.
-const DEFAULT_PER_THREAD_MS = 2000;
-const DEFAULT_PER_MINUTE = 8;
-const DEFAULT_BURST = 3;
+const DEFAULT_PER_THREAD_MS = 3000; // v3.4.7
+const DEFAULT_PER_MINUTE = 6; // v3.4.7
+const DEFAULT_BURST = 2; // v3.4.7
 // v3.0.0: typing indicators are Facebook-visible signals too —
 // at most one typing-on per thread per 8s (was 5s).
-const TYPING_MIN_GAP_MS = 8000;
+const TYPING_MIN_GAP_MS = 20000; // v3.4.7
 // Bounded queue: a non-command send that waited longer
 // than the TTL in the pacing queue is stale — dropping it
 // from the queue (resolve { dropped: true }, no token
@@ -216,8 +216,8 @@ function createSendPacer(options = {}) {
 	 * burst-bounded, but they can never starve message sends.
 	 * Never rejects.
 	 */
-	const actionPerMinute = Number.isFinite(options.actionPerMinute) && options.actionPerMinute > 0 ? options.actionPerMinute : 30;
-	const actionBurst = Number.isFinite(options.actionBurst) && options.actionBurst >= 1 ? Math.floor(options.actionBurst) : 10;
+	const actionPerMinute = Number.isFinite(options.actionPerMinute) && options.actionPerMinute > 0 ? options.actionPerMinute : 12; // v3.4.7
+	const actionBurst = Number.isFinite(options.actionBurst) && options.actionBurst >= 1 ? Math.floor(options.actionBurst) : 4; // v3.4.7
 	const actionRefillPerMs = actionPerMinute / 60000;
 	let actionTokens = actionBurst;
 	let actionLastRefillAt = now();

@@ -55,7 +55,7 @@ function fakeJpeg() {
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t" }, ["https://facebook.com/ghost.user"],
 		{ getUserInfo: async () => ({}) });
-	assert.equal(streamed[0], "https://graph.facebook.com/ghost.user/picture?width=512&height=512");
+	assert.equal(streamed[0], "https://graph.facebook.com/ghost.user/picture?width=1080&height=1080");
 	assert.equal(r.sent, 1);
 
 	// Bad link -> ❌ only, no reply.

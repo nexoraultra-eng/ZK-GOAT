@@ -179,11 +179,11 @@ function fakeRecoveryDeps() {
 	};
 }
 
-test("recovery budgets full logins at 1 per rolling 6 hours", async () => {
+test("recovery budgets full logins at 1 per rolling 24 hours", async () => {
 	const { createSessionRecovery, MAX_ATTEMPTS_PER_HOUR, LOGIN_BUDGET_WINDOW_MS } = require(path.join(FORK, "bot/login/zkRecovery.js"));
 	// v2.9.90 spec change: budget tightened from 2/hour to 1 per 6h.
 	assert.equal(MAX_ATTEMPTS_PER_HOUR, 1, "v2.9.90 login budget");
-	assert.equal(LOGIN_BUDGET_WINDOW_MS, 6 * 3600000);
+	assert.equal(LOGIN_BUDGET_WINDOW_MS, 24 * 3600000);
 	const deps = fakeRecoveryDeps();
 	let relogins = 0;
 	const recovery = createSessionRecovery({
@@ -192,7 +192,7 @@ test("recovery budgets full logins at 1 per rolling 6 hours", async () => {
 	});
 
 	let r = recovery.reportSessionDead("auth");
-	assert.equal(r.delayMs, 300000, "first retry at 5m");
+	assert.equal(r.delayMs, 1800000, "first retry at 30m");
 	await deps.timers[deps.timers.length - 1].fn();
 	assert.equal(relogins, 1);
 
@@ -200,9 +200,9 @@ test("recovery budgets full logins at 1 per rolling 6 hours", async () => {
 	// attempt until the executed login leaves the 6h window —
 	// the 15m ladder step alone would breach the budget.
 	r = recovery.reportSessionDead("auth");
-	assert.equal(r.delayMs, 6 * 3600000, "budget defers second login to the 6h boundary");
+	assert.equal(r.delayMs, 24 * 3600000, "budget defers second login to the 24h boundary");
 	assert.equal(recovery.getState().attemptsInWindow, 1);
-	assert.equal(recovery.getState().budgetWindowMs, 6 * 3600000);
+	assert.equal(recovery.getState().budgetWindowMs, 24 * 3600000);
 });
 
 test("recovery budget is seeded from persisted login history (restart-proof)", () => {
@@ -218,7 +218,7 @@ test("recovery budget is seeded from persisted login history (restart-proof)", (
 	// v2.9.90: budget 1 per 6h — the seeded login leaves the
 	// window at t0-600000+21600000; the 5m ladder step must be
 	// deferred to that boundary.
-	assert.equal(r.delayMs, 21000000, `seeded budget defers first post-restart login (${r.delayMs}ms)`);
+	assert.equal(r.delayMs, 85800000, `seeded budget defers first post-restart login (${r.delayMs}ms)`);
 	assert.equal(recovery.getState().attemptsInWindow, 1);
 });
 
@@ -247,7 +247,7 @@ function fakeClock() {
 	};
 }
 
-test("pacer: lone send is immediate, same-thread burst waits 2000ms", async () => {
+test("pacer: lone send is immediate, same-thread burst waits 3000ms", async () => {
 	// v3.0.0 spec change: per-thread gap 1200ms -> 2000ms.
 	const { createSendPacer } = require(path.join(FORK, "bot/login/zkSendPacing.js"));
 	const clock = fakeClock();
@@ -261,14 +261,14 @@ test("pacer: lone send is immediate, same-thread burst waits 2000ms", async () =
 	assert.equal(first, true, "first send immediate (fast commands stay fast)");
 
 	const p2 = pacer.acquire("t1").then(() => { second = true; });
-	await clock.advance(1999);
-	assert.equal(second, false, "second send in same thread held by 2000ms gap");
+	await clock.advance(2999);
+	assert.equal(second, false, "second send in same thread held by 3000ms gap");
 	await clock.advance(1);
 	await p2;
-	assert.equal(second, true, "second send released at 2000ms");
+	assert.equal(second, true, "second send released at 3000ms");
 });
 
-test("pacer: global bucket allows burst of 3, then queues at 8/minute", async () => {
+test("pacer: global bucket allows burst of 2, then queues at 6/minute", async () => {
 	// v3.0.0 spec change: global rate 12/min -> 8/min, burst 5 -> 3.
 	const { createSendPacer } = require(path.join(FORK, "bot/login/zkSendPacing.js"));
 	const clock = fakeClock();
@@ -276,16 +276,16 @@ test("pacer: global bucket allows burst of 3, then queues at 8/minute", async ()
 
 	const done = [];
 	const pending = [];
-	for (let i = 0; i < 4; i++) {
+	for (let i = 0; i < 3; i++) {
 		pending.push(pacer.acquire(`thread-${i}`).then(() => done.push(i)));
 	}
 	await clock.advance(0);
-	assert.equal(done.length, 3, "burst capacity sends immediately");
-	await clock.advance(7499);
-	assert.equal(done.length, 3, "4th send waits for token refill (8/min = 1 per 7.5s)");
+	assert.equal(done.length, 2, "burst capacity sends immediately");
+	await clock.advance(9999);
+	assert.equal(done.length, 2, "3rd send waits for token refill (6/min = 1 per 10s)");
 	await clock.advance(1);
 	await Promise.all(pending);
-	assert.equal(done.length, 4, "4th send released after refill");
+	assert.equal(done.length, 3, "3rd send released after refill");
 });
 
 test("pacer: disabled pacing never delays", async () => {

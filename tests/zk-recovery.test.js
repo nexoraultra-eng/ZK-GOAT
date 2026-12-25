@@ -168,7 +168,7 @@ test("verification failure gates startup and schedules re-login (login.js wiring
 	}
 	assert.equal(started, false, "no false BOT_STARTED on verification failure");
 	assert.equal(timers.length, 1);
-	assert.equal(timers[0].ms, 5 * 60 * 1000, "first re-login after 5m (v2.4.0 gentle backoff)");
+	assert.equal(timers[0].ms, 30 * 60 * 1000, "first re-login after 30m (v3.4.7 gentle backoff)");
 	await timers[0].fn();
 	assert.equal(relogins, 1, "recovery re-runs login");
 });
@@ -195,8 +195,8 @@ test("healthy listen emits zk_listen_healthy and marks session live", async () =
 
 // ---------- recovery backoff policy ----------
 
-test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", async () => {
-	assert.deepEqual([...RECOVERY_DELAYS_MS], [300000, 900000, 1800000, 3600000]);
+test("recovery backoff escalates 30m/2h/6h/12h cap and resets on healthy", async () => {
+	assert.deepEqual([...RECOVERY_DELAYS_MS], [1800000, 7200000, 21600000, 43200000]);
 	let relogins = 0;
 	const timers = [];
 	const recovery = createSessionRecovery({
@@ -211,7 +211,7 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	const fireLast = async () => { await timers[timers.length - 1].fn(); };
 
 	let r = recovery.reportSessionDead("auth");
-	assert.deepEqual([r.scheduled, r.delayMs, r.attempt], [true, 300000, 1]);
+	assert.deepEqual([r.scheduled, r.delayMs, r.attempt], [true, 1800000, 1]);
 	r = recovery.reportSessionDead("auth");
 	assert.equal(r.scheduled, false, "duplicate signal while timer pending is ignored");
 	assert.equal(timers.length, 1, "single pending timer");
@@ -219,20 +219,20 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	await fireLast();
 	assert.equal(relogins, 1);
 	r = recovery.reportSessionDead("auth");
-	assert.deepEqual([r.delayMs, r.attempt], [900000, 2]);
+	assert.deepEqual([r.delayMs, r.attempt], [7200000, 2]);
 	await fireLast();
 	// v2.8.2: a checkpoint no longer rides the auth ladder — it
 	// enters quiet mode (default 24h since v2.9.90). Auth
 	// counting continues underneath, so the next auth refusal
 	// is ladder step 4.
 	r = recovery.reportSessionDead("checkpoint");
-	assert.deepEqual([r.delayMs, r.attempt], [24 * 3600000, 3], "checkpoint -> quiet mode, not 30m");
+	assert.deepEqual([r.delayMs, r.attempt], [72 * 3600000, 3], "checkpoint -> quiet mode, not 6h");
 	await fireLast();
 	r = recovery.reportSessionDead("auth");
-	assert.deepEqual([r.delayMs, r.attempt], [3600000, 4]);
+	assert.deepEqual([r.delayMs, r.attempt], [43200000, 4]);
 	await fireLast();
 	r = recovery.reportSessionDead("auth");
-	assert.deepEqual([r.delayMs, r.attempt], [3600000, 5], "60m cap holds");
+	assert.deepEqual([r.delayMs, r.attempt], [43200000, 5], "12h cap holds");
 
 	recovery.reportHealthy();
 	assert.equal(recovery.getState().attempt, 0);
@@ -243,7 +243,7 @@ test("recovery backoff escalates 5m/15m/30m/60m cap and resets on healthy", asyn
 	// restarts at 5m. Default-budget deferral is covered by
 	// the v2.9.90 hardening tests.
 	assert.equal(r.attempt, 1, "backoff counter reset after healthy listen");
-	assert.equal(r.delayMs, 300000, "ladder restarts at 5m after healthy listen");
+	assert.equal(r.delayMs, 1800000, "ladder restarts at 30m after healthy listen");
 });
 
 test("recovery reschedules when relogin itself throws", async () => {
@@ -259,5 +259,5 @@ test("recovery reschedules when relogin itself throws", async () => {
 	await timers[0].fn();
 	assert.equal(calls, 1);
 	assert.equal(timers.length, 2, "next attempt scheduled after relogin failure");
-	assert.equal(timers[1].ms, 900000);
+	assert.equal(timers[1].ms, 7200000);
 });

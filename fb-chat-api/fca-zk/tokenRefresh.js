@@ -60,12 +60,12 @@ try {
 	zkErrors = null;
 }
 
-const DEFAULT_TOKEN_REFRESH_MS = 12 * 60 * 60 * 1000; // v3.4.4: 6h — a 30m dtsg refresh was 48 FB hits/day; failure-driven refresh still covers a stale token
+const DEFAULT_TOKEN_REFRESH_MS = 24 * 60 * 60 * 1000; // v3.4.4: 6h — a 30m dtsg refresh was 48 FB hits/day; failure-driven refresh still covers a stale token
 const MIN_TOKEN_REFRESH_MS = 60 * 1000; // sanity floor for positive overrides
 // v2.9.90: failure-driven refresh attempts are spaced at
 // least this far apart (a stale token needs one refresh, not
 // a burst of them).
-const AUTH_REFRESH_MIN_GAP_MS = 30 * 60 * 1000;
+const AUTH_REFRESH_MIN_GAP_MS = 2 * 60 * 60 * 1000; // v3.4.7
 // Cookie keys persisted to account.txt/backup — mirrors
 // filterKeysAppState in bot/login/login.js so both writers keep
 // the same session shape.

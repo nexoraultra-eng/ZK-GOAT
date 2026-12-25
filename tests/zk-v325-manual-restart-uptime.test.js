@@ -62,5 +62,5 @@ test("uptime card format unchanged; no-auto-restart pin still green", () => {
 });
 
 test("version pins: 3.4.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.7");
 });

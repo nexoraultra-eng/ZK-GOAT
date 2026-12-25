@@ -1,0 +1,54 @@
+"use strict";
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const quiet = require("../bot/login/zkCheckpointQuiet");
+const budget = require("../bot/login/zkLoginBudget");
+const recovery = require("../bot/login/zkRecovery");
+const pacing = require("../bot/login/zkSendPacing");
+const anti = require("../bot/login/zkAntiSuspend");
+const token = require("../fb-chat-api/fca-zk/tokenRefresh");
+const info = require("../fb-chat-api/fca-zk/info");
+const { RECONNECT_DEFAULTS } = require("../fb-chat-api/src/zkReconnect");
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "config.json"), "utf8"));
+
+assert.strictEqual(require("../package.json").version, "3.4.7");
+assert.strictEqual(quiet.DEFAULT_QUIET_HOURS, 72);
+assert.strictEqual(budget.LOGIN_BUDGET_WINDOW_MS, 24 * 3600 * 1000);
+assert.strictEqual(recovery.LOGIN_BUDGET_WINDOW_MS, 24 * 3600 * 1000);
+assert.deepStrictEqual([...recovery.RELISTEN_DELAYS_MS], [30000, 60000, 120000, 300000, 600000]);
+assert.strictEqual(RECONNECT_DEFAULTS.baseDelayMs, 30000);
+assert.strictEqual(RECONNECT_DEFAULTS.maxDelayMs, 600000);
+assert.strictEqual(RECONNECT_DEFAULTS.stormWindowMs, 300000);
+assert.strictEqual(RECONNECT_DEFAULTS.stormMinDelayMs, 600000);
+assert.strictEqual(RECONNECT_DEFAULTS.deadDelayMs, 2 * 3600 * 1000);
+assert.strictEqual(anti.MQTT_RESTART_FLOOR_MS, 72 * 3600 * 1000);
+assert.strictEqual(anti.MQTT_RESTART_MIN_OVERRIDE_MS, 6 * 3600 * 1000);
+assert.strictEqual(token.DEFAULT_TOKEN_REFRESH_MS, 24 * 3600 * 1000);
+assert.strictEqual(token.AUTH_REFRESH_MIN_GAP_MS, 2 * 3600 * 1000);
+assert.strictEqual(info.INFO_CACHE_TTL_MS, 6 * 3600 * 1000);
+assert.strictEqual(info.THREAD_LIST_REFRESH_MS, 3600 * 1000);
+assert.strictEqual(info.THREAD_LIST_INVALIDATE_MIN_GAP_MS, 5 * 60 * 1000);
+assert.strictEqual(pacing.DEFAULT_PER_THREAD_MS, 3000);
+assert.strictEqual(pacing.DEFAULT_PER_MINUTE, 6);
+assert.strictEqual(pacing.DEFAULT_BURST, 2);
+assert.strictEqual(pacing.TYPING_MIN_GAP_MS, 20000);
+const pacerState = pacing.createSendPacer({}).getState();
+assert.strictEqual(pacerState.actionPerMinute, 12);
+assert.strictEqual(pacerState.actionBurst, 4);
+assert.strictEqual(config.facebookAccount.intervalGetNewCookie, 0);
+assert.strictEqual(config.database.autoSyncWhenStart, false);
+assert.strictEqual(config.database.autoRefreshThreadInfoFirstTime, false);
+assert.strictEqual(config.optionsFca.updatePresence, false);
+assert.strictEqual(config.optionsFca.listenTyping, false);
+assert.strictEqual(config.optionsFca.autoMarkDelivery, false);
+assert.strictEqual(config.optionsFca.forceLogin, false);
+assert.strictEqual(config.optionsFca.autoReconnect, false);
+// Fresh cookie still ends checkpoint quiet immediately.
+const st = { enteredAtMs: 0, untilMs: Date.now() + 72 * 3600 * 1000, reason: "checkpoint", fingerprint: "a".repeat(64) };
+assert.strictEqual(quiet.evaluateQuietState(st, "b".repeat(64)).action, "clear");
+// Engine forces cosmetic surfaces off even for an old config.
+const engineSource = fs.readFileSync(path.join(__dirname, "..", "fb-chat-api", "zkEngine.js"), "utf8");
+for (const key of ["updatePresence", "listenTyping", "autoMarkDelivery", "autoMarkRead", "forceLogin"])
+  assert.match(engineSource, new RegExp(`out\\.${key} = false;`));
+console.log("zk-hardening-v347 ok");

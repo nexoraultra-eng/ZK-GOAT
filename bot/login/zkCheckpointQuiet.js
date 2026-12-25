@@ -41,7 +41,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-const DEFAULT_QUIET_HOURS = 48; // v3.4.6: longer silence after checkpoint; fresh cookie still ends it
+const DEFAULT_QUIET_HOURS = 72; // v3.4.7: 3-day silence after checkpoint; fresh cookie still ends it
 const MIN_QUIET_HOURS = 1;
 const MAX_QUIET_HOURS = 72;
 const DEFAULT_QUIET_FILE = path.join(__dirname, "..", "..", "database", "zk-session-backups", "checkpoint-quiet.json");

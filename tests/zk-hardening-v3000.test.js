@@ -171,12 +171,12 @@ test("remote session: no token = inert (local behaviour unchanged)", async () =>
 // ---------- 2. login budget 6h ----------
 
 test("budget window is 6h and blocks a second login at 3h", () => {
-	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 12 * HOUR);
+	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 24 * HOUR);
 	const now = 1700000000000;
 	const history = [{ at: now - 3 * HOUR, kind: "boot", fingerprint: "a".repeat(64) }];
 	const verdict = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: "a".repeat(64) });
 	assert.equal(verdict.allowed, false, "3h after a login is still inside the 6h budget");
-	assert.equal(verdict.waitMs, 9 * HOUR);
+	assert.equal(verdict.waitMs, 21 * HOUR);
 	const warm = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: "a".repeat(64), warmSessionValid: true });
 	assert.equal(warm.allowed, true, "restored warm session bypasses the budget");
 });
@@ -202,45 +202,45 @@ test("credential fallback never attempts on checkpoint class", async () => {
 
 // ---------- 4. pacing ----------
 
-test("pacing defaults: 2000ms/thread, 8/min, burst 3, typing 8s", () => {
-	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 2000);
-	assert.equal(pacing.DEFAULT_PER_MINUTE, 8);
-	assert.equal(pacing.DEFAULT_BURST, 3);
-	assert.equal(pacing.TYPING_MIN_GAP_MS, 8000);
+test("pacing defaults: 3000ms/thread, 6/min, burst 2, typing 20s", () => {
+	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 3000);
+	assert.equal(pacing.DEFAULT_PER_MINUTE, 6);
+	assert.equal(pacing.DEFAULT_BURST, 2);
+	assert.equal(pacing.TYPING_MIN_GAP_MS, 20000);
 	const pacer = pacing.createSendPacer({});
 	const state = pacer.getState();
-	assert.equal(state.perThreadMs, 2000);
-	assert.equal(state.perMinute, 8);
-	assert.equal(state.burst, 3);
+	assert.equal(state.perThreadMs, 3000);
+	assert.equal(state.perMinute, 6);
+	assert.equal(state.burst, 2);
 });
 
 // ---------- 5. MQTT ladder + storm ----------
 
-test("relisten ladder 10s->120s, storm >=2/120s forces >=120s", () => {
+test("relisten ladder 30s->600s, storm >=2/300s forces >=600s", () => {
 	const exact = () => 0.5;
 	const now = 1700000000000;
-	assert.equal(nextRelistenDelayMs(0, exact, now, []), 10000);
-	assert.equal(nextRelistenDelayMs(1, exact, now, []), 20000);
-	assert.equal(nextRelistenDelayMs(4, exact, now, []), 120000);
-	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 1000, now - 2000]), 120000, "2 stops inside 120s = storm");
-	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 121000, now - 122000]), 10000, "old stops do not count");
+	assert.equal(nextRelistenDelayMs(0, exact, now, []), 30000);
+	assert.equal(nextRelistenDelayMs(1, exact, now, []), 60000);
+	assert.equal(nextRelistenDelayMs(4, exact, now, []), 600000);
+	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 1000, now - 2000]), 600000, "2 stops inside 300s = storm");
+	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 301000, now - 302000]), 30000, "old stops do not count");
 });
 
-test("reconnect controller defaults: 10s base, 120s cap, storm threshold 2", () => {
-	assert.equal(RECONNECT_DEFAULTS.baseDelayMs, 10000);
-	assert.equal(RECONNECT_DEFAULTS.maxDelayMs, 120000);
+test("reconnect controller defaults: 30s base, 600s cap, storm threshold 2", () => {
+	assert.equal(RECONNECT_DEFAULTS.baseDelayMs, 30000);
+	assert.equal(RECONNECT_DEFAULTS.maxDelayMs, 600000);
 	assert.equal(RECONNECT_DEFAULTS.stormThreshold, 2);
-	assert.equal(RECONNECT_DEFAULTS.stormWindowMs, 120000);
-	assert.equal(RECONNECT_DEFAULTS.stormMinDelayMs, 120000);
+	assert.equal(RECONNECT_DEFAULTS.stormWindowMs, 300000);
+	assert.equal(RECONNECT_DEFAULTS.stormMinDelayMs, 600000);
 	let nowMs = 1700000000000;
 	const controller = createReconnectController({
 		setTimeoutFn: (fn, ms) => ({ fn, ms }), clearTimeoutFn: () => {},
 		random: () => 0.5, now: () => nowMs
 	});
-	assert.equal(controller.schedule(() => {}).delayMs, 10000);
+	assert.equal(controller.schedule(() => {}).delayMs, 30000);
 	controller.cancel();
 	nowMs += 1000;
-	assert.ok(controller.schedule(() => {}).delayMs >= 120000, "second schedule inside 120s is a storm");
+	assert.ok(controller.schedule(() => {}).delayMs >= 600000, "second schedule inside 300s is a storm");
 });
 
 // ---------- 6. FB music search ----------
@@ -267,5 +267,5 @@ test("login.js wires remote restore before source choice and mirror on persist",
 });
 
 test("version is 3.0.0", () => {
-	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
+	assert.equal(require(path.join(FORK, "package.json")).version, "3.4.7");
 });

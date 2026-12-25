@@ -99,7 +99,7 @@ function takeLegacyFlow(listName, messageID) {
 // v3.4.5 batch A: reaction-driven thread-info refresh is
 // capped per thread (see onReaction) so reaction spam in a
 // thread with stale adminIDs cannot hammer Facebook.
-const REACTION_REFRESH_TTL_MS = 10 * 60 * 1000;
+const REACTION_REFRESH_TTL_MS = 60 * 60 * 1000; // v3.4.7
 const reactionRefreshAt = new Map(); // threadID -> last refresh attempt ms
 
 function fireProgressReaction(message, event, commandName) {
@@ -325,7 +325,7 @@ module.exports = function (api, threadModel, userModel, dashBoardModel, globalMo
 				// was one getThreadInfo Facebook call per active
 				// thread on every deploy, and it blocked the reply.
 				const lastRefresh = Number(threadData.data?.zkInfoRefreshedAt) || 0;
-				if (Date.now() - lastRefresh >= 24 * 60 * 60 * 1000) {
+				if (Date.now() - lastRefresh >= 72 * 60 * 60 * 1000) { // v3.4.7
 					const refreshedAt = Date.now();
 					threadData.data = { ...(threadData.data || {}), zkInfoRefreshedAt: refreshedAt };
 					threadsData.refreshInfo(threadID)

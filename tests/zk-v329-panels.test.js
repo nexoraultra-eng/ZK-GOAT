@@ -371,9 +371,9 @@ test("gcadmin list/add/remove, gate, bot-not-admin, failure ❌", async () => {
 });
 
 test("version pins: 3.4.0, 362 commands, help categories exist", () => {
-  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.5");
+  assert.equal(require(path.join(FORK, "package.json")).version, "3.4.7");
   const readme = fs.readFileSync(path.join(FORK, "README.md"), "utf8");
-  assert.match(readme, /Bot-v3\.4\.5/);
+  assert.match(readme, /Bot-v3\.4\.7/);
   assert.match(readme, /Commands-362/);
   const cmds = fs.readdirSync(path.join(FORK, "scripts/cmds")).filter((f) => f.endsWith(".js"));
   assert.equal(cmds.length, 362, "97 + settings/config/boxinfo/listbox/join/gcadmin/acp/flux/aiimage/aichat");

@@ -8,7 +8,7 @@
 
 const https = require("https");
 const { fireReaction } = require("./assets/zkFca.js");
-const { hdUrl, firstRealImage, isPlaceholderUrl } = require("./assets/zkPic.js");
+const { hdUrl, hdVariants, firstRealImage, isPlaceholderUrl } = require("./assets/zkPic.js");
 
 const MAX_PICS = 3;
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -85,7 +85,7 @@ async function coverFor(api, uid, deps = {}) {
 		const user = info && (info[uid] || info[String(uid)]);
 		if (user) {
 			const raw = coverUrlOf(user);
-			if (raw && !isPlaceholderUrl(raw)) urls.push(hdUrl(raw, 2048), raw);
+			if (raw && !isPlaceholderUrl(raw)) urls.push(raw, ...hdVariants(raw, [2048, 1600]));
 			if (user.name && user.name !== "Facebook User") name = user.name;
 		}
 	} catch (e) { /* graph fallback in run */ }
@@ -98,7 +98,7 @@ async function graphCoverUrls(uid, deps = {}) {
 	try {
 		const data = await (deps.fetchJson || fetchJson)(graphCoverUrl(uid));
 		const raw = coverUrlOf(data);
-		if (raw && !isPlaceholderUrl(raw)) return [hdUrl(raw, 2048), raw];
+		if (raw && !isPlaceholderUrl(raw)) return [raw, ...hdVariants(raw, [2048, 1600])];
 	} catch (e) { /* honest fail below */ }
 	return [];
 }
@@ -133,7 +133,7 @@ module.exports = {
 	config: {
 		name: "cover",
 		aliases: ["coverphoto"],
-		version: "1.1",
+		version: "1.2",
 		author: "ZK Zihad",
 		countDown: 5,
 		role: 0,

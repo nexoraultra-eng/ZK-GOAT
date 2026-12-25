@@ -62,9 +62,19 @@ function imageInfo(buf) {
 		}
 		return { type: "jpeg", width: 0, height: 0 };
 	}
-	// WEBP (RIFF)
-	if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP")
+	// WEBP (RIFF): VP8X canvas, VP8L packed, VP8 frame header
+	if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+		const kind = buf.toString("ascii", 12, 16);
+		if (kind === "VP8X" && buf.length >= 30)
+			return { type: "webp", width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+		if (kind === "VP8L" && buf.length >= 25) {
+			const bits = buf.readUInt32LE(21);
+			return { type: "webp", width: 1 + (bits & 0x3fff), height: 1 + ((bits >> 14) & 0x3fff) };
+		}
+		if (kind === "VP8 " && buf.length >= 30)
+			return { type: "webp", width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
 		return { type: "webp", width: 0, height: 0 };
+	}
 	// AVIF / HEIC (ftyp box) — CDN may serve these for real pics
 	if (buf.toString("ascii", 4, 8) === "ftyp" && /avif|avis|heic|heix|mif1/.test(buf.toString("ascii", 8, 12)))
 		return { type: "avif", width: 0, height: 0 };
@@ -125,13 +135,37 @@ function fetchImage(url, deps = {}, redirects = 0) {
 	});
 }
 
-function streamFromBuffer(buffer, finalUrl) {
+function streamFromBuffer(buffer, finalUrl, info) {
 	const stream = Readable.from([buffer]);
 	stream.path = "zk-pic.jpg";
 	stream.zkUrl = finalUrl || "";
 	stream.zkBytes = buffer.length;
 	stream.zkBuffer = buffer;
+	stream.zkWidth = (info && info.width) || 0;
+	stream.zkHeight = (info && info.height) || 0;
 	return stream;
+}
+
+// HD variants of a CDN URL. Signed params (oh=/oe=/_nc_*) are
+// kept untouched; only the size token changes. A variant may
+// 403 if the signature covers it — caller keeps the original
+// in the candidate list and bestRealImage picks what worked.
+function hdVariants(url, sizes = [1080, 720]) {
+	if (!url || typeof url !== "string") return [];
+	const out = [];
+	for (const size of sizes) {
+		const v = hdUrl(url, size);
+		if (v && v !== url && !out.includes(v)) out.push(v);
+	}
+	// Dropping the stp size token sometimes returns full size.
+	try {
+		const u = new URL(url);
+		if (/s\d+x\d+|p\d+x\d+/.test(u.searchParams.get("stp") || "")) {
+			u.searchParams.delete("stp");
+			if (!out.includes(u.toString())) out.push(u.toString());
+		}
+	} catch (e) { /* keep variants above */ }
+	return out;
 }
 
 function withTimeout(promise, ms) {
@@ -142,11 +176,13 @@ function withTimeout(promise, ms) {
 	]).finally(() => clearTimeout(timer));
 }
 
-// Sequential candidates, original CDN first (caller order).
-// HD-upgrading a signed CDN URL can invalidate its signature
-// (403), so the untouched original must be tried before any
-// rewritten variant. Every candidate is logged with status,
-// bytes and reject reason. Hard total deadline.
+// Download candidates and pick the LARGEST real image by
+// dimensions (area, then min side, then bytes). The untouched
+// original CDN pic is often a blurry thumbnail; HD variants
+// and graph sizes compete with it, and a <400px thumbnail
+// only wins when nothing larger downloaded. Exact silhouette
+// always rejected. Parallel with per-candidate + total caps;
+// every candidate logged with dimensions. No signed URLs logged.
 async function firstRealImage(urls, deps = {}) {
 	const seen = new Set();
 	const list = [];
@@ -154,25 +190,32 @@ async function firstRealImage(urls, deps = {}) {
 		if (!url || seen.has(url) || isPlaceholderUrl(url)) continue;
 		seen.add(url);
 		list.push(url);
+		if (list.length >= (deps.maxCandidates || 10)) break;
 	}
 	const perMs = deps.timeoutMs || DEFAULT_TIMEOUT_MS;
-	const deadline = Date.now() + (deps.totalMs || DEFAULT_TOTAL_MS);
-	for (let i = 0; i < list.length; i++) {
-		const url = list[i];
+	const totalMs = deps.totalMs || DEFAULT_TOTAL_MS;
+	const results = await Promise.all(list.map(async (url, i) => {
 		const host = (() => { try { return new URL(url).hostname; } catch (e) { return "?"; } })();
-		const remain = deadline - Date.now();
-		if (remain <= 0) {
-			console.log(`[ZK Pic] candidate=${i} host=${host} status=0 bytes=0 reject=deadline`);
-			break;
-		}
-		const got = await withTimeout(fetchImage(url, deps), Math.min(perMs, remain));
+		const got = await withTimeout(fetchImage(url, deps), Math.min(perMs, totalMs));
+		const info = got && got.buffer ? imageInfo(got.buffer) : null;
 		const placeholder = !!(got && got.buffer && isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType));
 		const accept = !!(got && got.buffer && got.buffer.length > 300 && !placeholder &&
-			(imageInfo(got.buffer) || /^image\//i.test(got.contentType || "")));
-		console.log(`[ZK Pic] candidate=${i} host=${host} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : ((got && got.reason) || "empty"))}`);
-		if (accept) return streamFromBuffer(got.buffer, got.finalUrl || url);
-	}
-	return null;
+			(info || /^image\//i.test(got.contentType || "")));
+		const width = (info && info.width) || 0;
+		const height = (info && info.height) || 0;
+		console.log(`[ZK Pic] candidate=${i} host=${host} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} dim=${width}x${height} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : ((got && got.reason) || "empty"))}`);
+		if (!accept) return null;
+		// Unknown dimensions (avif/heic): score by bytes below
+		// any measured image, above nothing.
+		const area = width && height ? width * height : 0;
+		const score = area ? area * 1000 + Math.min(width, height) : Math.min(got.buffer.length, 999999);
+		return { buffer: got.buffer, finalUrl: got.finalUrl || url, info, width, height, score, index: i };
+	}));
+	const real = results.filter(Boolean).sort((a, b) => b.score - a.score || a.index - b.index);
+	if (!real.length) return null;
+	const best = real[0];
+	console.log(`[ZK Pic] best candidate=${best.index} dim=${best.width}x${best.height} bytes=${best.buffer.length} of=${real.length}`);
+	return streamFromBuffer(best.buffer, best.finalUrl, best.info);
 }
 
-module.exports = { hdUrl, isPlaceholderUrl, isPlaceholderImage, imageInfo, fetchImage, firstRealImage, streamFromBuffer };
+module.exports = { hdUrl, hdVariants, isPlaceholderUrl, isPlaceholderImage, imageInfo, fetchImage, firstRealImage, streamFromBuffer };

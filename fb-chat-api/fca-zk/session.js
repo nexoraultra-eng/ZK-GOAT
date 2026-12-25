@@ -30,8 +30,8 @@ const DEFAULT_OPTIONS = Object.freeze({
 	selfListen: false,
 	selfListenEvent: false,
 	listenEvents: true,
-	listenTyping: true,
-	updatePresence: true,
+	listenTyping: false, // v3.4.7: no typing-event surface by default
+	updatePresence: false, // v3.4.7: no presence-event surface by default
 	forceLogin: false,
 	autoMarkDelivery: false, // v3.4.6 hardening: no per-message receipt FB calls by default
 	autoMarkRead: false,

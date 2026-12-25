@@ -37,9 +37,9 @@ const PHOTO_PAGE_URL = "https://www.facebook.com/photo/?fbid=";
 // busy minute no longer re-hit Facebook each time. Only real
 // results are cached (placeholders/minimal fallbacks from
 // transient failures stay uncached so the next call retries).
-const INFO_CACHE_TTL_MS = 60 * 60 * 1000;
-const THREAD_LIST_REFRESH_MS = 15 * 60 * 1000;
-const THREAD_LIST_INVALIDATE_MIN_GAP_MS = 60 * 1000; // pending refresh cannot force FB list calls more than 1/min
+const INFO_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // v3.4.7
+const THREAD_LIST_REFRESH_MS = 60 * 60 * 1000; // v3.4.7
+const THREAD_LIST_INVALIDATE_MIN_GAP_MS = 5 * 60 * 1000; // v3.4.7: pending refresh cannot force FB list calls more than 1/5min (force verify bypasses)
 
 function classify(err) {
 	if (zkErrors && typeof zkErrors.classifyError === "function") {

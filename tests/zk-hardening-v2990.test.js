@@ -40,15 +40,15 @@ const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
 
 test("constants: v2.9.91", () => {
-	assert.equal(require("../package.json").version, "3.4.5");
-	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 12 * HOUR); // v3.0.0: 6h window
+	assert.equal(require("../package.json").version, "3.4.7");
+	assert.equal(budget.LOGIN_BUDGET_WINDOW_MS, 24 * HOUR); // v3.0.0: 6h window
 	assert.equal(budget.LOGIN_BUDGET_MAX, 1);
-	assert.equal(CHECKPOINT_QUIET_MS, 48 * HOUR, "quiet default 48h");
-	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 2000); // v3.0.0
-	assert.equal(pacing.DEFAULT_PER_MINUTE, 8); // v3.0.0
-	assert.equal(pacing.TYPING_MIN_GAP_MS, 8000); // v3.0.0
-	assert.equal(INFO_CACHE_TTL_MS, 60 * 60000);
-	assert.equal(THREAD_LIST_REFRESH_MS, 15 * 60000);
+	assert.equal(CHECKPOINT_QUIET_MS, 72 * HOUR, "quiet default 72h");
+	assert.equal(pacing.DEFAULT_PER_THREAD_MS, 3000); // v3.0.0
+	assert.equal(pacing.DEFAULT_PER_MINUTE, 6); // v3.0.0
+	assert.equal(pacing.TYPING_MIN_GAP_MS, 20000); // v3.0.0
+	assert.equal(INFO_CACHE_TTL_MS, 360 * 60000);
+	assert.equal(THREAD_LIST_REFRESH_MS, 60 * 60000);
 });
 
 // ---------- 1. login budget ----------
@@ -63,10 +63,10 @@ test("budget: first login allowed, second inside 6h deferred to the boundary (v3
 	const verdict = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A });
 	assert.equal(verdict.allowed, false);
 	assert.equal(verdict.reason, "budget-exhausted");
-	assert.equal(verdict.waitMs, 690 * 60000, "waits until the blocking login leaves the 12h window");
+	assert.equal(verdict.waitMs, 1410 * 60000, "waits until the blocking login leaves the 24h window");
 	assert.equal(verdict.countInWindow, 1);
 	// After the window passes the same cookie may log in again.
-	const later = budget.evaluateLoginBudget(history, { nowMs: now + 690 * 60000, fingerprint: FP_A });
+	const later = budget.evaluateLoginBudget(history, { nowMs: now + 1410 * 60000, fingerprint: FP_A });
 	assert.equal(later.allowed, true);
 });
 
@@ -98,7 +98,7 @@ test("budget: credential attempts budgeted separately by kind", () => {
 	assert.equal(budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A }).allowed, false);
 	const cred = budget.evaluateLoginBudget(history, { nowMs: now, fingerprint: FP_A, kinds: ["credential"] });
 	assert.equal(cred.allowed, false);
-	assert.equal(cred.waitMs, 12 * HOUR - 30000); // v3.0.0
+	assert.equal(cred.waitMs, 24 * HOUR - 30000); // v3.0.0
 	// A boot-only history leaves the credential budget open (the
 	// dead-cookie remedy), and its success yields a fresh
 	// fingerprint that then passes the cookie budget.
@@ -132,7 +132,7 @@ test("budget: fingerprint persists through the session store round-trip", () => 
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("recovery defaults enforce the 1-per-12h budget and 48h quiet (v3.0.0)", () => {
+test("recovery defaults enforce the 1-per-24h budget and 72h quiet (v3.0.0)", () => {
 	const timers = [];
 	let nowMs = 1700000000000;
 	const recovery = createSessionRecovery({
@@ -143,8 +143,8 @@ test("recovery defaults enforce the 1-per-12h budget and 48h quiet (v3.0.0)", ()
 	});
 	const state = recovery.getState();
 	assert.equal(state.maxAttemptsPerHour, 1);
-	assert.equal(state.budgetWindowMs, 12 * HOUR);
-	assert.equal(state.checkpointQuietMs, 48 * HOUR);
+	assert.equal(state.budgetWindowMs, 24 * HOUR);
+	assert.equal(state.checkpointQuietMs, 72 * HOUR);
 });
 
 // ---------- 6. boot jitter ----------
@@ -164,16 +164,16 @@ test("relisten storm spacing: >=2 stops inside 120s force >=120s delay (v3.0.0)"
 	const exact = () => 0.5;
 	const now = 1700000000000;
 	// One recent stop: plain ladder (stop #3 -> 40s).
-	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000]), 40000);
+	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000]), 120000);
 	// Two recent stops: storm spacing wins over the ladder.
-	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000, now - 2000]), 120000);
+	assert.equal(nextRelistenDelayMs(2, exact, now, [now - 1000, now - 2000]), 600000);
 	// Stops older than the storm window do not count (ladder base 10s).
-	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 121000, now - 122000]), 10000);
+	assert.equal(nextRelistenDelayMs(0, exact, now, [now - 301000, now - 302000]), 30000);
 });
 
 test("legacy reconnect controller: 10s->120s ladder with storm spacing (v3.0.0)", () => {
-	assert.equal(RECONNECT_DEFAULTS.baseDelayMs, 10000);
-	assert.equal(RECONNECT_DEFAULTS.maxDelayMs, 120000);
+	assert.equal(RECONNECT_DEFAULTS.baseDelayMs, 30000);
+	assert.equal(RECONNECT_DEFAULTS.maxDelayMs, 600000);
 	let nowMs = 1700000000000;
 	const timers = [];
 	const controller = createReconnectController({
@@ -182,34 +182,34 @@ test("legacy reconnect controller: 10s->120s ladder with storm spacing (v3.0.0)"
 		random: () => 0.5, // zero jitter offset
 		now: () => nowMs
 	});
-	assert.equal(controller.computeDelay(0), 10000);
-	assert.equal(controller.computeDelay(1), 20000);
-	assert.equal(controller.computeDelay(4), 120000, "120s cap");
+	assert.equal(controller.computeDelay(0), 30000);
+	assert.equal(controller.computeDelay(1), 60000);
+	assert.equal(controller.computeDelay(4), 480000);
 
 	const noop = () => {};
-	assert.equal(controller.schedule(noop).delayMs, 10000);
+	assert.equal(controller.schedule(noop).delayMs, 30000);
 	timers.pop(); controller.cancel();
 	// A second schedule inside 120s is already a storm (v3.0.0)
 	// and must wait at least 120s.
 	nowMs += 1000;
 	const storm = controller.schedule(noop);
-	assert.ok(storm.delayMs >= 120000, `storm spacing holds (${storm.delayMs}ms)`);
+	assert.ok(storm.delayMs >= 600000, `storm spacing holds (${storm.delayMs}ms)`);
 	controller.reset();
-	assert.equal(controller.schedule(noop).delayMs, 10000, "reset clears storm history");
+	assert.equal(controller.schedule(noop).delayMs, 30000, "reset clears storm history");
 });
 
 // ---------- 4. typing throttle ----------
 
-test("typing throttler: one typing-on per thread per 8s (v3.0.0)", () => {
+test("typing throttler: one typing-on per thread per 20s (v3.0.0)", () => {
 	let nowMs = 1700000000000;
 	const throttler = pacing.createTypingThrottler({ now: () => nowMs });
 	assert.equal(throttler.tryAcquire("t1"), true);
-	assert.equal(throttler.tryAcquire("t1"), false, "second typing-on inside 8s skipped");
+	assert.equal(throttler.tryAcquire("t1"), false, "second typing-on inside 20s skipped");
 	assert.equal(throttler.tryAcquire("t2"), true, "other threads unaffected");
-	nowMs += 7999;
+	nowMs += 19999;
 	assert.equal(throttler.tryAcquire("t1"), false);
 	nowMs += 1;
-	assert.equal(throttler.tryAcquire("t1"), true, "allowed again at 8s");
+	assert.equal(throttler.tryAcquire("t1"), true, "allowed again at 20s");
 	assert.equal(throttler.tryAcquire(""), false);
 });
 
@@ -234,10 +234,10 @@ test("zkEngine typing contract honours the throttle", async () => {
 	const end1 = adapted.sendTypingIndicator("t1", () => {});
 	assert.equal(typingCalls, 1);
 	const end2 = adapted.sendTypingIndicator("t1", () => {});
-	assert.equal(typingCalls, 1, "second typing-on inside 8s never reaches Facebook");
+	assert.equal(typingCalls, 1, "second typing-on inside 20s never reaches Facebook");
 	end1(() => {});
 	assert.equal(typingCalls, 2, "typing-off is never throttled");
-	nowMs += 8000;
+	nowMs += 20000;
 	adapted.sendTypingIndicator("t1", () => {});
 	assert.equal(typingCalls, 3, "typing allowed again after the gap");
 	end2(() => {});

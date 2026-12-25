@@ -220,6 +220,15 @@ function mapZkOptions(options, env = process.env) {
 	if (src.pageID != null && String(src.pageID) !== "") out.pageID = String(src.pageID);
 	// ZK recovery owns re-login backoff on every engine.
 	out.autoReconnect = env && env.ZK_FCA_AUTO_RECONNECT === "1" ? Boolean(src.autoReconnect) : false;
+	// v3.4.7 session hardening: cosmetic Facebook surfaces stay OFF
+	// even if an old config enables them. Presence/typing events and
+	// automatic read/delivery receipts are extra account signals;
+	// commands that explicitly react/send are unaffected.
+	out.updatePresence = false;
+	out.listenTyping = false;
+	out.autoMarkDelivery = false;
+	out.autoMarkRead = false;
+	out.forceLogin = false;
 	out.emitReady = true;
 	return out;
 }

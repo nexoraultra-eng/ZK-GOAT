@@ -133,10 +133,10 @@
 		"presence": false
 	},
 	"optionsFca": {
-		"forceLogin": true,
+		"forceLogin": false,
 		"listenEvents": true,
-		"updatePresence": true,
-		"listenTyping": true,
+		"updatePresence": false,
+		"listenTyping": false,
 		"logLevel": "error",
 		"selfListen": false,
 		"selfListenEvent": true,

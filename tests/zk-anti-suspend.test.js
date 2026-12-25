@@ -485,27 +485,27 @@ test("utils message.reply applies human jitter before sending", async () => {
 	global.GoatBot.config.antiSuspend = {};
 });
 
-test("effectiveMqttRestartMs floors the legacy 1h at 24h, honours explicit override", () => {
+test("effectiveMqttRestartMs floors the legacy 1h at 72h, honours explicit override", () => {
 	let r = zkAntiSuspend.effectiveMqttRestartMs({ restartListenMqtt: { timeRestart: 3600000 } });
-	assert.deepEqual([r.intervalMs, r.floored], [86400000, true]);
+	assert.deepEqual([r.intervalMs, r.floored], [259200000, true]);
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({ restartListenMqtt: { timeRestart: 43200000 } });
-	assert.deepEqual([r.intervalMs, r.floored], [86400000, true], "12h is under the 24h floor (v3.4.5)");
+	assert.deepEqual([r.intervalMs, r.floored], [259200000, true], "12h is under the 72h floor (v3.4.7)");
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({ restartListenMqtt: { timeRestart: 172800000 } });
-	assert.deepEqual([r.intervalMs, r.floored], [172800000, false]);
+	assert.deepEqual([r.intervalMs, r.floored], [259200000, true]);
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({
 		antiSuspend: { mqttRestartMs: 3600000 },
 		restartListenMqtt: { timeRestart: 3600000 }
 	});
-	assert.deepEqual([r.intervalMs, r.floored], [3600000, false], "explicit override wins over the floor");
+	assert.deepEqual([r.intervalMs, r.floored], [21600000, true], "explicit override floored at 6h");
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({ antiSuspend: { mqttRestartMs: 60000 } });
-	assert.deepEqual([r.intervalMs, r.floored], [1800000, true], "override sanity floor 30m");
+	assert.deepEqual([r.intervalMs, r.floored], [21600000, true], "override sanity floor 6h");
 
 	r = zkAntiSuspend.effectiveMqttRestartMs({});
-	assert.equal(r.intervalMs, 86400000);
+	assert.equal(r.intervalMs, 259200000);
 	assert.equal(r.configuredMs, null);
 });
 

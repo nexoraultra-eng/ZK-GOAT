@@ -42,8 +42,8 @@ const { AsyncLocalStorage } = require("async_hooks");
 
 const HUMAN_JITTER_MIN_MS = 0;
 const HUMAN_JITTER_MAX_MS = 150;
-const MQTT_RESTART_FLOOR_MS = 24 * 60 * 60 * 1000; // v3.4.4: 24 hours — a healthy listener needs no scheduled restart; each one is a getSeqID probe + reconnect
-const MQTT_RESTART_MIN_OVERRIDE_MS = 30 * 60 * 1000; // sanity floor for explicit override
+const MQTT_RESTART_FLOOR_MS = 72 * 60 * 60 * 1000; // v3.4.7: 72 hours — a healthy listener needs no scheduled restart; each one is a getSeqID probe + reconnect
+const MQTT_RESTART_MIN_OVERRIDE_MS = 6 * 60 * 60 * 1000; // v3.4.7 // sanity floor for explicit override
 
 // Fast local commands: answered from memory/config, no network
 // wait. Jitter on these only makes the bot feel broken, so they

@@ -31,15 +31,15 @@
 const DEFAULTS = Object.freeze({
   // v3.0.0: gentler ladder 10s -> 120s cap; storm = >= 2
   // schedules inside 120s, spaced at least 120s out.
-  baseDelayMs: 10000,
+  baseDelayMs: 30000,
   factor: 2,
-  maxDelayMs: 120000, // 120s cap (v3.0.0)
-  stormWindowMs: 120000,
-  stormMinDelayMs: 120000,
+  maxDelayMs: 600000, // v3.4.7: 10m cap
+  stormWindowMs: 300000,
+  stormMinDelayMs: 600000,
   stormThreshold: 2,
   jitterRatio: 0.3,
   maxAttempts: 8,
-  deadDelayMs: 30 * 60 * 1000 // 30 minutes between session-dead probes
+  deadDelayMs: 2 * 60 * 60 * 1000 // v3.4.7: 2h between session-dead probes
 });
 
 function createReconnectController(options = {}) {

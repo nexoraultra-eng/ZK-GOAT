@@ -64,7 +64,7 @@
 // With the remote session mirror (zkRemoteSession) the
 // persisted history now counts across deploys, so this window
 // is enforceable on ephemeral-disk hosts too.
-const LOGIN_BUDGET_WINDOW_MS = 12 * 60 * 60 * 1000; // v3.4.6: 12 hours, 1 cold login max; fresh cookie/warm session bypass
+const LOGIN_BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000; // v3.4.7: 24 hours, 1 cold login max; fresh cookie/warm session bypass
 const LOGIN_BUDGET_MAX = 1;
 const BOOT_JITTER_MIN_MS = 5000;
 const BOOT_JITTER_MAX_MS = 20000;

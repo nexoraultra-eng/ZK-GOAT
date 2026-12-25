@@ -19,7 +19,7 @@ module.exports = async function (api, createLine) {
 			spin._start();
 			const threadDataWillSet = [];
 			const allThreadData = [...global.db.allThreadData];
-			const allThreadInfo = await api.getThreadList(9999999, null, 'INBOX');
+			const allThreadInfo = await api.getThreadList(200, null, 'INBOX') // v3.4.7: bounded boot sync, never an unbounded inbox sweep;
 			for (const threadInfo of allThreadInfo) {
 				if (threadInfo.isGroup && !allThreadData.some(thread => thread.threadID === threadInfo.threadID))
 					threadDataWillSet.push(await threadsData.create(threadInfo.threadID, threadInfo));

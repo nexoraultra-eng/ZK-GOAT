@@ -18,7 +18,7 @@ test("free chain: 402/503 provider falls to next", async () => {
   assert.equal(await free.askFree([{ role: "user", content: "hi" }], { providers, sleep: async () => {} }), "hello free");
 });
 test("hd url upgrade pfp/cover", () => {
-  assert.match(pfp._test.graphPictureUrls("123")[0], /width=512&height=512/);
+  assert.match(pfp._test.graphPictureUrls("123")[0], /width=1080&height=1080/);
   assert.match(pfp._test.hdUrl("https://scontent.xx.fbcdn.net/v/t39.30808-1/abc.jpg?stp=dst-jpg_s200x200&_nc_cat=1"), /s1080x1080/);
   assert.match(cover._test.hdUrl("https://scontent.xx.fbcdn.net/x.jpg?stp=dst-jpg_p720x720", 2048), /p2048x2048/);
 });

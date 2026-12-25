@@ -1,5 +1,16 @@
 # ZK Bot Changelog
 
+## v3.4.7 — stronger anti-logout/checkpoint hardening + HD pfp + uid (prepared, not live-proven)
+
+- **Context:** checkpoint 2026-12-24 22:24 +06 after many same-day deploys/logins. This round reduces self-inflicted Facebook touches; it cannot guarantee a young account on a datacenter IP is never checkpointed/suspended.
+- **Login:** 1 cold login/24h, checkpoint quiet 72h (fresh cookie ends both), waiting-mode retry 30m → 2h → 6h, credential refresh stays OFF, credential fallback never on checkpoint.
+- **Reconnect:** MQTT/re-listen ladder 30s → 60s → 2m → 5m → 10m, storm spacing 10m, session-dead probes every 2h, scheduled MQTT restart floor 72h.
+- **Idle surface:** presence + typing events OFF, automatic read/delivery receipts OFF, forceLogin OFF (forced in engine options), token/dtsg failure refresh at most once/2h.
+- **Info:** user/thread cache 6h, thread-list refresh 1h, pending list invalidation 1/5m (approve verify still force-fresh), thread-info refresh at most once/72h/thread, reaction refresh TTL 1h, boot inbox sync bounded to 200 and still OFF by default. No pending auto-scan exists; `_pending` is manual/admin only.
+- **Send pacing:** ≥3s/thread, ≤6 sends/min burst 2, reactions/edits/unsends ≤12/min burst 4, typing-on gap 20s. A lone command reply still goes immediately.
+- **Commands in same bundle:** `_pfp` v1.4 largest-real HD picture, `_cover` v1.2, `_uid` v4.0 by Zihad. Commands stay 362.
+- **Deploy guard:** bundle fixes, at most 1–2 bot deploys/day, never deploy just to test one small fix, and after recovery leave the session running. Code cannot stop deploy churn; fewer deploys/logins is the strongest lever.
+
 ## v3.4.5 — full fork audit fix round (pending reply + handler/loader/login/reply-flows/commands)
 
 - **Live bug (2026-12-22 19:21 +06):** replying a number to the _pending list did not approve. The list was registered in the onReply store under the raw ack messageID (can be numeric / an offline-threading id) while the incoming reply target is a string id — the keys never matched, so the number was silently ignored. No fallback existed when reply metadata was missing.
