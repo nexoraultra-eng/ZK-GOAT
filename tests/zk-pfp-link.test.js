@@ -2,9 +2,9 @@ const assert = require("assert");
 
 // _pfp v1.2 (ZK Zihad): profile-link / username / pp alias,
 // ⏳ -> ✅ / ❌ reactions, token-free graph 512 fallback.
-const pfp = require("../scripts/cmds/pfp.js");
-assert.equal(pfp.config.author, "ZK Zihad");
-assert.ok(pfp.config.aliases.includes("pp"), "pp alias");
+const pfp = require("../scripts/cmds/pp.js");
+assert.equal(pfp.config.author, "Zihad");
+assert.ok(pfp.config.aliases.includes("pfp"), "pfp alias");
 assert.ok(pfp.config.aliases.includes("dp"), "dp alias kept");
 
 const parse = pfp._test.parseProfileLink;

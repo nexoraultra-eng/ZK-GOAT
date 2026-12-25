@@ -6,7 +6,7 @@ const path = require("path");
 // ReferenceError opts is not defined (copy-paste in
 // setMessageReaction). Both must never recur.
 const zkPic = require("../scripts/cmds/assets/zkPic.js");
-const pfp = require("../scripts/cmds/pfp.js");
+const pfp = require("../scripts/cmds/pp.js");
 
 function fakeJpeg() {
 	const head = Buffer.alloc(11);

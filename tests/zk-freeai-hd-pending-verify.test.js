@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const FORK = path.join(__dirname, "..");
 const free = require(path.join(FORK, "scripts/cmds/assets/zkFreeAI.js"));
-const pfp = require(path.join(FORK, "scripts/cmds/pfp.js"));
+const pfp = require(path.join(FORK, "scripts/cmds/pp.js"));
 const cover = require(path.join(FORK, "scripts/cmds/cover.js"));
 const pending = require(path.join(FORK, "scripts/cmds/pending.js"));
 

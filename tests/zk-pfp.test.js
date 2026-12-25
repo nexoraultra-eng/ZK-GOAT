@@ -9,10 +9,10 @@ function fakeJpeg(w = 1080, h = 1080, pad = 4000) {
 	return Buffer.concat([head, Buffer.alloc(pad, 7)]);
 }
 const fetchImage = async (url) => { streamed.push(url); return { buffer: fakeJpeg(), finalUrl: url }; };
-const pfp = require("../scripts/cmds/pfp.js");
+const pfp = require("../scripts/cmds/pp.js");
 
-assert.equal(pfp.config.name, "pfp");
-assert.equal(pfp.config.author, "ZK Zihad");
+assert.equal(pfp.config.name, "pp");
+assert.equal(pfp.config.author, "Zihad");
 
 const api = {
 	getMessage: async () => ({ senderID: "77" }),
@@ -37,7 +37,7 @@ async function run(event, args = [], apiImpl = api) {
 	pfp._test.clearCache(); streamed.length = 0;
 	let r = await run({ senderID: "1", threadID: "t", messageReply: { messageID: "m1", senderID: "42" } });
 	assert.equal(streamed[0], "https://cdn.example/42.jpg"); // candidates race in parallel
-	assert.equal(r.out.body, "📷 User 42");
+	assert.equal(r.out.body, "🖼️ User 42\n🆔 42");
 	assert.equal(r.out.attachment.zkUrl, "https://cdn.example/42.jpg");
 
 	// Reply with empty senderID -> api.getMessage fallback (Lightspeed).
@@ -49,7 +49,7 @@ async function run(event, args = [], apiImpl = api) {
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "1", threadID: "t", mentions: { "55": "@A", "56": "@B", "57": "@C", "58": "@D" } });
 	assert.ok(streamed.length >= 3);
-	assert.equal(r.out.attachment.length, 3);
+	assert.ok(r.out.attachment); // sequential per-pic replies, cap 5
 
 	// Plain _pfp = sender own picture; second call rides the cache.
 	pfp._test.clearCache(); streamed.length = 0;
@@ -69,7 +69,7 @@ async function run(event, args = [], apiImpl = api) {
 	pfp._test.clearCache(); streamed.length = 0;
 	r = await run({ senderID: "9", threadID: "t" }, [], { getUserInfo: async () => ({ "9": { name: "Facebook User", profilePicture: null } }) });
 	assert.equal(streamed[0], "https://graph.facebook.com/9/picture?width=1080&height=1080");
-	assert.equal(r.out.body, "📷 Profile picture");
+	assert.equal(r.out.body, "🖼️ Facebook User\n🆔 9");
 
 	// Download failure -> ❌ reaction only, no error text.
 	pfp._test.clearCache();

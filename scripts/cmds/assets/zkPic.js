@@ -101,9 +101,11 @@ function fetchImage(url, deps = {}, redirects = 0) {
 		let target;
 		try { target = new URL(url); } catch (e) { return resolve(null); }
 		const lib = target.protocol === "http:" ? http : https;
+		const authHost = /(^|\.)(facebook\.com|fbcdn\.net)$/i.test(target.hostname);
 		const req = lib.get(target, {
 			timeout: deps.timeoutMs || DEFAULT_TIMEOUT_MS,
 			headers: {
+				...(authHost && deps.cookieHeader ? { Cookie: deps.cookieHeader } : {}),
 				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 				Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
 				"Accept-Language": "en-US,en;q=0.9",
@@ -199,11 +201,14 @@ async function firstRealImage(urls, deps = {}) {
 		const got = await withTimeout(fetchImage(url, deps), Math.min(perMs, totalMs));
 		const info = got && got.buffer ? imageInfo(got.buffer) : null;
 		const placeholder = !!(got && got.buffer && isPlaceholderImage(got.buffer, got.finalUrl || url, got.contentType));
-		const accept = !!(got && got.buffer && got.buffer.length > 300 && !placeholder &&
+		const minDim = deps.minDimension || 0;
+		const measured = info && info.width && info.height;
+		const tooSmall = !!(minDim && measured && Math.min(info.width, info.height) < minDim);
+		const accept = !!(got && got.buffer && got.buffer.length > 300 && !placeholder && !tooSmall &&
 			(info || /^image\//i.test(got.contentType || "")));
 		const width = (info && info.width) || 0;
 		const height = (info && info.height) || 0;
-		console.log(`[ZK Pic] candidate=${i} host=${host} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} dim=${width}x${height} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : ((got && got.reason) || "empty"))}`);
+		console.log(`[ZK Pic] candidate=${i} host=${host} auth=${deps.cookieHeader && /(^|\.)(facebook\.com|fbcdn\.net)$/i.test(host) ? "yes" : "no"} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} dim=${width}x${height} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : (tooSmall ? "too-small" : ((got && got.reason) || "empty")))}`);
 		if (!accept) return null;
 		// Unknown dimensions (avif/heic): score by bytes below
 		// any measured image, above nothing.

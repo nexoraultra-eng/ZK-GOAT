@@ -5,7 +5,7 @@ const assert = require("assert");
 // (t1.30497-1/84628273_176159830277856_...) even when a real
 // profile pic exists. Real CDN pic must win; placeholder never sent.
 const zkPic = require("../scripts/cmds/assets/zkPic.js");
-const pfp = require("../scripts/cmds/pfp.js");
+const pfp = require("../scripts/cmds/pp.js");
 const cover = require("../scripts/cmds/cover.js");
 
 function fakeJpeg(w = 1080, h = 1080, pad = 4000) {
@@ -56,7 +56,7 @@ const SILHOUETTE = "https://scontent.xx.fbcdn.net/v/t1.30497-1/84628273_17615983
 	);
 	assert.match(pfpTried[0], /real42\.jpg/);
 	assert.match(pfpTried[0], /s200x200/); // original signed CDN first
-	assert.equal(out.body, "📷 Real User");
+	assert.equal(out.body, "🖼️ Real User\n🆔 42");
 
 	// _pfp: CDN is silhouette + graph redirects to silhouette -> ❌ only.
 	pfp._test.clearCache();
