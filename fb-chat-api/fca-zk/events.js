@@ -438,8 +438,19 @@ function normalizeAttachments(delta) {
 // ---------------- mentions & replies ----------------
 
 function mentionIdOf(item) {
-  if (!item || typeof item !== "object") return "";
-  return firstString(item.id, item.uid, item.userId, item.userID, item.fbid, item.i);
+  if (item == null) return "";
+  if (typeof item === "string" || typeof item === "number") return String(item);
+  if (typeof item !== "object") return "";
+  return firstString(
+    item.id, item.uid, item.userId, item.userID, item.fbid, item.i,
+    item.entity && item.entity.id, item.user && item.user.id,
+    item.profile && item.profile.id, item.participant && item.participant.id
+  );
+}
+
+function parseMaybeJson(value) {
+  if (typeof value !== "string" || !value.trim()) return value;
+  try { return JSON.parse(value); } catch (_) { return value; }
 }
 
 function normalizeMentions(delta, body) {
@@ -451,17 +462,30 @@ function normalizeMentions(delta, body) {
   // ([{i,o,l}]) on NewMessage and quoted messages alike —
   // the legacy formatter parses it, FCA ZK never did, so
   // mention-bearing replies normalized with empty mentions.
-  let prngList = null;
-  const prngRaw = delta.data && typeof delta.data === "object" ? delta.data.prng : null;
-  if (typeof prngRaw === "string" && prngRaw) {
-    try {
-      const parsed = JSON.parse(prngRaw);
-      if (Array.isArray(parsed)) prngList = parsed;
-    } catch (_) { prngList = null; }
-  } else if (Array.isArray(prngRaw)) {
-    prngList = prngRaw;
-  }
-  const sources = [delta.mentions, meta.mentions, delta.mentionsData, delta.mentionData, prngList];
+  const dataObj = parseMaybeJson(delta.data);
+  const prngRaw = delta.prng || meta.prng
+    || (dataObj && typeof dataObj === "object" ? dataObj.prng : null)
+    || (delta.message && typeof delta.message === "object" ? delta.message.prng : null);
+  const prngList = parseMaybeJson(prngRaw);
+  // LS/Mercury mention spellings: ranges [{entity:{id},offset,length}],
+  // mention_ids + mention_offsets/lengths (arrays or comma strings),
+  // mentions as JSON string, prng under data/message/meta.
+  const rangeList = delta.ranges || meta.ranges
+    || (delta.message && typeof delta.message === "object" ? delta.message.ranges : null);
+  const idListRaw = delta.mention_ids || delta.mentionIds || meta.mention_ids || meta.mentionIds;
+  const offListRaw = delta.mention_offsets || delta.mentionOffsets || meta.mention_offsets;
+  const lenListRaw = delta.mention_lengths || delta.mentionLengths || meta.mention_lengths;
+  const splitList = (v) => Array.isArray(v) ? v
+    : (typeof v === "string" && v ? v.split(",").map((x) => x.trim()).filter(Boolean) : []);
+  const idList = splitList(idListRaw);
+  const offList = splitList(offListRaw);
+  const lenList = splitList(lenListRaw);
+  const mentionIdItems = idList.map((id, i) => ({ id, offset: offList[i], length: lenList[i] }));
+  const sources = [
+    parseMaybeJson(delta.mentions), parseMaybeJson(meta.mentions),
+    parseMaybeJson(delta.mentionsData), parseMaybeJson(delta.mentionData),
+    parseMaybeJson(delta.mention_data), prngList, rangeList, mentionIdItems
+  ];
   for (const src of sources) {
     if (!src) continue;
     if (Array.isArray(src)) {
@@ -1462,6 +1486,8 @@ function mergeMessageEvents(events) {
     if ((!richer.participantIDs || !richer.participantIDs.length) && other.participantIDs && other.participantIDs.length) {
       richer.participantIDs = other.participantIDs;
     }
+    // Reply twin can carry empty mentions while plain twin has them.
+    richer.mentions = { ...(other.mentions || {}), ...(richer.mentions || {}) };
     if (richer.messageReply && richer.messageReply.messageID) {
       richer.type = "message_reply";
       richer.replyToMessageId = richer.messageReply.messageID;

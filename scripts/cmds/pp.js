@@ -94,53 +94,228 @@ async function resolveUsername(api, username) {
 	return username;
 }
 
-// Same target resolution as _uid: reply first (Lightspeed reply
-// events can carry only the replied message id, so fall back to
-// api.getMessage), then mentions, then profile link / numeric
-// uid argument, then the sender.
-async function resolveTargets({ api, event, args }, deps = {}) {
-	const reply = event.messageReply || null;
-	const replyId = (reply && reply.messageID) || event.replyToMessageId || "";
-	if (reply || replyId) {
-		let senderID = reply && reply.senderID ? String(reply.senderID) : "";
+// ---- target resolution: reply / mention / link / uid / plain ----
+// Live 2026-12-25: _pp @mention gave targets=none (event.mentions
+// empty on that path, args carried "@Name...") and reply resolved
+// but no clear candidate. So read EVERY mention shape the fork/FCA
+// can emit, and when only "@Name" text survives, match it against
+// thread participants (name/nickname) before giving up.
+
+function parseMaybeJson(value) {
+	if (typeof value !== "string" || !value.trim()) return value;
+	try { return JSON.parse(value); } catch (e) { return value; }
+}
+
+function mentionIdOf(item) {
+	if (item == null) return "";
+	if (typeof item === "string" || typeof item === "number") return String(item);
+	if (typeof item !== "object") return "";
+	const v = item.id || item.uid || item.userId || item.userID || item.fbid || item.i
+		|| (item.entity && item.entity.id) || (item.user && item.user.id)
+		|| (item.profile && item.profile.id) || (item.participant && item.participant.id);
+	return v == null ? "" : String(v);
+}
+
+function idsFromMentionSource(src) {
+	src = parseMaybeJson(src);
+	if (!src) return [];
+	if (Array.isArray(src)) return src.map(mentionIdOf).filter((id) => /^\d{5,}$/.test(id));
+	if (typeof src === "object")
+		return Object.keys(src).filter((id) => /^\d{5,}$/.test(String(id))).map(String);
+	if (typeof src === "number") src = String(src);
+	if (typeof src === "string")
+		return src.split(/[,\s]+/).filter((id) => /^\d{5,}$/.test(id));
+	return [];
+}
+
+function mentionIdsFromEvent(event) {
+	const data = parseMaybeJson(event.data);
+	const sources = [
+		event.mentions, event.mentionsData, event.mentionData, event.mention_data,
+		event.prng, data && typeof data === "object" ? data.prng : null,
+		event.ranges, event.message && event.message.ranges,
+		event.mention_ids, event.mentionIds,
+		event.messageMetadata && event.messageMetadata.mentions
+	];
+	for (const src of sources) {
+		const ids = idsFromMentionSource(src);
+		if (ids.length) return [...new Set(ids)];
+	}
+	return [];
+}
+
+function senderIdOf(obj) {
+	if (!obj || typeof obj !== "object") return "";
+	const v = obj.senderID || obj.senderId || obj.sender_id || obj.sender_fbid
+		|| obj.actorFbId || obj.actor_fbid || obj.authorID || obj.authorId
+		|| (obj.from && obj.from.id) || (obj.sender && obj.sender.id)
+		|| (obj.message_sender && obj.message_sender.id)
+		|| (obj.author && typeof obj.author === "object" ? obj.author.id : obj.author)
+		|| (obj.messageMetadata && (obj.messageMetadata.actorFbId || obj.messageMetadata.actor_fbid));
+	return v == null ? "" : String(v);
+}
+
+function replyIdOfEvent(event) {
+	const reply = event.messageReply || event.replyToMessage || event.repliedToMessage || null;
+	const raw = (reply && (reply.messageID || reply.messageId || reply.message_id || reply.id || reply.mid))
+		|| event.replyToMessageId || event.replyToMessageID || event.repliedToMessageId
+		|| event.replySourceId || event.quotedMessageId || "";
+	return raw && typeof raw === "object" ? String(raw.id || raw.messageId || "") : String(raw || "");
+}
+
+function normalizeName(text) {
+	return String(text || "").toLowerCase().replace(/^@+/, "").replace(/\s+/g, " ").trim();
+}
+
+// "@Zobaer Hossain Zihad" in body/args -> participant id by
+// exact name/nickname, else unique prefix match. Never guesses
+// between two people.
+async function mentionByName(api, event, args, deps = {}) {
+	const bodyText = String(event.body || "");
+	const argText = (args || []).join(" ");
+	const at = bodyText.includes("@") ? bodyText.slice(bodyText.indexOf("@") + 1)
+		: argText.includes("@") ? argText.slice(argText.indexOf("@") + 1) : "";
+	const wanted = normalizeName(at);
+	if (!wanted) return [];
+	let participants = deps.participants || null;
+	let nicknames = {};
+	if (!participants && api && typeof api.getThreadInfo === "function" && event.threadID) {
+		try {
+			const thread = await withTimeout(api.getThreadInfo(event.threadID), INFO_TIMEOUT_MS);
+			if (thread) {
+				participants = thread.participants || thread.userInfo || [];
+				nicknames = thread.nicknames || {};
+				if ((!participants || !participants.length) && Array.isArray(thread.participantIDs))
+					participants = thread.participantIDs.map((id) => ({ id: String(id), name: "" }));
+			}
+		} catch (e) { /* participantIDs fallback below */ }
+	}
+	if ((!participants || !participants.length) && Array.isArray(event.participantIDs))
+		participants = event.participantIDs.map((id) => ({ id: String(id), name: "" }));
+	if (!participants || !participants.length) return [];
+	// Fill missing names from getUserInfo in one call.
+	const unnamed = participants.filter((x) => x && x.id && !x.name).map((x) => String(x.id));
+	if (unnamed.length && api && typeof api.getUserInfo === "function") {
+		try {
+			const info = await userInfo(api, unnamed[0]); // shape probe / cache warm
+			const bulk = unnamed.length > 1 && typeof api.getUserInfo === "function"
+				? await withTimeout(Promise.resolve(api.getUserInfo(unnamed)).catch(() => null), INFO_TIMEOUT_MS)
+				: info;
+			for (const part of participants) {
+				const u = bulk && (bulk[String(part.id)] || bulk[part.id]);
+				if (u && u.name) part.name = u.name;
+			}
+		} catch (e) { /* names stay empty */ }
+	}
+	const rows = participants.filter((x) => x && x.id).map((x) => ({
+		id: String(x.id),
+		names: [x.name, x.nickname, nicknames[String(x.id)]].filter(Boolean).map(normalizeName)
+	}));
+	const exact = rows.filter((r) => r.names.includes(wanted));
+	if (exact.length === 1) return [exact[0].id];
+	const prefix = rows.filter((r) => r.names.some((n) => n && (wanted.startsWith(n) || n.startsWith(wanted))));
+	if (prefix.length === 1) return [prefix[0].id];
+	return [];
+}
+
+async function resolveTargetsDetailed({ api, event, args }, deps = {}) {
+	const reply = event.messageReply || event.replyToMessage || event.repliedToMessage || null;
+	const replyId = replyIdOfEvent(event);
+	if (reply || replyId || event.type === "message_reply") {
+		let senderID = senderIdOf(reply);
 		if (!senderID && replyId && api && typeof api.getMessage === "function") {
 			try {
 				const found = await withTimeout(api.getMessage(event.threadID, replyId), INFO_TIMEOUT_MS);
-				if (found && found.senderID) senderID = String(found.senderID);
+				senderID = senderIdOf(found) || senderIdOf(found && found.message);
 			} catch (e) { /* no target below */ }
 		}
-		return senderID ? [senderID] : [];
+		if (senderID) return { ids: [senderID], source: reply && senderIdOf(reply) ? "reply" : "reply-getMessage" };
+		// Reply relation present but sender unread: fall through to
+		// mention/plain instead of dead-ending (screenshot ❌).
+		console.log("[ZK Pfp] stage=targets reply-sender=none fallback=mention");
 	}
-	const mentionIds = Object.keys(event.mentions || {}).filter(Boolean).map(String);
+	const mentionIds = mentionIdsFromEvent(event);
 	if (mentionIds.length)
-		return [...new Set(mentionIds)].slice(0, MAX_PICS);
+		return { ids: mentionIds.slice(0, MAX_PICS), source: "mention" };
+	const byName = await mentionByName(api, event, args, deps);
+	if (byName.length)
+		return { ids: byName.slice(0, MAX_PICS), source: "mention-name" };
 	const arg = String((args && args[0]) || "").trim();
-	if (/^\d{5,}$/.test(arg)) return [arg];
+	if (/^\d{5,}$/.test(arg)) return { ids: [arg], source: "uid" };
 	if (/(facebook|fb)\.com/i.test(arg)) {
 		const findUid = deps.findUid || (global.utils && global.utils.findUid);
 		if (typeof findUid === "function") {
-			try { const id = await withTimeout(findUid(arg), INFO_TIMEOUT_MS); if (id) return [String(id)]; } catch (e) {}
+			try { const id = await withTimeout(findUid(arg), INFO_TIMEOUT_MS); if (id) return { ids: [String(id)], source: "link" }; } catch (e) {}
 		}
 		const parsed = parseProfileLink(/^https?:\/\//i.test(arg) ? arg : `https://${arg}`);
-		if (!parsed) return [];
-		if (parsed.uid) return [parsed.uid];
-		return [await resolveUsername(api, parsed.username)];
+		if (!parsed) return { ids: [], source: "link-none" };
+		if (parsed.uid) return { ids: [parsed.uid], source: "link" };
+		return { ids: [await resolveUsername(api, parsed.username)], source: "link" };
 	}
-	if (arg) return []; // invalid input -> ❌ only
-	return event.senderID ? [String(event.senderID)] : [];
+	if (arg) return { ids: [], source: "invalid" }; // invalid input -> ❌ only
+	return event.senderID ? { ids: [String(event.senderID)], source: "plain" } : { ids: [], source: "none" };
 }
 
-async function pictureFor(api, uid, usersData, force = false) {
+async function resolveTargets(ctx, deps = {}) {
+	return (await resolveTargetsDetailed(ctx, deps)).ids;
+}
+
+// Authenticated sized profile_picture via the same doc_id
+// usersData.getAvatarUrl uses — but through FCA ZK GraphQL
+// (cookie + fb_dtsg). The usersData call is unauthenticated, so
+// it falls back to a silhouette host we reject: that is why the
+// reply uid had no clear candidate. 1080 + 720 compete; the
+// largest real download wins, >=200px accepted.
+const AVATAR_DOC_ID = "5341536295888250";
+function profilePictureUri(parsed) {
+	let uri = "";
+	(function walk(node, depth) {
+		if (uri || node == null || typeof node !== "object" || depth > 8) return;
+		if (node.profile_picture && typeof node.profile_picture === "object" && node.profile_picture.uri) {
+			uri = String(node.profile_picture.uri); return;
+		}
+		for (const v of Object.values(node)) walk(v, depth + 1);
+	})(parsed, 0);
+	return uri;
+}
+
+async function avatarGraphqlUrls(api, uid, deps = {}) {
+	const post = deps.postGraphql || (api && api.zkPostGraphql);
+	if (typeof post !== "function" || !/^\d+$/.test(String(uid))) return [];
+	const sizes = deps.avatarSizes || [1080, 720];
+	const got = await Promise.all(sizes.map(async (size) => {
+		try {
+			const parsed = await withTimeout(post({
+				docId: AVATAR_DOC_ID,
+				friendlyName: "ZKProfilePictureQuery",
+				variables: { height: size, scale: 1, userID: String(uid), width: size }
+			}), INFO_TIMEOUT_MS);
+			const uri = parsed ? profilePictureUri(parsed) : "";
+			return uri && !isPlaceholderUrl(uri) ? { url: uri, source: `gql${size}` } : null;
+		} catch (e) { return null; }
+	}));
+	return got.filter(Boolean);
+}
+
+async function pictureFor(api, uid, usersData, force = false, deps = {}) {
 	const hit = picCache.get(uid);
 	if (!force && hit && hit.expiresAt > Date.now()) { console.log(`[ZK Pfp] cache=hit uid=${uid}`); return hit; }
 	let name = null;
-	const cdn = [];
-	// Pasted system first: usersData.getAvatarUrl(uid).
+	const entries = []; // {url, source}
+	const add = (url, source) => {
+		if (url && typeof url === "string" && !isPlaceholderUrl(url) && !/i\.ibb\.co/i.test(url))
+			entries.push({ url, source });
+	};
+	// Clear first: authenticated GraphQL 1080/720.
+	for (const e of await avatarGraphqlUrls(api, uid, deps)) add(e.url, e.source);
+	// Pasted system: usersData.getAvatarUrl(uid) (500).
 	if (usersData && typeof usersData.getAvatarUrl === "function" && /^\d+$/.test(String(uid))) {
 		try {
 			const avatar = await withTimeout(usersData.getAvatarUrl(uid), INFO_TIMEOUT_MS);
-			if (avatar && typeof avatar === "string" && !/i\.ibb\.co/i.test(avatar) && !isPlaceholderUrl(avatar))
-				cdn.push(avatar, ...hdVariants(avatar, [1080, 720]));
+			if (avatar && typeof avatar === "string") {
+				add(avatar, "avatarUrl");
+				for (const v of hdVariants(avatar, [1080, 720])) add(v, "avatarUrl-hd");
+			}
 		} catch (e) {}
 		try { if (typeof usersData.getName === "function") name = await withTimeout(usersData.getName(uid), INFO_TIMEOUT_MS); } catch (e) {}
 	}
@@ -148,24 +323,31 @@ async function pictureFor(api, uid, usersData, force = false) {
 		const info = await userInfo(api, uid);
 		const user = info && (info[uid] || info[String(uid)] || Object.values(info)[0]);
 		if (user) {
-			// Real CDN pic first, HD-upgraded, then original.
-			// Graph width=1080 redirects to the grey silhouette
-			// for many users, so graph is only a late fallback.
 			const rawFields = [user.profilePicture, user.thumbSrc,
 				user.profile_pic_url, user.profilePictureUrl, user.profile_picture_url,
 				user.avatar, user.avatar_url, user.photo, user.picture, user.image];
 			for (let raw of rawFields) {
 				if (raw && typeof raw === "object") raw = raw.uri || raw.url || raw.src || (raw.data && raw.data.url);
-				if (!raw || typeof raw !== "string" || isPlaceholderUrl(raw)) continue;
-				cdn.push(raw, ...hdVariants(raw, [1080, 720])); // original + HD variants compete; largest wins
+				if (!raw || typeof raw !== "string") continue;
+				add(raw, "userInfo");
+				for (const v of hdVariants(raw, [1080, 720])) add(v, "userInfo-hd");
 			}
 			if (!name && user.name && user.name !== "Facebook User") name = user.name;
 		}
 	} catch (e) { /* graph fallback below */ }
-	const entry = { urls: [...new Set([...cdn, ...graphPictureUrls(uid)])], name, expiresAt: Date.now() + CACHE_TTL_MS };
-	// Hosts/count only — never full URLs (signed CDN params).
-	const hosts = [...new Set(entry.urls.map((u) => { try { return new URL(u).hostname; } catch (e) { return "?"; } }))];
-	console.log(`[ZK Pfp] candidates uid=${uid} count=${entry.urls.length} cdn=${cdn.length} hosts=${hosts.join(",")} name=${name ? "yes" : "no"}`);
+	if (deps.participantPic) add(deps.participantPic, "participant");
+	for (const u of graphPictureUrls(uid)) add(u, "graph");
+	const seen = new Set();
+	const urls = [], sources = [];
+	for (const e of entries) {
+		if (seen.has(e.url)) continue;
+		seen.add(e.url); urls.push(e.url); sources.push(e.source);
+	}
+	const entry = { urls, sources, name, expiresAt: Date.now() + CACHE_TTL_MS };
+	const hosts = [...new Set(urls.map((u) => { try { return new URL(u).hostname; } catch (e) { return "?"; } }))];
+	const bySource = {};
+	for (const src of sources) bySource[src] = (bySource[src] || 0) + 1;
+	console.log(`[ZK Pfp] candidates uid=${uid} count=${urls.length} sources=${Object.entries(bySource).map(([k, v]) => `${k}:${v}`).join(",")} hosts=${hosts.join(",")} name=${name ? "yes" : "no"}`);
 	picCache.set(uid, entry);
 	return entry;
 }
@@ -188,17 +370,18 @@ async function run({ api, message, event, args, usersData }, deps = {}) {
 	fireReaction(message, api, event, "⏳");
 	try {
 		const work = (async () => {
-			const targets = await resolveTargets({ api, event, args }, deps);
-			if (!targets.length) { console.log("[ZK Pfp] stage=targets result=none"); return null; }
-			console.log(`[ZK Pfp] targets=${targets.length}`);
+			const { ids: targets, source: targetSource } = await resolveTargetsDetailed({ api, event, args }, deps);
+			if (!targets.length) { console.log(`[ZK Pfp] stage=targets result=none source=${targetSource}`); return null; }
+			console.log(`[ZK Pfp] targets=${targets.length} source=${targetSource}`);
 			const found = await Promise.all(targets.map(async (uid) => {
-				let { urls, name } = await pictureFor(api, uid, usersData);
-				let stream = await firstRealImage(urls, { ...deps, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
+				let pic = await pictureFor(api, uid, usersData, false, deps);
+				let stream = await firstRealImage(pic.urls, { ...deps, sources: pic.sources, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
 				if (!stream) { // stale cached signed URLs can all 403 -> refetch once
 					console.log(`[ZK Pfp] stage=candidates uid=${uid} result=none retry=fresh`);
-					({ urls, name } = await pictureFor(api, uid, usersData, true));
-					stream = await firstRealImage(urls, { ...deps, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
+					pic = await pictureFor(api, uid, usersData, true, deps);
+					stream = await firstRealImage(pic.urls, { ...deps, sources: pic.sources, cookieHeader, minDimension: deps.minDimension == null ? 200 : deps.minDimension });
 				}
+				const name = pic.name;
 				return stream ? { stream, name, uid } : null;
 			}));
 			const pics = found.filter(Boolean);
@@ -276,5 +459,5 @@ module.exports = {
 		guide: { en: "{pn} | {pn} @mention | reply + {pn} | {pn} <uid or profile link>" }
 	},
 	onStart: run,
-	_test: { resolveTargets, pictureFor, cookieHeaderFromApi, graphPictureUrls, parseProfileLink, hdUrl, clearCache: () => picCache.clear(), run }
+	_test: { resolveTargets, resolveTargetsDetailed, mentionIdsFromEvent, mentionByName, avatarGraphqlUrls, pictureFor, cookieHeaderFromApi, graphPictureUrls, parseProfileLink, hdUrl, clearCache: () => picCache.clear(), run }
 };

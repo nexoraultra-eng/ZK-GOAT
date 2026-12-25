@@ -587,9 +587,9 @@ function normalizeThread(thread, session, fallbackTags) {
 	const threadID = threadIdOf(thread) || "";
 	const participantsRaw = extractParticipants(thread);
 	const participantIDs = participantsRaw.map((p) => p.id);
-	const participants = participantsRaw.map((p) => ({ id: p.id, name: p.name }));
+	const participants = participantsRaw.map((p) => ({ id: p.id, name: p.name, profilePicture: p.profilePicture || null }));
 	const userInfo = participantsRaw.map((p) => ({
-		id: p.id, name: p.name, gender: p.gender, type: p.type
+		id: p.id, name: p.name, gender: p.gender, type: p.type, profilePicture: p.profilePicture || null
 	}));
 	const key = thread.thread_key || {};
 	const typeRaw = thread.thread_type;

@@ -188,12 +188,13 @@ function withTimeout(promise, ms) {
 async function firstRealImage(urls, deps = {}) {
 	const seen = new Set();
 	const list = [];
-	for (const url of urls || []) {
-		if (!url || seen.has(url) || isPlaceholderUrl(url)) continue;
+	const sources = [];
+	(urls || []).forEach((url, idx) => {
+		if (!url || seen.has(url) || isPlaceholderUrl(url) || list.length >= (deps.maxCandidates || 10)) return;
 		seen.add(url);
 		list.push(url);
-		if (list.length >= (deps.maxCandidates || 10)) break;
-	}
+		sources.push((deps.sources && deps.sources[idx]) || "candidate");
+	});
 	const perMs = deps.timeoutMs || DEFAULT_TIMEOUT_MS;
 	const totalMs = deps.totalMs || DEFAULT_TOTAL_MS;
 	const results = await Promise.all(list.map(async (url, i) => {
@@ -208,7 +209,7 @@ async function firstRealImage(urls, deps = {}) {
 			(info || /^image\//i.test(got.contentType || "")));
 		const width = (info && info.width) || 0;
 		const height = (info && info.height) || 0;
-		console.log(`[ZK Pic] candidate=${i} host=${host} auth=${deps.cookieHeader && /(^|\.)(facebook\.com|fbcdn\.net)$/i.test(host) ? "yes" : "no"} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} dim=${width}x${height} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : (tooSmall ? "too-small" : ((got && got.reason) || "empty")))}`);
+		console.log(`[ZK Pic] candidate=${i} source=${sources[i] || "candidate"} host=${host} auth=${deps.cookieHeader && /(^|\.)(facebook\.com|fbcdn\.net)$/i.test(host) ? "yes" : "no"} status=${got && got.status ? got.status : (got && got.buffer ? 200 : 0)} bytes=${got && got.buffer ? got.buffer.length : 0} dim=${width}x${height} type=${got && got.contentType ? got.contentType.split(";")[0] : "none"} reject=${accept ? "none" : (placeholder ? "placeholder" : (tooSmall ? "too-small" : ((got && got.reason) || "empty")))}`);
 		if (!accept) return null;
 		// Unknown dimensions (avif/heic): score by bytes below
 		// any measured image, above nothing.
@@ -219,7 +220,7 @@ async function firstRealImage(urls, deps = {}) {
 	const real = results.filter(Boolean).sort((a, b) => b.score - a.score || a.index - b.index);
 	if (!real.length) return null;
 	const best = real[0];
-	console.log(`[ZK Pic] best candidate=${best.index} dim=${best.width}x${best.height} bytes=${best.buffer.length} of=${real.length}`);
+	console.log(`[ZK Pic] best candidate=${best.index} source=${sources[best.index] || "candidate"} dim=${best.width}x${best.height} bytes=${best.buffer.length} of=${real.length}`);
 	return streamFromBuffer(best.buffer, best.finalUrl, best.info);
 }
 

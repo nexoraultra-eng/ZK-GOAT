@@ -47,5 +47,38 @@ function jpeg(w, h) {
   const slow={reply:async()=>{await new Promise(r=>setTimeout(r,300));return{messageID:"m5"};},reaction:()=>{}};
   const sent5=await pp._test.run({api,message:slow,event:{messageID:"5",senderID:"123456",mentions:{123456:"x"}},args:[],usersData},{fetchImage,replyMs:5000});
   assert.equal(sent5,1);
+
+  // --- mention shapes: array / object / ranges / prng / ids ---
+  const T = pp._test;
+  assert.deepEqual(await T.resolveTargets({api,event:{senderID:"1",mentions:[{id:"222222"},{uid:"333333"}]},args:["@x"]}),["222222","333333"]);
+  assert.deepEqual(await T.resolveTargets({api,event:{senderID:"1",mentions:{"444444":"@A"}},args:["@A"]}),["444444"]);
+  assert.deepEqual(await T.resolveTargets({api,event:{senderID:"1",body:"_pp @A",ranges:[{entity:{id:"555555"},offset:4,length:2}]},args:["@A"]}),["555555"]);
+  assert.deepEqual(await T.resolveTargets({api,event:{senderID:"1",body:"_pp @A",data:{prng:JSON.stringify([{i:"666666",o:4,l:2}])}},args:["@A"]}),["666666"]);
+  assert.deepEqual(await T.resolveTargets({api,event:{senderID:"1",body:"_pp @A",mention_ids:"777777"},args:["@A"]}),["777777"]);
+  // mention text only -> participant name match (live screenshot shape)
+  const threadApi={...api,getThreadInfo:async()=>({participants:[{id:"61591196174982",name:"Zobaer Hossain Zihad"},{id:"888888",name:"Other Person"}],nicknames:{}})};
+  const byName=await T.resolveTargetsDetailed({api:threadApi,event:{senderID:"999999",threadID:"4752447851652499",body:"_pp @Zobaer Hossain Zihad",mentions:{}},args:["@Zobaer","Hossain","Zihad"]});
+  assert.deepEqual(byName.ids,["61591196174982"]); assert.equal(byName.source,"mention-name");
+  // reply sender shapes + getMessage fallback shape
+  assert.deepEqual(await T.resolveTargets({api,event:{senderID:"1",type:"message_reply",messageReply:{messageID:"m1",senderId:"121212"}},args:[]}),["121212"]);
+  const gmApi={...api,getMessage:async()=>({messageID:"m2",from:{id:"343434"}})};
+  const rep=await T.resolveTargetsDetailed({api:gmApi,event:{senderID:"1",type:"message_reply",messageReply:{messageID:"m2",senderID:""}},args:[]});
+  assert.deepEqual(rep.ids,["343434"]); assert.equal(rep.source,"reply-getMessage");
+  // authenticated GraphQL 1080 wins over 240 thumb (clear profile)
+  pp._test.clearCache(); replies.length=0;
+  const gqlApi={...api,zkPostGraphql:async({variables})=>({data:{profile:{profile_picture:{uri:`https://scontent.xx.fbcdn.net/gql${variables.width}.jpg`}}}}),
+    getUserInfo:async()=>({"61572117462630":{name:"Reply User",profilePicture:"https://scontent.xx.fbcdn.net/thumb.jpg?stp=dst-jpg_s240x240"}})};
+  const sent6=await pp._test.run({api:gqlApi,message,event:{messageID:"6",senderID:"999999",type:"message_reply",messageReply:{messageID:"m3",senderID:"61572117462630"}},args:[],usersData:{getAvatarUrl:async()=>"https://i.ibb.co/bBSpr5v/silhouette.png",getName:async()=>"Reply User"}},
+    {fetchImage:async(url)=>{const d=url.includes("gql1080")?1080:url.includes("gql720")?720:240;return{buffer:jpeg(d,d),finalUrl:url,contentType:"image/jpeg"};}});
+  assert.equal(sent6,1);
+  assert.match(replies[0].body,/Reply User/);
+  // engine mention merge: reply twin keeps plain twin mentions
+  const events=require("../fb-chat-api/fca-zk/events.js");
+  const merged=events.mergeMessageEvents([
+    {type:"message",messageID:"x1",body:"_pp @A",mentions:{"111111":"@A"},participantIDs:[]},
+    {type:"message_reply",messageID:"x1",body:"_pp @A",mentions:{},messageReply:{messageID:"x0",senderID:"222222"},participantIDs:[]}
+  ]);
+  assert.equal(merged.length,1); assert.equal(merged[0].mentions["111111"],"@A");
+  assert.deepEqual(events.normalizeMentions({ranges:[{entity:{id:"313131"},offset:4,length:2}]},"_pp @A"),{"313131":"@A"});
   console.log("zk-pp-zihad ok");
 })().catch(e=>{console.error(e);process.exit(1);});

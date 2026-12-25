@@ -379,6 +379,9 @@ function buildApi(session, deps = {}) {
 		lsTask,
 		zkVerifySent: verifyMusicSent,
 
+		// Authenticated GraphQL (cookie + fb_dtsg) for commands
+		// that need a sized profile_picture uri (pp HD).
+		zkPostGraphql: graphql.postGraphql,
 		getUserInfo: info.getUserInfo,
 		getThreadInfo(threadID, callback) {
 			const promise = info.getThreadInfo(threadID, callback);
